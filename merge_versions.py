@@ -2,32 +2,34 @@
 # copyright-holders:Sebastian Toyos
 """
 Name:        merge_versions.py
-Description: merges the decompiled C of two versions of a game's program into one tree that runs either, picked
-             when the game runs
-Version:     0.1.0
+Description: merges the decompiled C of the versions of a game's program into one tree that runs any of them,
+             picked when the game runs
+Version:     0.2.0
 Created:     27-11-2026
-Modified:    27-11-2026
+Modified:    28-11-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/merge_versions.py [--out DIR]   (the game's shim: the versions and their trees from its profile)
 
 Each version is decompiled on its own (tools/decompile.py --set SET, and decompile_sound.py), the C of each checked
 against its own scenarios; this writes the C of all of them in one:
-  - a function both versions have the same is written once; one whose code differs, or that uses a name whose value
-    or type is each version's own, is a variant, written twice as NAME_BASETAG and NAME_VERSIONTAG, next to each other;
-    a function one version has alone keeps its name;
-  - code of one version (a variant's copy, a function of its own) calls its own version's variants and uses its own
-    version's names (NAME_TAG); code both share calls NAME, a dispatcher (versions.c) that runs the one of the
-    version the game runs (the profile's test), and reads an address of each version through NAME, which picks it
-    (VERSIONED in the runtime's support headers);
-  - the headers: a macro both have the same once; an address of each version (a #define NAME_ADDRESS whose value
-    differs) as NAME_ADDRESS_BASETAG, NAME_ADDRESS_VERSIONTAG and NAME_ADDRESS = VERSIONED(...); a structure whose
-    shape differs as struct NAME_BASETAG and NAME_VERSIONTAG (and the macros over it: functions using them are
-    variants), or, named in the profile's unions, one with the views of both in its union (the same bytes); the
-    prototypes of the merged functions; the registry of the tables each version loads, picked when the game runs.
-The lists come from the two trees: the bound names (addresses whose value differs), the structures whose shape
-differs, and the forced names (macros whose text differs and are no address, and the macros over those structures).
-The game's program is the tree's top (game.h, ram.h, table.c) and the sound program its sound/ (sound.h, tables.c).
+  - a function every version has alike is written once; one the versions write differently is a variant, written once
+    for each group of versions that write it alike, as NAME_TAG with the tag of the group's first version, its copies
+    next to each other; a function only some versions have, alike, keeps its name;
+  - a copy written for one version calls that version's copies and uses its own names (NAME_TAG); a copy written for
+    several calls the copy they share where they share one, and the dispatcher NAME (versions.c, a switch on the
+    profile's selector) where they do not, and reads an address through NAME, which picks it (VERSIONED in the
+    runtime's support headers); code every version shares does the same;
+  - "alike" is the same text meaning the same thing: a macro whose text differs between versions that is no address
+    (a forced name) and a structure whose shape differs are each version's own (NAME_TAG, struct NAME_TAG), and two
+    versions write a function alike only if those it uses are the same in both;
+  - the headers: a macro all have the same once; an address whose value differs as NAME_TAG for each version and
+    NAME = VERSIONED(...) of them all, in the selector's order; a forced macro and a structure whose shape differs as
+    each version's, tagged; a structure of the profile's unions as one with every version's views in its union (the
+    same bytes); the prototypes of the merged functions; the registries of the tables each version loads, picked when
+    the game runs.
+The lists come from the versions' headers. The game's program is the tree's top (game.h, ram.h, table.c) and the sound
+program its sound/ (sound.h, tables.c).
 """
 import os
 import re
@@ -39,7 +41,6 @@ SIGNATURE = re.compile(r"^[A-Za-z_][\w \*]*\b(\w+)\s*\((.*)\)\s*$")
 DEFINE = re.compile(r"^#define (\w+)")
 STRUCT = re.compile(r"^(struct|union) (\w+)$")
 ASSERT = re.compile(r"^_Static_assert\(sizeof\(struct (\w+)\)")
-
 
 def parse_file(path):
     with open(path, encoding="utf-8") as f:
@@ -159,11 +160,18 @@ def struct_renamer(names, tag):
 
 
 
+def used_names(body, names):
+    """The names of 'names' a function's body uses (past its signature), and 'struct NAME' of 'structs'"""
+    text = "\n".join(body[1:])
+    return {name for name in names if re.search(r"\b" + re.escape(name) + r"\b", text)}
 
-def merge_functions(base_dir, version_dir, out_dir, base_tag, version_tag, test_expr, bound, forced, structs,
-                    skips=(), include="game.h"):
-    """The functions of two versions' trees merged into out_dir (see the module's notes): their counts"""
+
+def merge_functions(dirs, out_dir, tags, selector, bound, forced, structs, definitions, skips=(), include="game.h"):
+    """The functions of the versions' trees merged into out_dir (see the module's notes): their counts. 'definitions'
+    is each version's {name: its header lines} of the forced names and the structures, which tell apart the versions
+    that write a function alike but mean another thing by a name it uses"""
     bound = set(bound) | set(forced)
+    count = len(dirs)
     skips = tuple(skip.rstrip("/") + "/" for skip in skips)
 
     def c_files(root):
@@ -175,74 +183,119 @@ def merge_functions(base_dir, version_dir, out_dir, base_tag, version_tag, test_
                     found.add(rel)
         return found
 
-    base_files, version_files = c_files(base_dir), c_files(version_dir)
-    base_data = {rel: parse_file(os.path.join(base_dir, rel)) for rel in base_files}
-    version_data = {rel: parse_file(os.path.join(version_dir, rel)) for rel in version_files}
+    files = [c_files(root) for root in dirs]
+    data = [{rel: parse_file(os.path.join(root, rel)) for rel in found} for root, found in zip(dirs, files)]
 
-    def all_functions(data):
+    def all_functions(tree):
         found = {}
-        for rel in sorted(data):
-            for name, f in data[rel][1].items():
+        for rel in sorted(tree):
+            for name, f in tree[rel][1].items():
                 if name in found:
                     raise SystemExit(f"{name} twice ({found[name]['file']} and {rel})")
                 found[name] = dict(f, file=rel)
         return found
 
-    all_base, all_version = all_functions(base_data), all_functions(version_data)
-    forced_use = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(forced)) + r")\b") if forced else None
-    struct_use = re.compile(r"\bstruct (" + "|".join(re.escape(n) for n in sorted(structs)) + r")\b") if structs else None
+    functions = [all_functions(tree) for tree in data]
+    meaningful = set(forced) | {f"struct {name}" for name in structs}
+    meaning_names = sorted(forced) + [f"struct {name}" for name in sorted(structs)]
+    addresses = sorted(set(bound) - set(forced))
 
-    def bound_to_version(body):
-        text = "\n".join(body[1:])
-        return bool(forced_use and forced_use.search(text)) or bool(struct_use and struct_use.search(text))
+    def key_of(version, f):
+        """What a version's copy of a function is: its body, and what the forced names and structures it uses mean in
+        that version"""
+        used = used_names(f["body"], meaning_names) if meaningful else set()
+        # (a macro over a structure means what the structure is: PLAYER(x), the same text in versions whose struct
+        # player differs)
+        for name in list(used):
+            for line in definitions[version].get(name, ()):
+                used |= {f"struct {found}" for found in re.findall(r"\bstruct (\w+)", line) if found in structs}
+        # (an address a case label uses has to be a constant: versions that have it at different places write the
+        # function each its own way)
+        cases = "\n".join(line for line in f["body"] if re.match(r"^\s*case\b", line))
+        if cases and addresses:
+            used |= used_names(["", cases], addresses)
+        return tuple(f["body"]), tuple((name, tuple(definitions[version].get(name, ()))) for name in sorted(used))
 
-    shared, variants, base_only, version_only = set(), set(), set(), set()
-    for name in all_base.keys() | all_version.keys():
-        if name in all_base and name in all_version:
-            same = all_base[name]["body"] == all_version[name]["body"]
-            (shared if same and not bound_to_version(all_base[name]["body"]) else variants).add(name)
-        elif name in all_base:
-            base_only.add(name)
-        else:
-            version_only.add(name)
+    # each function's versions, in groups of the ones that have it alike: {name: [[version, ...], ...]}
+    groups = {}
+    for name in sorted(set().union(*functions)):
+        found = OrderedDict()
+        for version in range(count):
+            if name in functions[version]:
+                found.setdefault(key_of(version, functions[version][name]), []).append(version)
+        groups[name] = list(found.values())
+    present = {name: [version for group in found for version in group] for name, found in groups.items()}
+    variants = {name for name, found in groups.items() if len(found) > 1}
+    shared = {name for name, found in groups.items() if len(found) == 1 and len(found[0]) == count}
 
-    # the variants code both versions share calls (table.c's entries too: the reset's and the interrupts' code)
-    callable_variants = [n for n in variants if "(" not in n]
-    calls = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(callable_variants, key=len, reverse=True))
-                       + r")\s*\(") if callable_variants else None
-    called = set()
-    shared_bodies = [all_base[name]["body"][1:] for name in shared]
-    table = os.path.join(base_dir, "table.c")
-    if os.path.exists(table):
-        with open(table, encoding="utf-8") as f:
-            shared_bodies.append(f.read().splitlines())
-    for body in shared_bodies:
-        for line in body:
-            if calls:
-                called.update(m.group(1) for m in calls.finditer(line))
+    def copy_name(name, group):
+        """The name of a variant's copy for a group of versions: its first version's tag"""
+        tag = tags[group[0]]
+        return name[:-1] + "_" + tag + ")" if name.startswith("BOARD_ORIGINAL(") else name + "_" + tag
 
-    # (a variant's name with the tag must be no function's name already: test_coin_setting_page_2p)
-    taken = all_base.keys() | all_version.keys()
-    clashes = sorted(f"{name}_{tag}" for name in variants for tag in (base_tag, version_tag) if f"{name}_{tag}" in taken)
+    copy_of_version = {name: {version: copy_name(name, group) for group in groups[name] for version in group}
+                       for name in variants}
+
+    # (a copy's name must be no function's name already: test_coin_setting_page_2p)
+    taken = set().union(*functions)
+    clashes = sorted({copy for copies in copy_of_version.values() for copy in copies.values() if copy in taken})
     if clashes:
-        raise SystemExit("names a variant's would take: " + ", ".join(clashes))
+        raise SystemExit("names a variant's copy would take: " + ", ".join(clashes))
 
-    def own(tag):
-        rename_calls = renamer({name for name in variants if "(" not in name}, tag, calls_only=True)
-        rename_bound = renamer(bound, tag, calls_only=False)
-        rename_structs = struct_renamer(structs, tag)
-        return lambda line: rename_structs(rename_bound(rename_calls(line)))
+    callable_variants = sorted((name for name in variants if "(" not in name), key=len, reverse=True)
+    call = re.compile(r"\b(" + "|".join(map(re.escape, callable_variants)) + r")(\s*\()") if callable_variants else None
+    dispatched = {}     # {dispatcher's name: (the variant's name, the indexes of its groups it picks among)}
+    group_index = {name: {version: index for index, group in enumerate(found) for version in group}
+                   for name, found in groups.items() if name in variants}
 
-    own_base, own_version = own(base_tag), own(version_tag)
+    def dispatcher(name, versions):
+        """The dispatcher code written for these versions calls: NAME when it picks among all of the variant's copies,
+        NAME_TAG_TAG (the tags of its copies) when among some (code of some versions only: their copies may take
+        what the others' do not)"""
+        picked = tuple(sorted({group_index[name][version] for version in versions}))
+        own = name if len(picked) == len(groups[name]) \
+            else name + "_" + "_".join(tags[groups[name][index][0]] for index in picked)
+        dispatched[own] = (name, picked)
+        return own
 
-    def copy_of(name, f, tag, own_line):
-        """A function of one version: its calls of variants, and its version's names, to that version's; a variant's
-        own name too"""
-        # (a variant's own name in its signature is followed by "(": the rename of calls takes it too; a board
-        # original's goes in its BOARD_ORIGINAL)
-        body = [own_line(line) for line in f["body"]]
-        if name in variants and name.startswith("BOARD_ORIGINAL("):
-            body[0] = body[0].replace(name, name[:-1] + "_" + tag + ")", 1)
+    namers = {}
+
+    def namer(versions):
+        """What a copy written for these versions calls and uses: the variant the versions share where they do, or a
+        dispatcher; the versions' own names (an address, a forced macro, a structure) when it is one version's, the
+        forced macros and structures of its first version's when they mean the same in all of them (key_of), the
+        addresses' pick otherwise"""
+        versions = tuple(versions)
+        if versions in namers:
+            return namers[versions]
+        first = tags[versions[0]]
+
+        def calls(match):
+            copies = {copy_of_version[match.group(1)][version] for version in versions}
+            if len(copies) == 1:
+                return copies.pop() + match.group(2)
+            return dispatcher(match.group(1), versions) + match.group(2)
+
+        rename_structs = struct_renamer(structs, first)
+        if len(versions) == 1:
+            rename_names = renamer(bound, first, calls_only=False)
+        else:
+            # (an address at the same place in all of them is its first's, a constant: a case label may use it)
+            alike = {name for name in addresses
+                     if definitions[versions[0]].get(name) and all(
+                         rename_define((definitions[version].get(name) or [""])[0], "") ==
+                         rename_define(definitions[versions[0]][name][0], "") for version in versions)}
+            rename_names = renamer(set(forced) | alike, first, calls_only=False)
+        namers[versions] = lambda line: rename_structs(rename_names(call.sub(calls, line) if call else line))
+        return namers[versions]
+
+    def written(name, f, versions, copy=None):
+        line_of = namer(versions)
+        body = [line_of(line) for line in f["body"]]
+        if copy is not None:
+            # (the copy's own name in its signature, which the calls' rename leaves when the versions differ)
+            body[0] = re.sub(r"\b" + re.escape(name) + r"(\s*\()", copy + r"\1", body[0], count=1) \
+                if "(" not in name else body[0].replace(name, copy, 1)
         return f["comment"] + body
 
     def emit(out, lines):
@@ -253,41 +306,43 @@ def merge_functions(base_dir, version_dir, out_dir, base_tag, version_tag, test_
         out.extend(lines)
 
     output = {}
-    for rel in sorted(base_files | version_files):
-        if rel in base_data:
-            out = list(base_data[rel][0])
-            for name, f in base_data[rel][1].items():
-                if name in shared:
-                    emit(out, f["comment"] + f["body"])
-                elif name in base_only:
-                    emit(out, copy_of(name, f, base_tag, own_base))
+    done = set()
+    for rel in sorted(set().union(*files)):
+        having = [version for version in range(count) if rel in data[version]]
+        out = list(data[having[0]][rel][0])
+        for version in having:
+            for name in data[version][rel][1]:
+                if name in done:
+                    continue
+                done.add(name)
+                if name in variants:
+                    for group in groups[name]:
+                        emit(out, written(name, functions[group[0]][name], group, copy_name(name, group)))
                 else:
-                    emit(out, copy_of(name, f, base_tag, own_base))
-                    emit(out, copy_of(name, all_version[name], version_tag, own_version))
-            if rel in version_data:
-                for name, f in version_data[rel][1].items():
-                    if name in version_only:
-                        emit(out, copy_of(name, f, version_tag, own_version))
-        else:
-            out = list(version_data[rel][0])
-            for name, f in version_data[rel][1].items():
-                if name in version_only:
-                    emit(out, copy_of(name, f, version_tag, own_version))
-            # (a variant or a shared function of a file only the version has is written with the base's copy)
+                    emit(out, written(name, functions[present[name][0]][name], present[name]))
         while out and out[-1] == "":
             out.pop()
         output[rel] = out
 
+    # (the entries of the reset and the interrupts, table.c's, are code every version shares)
+    table = os.path.join(dirs[0], "table.c")
+    if os.path.exists(table) and call:
+        with open(table, encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                for m in call.finditer(line):
+                    dispatcher(m.group(1), range(count))
+
+    clashes = sorted(own for own, (name, _) in dispatched.items() if own != name and own in taken)
+    if clashes:
+        raise SystemExit("names a dispatcher would take: " + ", ".join(clashes))
     incompatible = []
-    for name in sorted(called):
-        base_f, version_f = all_base[name], all_version[name]
-        base_ret, version_ret = get_return_type(base_f["sig"]), get_return_type(version_f["sig"])
-        if get_param_types(base_f["params"]) != get_param_types(version_f["params"]) \
-                or (base_ret != version_ret and "void" not in (base_ret, version_ret)):
-            incompatible.append((name, base_f["sig"], version_f["sig"]))
+    for own, (name, picked) in sorted(dispatched.items()):
+        copies = [functions[groups[name][index][0]][name] for index in picked]
+        returns = {get_return_type(f["sig"]) for f in copies} - {"void"}
+        if len({tuple(get_param_types(f["params"])) for f in copies}) > 1 or len(returns) > 1:
+            incompatible.append(f"incompatible: {own} (" + "; ".join(f["sig"] for f in copies) + ")")
     if incompatible:
-        raise SystemExit("\n".join(f"incompatible: {name} (base: {b_sig}; version: {v_sig})"
-                                    for name, b_sig, v_sig in incompatible))
+        raise SystemExit("\n".join(incompatible))
 
     for rel, lines in output.items():
         out_path = os.path.join(out_dir, rel)
@@ -297,36 +352,39 @@ def merge_functions(base_dir, version_dir, out_dir, base_tag, version_tag, test_
 
     versions_lines = [
         "/* The functions the versions have with code of their own that code they share calls: each runs the version's",
-        "   own (generated by merge_c.py) */",
+        "   own (generated by tools/merge_versions.py) */",
         f'#include "{include}"',
     ]
-    for name in sorted(called):
-        base_f, version_f = all_base[name], all_version[name]
-        base_ret, version_ret = get_return_type(base_f["sig"]), get_return_type(version_f["sig"])
-        ret = version_ret if base_ret == "void" else base_ret
-        args_str = ", ".join(get_param_names(base_f["params"]))
-        name_b, name_v = name + "_" + base_tag, name + "_" + version_tag
-        if base_ret == "void" and version_ret == "void":
-            body = [f"\tif ({test_expr})", "\t{", f"\t\t{name_v}({args_str});", "\t\treturn;", "\t}",
-                    f"\t{name_b}({args_str});"]
-        elif base_ret == version_ret:
-            body = [f"\tif ({test_expr})", f"\t\treturn {name_v}({args_str});", f"\treturn {name_b}({args_str});"]
-        elif base_ret == "void":
-            body = [f"\tif ({test_expr})", f"\t\treturn {name_v}({args_str});", f"\t{name_b}({args_str});",
-                    "\treturn 0u;"]
-        else:
-            body = [f"\tif ({test_expr})", "\t{", f"\t\t{name_v}({args_str});", "\t\treturn 0u;", "\t}",
-                    f"\treturn {name_b}({args_str});"]
-        versions_lines += ["", f"{ret} {name}({base_f['params']})", "{"] + body + ["}"]
+    for own, (name, picked) in sorted(dispatched.items()):
+        copies = [(groups[name][index], functions[groups[name][index][0]][name]) for index in picked]
+        returns = [get_return_type(f["sig"]) for _, f in copies]
+        ret = next((kind for kind in returns if kind != "void"), "void")
+        first = copies[0][1]
+        args = ", ".join(get_param_names(first["params"]))
+        body = [f"\tswitch ({selector})", "\t{"]
+        for index, (group, f) in enumerate(copies):
+            last = index == len(copies) - 1
+            body += ["\tdefault:"] if last else [f"\tcase {version}:" for version in group]
+            target = f"{copy_name(name, group)}({args})"
+            returned = get_return_type(f["sig"])
+            if ret == "void":
+                body += [f"\t\t{target};", "\t\treturn;"]
+            elif returned == "void":
+                body += [f"\t\t{target};", "\t\treturn 0u;"]
+            else:
+                body += [f"\t\treturn {target};"]
+        body.append("\t}")
+        versions_lines += ["", f"{ret} {own}({first['params']})", "{"] + body + ["}"]
     with open(os.path.join(out_dir, "versions.c"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(versions_lines) + "\n")
-    return {"shared": len(shared), "variants": len(variants), "base only": len(base_only),
-            "version only": len(version_only), "dispatchers": len(called)}
+    return {"shared": len(shared), "variants": len(variants),
+            "copies": sum(len(groups[name]) for name in variants),
+            "of some versions": len(groups) - len(shared) - len(variants), "dispatchers": len(dispatched)}
 
 
 def items(lines):
     """[(key, [lines])]: a define, a structure's block, a static assert or any other line, keyed for the other
-    version's"""
+    versions'"""
     found = []
     index = 0
     while index < len(lines):
@@ -368,25 +426,27 @@ def union_members(lines):
     return members
 
 
-def merge_union(name, base, version):
-    """A structure whose versions differ only in the members of its union (views of the same bytes): the base's, with
-    the views only the version has added (the sound program's channel: each effect's)"""
+def merge_union(name, versions):
+    """A structure whose versions differ only in the members of its union (views of the same bytes): the first's,
+    with the views only the others have added (the sound program's channel: each effect's)"""
     def parts(lines):
         start = lines.index("\tunion")
         end = lines.index("\t};", start)
         return lines[:start + 2], lines[start + 2:end], lines[end:]
-    base_head, base_members, base_tail = parts(base)
-    version_head, version_members, version_tail = parts(version)
-    if base_head != version_head or base_tail != version_tail:
-        raise SystemExit(f"ram.h: struct {name} differs outside its union")
-    have = dict(union_members(base_members))
-    out = list(base_members)
-    for member, lines in union_members(version_members):
-        if member in have and have[member] != lines:
-            raise SystemExit(f"ram.h: struct {name}'s {member} differs")
-        if member not in have:
-            out += lines
-    return base_head + out + base_tail
+    head, members, tail = parts(versions[0])
+    have = dict(union_members(members))
+    out = list(members)
+    for other in versions[1:]:
+        other_head, other_members, other_tail = parts(other)
+        if other_head != head or other_tail != tail:
+            raise SystemExit(f"header: struct {name} differs outside its union")
+        for member, lines in union_members(other_members):
+            if member in have and have[member] != lines:
+                raise SystemExit(f"header: struct {name}'s {member} differs")
+            if member not in have:
+                have[member] = lines
+                out += lines
+    return head + out + tail
 
 
 def tagged_structs(text, structs, tag):
@@ -398,64 +458,75 @@ def rename_define(line, tag):
     return re.sub(r"^#define (\w+)", lambda m: "#define " + m.group(1) + "_" + tag, line, count=1)
 
 
-def merge_ram(base, version, bound, forced, structs, tags, unions=()):
-    base_tag, version_tag = tags
-    base_items, version_items = items(base), items(version)
-    version_by_key = {key: lines for key, lines in version_items}
-    base_keys = {key for key, _ in base_items}
+def merge_header(headers, bound, forced, structs, tags, unions=()):
+    """The versions' ram.h (or sound.h) in one: a line all have alike once; an address whose value differs as one
+    NAME_TAG for each version that has it and NAME = VERSIONED(...) of them all; a forced macro and a structure whose
+    shape differs as one of each version's, tagged; a structure of the profile's unions as one with every view"""
+    versions = [dict(items(header)) for header in headers]
+    ends = [max(i for i, line in enumerate(header) if line.startswith("#endif")) for header in headers]
+    # (the first version's items as it has them, blank lines and repeats too, then the ones a later version adds in
+    # its order)
+    order = [key for key, _ in items(headers[0][:ends[0]])]
+    seen = set(order)
+    for header, end in zip(headers[1:], ends[1:]):
+        for key, _ in items(header[:end]):
+            if key not in seen and key[0] != "line":
+                seen.add(key)
+                order.append(key)
+    over = re.compile(r"\bstruct (" + "|".join(map(re.escape, sorted(structs))) + r")\b") if structs else None
     out = []
-    end = max(i for i, line in enumerate(base) if line.startswith("#endif"))
-    for key, lines in base_items:
+    first_later = len(items(headers[0][:ends[0]]))
+    for index, key in enumerate(order):
         kind, name = key
-        if lines[0].startswith("#endif") and lines is base_items[-1][1]:
-            break
-        other = version_by_key.get(key)
+        if index == first_later:
+            out += ["", "/* what the later versions add */"]
+        if index >= first_later and kind == "struct":
+            out.append("")
+        found = [(version, found[key]) for version, found in enumerate(versions) if key in found]
+        lines = found[0][1]
+        alike = all(other == lines for _, other in found)
         if kind == "define":
-            uses_struct = structs and re.search(r"\bstruct (" + "|".join(map(re.escape, structs)) + r")\b", lines[0])
-            if name in forced or uses_struct:
-                out.append(tagged_structs(rename_define(lines[0], base_tag), structs, base_tag))
-                if other is not None:
-                    out.append(tagged_structs(rename_define(other[0], version_tag), structs, version_tag))
-            elif other is None or other == lines:
+            if name in forced or (over and over.search(lines[0])):
+                for version, other in found:
+                    out.append(tagged_structs(rename_define(other[0], tags[version]), structs, tags[version]))
+            elif alike:
                 out += lines
             elif name in bound:
-                out.append(rename_define(lines[0], base_tag))
-                out.append(rename_define(other[0], version_tag))
-                out.append(f"#define {name} VERSIONED({name}_{base_tag}, {name}_{version_tag})")
+                for version, other in found:
+                    out.append(rename_define(other[0], tags[version]))
+                having = {version for version, _ in found}
+                picks = [f"{name}_{tags[version if version in having else found[0][0]]}" for version in range(len(tags))]
+                out.append(f"#define {name} VERSIONED({', '.join(picks)})")
             else:
-                raise SystemExit(f"ram.h: {name} differs and is neither bound nor forced:\n  {lines[0]}\n  {other[0]}")
+                raise SystemExit(f"header: {name} differs and is neither bound nor forced:\n  "
+                                 + "\n  ".join(other[0] for _, other in found))
         elif kind == "struct" and name in structs:
-            out += [tagged_structs(line, {name}, base_tag) for line in lines]
-            if other is not None:
-                out.append("")
-                out += [tagged_structs(line, {name}, version_tag) for line in other]
-        elif kind == "struct" and name in unions and other is not None and other != lines:
-            out += merge_union(name, lines, other)
-        elif kind == "struct" and other is not None and other != lines:
-            raise SystemExit(f"ram.h: struct {name} differs and is not in --structs")
+            for index, (version, other) in enumerate(found):
+                if index:
+                    out.append("")
+                out += [tagged_structs(line, {name}, tags[version]) for line in other]
+        elif kind == "struct" and name in unions and not alike:
+            out += merge_union(name, [other for _, other in found])
+        elif kind == "struct" and not alike:
+            raise SystemExit(f"header: struct {name} differs and is not one whose shape is each version's")
         elif kind == "assert" and name in structs:
-            out.append(tagged_structs(lines[0], structs, base_tag))
-            if other is not None:
-                out.append(tagged_structs(other[0], structs, version_tag))
+            for version, other in found:
+                out.append(tagged_structs(other[0], structs, tags[version]))
         else:
-            out += lines
-    own = [(key, lines) for key, lines in version_items if key not in base_keys and key[0] != "line"]
-    if own:
-        out += ["", f"/* what the {version_tag} version has alone */"]
-        for key, lines in own:
-            if key[0] == "struct":
-                out.append("")
-            out += [tagged_structs(line, structs, version_tag) for line in lines]
-            if key[0] == "struct":
-                out.append("")
-    out += base[end:]
+            out += [tagged_structs(line, structs, tags[found[0][0]]) for line in lines] \
+                if key not in versions[0] else lines
+        if index >= first_later and kind == "struct":
+            out.append("")
+    out += headers[0][ends[0]:]
     return out
 
 
-def signatures(out_dir):
-    """{name: its signature line} of every function of the merged tree"""
+def signatures(out_dir, skips=()):
+    """{name: its signature line} of every function of the merged tree (but in its folders 'skips')"""
     found = {}
     for path in sorted(Path(out_dir).rglob("*.c")):
+        if path.relative_to(out_dir).parts[0] in skips:
+            continue
         lines = path.read_text(encoding="utf-8").splitlines()
         for i, line in enumerate(lines[:-1]):
             m = SIGNATURE.match(line)
@@ -465,10 +536,13 @@ def signatures(out_dir):
     return found
 
 
-def merge_game(base, version, out_dir, tags):
-    base_tag, version_tag = tags
-    merged = signatures(out_dir)
+def merge_prototypes(headers, out_dir, tags, skips=()):
+    """The first version's game.h (or the merged sound.h) with the prototypes of the merged tree's functions (but in
+    its folders 'skips': the game's leaves the sound's out): each function's, and its copies' next to it; the externs
+    and the functions the later versions add after"""
+    merged = signatures(out_dir, skips)
     prototype = re.compile(r"^[A-Za-z_][\w \*]*\b(\w+)\s*\((.*)\);$")
+    base = headers[0]
     out, written = [], set()
     end = max(i for i, line in enumerate(base) if line.startswith("#endif"))
     for line in base[:end]:
@@ -478,48 +552,51 @@ def merge_game(base, version, out_dir, tags):
             continue
         board = re.search(r"BOARD_ORIGINAL\((\w+)\)", line)
         if board:
-            for key in (board.group(0), f"BOARD_ORIGINAL({board.group(1)}_{base_tag})",
-                        f"BOARD_ORIGINAL({board.group(1)}_{version_tag})"):
-                if key in merged:
+            for key in [board.group(0)] + [f"BOARD_ORIGINAL({board.group(1)}_{tag})" for tag in tags]:
+                if key in merged and key not in written:
                     out.append(merged[key] + ";")
                     written.add(key)
             continue
         name = m.group(1)
-        found = [key for key in (name, f"{name}_{base_tag}", f"{name}_{version_tag}") if key in merged]
-        if not found:
+        found = [key for key in [name] + [f"{name}_{tag}" for tag in tags] if key in merged and key not in written]
+        if not found and name not in written:
             out.append(line)    # (a function of the runtime's: the board's in place of the original)
         for key in found:
             out.append(merged[key] + ";")
             written.add(key)
-    own = [line for line in version if line.startswith("extern ") and line not in base]
+    own = []
+    for header in headers[1:]:
+        own += [line for line in header if line.startswith("extern ") and line not in base and line not in own]
     rest = [name for name in merged if name not in written]
     if own or rest:
-        out += ["", f"/* what the {version_tag} version has alone */"] + own
-        # (in the version's game.h order where it has them)
+        out += ["", "/* what the later versions add */"] + own
         order = {}
-        for i, line in enumerate(version):
-            m = prototype.match(line)
-            if m:
-                order.setdefault(m.group(1), i)
-        out += [merged[name] + ";" for name in sorted(rest, key=lambda n: order.get(n.rsplit("_", 1)[0], order.get(n, 10 ** 9)))]
+        for header in headers:
+            for i, line in enumerate(header):
+                m = prototype.match(line)
+                if m:
+                    order.setdefault(m.group(1), (headers.index(header), i))
+        out += [merged[name] + ";" for name in sorted(
+            rest, key=lambda n: order.get(n, order.get(n.rsplit("_", 1)[0], (len(headers), 0))))]
         out.append("")
     out += base[end:]
     return out
 
 
-def merge_table(base, version, tags, kind="game"):
-    base_tag, version_tag = tags
+def merge_table(tables, tags, kind="game"):
+    """The versions' table.c (or tables.c) in one: each version's registry of the tables it loads, tagged, and the
+    registries of all of them, picked when the game runs"""
     array = f"const {kind}_table {kind}_tables[]"
-    start = next(i for i, line in enumerate(base) if line.startswith(array))
-    version_start = next(i for i, line in enumerate(version) if line.startswith(array))
-    pointers = [line for line in base[:start] if line.startswith("const void *")]
-    out = [line for line in base[:start] if not line.startswith("const void *")]
+    starts = [next(i for i, line in enumerate(lines) if line.startswith(array)) for lines in tables]
+    pointers = []
+    for lines, start in zip(tables, starts):
+        pointers += [line for line in lines[:start] if line.startswith("const void *") and line not in pointers]
+    out = [line for line in tables[0][:starts[0]] if not line.startswith("const void *")]
     while out and out[-1] == "":
         out.pop()
-    out += [""] + pointers + [line for line in version[:version_start]
-                              if line.startswith("const void *") and line not in pointers] + [""]
+    out += [""] + pointers + [""]
     counts = []
-    for lines, at, tag in ((base, start, base_tag), (version, version_start, version_tag)):
+    for lines, at, tag in zip(tables, starts, tags):
         table = []
         for line in lines[at:]:
             table.append(line)
@@ -530,36 +607,42 @@ def merge_table(base, version, tags, kind="game"):
         table[-1] = table[-1].replace(f"{kind}_table_count", f"{kind}_table_count_{tag}")
         out += table + [""]
     out += [f"/* the tables each version loads: the one of the version the game runs ({kind}/support.h) */",
-            f"const {kind}_table *const {kind}_versions_tables[] = {{ {kind}_tables_{base_tag}, {kind}_tables_{version_tag} }};",
-            f"const size_t {kind}_versions_table_counts[] = {{ {counts[0]}, {counts[1]} }};"]
+            f"const {kind}_table *const {kind}_versions_tables[] = {{ "
+            + ", ".join(f"{kind}_tables_{tag}" for tag in tags) + " };",
+            f"const size_t {kind}_versions_table_counts[] = {{ {', '.join(counts)} }};"]
     return out
 
 
-def lists(base_header, version_header, unions=()):
-    """(bound, forced, structs) from the two versions' headers: the addresses whose value differs, the macros no code
-    both share may use (a text that differs and is no address, or a macro over a structure whose shape differs), and
-    those structures (but the profile's unions, merged as one)"""
-    base_items = dict(items(base_header))
-    version_items = dict(items(version_header))
-    both = base_items.keys() & version_items.keys()
-    structs = {name for kind, name in both if kind == "struct" and base_items[(kind, name)] != version_items[(kind, name)]
-               and name not in unions}
-    bound, forced = set(), set()
-    for kind, name in both:
-        if kind == "define" and base_items[(kind, name)] != version_items[(kind, name)]:
+def lists(headers, unions=()):
+    """(bound, forced, structs, definitions) from the versions' headers: the addresses whose value differs between any
+    two, the macros no code they share may use (a text that differs and is no address, or a macro over a structure
+    whose shape differs), those structures (but the profile's unions, merged as one), and each version's {forced name
+    or 'struct NAME': its lines}"""
+    found = [dict(items(header)) for header in headers]
+    keys = set().union(*found)
+    structs, bound, forced = set(), set(), set()
+    for kind, name in keys:
+        texts = [version[(kind, name)] for version in found if (kind, name) in version]
+        if all(text == texts[0] for text in texts):
+            continue
+        if kind == "struct" and name not in unions:
+            structs.add(name)
+        elif kind == "define":
             (bound if name.endswith("_ADDRESS") else forced).add(name)
     over = re.compile(r"\bstruct (" + "|".join(map(re.escape, sorted(structs))) + r")\b") if structs else None
-    for found in (base_items, version_items):
-        for (kind, name), lines in found.items():
+    for version in found:
+        for (kind, name), lines in version.items():
             if kind == "define" and over and over.search(lines[0]):
                 forced.add(name)
-    return bound, forced, structs
+    definitions = [{**{name: version.get(("define", name), []) for name in forced | bound},
+                    **{f"struct {name}": version.get(("struct", name), []) for name in structs}} for version in found]
+    return bound, forced, structs, definitions
 
 
-def merge_program(base_dir, version_dir, out_dir, tags, test, kind="game", unions=()):
-    """One program of two versions' trees merged into out_dir: the game's (game.h, ram.h, table.c; its sound/ left out)
-    or the sound's (sound.h, tables.c). Its counts"""
-    base_dir, version_dir, out_dir = Path(base_dir), Path(version_dir), Path(out_dir)
+def merge_program(dirs, out_dir, tags, selector, kind="game", unions=()):
+    """One program of the versions' trees merged into out_dir: the game's (game.h, ram.h, table.c; its sound/ left
+    out) or the sound's (sound.h, tables.c). Its counts"""
+    dirs, out_dir = [Path(folder) for folder in dirs], Path(out_dir)
     header = "ram.h" if kind == "game" else "sound.h"
 
     def read(path):
@@ -568,53 +651,55 @@ def merge_program(base_dir, version_dir, out_dir, tags, test, kind="game", union
     def write(path, lines):
         path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
-    bound, forced, structs = lists(read(base_dir / header), read(version_dir / header), unions)
+    headers = [read(folder / header) for folder in dirs]
+    bound, forced, structs, definitions = lists(headers, unions)
     out_dir.mkdir(parents=True, exist_ok=True)
-    counts = merge_functions(str(base_dir), str(version_dir), str(out_dir), tags[0], tags[1], test, bound, forced,
-                             structs, skips=("sound",) if kind == "game" else (),
+    counts = merge_functions([str(folder) for folder in dirs], str(out_dir), tags, selector, bound, forced, structs,
+                             definitions, skips=("sound",) if kind == "game" else (),
                              include="game.h" if kind == "game" else "sound.h")
+    merged = merge_header(headers, bound, forced, structs, tags, unions)
     if kind == "game":
-        write(out_dir / "ram.h", merge_ram(read(base_dir / "ram.h"), read(version_dir / "ram.h"), bound, forced, structs,
-                                           tags, unions))
-        write(out_dir / "game.h", merge_game(read(base_dir / "game.h"), read(version_dir / "game.h"), out_dir, tags))
-        write(out_dir / "table.c", merge_table(read(base_dir / "table.c"), read(version_dir / "table.c"), tags))
+        write(out_dir / "ram.h", merged)
+        write(out_dir / "game.h", merge_prototypes([read(folder / "game.h") for folder in dirs], out_dir, tags,
+                                                    skips=("sound",)))
+        write(out_dir / "table.c", merge_table([read(folder / "table.c") for folder in dirs], tags))
     else:
-        version_header = read(version_dir / "sound.h")
-        merged = merge_ram(read(base_dir / "sound.h"), version_header, bound, forced, structs, tags, unions)
-        write(out_dir / "sound.h", merge_game(merged, version_header, out_dir, tags))
-        write(out_dir / "tables.c", merge_table(read(base_dir / "tables.c"), read(version_dir / "tables.c"), tags, "sound"))
+        write(out_dir / "sound.h", merge_prototypes([merged] + headers[1:], out_dir, tags))
+        write(out_dir / "tables.c", merge_table([read(folder / "tables.c") for folder in dirs], tags, "sound"))
     counts.update({"addresses": len(bound), "forced": len(forced), "structures": len(structs)})
     return counts
 
 
-def merge_trees(base, version, out, tags, test, unions=None):
-    """Both programs of two versions' trees (the game's at the top, the sound's in sound/) into out"""
+def merge_trees(trees, out, tags, selector, unions=None):
+    """Both programs of the versions' trees (the game's at the top, the sound's in sound/) into out"""
     unions = unions or {}
     for kind, folder in (("game", ""), ("sound", "sound")):
-        counts = merge_program(Path(base) / folder, Path(version) / folder, Path(out) / folder, tags, test, kind,
+        counts = merge_program([Path(tree) / folder for tree in trees], Path(out) / folder, tags, selector, kind,
                                set(unions.get(kind, ())))
         print(f"{kind}: " + ", ".join(f"{key} {value}" for key, value in counts.items()))
 
 
 def main(arguments):
-    """BASE_SRC VERSION_SRC OUT --tags BASE_TAG VERSION_TAG --test EXPRESSION [--union KIND:STRUCT]..., or the game's
-    profile's: MERGED (the out), MERGE_VERSIONS ((set, tag, its tree), the base first), MERGE_TEST, MERGE_UNIONS"""
+    """SRC... OUT --tags TAG... --selector EXPRESSION [--union KIND:STRUCT]..., or the game's profile's: MERGED (the
+    out), MERGE_VERSIONS ((set, tag, its tree), the base first, in the selector's order), MERGE_SELECTOR,
+    MERGE_UNIONS"""
     if arguments and not arguments[0].startswith("--"):
-        base, version, out = arguments[:3]
-        tags = arguments[arguments.index("--tags") + 1:arguments.index("--tags") + 3]
-        test = arguments[arguments.index("--test") + 1]
+        tags_at = arguments.index("--tags")
+        paths = arguments[:tags_at]
+        trees, out = paths[:-1], paths[-1]
+        tags = arguments[tags_at + 1:tags_at + 1 + len(trees)]
+        selector = arguments[arguments.index("--selector") + 1]
         unions = {}
         for index, argument in enumerate(arguments):
             if argument == "--union":
                 kind, name = arguments[index + 1].split(":")
                 unions.setdefault(kind, set()).add(name)
-        merge_trees(base, version, out, tags, test, unions)
+        merge_trees(trees, out, tags, selector, unions)
         return 0
     import game_profile
     versions = game_profile.MERGE_VERSIONS
     out = Path(arguments[arguments.index("--out") + 1]) if "--out" in arguments else game_profile.MERGED
-    (base_set, base_tag, base_tree), (version_set, version_tag, version_tree) = versions
-    merge_trees(base_tree, version_tree, out, (base_tag, version_tag), game_profile.MERGE_TEST,
+    merge_trees([tree for _, _, tree in versions], out, [tag for _, tag, _ in versions], game_profile.MERGE_SELECTOR,
                 getattr(game_profile, "MERGE_UNIONS", {}))
     return 0
 

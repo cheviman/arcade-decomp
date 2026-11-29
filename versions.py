@@ -6,10 +6,10 @@ Description: carries a game's symbols over to another version of the same progra
              board): the base's places matched to the version's, instruction by instruction, for each of its CPUs
 Version:     0.1.0
 Created:     25-11-2026
-Modified:    26-11-2026
+Modified:    28-11-2026
 Author:      Sebastian Toyos
 
-Usage: python tools/match_version.py VERSION_ROM [--base BASE_ROM] [--out DIR]   (the game's shim)
+Usage: python tools/match_version.py VERSION_ROM [--base BASE_ROM] [--from SET] [--out DIR]   (the game's shim)
        For each program the game's profile lists (VERSION_PROGRAMS: the CPU's versions module, its symbols file and
        the ROM module's builder: symbols.txt for the main CPU, sound_symbols.txt for the sound CPU), writes DIR/NAME
        (the base's symbols with their places moved to the version's, and the version's own lines, versions/SET/NAME,
@@ -21,6 +21,10 @@ Usage: python tools/match_version.py VERSION_ROM [--base BASE_ROM] [--out DIR]  
        of more entries: its data, table and jumps lines are not carried, the version's own give it), and 'drop struct
        NAME' for a structure the version gives its
        own shape (its own struct and field lines then).
+       --from SET carries from another version instead of the base: its ROM (rom/SET.zip) and the symbols
+       match_version wrote for it (build/versions/SET/NAME, the base's carried and its own), its own places
+       (versions/SET/profile.py) the ones the version's are checked against: a version made from another (the 2
+       players Japan version from the 2 players World one) is closer to it than to the base, and takes its names.
 
 A version of a program is mostly the same code, moved: a routine put in or taken out moves everything after it in its
 bank, so the addresses the code holds change while its instructions do not. Both programs are analysed without traces
@@ -65,6 +69,8 @@ PAIR_SHARE = 3                  # a version function is a base function's when 1
 GAP_MOST = 64                   # instructions on either side of a gap between two paired ones that are aligned
 LOCAL_SLACK = 64                # how much further from its function's start a local's site can be in the version
 LONE_KNOWN = 8                  # bytes a function's pattern has to keep to be looked for alone
+MOVED_CODE_MOST = 2000          # the most instructions a moved row's routine and what follows it are followed for
+SLOT_ALIKE = 4                  # instructions alike at the start of a jump table row's target and of its pair's
 SURE_KNOWN = 12                 # and to be sure of where it is when it is found once
 NEAR = 0x800                    # how far from where its neighbours moved a place of data is looked for
 MOVED_ENTRY_MOST = 6            # instructions of its own the version may put in place of a function's first ones
@@ -109,6 +115,7 @@ class Match:
         self.how = Counter()
 
     def run(self):
+        self.slots()
         self.sure_functions()
         self.align()
         self.function_pairs()
@@ -120,14 +127,119 @@ class Match:
             self.gaps()
             self.between_neighbours()
         self.by_targets()
+        self.check_slots()
         self.named_data()
         return self
+
+    def slots(self):
+        """The rows of the banks' jump tables (the CPU's slot_rows: code calls a routine by its slot's address) in both
+        at the same place: the same slot, whatever its row jumps to in each (a version redirects a slot to a routine of
+        its own, and puts new ones in the spare slots or after the last: matched by their shape, they slid down the
+        table onto them)"""
+        self.sure = set()
+        rows = getattr(self.cpu, "slot_rows", None)
+        if rows is None:
+            return
+        for place in sorted(rows(self.base_image) & rows(self.version_image)):
+            if place in self.base.instructions:
+                self.code[place] = place
+                self.sure.add(place)
+        self.how["rows of the banks' jump tables, at their slots"] = len(self.sure)
+
+    def check_slots(self):
+        """A row of a bank's jump table stays at its slot if the version's row there jumps to code that starts as its
+        target's does; if not, it goes to the version's row, of any bank's table, whose target starts so, if one only
+        does (a version that moves a routine to another slot or bank: the 2 players Japan version's kid in sunglasses,
+        bank 1B's 6021 in the World version, bank 14's 607E there, its code the same, and the car doors' code
+        rewritten in its old place); if none does, it stays at its slot (redirected there to a routine of the
+        version's own), unless the version's slot is empty"""
+        rows = getattr(self.cpu, "slot_rows", None)
+        if rows is None:
+            return
+        version_rows = rows(self.version_image)
+        version_targets = {row: self.cpu.target_place(row, self.version_instruction(row)) for row in version_rows}
+
+        def alike(mine, theirs, most=32):
+            """How many instructions, one after the other in memory (past jumps and returns: a routine's next stretch
+            is laid out after it), the code at a base place and at a version place start with alike (their operands
+            that name the program aside), up to 'most'"""
+            if theirs is None:
+                return 0
+            for count in range(most):
+                instruction = self.base.instructions.get(mine) or self.cpu.decode(self.base, mine)
+                other = self.version_instruction(theirs)
+                if instruction is None or other is None or self.cpu.shape(instruction) != self.cpu.shape(other):
+                    return count
+                mine += instruction.length
+                theirs += other.length
+            return most
+
+        # (each row's pair decided first and then given: two routines that swap their slots are both moved; a row whose
+        # slot jumps to code alike keeps it, and no other row moves onto it)
+        decided = {}
+        kept = set()
+        for row in sorted(rows(self.base_image) & version_rows):
+            if self.code.get(row) != row:
+                continue
+            target = self.cpu.target_place(row, self.base.instructions[row])
+            if target is None:
+                continue
+            here = alike(target, version_targets[row])
+            scores = {other: alike(target, place) for other, place in version_targets.items() if other != row}
+            best = max(scores.values(), default=0)
+            if here >= SLOT_ALIKE and here >= best:
+                kept.add(row)
+                continue
+            theirs = [other for other, score in scores.items() if score == best]
+            if best >= SLOT_ALIKE and len(theirs) == 1:
+                decided[row] = theirs[0]
+            elif version_targets[row] is None:
+                decided[row] = None
+        kept |= {row for row in rows(self.base_image) & version_rows if self.code.get(row) == row} - set(decided)
+        for row, place in list(decided.items()):
+            if place in kept:
+                if version_targets[row] is None:
+                    decided[row] = None
+                else:
+                    del decided[row]
+        followed = 0
+        for row, place in decided.items():
+            if place is None:
+                del self.code[row]
+                self.sure.discard(row)
+                continue
+            self.code[row] = place
+            # (the routine the row jumps to moved with it, and what is laid out after it, as long as it is alike: a
+            # moved object's code, its routines one after the other)
+            mine = self.cpu.target_place(row, self.base.instructions[row])
+            theirs = version_targets[place]
+            for _ in range(MOVED_CODE_MOST):
+                instruction = self.base.instructions.get(mine) or self.cpu.decode(self.base, mine)
+                other = self.version_instruction(theirs)
+                if instruction is None or other is None or self.cpu.shape(instruction) != self.cpu.shape(other):
+                    break
+                if mine in self.base.instructions and mine not in self.sure:
+                    self.code[mine] = theirs
+                    followed += 1
+                mine += instruction.length
+                theirs += other.length
+        moved = sum(1 for place in decided.values() if place is not None)
+        emptied = len(decided) - moved
+        # (two rows of the base on one of the version: neither is sure)
+        taken = Counter(place for row, place in self.code.items() if row in version_rows)
+        for row in [row for row, place in self.code.items() if row in version_rows and taken[place] > 1]:
+            del self.code[row]
+            self.sure.discard(row)
+        self.how["rows of the banks' jump tables moved to the slot that jumps where theirs went"] = moved
+        self.how["rows of the banks' jump tables whose slot the version empties"] = emptied
+        self.how["instructions of the routines those rows moved with"] = followed
+        self.slotted = {row for row in rows(self.base_image) if row in self.code}
 
     def sure_functions(self):
         """A base function whose instructions, its operands that name the program aside, are in the version once and
         only once, from its start, its later runs at the same distance: the same function, sure"""
-        self.sure = set()
-        taken = set()
+        slots = len(self.sure)
+        taken = set(self.code.values())
         for entry, places in self.function_places(self.base).items():
             if not places or entry not in self.base.instructions:
                 continue
@@ -148,7 +260,7 @@ class Match:
                 self.code[place] = place + delta
                 self.sure.add(place)
                 taken.add(place + delta)
-        self.how["instructions of functions found whole once, sure"] = len(self.sure)
+        self.how["instructions of functions found whole once, sure"] = len(self.sure) - slots
 
     def base_key(self, place):
         """A base instruction's kind, and the version place its target went to (None if not known yet)"""
@@ -423,9 +535,14 @@ class Match:
                 for place in names_mine:
                     if self.cpu.cpu_of(place) != value_mine:
                         continue
+                    # (data in its code's own bank is in the bank its pair is in: a routine moved to another bank with
+                    # its tables, as the 2 players Japan version's rabbit; other data stays in its bank)
+                    bank = self.cpu.bank_of(place)
+                    if bank is not None and bank == self.cpu.bank_of(mine):
+                        bank = self.cpu.bank_of(theirs)
                     # (the version's analysis may not walk that code: unused, reached by what it does not follow)
-                    for other in names_theirs or (self.cpu.place_from(self.cpu.bank_of(place), value_theirs),):
-                        if other is not None and self.cpu.cpu_of(other) == value_theirs and self.cpu.bank_of(other) == self.cpu.bank_of(place):
+                    for other in names_theirs or (self.cpu.place_from(bank, value_theirs),):
+                        if other is not None and self.cpu.cpu_of(other) == value_theirs                                 and self.cpu.bank_of(other) == bank:
                             votes[place][other] += 1
         for place, counter in votes.items():
             self.data[place] = counter.most_common(1)[0][0]
@@ -611,7 +728,10 @@ def carry(match, symbols_lines):
         # function holds code that table jumps reach, its stretches the base's functions); a function whose first
         # instructions have no pair, to where its stretch starts in the version
         found = None
-        if line_kind == "func" and place in match.changed and its_own(place, match.changed[place]):
+        # (a row of a bank's jump table: where its slot went, Match.check_slots, whatever the code it jumps to)
+        if line_kind == "func" and place in getattr(match, "slotted", ()):
+            found = match.code[place]
+        if found is None and line_kind == "func" and place in match.changed                 and its_own(place, match.changed[place]):
             found = match.changed[place]
         if found is None and line_kind == "func" and place not in match.code:
             found = moved.get(place)
@@ -638,32 +758,33 @@ def carry(match, symbols_lines):
     return places, gone
 
 
-def check_own_places(set_name, places, prefix=""):
+def check_own_places(set_name, places, prefix="", source=None):
     """The places of the program the version's own settings name (the game's profile: PREFIXversion_places over its
-    values and the version's, own_values) have to be where the base's went: stops with the ones that are not"""
+    values and the version's, own_values) have to be where the base's (or the source version's) went: stops with the
+    ones that are not"""
     places_of = getattr(game_profile, f"{prefix}version_places", None)
     if places_of is None:
         return
-    base_values = vars(game_profile)
+    base_values = {**vars(game_profile), **(game_profile.own_values(source) if source else {})}
     own = game_profile.own_values(set_name)
     mine = places_of(base_values)
     theirs = places_of({**base_values, **own})
-    wrong = [f"  {what} {place:06X}: the base's {base:06X} is "
+    wrong = [f"  {what} {place:06X}: the {source or 'base'}'s {base:06X} is "
              + (f"at {places[base]:06X}" if base in places else "nowhere in the version")
              for (what, base), (_, place) in zip(mine, theirs) if places.get(base) != place]
     if len(mine) != len(theirs):
         wrong.append(f"  {len(theirs)} places in the version's settings, {len(mine)} in the base's")
     if wrong:
-        raise SystemExit(f"versions/{set_name}/profile.py: places that are not where the base's went\n"
+        raise SystemExit(f"versions/{set_name}/profile.py: places that are not where the {source or 'base'}'s went\n"
                          + "\n".join(wrong))
     if own and theirs:
-        print(f"versions/{set_name}/profile.py: its {len(theirs)} {prefix}places are where the base's went")
+        print(f"versions/{set_name}/profile.py: its {len(theirs)} {prefix}places are where the {source or 'base'}'s went")
 
 
-def carry_program(cpu, set_name, base_image, version_image, name, out):
+def carry_program(cpu, set_name, base_image, version_image, name, out, source=None):
     """Carries the base's symbols file 'name' (symbols.txt, sound_symbols.txt) to the version: out/name,
     out/PREFIXreview.txt, out/PREFIXplaces.txt, out/own_NAME and, for a CPU with CODE_TABLE_KINDS, out/tables_NAME
-    (PREFIX: the name's before 'symbols.txt')"""
+    (PREFIX: the name's before 'symbols.txt'); from the source version's (build/versions/SOURCE/name) if one is given"""
     prefix = name[:-len("symbols.txt")]
     own = ROOT / "versions" / set_name / name
     # the version's own lines; 'drop NAME' takes a base function the version has not, though its code may be
@@ -678,9 +799,12 @@ def carry_program(cpu, set_name, base_image, version_image, name, out):
     own_path = out / f"own_{name}"
     own_path.write_text("\n".join(own_lines) + "\n", encoding="utf-8")
 
-    base_path = ROOT / name
+    base_path = ROOT / "build" / "versions" / source / name if source else ROOT / name
     base_symbols = cpu.load_symbols(base_path)
     lines = base_path.read_text(encoding="utf-8").splitlines()
+    # (a source version's file keeps the base's lines it could not be given as '#? ' comments: not its own)
+    if source:
+        lines = [line for line in lines if not line.startswith("#? ")]
     entries = {line.split()[2]: int(line.split()[0], 16) for line in lines
                if len(line.split()) > 2 and cpu.TOKEN.fullmatch(line.split()[0]) and line.split()[1] == "func"}
     data_names = {words[2].split("[")[0] for words in (line.split() for line in lines)
@@ -715,9 +839,10 @@ def carry_program(cpu, set_name, base_image, version_image, name, out):
         tables_path = out / f"tables_{name}"
         tables_path.write_text("\n".join(own_lines + tables) + "\n", encoding="utf-8")
         match, places, gone, carried, review = carried_by(tables_path)
-    check_own_places(set_name, places, prefix)
+    check_own_places(set_name, places, prefix, source)
 
-    header = [f"# {set_name}: generated by tools/match_version.py from {name} (the base set's) and "
+    header = [f"# {set_name}: generated by tools/match_version.py from {name} "
+              f"({'build/versions/' + source + '/' + name if source else 'the base set' + chr(39) + 's'}) and "
               f"versions/{set_name}/{name}; lines '#? ' are the base's the version could not be given"]
     # (an own line the carry gives as well, word for word, once: a base function the version's own lines place, its
     # code reached by what the version's analysis does not follow without it, and found there by the match)
@@ -763,21 +888,27 @@ def main():
         raise SystemExit("match_version carries the base's symbols to a version: it runs without --set")
     arguments = sys.argv[1:]
     options = {}
-    for option in ("--base", "--out"):
+    for option in ("--base", "--from", "--out"):
         if option in arguments:
             position = arguments.index(option)
-            options[option] = Path(arguments[position + 1])
+            options[option] = arguments[position + 1]
             del arguments[position:position + 2]
     if len(arguments) != 1:
         raise SystemExit(__doc__)
     found = rom.load_set(Path(arguments[0]))
     set_name = rom.set_of(found) if hasattr(rom, "set_of") else Path(arguments[0]).stem
-    base = rom.load_set(options.get("--base", ROOT / "rom"))
-    out = options.get("--out", ROOT / "build" / "versions" / set_name)
+    source = options.get("--from")
+    if source is not None and (source not in getattr(rom, "SETS", {}) or source == rom.SET_NAME):
+        raise SystemExit(f"--from takes another version: {', '.join(set(getattr(rom, 'SETS', {})) - {rom.SET_NAME})}")
+    if source is not None and not (ROOT / "build" / "versions" / source).is_dir():
+        raise SystemExit(f"--from {source}: run tools/match_version.py on its ROM first")
+    default_base = ROOT / "rom" / f"{source}.zip" if source else ROOT / "rom"
+    base = rom.load_set(Path(options.get("--base", default_base)))
+    out = Path(options.get("--out", ROOT / "build" / "versions" / set_name))
     out.mkdir(parents=True, exist_ok=True)
     for module, name, builder in PROGRAMS:
         cpu = importlib.import_module(module).CPU
-        carry_program(cpu, set_name, getattr(rom, builder)(base), getattr(rom, builder)(found), name, out)
+        carry_program(cpu, set_name, getattr(rom, builder)(base), getattr(rom, builder)(found), name, out, source)
 
 
 if __name__ == "__main__":

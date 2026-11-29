@@ -29,6 +29,8 @@ rom = game_profile.rom
 FIXED_START = rom.FIXED_PROGRAM[0]
 BANK_SIZE = rom.PROGRAM_BANK_SIZE
 PROGRAM_START = 0x6000          # the lowest CPU address the program is seen at (the bank's window)
+LBRA = 0x68                     # the 053248's opcode of LBRA
+SLOT_TABLE_START = 64            # where a bank's jump table may start
 NAMING = ("ldx", "ldy", "ldu", "lds", "cmpx", "cmpy", "cmpu")
 
 
@@ -133,6 +135,25 @@ class KonamiCpu:
         if bank is None or cpu < PROGRAM_START:
             return None
         return bank * BANK_SIZE + cpu - PROGRAM_START
+
+    @staticmethod
+    def slot_rows(image):
+        """The places of the rows of each bank's jump table (a run of two LBRA or more, LBRA 68 on the 053248, that
+        starts in the bank's first SLOT_TABLE_START bytes: at its start, or after a table there, bank 1B's
+        spawn_lists), which code calls by the slot's address: a slot keeps its place from version to version, and a
+        version puts new routines in the slots left spare or after the last"""
+        rows = set()
+        for start in range(0, FIXED_START, BANK_SIZE):
+            for first in range(start, start + SLOT_TABLE_START):
+                run = []
+                place = first
+                while place + 3 <= start + BANK_SIZE and image[place] == LBRA:
+                    run.append(place)
+                    place += 3
+                if len(run) >= 2:
+                    rows.update(run)
+                    break
+        return rows
 
     @staticmethod
     def operand_value(operand):
