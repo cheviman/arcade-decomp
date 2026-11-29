@@ -1121,8 +1121,37 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         rom_fields = []
         record_fields = []
         view_fields = []
+        global_fields = []
         for entry in sorted(memory.ROM_FIELDS):
             parts = entry.split(".")
+            if len(parts) == 2 and parts[0] == "global":
+                # (a variable of the state, by its name or a scoped global's name for it: HOST->NAME)
+                name = parts[1]
+                address = next((a for a, (n, _t) in known.variables.items() if n == name), None)
+                target = known.targets.get(("global", address)) if address is not None else None
+                if address is None:
+                    for (struct, family), found_names in known.scoped.items():
+                        for a, (n, _t) in found_names.items():
+                            if struct == "global" and n == name:
+                                address, target = a, known.scoped_targets.get(("global", family, a))
+                if address is None:
+                    raise SystemExit(f"ROM_FIELDS: {entry} is no variable of the state")
+                if address % 4 or target is None or target[1] != 32:
+                    raise SystemExit(f"ROM_FIELDS: {entry} holds no 32-bit link")
+                if name in memory.HOST_VARIABLES:
+                    raise SystemExit(f"ROM_FIELDS: {entry} is a HOST variable already (memory.HOST_VARIABLES)")
+                kind = pointers.link_kind(target[0])
+                if kind[0] not in pointers.ROM_STRUCTS:
+                    raise SystemExit(f"ROM_FIELDS: {entry} points at no ROM structure")
+                global_fields.append((name, address, emitter.pointer_ctype(kind[0]), kind[1], kind[0]))
+                # (every name the C may give its place: the variable's, and the scoped globals')
+                place_names = {known.variables[address][0]} if address in known.variables else set()
+                for (struct, family), found_names in known.scoped.items():
+                    if struct == "global" and address in found_names:
+                        place_names.add(found_names[address][0])
+                for other in place_names:
+                    emitter.global_place_names[other] = name
+                continue
             if len(parts) == 2:
                 # (a field of a structure with no families: the same in every record, struct car's; or of a view
                 # of an object family's fields, memory.ROM_VIEWS)
@@ -1207,6 +1236,29 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         emitter.rom_fields = rom_fields
         emitter.record_fields = record_fields + view_fields
         emitter.record_structs = set(record_structs)
+        global_fields.sort(key=lambda f: f[1])
+        emitter.global_fields = global_fields
+        # the fields that hold a link or a number (memory.ROM_MIXED): (struct, link member) or ("global", link name)
+        # -> the number's name, a name symbols.txt gives the same place
+        rom_mixed = {}
+        for entry, number in sorted(memory.ROM_MIXED.items()):
+            if entry not in memory.ROM_FIELDS:
+                raise SystemExit(f"ROM_MIXED: {entry} is no entry of ROM_FIELDS")
+            parts = entry.split(".")
+            if parts[0] == "global":
+                # (the number is the variable's own name, the link a scoped global's name for the same place)
+                address = next(f[1] for f in global_fields if f[0] == parts[1])
+                if known.variables.get(address, (None,))[0] != number:
+                    raise SystemExit(f"ROM_MIXED: {entry}: {number} is not the name of its variable")
+                rom_mixed[("global", parts[1])] = number
+            elif len(parts) == 2 and parts[0] in record_structs:
+                # (the number a name of its own: ram.h writes it beside the field's in a union)
+                if not number.isidentifier() or number in emitter.layouts.names[parts[0]].values():
+                    raise SystemExit(f"ROM_MIXED: {entry}: {number} is no new name for struct {parts[0]}")
+                rom_mixed[(parts[0], parts[1])] = number
+            else:
+                raise SystemExit(f"ROM_MIXED: {entry} is no ROM field of a structure with no families, nor a variable")
+        emitter.rom_mixed = rom_mixed
     else:
         rom_fields = []
         rom_families = []
@@ -1214,8 +1266,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         record_structs = []
         view_fields = []
         view_places = {}
+        global_fields = []
         emitter.rom_fields = []
         emitter.record_fields = []
+        emitter.global_fields = []
+        emitter.rom_mixed = {}
     if memory.CODE_TABLES:
         # (a table of code holds functions' numbers: nothing of it is ROM data the assets supply)
         if not memory.CODE_FIELDS:
@@ -1681,6 +1736,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             declarations.append(f"struct {struct}_host *{struct}_host(const struct {struct} *{struct});")
             declarations.append(f"void {struct}_sync(const struct {struct} *{struct});")
             generic.append(f"struct {struct} *: {struct}_host, const struct {struct} *: {struct}_host")
+    if global_fields and memory.HOST:
+        if not record_fields:
+            raise SystemExit("ROM_FIELDS: a variable's link needs a ROM field of a structure with no families beside "
+                             "it (the projection's rom_link)")
+        # (the state's variables that hold an address in the program ROM: a pointer each in struct HOST)
+        world_members += [f"\t{ctype}{name};" for name, _address, ctype, _bias, _kind in global_fields]
     if (rom_fields or record_fields) and memory.HOST:
         declarations += [
             "#define host_of(record) _Generic((record), " + ", ".join(generic) + ")(record)",
@@ -1702,6 +1763,18 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         + ("\n".join(memory.NOTES.get("state", []) + named.state_declaration()) + "\n\n" if memory.STATE else "")
         + ("\n".join(host_lines) + "\n\n" if memory.HOST else "")
         + "#endif\n")
+    for (struct, member), number in sorted(emitter.rom_mixed.items()) if memory.ROM_FIELDS else ():
+        if struct == "global":
+            continue
+        # (a field that holds a link or a number: its bytes by the number's name too, in a union with the field's)
+        start = ram_h.index(f"\nstruct {struct}\n{{\n") + 1
+        end = ram_h.index("\n};\n", start)
+        found = re.findall(rf"^\t((?:u?int32_t) ){member};$", ram_h[start:end], re.M)
+        if len(found) != 1:
+            raise SystemExit(f"ROM_MIXED: struct {struct}'s {member} is no 32-bit member of its own in ram.h")
+        ram_h = ram_h[:start] + re.sub(rf"^\t({found[0]}){member};$",
+                                       f"\tunion\n\t{{\n\t\t\\g<1>{member};\n\t\t\\g<1>{number};\n\t}};",
+                                       ram_h[start:end], count=1, flags=re.M) + ram_h[end:]
     if not memory.UNREAD_ADDRESSES:
         # (an address no C text, game.h or ram.h's other lines read by its name: no #define NAME_ADDRESS for it)
         define = re.compile(r"^#define (\w+_ADDRESS) 0x[0-9A-F]+u$")
@@ -2118,6 +2191,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     proj_block.append(f"static void {struct}_project(struct {struct} *record, const struct {struct}_host *host)")
                     proj_block.append("{")
                     for _struct, member, _offset, _ctype, bias in fields_of:
+                        if (struct, member) in emitter.rom_mixed:
+                            # (a link or a number: the number is in the bytes already when there is no link)
+                            proj_block.append(f"\tif (host->{member} != NULL)")
+                            proj_block.append(f"\t\trecord->{member} = rom_address(host->{member}, {bias}u);")
+                            continue
                         proj_block.append(f"\trecord->{member} = rom_link_address(host->{member}, record->{member}, {bias}u);")
                     proj_block.append("}")
                     proj_block.append("")
@@ -2193,6 +2271,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     name = text.partition("->")[2].replace(".", "_")
                     object_project_lines.append(f"\t{struct}_project(&{text}, &{memory.HOST}->{name});")
                     object_unproject_lines.append(f"\t{struct}_unproject(&{text}, &{memory.HOST}->{name});")
+            for name, _address, _ctype, bias, _kind in global_fields:
+                # (a variable's link: into its bytes, and back; one that holds a number at times keeps it)
+                host = f"{memory.HOST}->{name}"
+                if ("global", name) in emitter.rom_mixed:
+                    object_project_lines.append(f"\tif ({host} != NULL)")
+                    object_project_lines.append(f"\t\t{memory.STATE}->{name} = rom_address({host}, {bias}u);")
+                else:
+                    object_project_lines.append(f"\t{memory.STATE}->{name} = rom_link_address({host}, "
+                                                f"{memory.STATE}->{name}, {bias}u);")
+                object_unproject_lines.append(f"\t{host} = rom_link({memory.STATE}->{name}, {bias}u);")
             proj += named.host_projection()
             proj.append("")
             for index, line in enumerate(proj):

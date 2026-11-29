@@ -110,6 +110,17 @@ CODE_FIELDS = frozenset()
 # puts the address the original holds into the object's bytes by the family of its handler. Needs HOST and
 # CODE_FIELDS. Empty: off
 ROM_FIELDS = frozenset()
+# An entry "global.NAME" of ROM_FIELDS is a variable of the state (a var, or a scoped global's name for it) whose
+# target is a ROM structure or elements kind: the C keeps it as a typed pointer in struct HOST (HOST->NAME), and the
+# projection puts the address into the variable's bytes.
+# The ROM fields whose place holds a link at some times and a number at others (OutRunners' screen.lcd_scroll: the
+# text it scrolls, then the count of spaces after it): entry of ROM_FIELDS -> the name symbols.txt gives the same
+# place as a number (a member of the structure at the same offset, or the variable's own name). The link is the
+# host part's pointer, the number the state's bytes under that name: a store of a link writes the pointer, a store
+# of anything else the number and NULL to the pointer; a read as a pointer is the pointer's, a read as a number the
+# bytes'; a test for 0 tests both (pointer == NULL && number == 0). The projection writes the pointer's address only
+# when there is one, and takes the bytes back as a link when they hold an address of the program's data. Empty: off
+ROM_MIXED = {}
 # (function, name): the clears of an object's bytes the C follows by making the object's host part again from
 # its bytes: after each call of the function or helper 'name' in 'function', the object at the call's first
 # argument (an address: object_sync_at), and after each store of struct object's own member 'name' there (the last
