@@ -1278,13 +1278,20 @@ class FunctionWriter:
                 # (the ROM fields' closure: a variable a ROM field's pointer is read into or stored from, every
                 # definition of which is a link of one kind of the program's data, is a pointer of that kind)
                 linked = self.rom_field_variables()
-                for name, values in definitions.items():
-                    if name in kinds or name not in linked or name in excluded or name in mixed \
-                            or name in walked or name in other_definitions:
-                        continue
-                    produced = {self.rom_link_kind(value, before, linked[name]) for value, before in values}
-                    if len(produced) == 1 and None not in produced:
-                        kinds[name] = produced.pop()
+                rom_closure = self.__dict__.setdefault("rom_closure_locals", set())
+                while True:
+                    added = False
+                    for name, values in definitions.items():
+                        if name in kinds or name not in linked or name in excluded or name in mixed \
+                                or name in other_definitions:
+                            continue    # (one that walks its record is one where walk_steps says how, below)
+                        produced = {self.rom_link_kind(value, before, linked[name], kinds) for value, before in values}
+                        if len(produced) == 1 and None not in produced:
+                            kinds[name] = produced.pop()
+                            added = True
+                    if not added:
+                        break
+                rom_closure |= {name for name in linked if kinds.get(name) in pointers.ROM_STRUCTS}
         walks = {}
         walk_parameters = ({self.vars.entry_name(value[1]) for value in self.params if value[0] == "r"}
                            if with_params else
@@ -1356,11 +1363,15 @@ class FunctionWriter:
         found.pop(None, None)
         return found
 
-    def rom_link_kind(self, value, state, wanted):
+    def rom_link_kind(self, value, state, wanted, kinds=None):
         """The structure of the program ROM's (a record or an "elements" kind) a definition gives its variable a
-        link to: a ROM field read, a link read out of the program's data that symbols.txt types, or the address
+        link to: a ROM field read, a link read out of the program's data that symbols.txt types, the address
         of a table of the program's data of one of the structures 'wanted' (the ROM fields' the variable goes
-        to); else None."""
+        to), or a copy of a variable 'kinds' makes a pointer of the program's data (next_step = script_word);
+        else None."""
+        if isinstance(value, ir.Reg) and kinds is not None and self.own_web(value):
+            kind = kinds.get(self.vars.use_name(value))
+            return kind if kind in pointers.ROM_STRUCTS else None
         if isinstance(value, ir.Const):
             return next((kind for kind in sorted(wanted)
                          if self.named_place(value.value & 0xFFFFFF, kind) is not None), None)
@@ -1743,12 +1754,21 @@ class FunctionWriter:
                 return None
             raise SystemExit(f"ROM_FIELDS: {self.function.name}: {place} writes {family}.{held[0][1]} "
                              f"(offset {held[0][2]:X}) as a number")
+        partial = "[" in place[len(base_text):] or any(offset > rom[2] or offset + size < rom[2] + 4
+                                                        for rom in covered)
+        if own and partial:
+            # (the function's own object, of a family the emitter does not know: rev_meter_update's palette over
+            # palette_cycle's list. No sync can make a slot from part of its bytes, so it is left to write_c's
+            # guard, which refuses it when a handler whose closure the function is in is projected as a family
+            # that holds a ROM field there)
+            self.emitter.unsynced_stores.setdefault(self.function.entry, []).append((place, offset, size, own))
+            return None
         if "[" in place[len(base_text):]:
             raise SystemExit(f"ROM_FIELDS: {self.function.name}: {place} writes an array over a ROM field "
                              f"(offset {covered[0][2]:X}) in an object of no known family")
-        if any(offset > rom[2] or offset + size < rom[2] + 4 for rom in covered):
-            raise SystemExit(f"ROM_FIELDS: {self.function.name}: {place} writes {size} bytes of a ROM field's 4 "
-                             f"(offset {covered[0][2]:X}) in an object of no known family")
+        # (a store of part of a slot, too: the slot is made again from the bytes by the family the object has
+        # then, which holds no ROM field there in a program that writes no half link (road_object_stream_start_
+        # object's position before the handler it gives the new object; a half link would stop rom_place))
         return f"object_sync_field({base_text}, &{place});"
 
     @staticmethod
@@ -1799,6 +1819,10 @@ class FunctionWriter:
             inside = self.place_in(name, own, base, offset, struct) if offset >= 0 else None
             if inside is not None:
                 return inside
+        if (self.emitter.rom_fields or self.emitter.record_fields) and isinstance(base, ir.Op) and base.name == "add":
+            moved = self.rom_local_moved(base, offset, struct)
+            if moved is not None:
+                return moved
         if (self.emitter.rom_fields or self.emitter.record_fields or self.emitter.global_fields) \
                 and isinstance(base, ir.Load):
             place = self.memory(base.address, base.bits, id(base))
@@ -1863,6 +1887,48 @@ class FunctionWriter:
             else:
                 value = base
         return f"{self.pointer_from(struct)}({self.stored(value, 32)})"
+
+    def rom_local_moved(self, base, offset, struct):
+        """C for a pointer of the ROM fields' closure (a variable of the function's own that holds a ROM field's
+        pointer, rom_closure_locals) moved by counts of bytes, 'base' the sum of it and the counts, 'offset'
+        bytes more: the pointer plus the counts, where each is whole elements of its 'struct' (any count for
+        bytes: data + 0x18u + screen->index * 4u, road_tiles_change_run's data list); None otherwise."""
+        terms = []
+
+        def gather(node):
+            nonlocal offset
+            if isinstance(node, ir.Op) and node.name == "add" and node.bits == pointers.POINTER_BITS:
+                gather(node.args[0])
+                gather(node.args[1])
+            elif isinstance(node, ir.Const):
+                offset += node.value - (1 << 32 if node.value >= 0x80000000 else 0)    # (data - 12 + ...)
+            else:
+                terms.append(node)
+        gather(base)
+        pointer = [term for term in terms if (self.kept_node(term) or (None, None))[0]
+                   in getattr(self, "rom_closure_locals", ())]
+        if len(pointer) != 1:
+            return None
+        name, own = self.kept_node(pointer[0])
+        size = pointers.STRUCTS[struct]
+        if own != struct or name in self.walks or offset % size:
+            return None
+        counts = []
+        for term in terms:
+            if term is pointer[0]:
+                continue
+            count = pointers.scaled_count(term, size)
+            if count is None:
+                return None
+            counts.append(count)
+        records = offset // size
+        text = name + (f" + {records}" if records > 0 else f" - {-records}" if records < 0 else "")
+        for count in counts:
+            part = self.expr(count)
+            if isinstance(count, ir.Op) and count.name not in ("mul", "zext", "fits", "trunc"):
+                part = f"({part})"
+            text += f" + {part}"
+        return text
 
     def record_element(self, node, struct, shift):
         """C for the pointer to the 'struct' at the address 'node' ('shift' bytes on) where that is a record
@@ -3584,7 +3650,16 @@ class FunctionWriter:
             return None
         pieces = self.tiling(node.address, node.bits, id(node))
         if pieces is None or len(pieces) < 2:
-            return None
+            # (whole fields of a record of the program ROM's inside the record the access is in, composed_read's
+            # pieces: each as it is. Only with ROM fields, so that the C of a game with none is as it was)
+            field = self.fields.get(id(node))
+            if not (self.emitter.rom_fields and field is not None and field[0] in pointers.ROM_STRUCTS):
+                return None
+            pieces = self.covering(node.address, node.bits, id(node))
+            if pieces is None or len(pieces) < 2 or any(
+                    within or count * 8 != width for _, count, _, width, _, within in pieces):
+                return None
+            return " | ".join(text for _, _, text, _, _, _ in pieces)
         return " | ".join(text for _, _, text in pieces)
 
     def bit_test(self, node):

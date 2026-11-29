@@ -787,6 +787,15 @@ def twin(function, notes):
                 note[id(made[key])] = structure.copied_note(note[key], made)
             elif isinstance(key, tuple) and len(key) == 2 and key[0] == "end" and key[1] in made:
                 note[("end", id(made[key[1]]))] = note[key]
+        moves = getattr(note, "moves", None)
+        if moves and memory.ROM_FIELDS:
+            # (where the registers point, by statement, for the copy's statements as for the original's: a
+            # variable that walks a record is then a pointer in every way of writing the function, as a ROM
+            # field's has to be, road_row_hit_check's item_hit_box. Only with ROM fields, so that the C of a
+            # game with none is as it was)
+            for key in list(moves):
+                if key in made:
+                    moves[id(made[key])] = moves[key]
     return copied
 
 
@@ -877,6 +886,22 @@ def rom_code_lists(program, code_addresses):
     return lists
 
 
+class OtherWayRefused(Exception):
+    """A way of writing a function other than its first that the ROM fields' checks refuse (their SystemExit
+    'ROM_FIELDS: ...'): pointers.py's notes are the first way's, so the other is skipped."""
+
+
+def other_way(writer):
+    """writer.write() for another way of writing a function: OtherWayRefused where the ROM fields' checks stop
+    it."""
+    try:
+        return writer.write()
+    except SystemExit as stop:
+        if isinstance(stop.code, str) and stop.code.startswith("ROM_FIELDS:"):
+            raise OtherWayRefused(stop.code) from None
+        raise
+
+
 def fewer_controls(texts, writers, write_way, notes_of, read=None):
     """A function the structure leaves control variables in, written again with more code copied: a loop
     entered at two places from a larger piece of it (split_loop_entries with SPLIT_COPY), small blocks
@@ -914,8 +939,8 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
             structure.split_loop_entries(way, notes, limit, 16)
             other = write_way(entry, way)
             try:
-                text = other.write()
-            except (emit.EmitError, GotoError):
+                text = other_way(other)
+            except (emit.EmitError, GotoError, OtherWayRefused):
                 continue    # (a way of writing it the structure cannot take)
             _, other_controls, other_lines = write_backs(text)
             if set(re.findall(r"\br\d+\b", text)) - registers:
@@ -1479,8 +1504,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         for way in joined[entry] if entry in texts else ():
             other = emit.FunctionWriter(emitter, way, live_after[entry], fields[entry], live_at_start[entry])
             try:
-                text = other.write()
-            except (emit.EmitError, GotoError):
+                text = other_way(other)
+            except (emit.EmitError, GotoError, OtherWayRefused):
                 continue    # (a way of writing it the structure cannot take: the other one stays)
             if fewer_write_backs(text, texts[entry]):
                 writers[entry], texts[entry] = other, text
@@ -1489,8 +1514,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             continue
         other = emit.FunctionWriter(emitter, way, live_after[entry], fields[entry], live_at_start[entry])
         try:
-            text = other.write()
-        except (emit.EmitError, GotoError):
+            text = other_way(other)
+        except (emit.EmitError, GotoError, OtherWayRefused):
             continue
         _, controls, lines = write_backs(text)
         _, usual_controls, usual_lines = write_backs(texts[entry])
@@ -1964,14 +1989,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 for address in table:
                     if address in names:
                         # the families whose ROM fields the function and the functions it calls run on
-                        visited, stack, reached = {address}, [address], set()
+                        visited, stack, reached, used = {address}, [address], set(), set()
                         while stack:
                             current = stack.pop()
-                            reached |= {
-                                found for found in re.findall(
-                                    r"host_of\(current_object\)->(\w+)\.", texts.get(current, "")
-                                ) if found in rom_families
-                            }
+                            for found, member in re.findall(r"host_of\(current_object\)->(\w+)\.(\w+)",
+                                                            texts.get(current, "")):
+                                if found in rom_families:
+                                    reached.add(found)
+                                    used.add((found, member))
                             for target in callees.get(current, ()):
                                 if target not in visited:
                                     visited.add(target)
@@ -1986,10 +2011,13 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         else:
                             raise SystemExit(f"ROM_FIELDS: {names[address]} runs on the fields of "
                                              f"{', '.join(sorted(reached))}: no family of its own says which")
-                        # a family it also reaches has to keep its fields where the chosen family's are
+                        # a family it also reaches has to keep the fields it uses where the chosen family has
+                        # its own, of the same type
                         for other in sorted(reached - {family}):
-                            for _family, member, offset, _ctype, bias in (f for f in rom_fields if f[0] == other):
-                                if not any(f[0] == family and f[2] == offset and f[4] == bias for f in rom_fields):
+                            for _family, member, offset, ctype, bias in (f for f in rom_fields if f[0] == other
+                                                                         and (other, f[1]) in used):
+                                if not any(f[0] == family and f[2] == offset and f[3] == ctype and f[4] == bias
+                                           for f in rom_fields):
                                     raise SystemExit(f"ROM_FIELDS: {names[address]} runs on {other}.{member} (offset "
                                                      f"{offset:X}), which {family}'s fields do not hold at that offset")
                         for g in visited:
