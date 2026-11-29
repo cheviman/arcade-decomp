@@ -1,9 +1,9 @@
 """
 Name:        gotos.py
 Description: takes out of structure.py's tree the gotos it leaves, with control variables
-Version:     0.1.0
+Version:     0.2.0
 Created:     16-10-2026
-Modified:    20-10-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 What the structurer cannot write as if, loops, switch, break and continue (a loop entered at two places,
@@ -386,47 +386,66 @@ def switch_breaks(nodes):
 
 # ---- what the variables need ----
 
-def live_in(nodes, after, leave, again, notes):
+def live_in(nodes, after, leave, again, notes, loops=None):
     """The variables some way from the start of 'nodes' reads before setting: 'after' those live where the
     list ends, 'leave' and 'again' where a break and a continue go. 'notes' gets, for each setting, whether
-    what it sets is read (id of the Mark -> True)."""
+    what it sets is read (id of the Mark -> True): whether any walk of it finds what it sets read, which is
+    what the last walk finds (the walks of a loop's fixed point only add names, as do those of the loops
+    around it). 'loops' keeps, for the walk of one tree, each loop's answer for the sets it was asked with:
+    without it a loop's fixed point is worked out again for every pass of each loop around it, which is
+    exponential in how deep the loops nest (Sunset Riders' Z80, 127D: more than 15 levels)."""
+    if loops is None:
+        loops = {}
     live = after
     for node in reversed(nodes):
-        live = live_node(node, live, leave, again, notes)
+        live = live_node(node, live, leave, again, notes, loops)
     return live
 
 
-def live_node(node, after, leave, again, notes):
+def live_node(node, after, leave, again, notes, loops):
     if isinstance(node, Mark):
-        notes[id(node)] = node.name in after
+        notes[id(node)] = notes.get(id(node), False) or node.name in after
         return (after - {node.name}) | read_names(node.value)
-    if isinstance(node, If):
-        return read_names(node.condition) | live_in(node.then, after, leave, again, notes) \
-            | live_in(node.otherwise, after, leave, again, notes)
     if isinstance(node, Loop):
-        test = read_names(node.condition)
-        start = frozenset()
-        while True:
-            if node.kind == "while":
-                top = test | after | start    # the test, then the body or out
-                body = live_in(node.body, top, after, top, notes)
-                new = body
-                result = top | body
-            elif node.kind == "do":
-                bottom = test | after | start    # the test at the end, then round again or out
-                new = live_in(node.body, bottom, after, bottom, notes)
-                result = new
-            else:
-                new = live_in(node.body, start, after, start, notes)
-                result = new
-            if new == start:
-                return result
-            start = new
+        asked = (id(node), after, leave, again)
+        if asked not in loops:
+            loops[asked] = loop_live(node, after, notes, loops)
+        return loops[asked]
+    return node_live(node, after, leave, again, notes, loops)
+
+
+def loop_live(node, after, notes, loops):
+    """live_node of a loop: the fixed point of its body's"""
+    test = read_names(node.condition)
+    start = frozenset()
+    while True:
+        if node.kind == "while":
+            top = test | after | start    # the test, then the body or out
+            body = live_in(node.body, top, after, top, notes, loops)
+            new = body
+            result = top | body
+        elif node.kind == "do":
+            bottom = test | after | start    # the test at the end, then round again or out
+            new = live_in(node.body, bottom, after, bottom, notes, loops)
+            result = new
+        else:
+            new = live_in(node.body, start, after, start, notes, loops)
+            result = new
+        if new == start:
+            return result
+        start = new
+
+
+def node_live(node, after, leave, again, notes, loops):
+    """live_node of the nodes that are no Mark and no Loop"""
+    if isinstance(node, If):
+        return read_names(node.condition) | live_in(node.then, after, leave, again, notes, loops) \
+            | live_in(node.otherwise, after, leave, again, notes, loops)
     if isinstance(node, Switch):
         live = frozenset()
         following = after
         for _, body in reversed(node.cases):
-            following = live_in(body, following, after, again, notes)    # (a case runs on into the next)
+            following = live_in(body, following, after, again, notes, loops)    # (a case runs on into the next)
             live |= following
         return live | read_names(node.value)
     if isinstance(node, End):

@@ -3,9 +3,9 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.1.0
+Version:     0.2.0
 Created:     29-10-2026
-Modified:    01-11-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--checks] [--trace] [--out DIR] [--symbols FILE]
@@ -32,6 +32,7 @@ The functions the board puts its own in place of (runtime/replaced.txt, a name a
 sums chips the game does not have) are written as BOARD_ORIGINAL(name), and declared both ways in game.h; a port's
 console build's (console/replaced.txt, where a port has one) as CONSOLE_ORIGINAL(name), the same way.
 """
+import copy
 import dataclasses
 import re
 import sys
@@ -106,6 +107,23 @@ def configure():
     expressions.PARTIAL_WRITES_STAY = variables.JOIN_KEPT_PARTS    # (and stays a statement: x = (x & ~0xFFu) | y)
     knownbits.SIGN_EXTENSIONS = True
     decompiler_emit.WIDENED_INDEXES = True
+    if ASSEMBLY_STACKS:
+        # (the stack of the functions the slots cannot follow in memory, through memory_sp, a global the whole
+        # program shares, which starts where the reset vector puts the stack: load_program; and left_caller,
+        # set where a function returns past its caller)
+        profile = cpu.M68000
+        added = {stack.MEMORY_SP: "memory_sp", stack.LEFT_CALLER: "left_caller"}
+        cpu.use(dataclasses.replace(profile, registers=profile.registers + tuple(added),
+                                    register_bits={**profile.register_bits, **{index: 32 for index in added}},
+                                    register_names={**profile.register_names, **added},
+                                    variable_names={**profile.variable_names, **added}))
+        stack.IMPLICIT_RETURN_ADDRESS = True
+        signatures.CONTEXT = (stack.MEMORY_SP,)
+
+
+# the profile's ASSEMBLY_STACKS, off by default (m68000/function.py): the stack of the functions the slots cannot follow
+# stays in memory, and so does that of their callers when one reaches into its caller's (decompiler/stack.py)
+ASSEMBLY_STACKS = functions.ASSEMBLY_STACKS
 
 
 # the profile's CARRIED_REGISTERS, off by default: what the registers carry from one function to a later one that no
@@ -121,7 +139,10 @@ SEEDED_BASE = 56
 
 def load_program(source):
     image = game_profile.rom.build_program(game_profile.rom.load_set(source))
-    return functions.Program(image, analysis.load_symbols(SYMBOLS))
+    program = functions.Program(image, analysis.load_symbols(SYMBOLS))
+    if ASSEMBLY_STACKS:
+        signatures.INITIAL = {stack.MEMORY_SP: program.mem.r32(0)}    # (the reset vector's stack)
+    return program
 
 
 def build_functions(program):
@@ -168,8 +189,11 @@ def declared_results(program, open_entries):
 
 def analyse(program, built):
     """Stack slots, preserved registers and the data flow summaries, in place"""
+    originals = {entry: copy.deepcopy(function.blocks) for entry, function in built.items()} if ASSEMBLY_STACKS else {}
     for function in built.values():
         stack.analyse(function)
+    if ASSEMBLY_STACKS:
+        force_memory_stacks(built, originals)
     stack.link_caller_exits(built)
     flow = dataflow.Program(built, program.analysis, interrupt_handlers(program), signatures.CONTEXT)
     signatures.OPEN = open_entries(program, built)
@@ -184,6 +208,36 @@ def analyse(program, built):
         flow.solve()
     flow.conditions_recovered = changed
     return flow
+
+
+def force_memory_stacks(built, originals):
+    """A function whose stack is in memory and that leaves its caller's elsewhere than the call found it (results
+    handed back on the stack, a return past its caller: stack.follow_memory_stack) has callers whose stack is in
+    memory as well, for it to find there what they left or to leave there what they find: those whose slots could
+    follow theirs are analysed again, from their blocks as lifted, with their stack in memory (ASSEMBLY_STACKS)"""
+    while True:
+        reaching = {entry for entry, function in built.items()
+                    if getattr(function, "memory_stack", False) and not getattr(function, "stack_neutral", True)}
+        callers = set()
+        for entry, function in built.items():
+            if getattr(function, "memory_stack", False):
+                continue
+            for block in function.blocks.values():
+                for statement in block.statements + [block.end]:
+                    if isinstance(statement, ir.Call):
+                        targets = {statement.target} if statement.target is not None else set(statement.choices)
+                    elif isinstance(statement, ir.TailCall):
+                        targets = {statement.target}
+                    else:
+                        continue
+                    if {target & 0xFFFFFF for target in targets} & reaching:
+                        callers.add(entry)
+        if not callers:
+            return
+        for entry in callers:
+            function = built[entry]
+            function.blocks = copy.deepcopy(originals[entry])
+            stack.analyse(function, force=True)
 
 
 def by_value(found):
@@ -246,7 +300,8 @@ def carry(program, built, flow, found):
     cpu.use(dataclasses.replace(profile, registers=profile.registers + tuple(sorted(used)),
                                 register_bits={**profile.register_bits, **{number: 32 for number in used}},
                                 variable_names={**profile.variable_names, **globals_named}))
-    signatures.CONTEXT = tuple(sorted(used))
+    # (and memory_sp, ASSEMBLY_STACKS's, which stays a context register of its own)
+    signatures.CONTEXT = tuple(sorted(set(signatures.CONTEXT) | set(used)))
     # (no part of them is live where a function ends but what its callers read: decompiler/cleanup.py context_live)
     signatures.SCRATCH_CONTEXT = {number: 0 for number in used}
     recovered = flow.conditions_recovered
@@ -629,7 +684,7 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     guard = game_profile.GUARD
     globals_names = [emitter.context_name(number) for number in signatures.CONTEXT]
     carried_text = ""
-    if CARRIED:
+    if CARRIED or ASSEMBLY_STACKS:
         # what the code carries in its registers from one routine to a later one, each with what symbols.txt says of
         # it (a comment line by its name)
         carried_text = ("/* what the code leaves in its registers for later code to read, kept as the game's state "
@@ -669,11 +724,12 @@ def write_c(program, out_dir, variables_path=None, trace=False):
             raise SystemExit(f"the handler at {handler:06X} takes parameters")
     loaded = named.loaded_tables()
     context_text = ""
-    if CARRIED:
+    if CARRIED or ASSEMBLY_STACKS:
         # the globals of what the registers carry, and the list the runtime keeps a copy of while an interrupt's
         # handler runs (the handler saves the registers and puts them back before it returns: game/support.h)
         context_text = (f"/* what the code carries in its registers (game.h) */\nuint32_t "
-                        + ", ".join(f"{name} = 0u" for name in globals_names) + ";\n\n" if globals_names else "")
+                        + ", ".join((f"{emitter.context_name(number)} = 0x{signatures.INITIAL[number]:X}u" if signatures.INITIAL.get(number) else f"{emitter.context_name(number)} = 0u")
+                                     for number in signatures.CONTEXT) + ";\n\n" if globals_names else "")
         context_text += ("/* the same, for the runtime to put back what an interrupt's handler found there when it "
                          "returns, as the\n   handler does */\n"
                          + (f"uint32_t *const game_context[] = {{ {', '.join('&' + name for name in globals_names)} }};\n"

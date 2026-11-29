@@ -2,9 +2,9 @@
 Name:        emit.py
 Description: writes the decompiled functions as C: one C function per V60 function, registers as C
              variables, results through pointers
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    01-11-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 Every function becomes "void name(parameters)", or returns the one value it hands back. Its parameters
@@ -2841,6 +2841,9 @@ class FunctionWriter:
             return ["halt();"]
         if name == "invalid_operand":
             return [f"invalid_operand(0x{args[0].value:06X}u);"]
+        if name == "invalid_jump":
+            # (a return to what the function pushed: stack.py)
+            return [f"{cpu.current.invalid_jump}({self.expr(args[0])});"]
         if name == "load_privileged":
             return [f"load_privileged({self.expr(args[0])}, {self.expr(args[1])});"]
         if name == "write_psw":

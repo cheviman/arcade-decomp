@@ -1,9 +1,9 @@
 """
 Name:        stack.py
 Description: follows the V60 stack pointer through each function and turns stack memory into slots
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    20-10-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 The game passes nothing on the stack: it saves registers there (PUSH, PUSHM) and the V60 keeps return
@@ -12,7 +12,9 @@ pop and [SP] access becomes a numbered slot (ir.Stack / ir.SetStack) that data f
 register, and SP itself drops out. Slot 0 holds the caller's return address. A call leaves SP where
 it was. Code that sets SP to an address of its own (boot) starts a new stack there. A function that
 drops its own return address before returning (add.w #4, SP; rsr) returns from its caller as well:
-link_caller_exits makes its callers return too.
+link_caller_exits makes its callers return too. A return to what the function itself pushed goes to a
+place the C does not know: invalid_jump(). Where the slots cannot follow SP, the stack stays in memory
+(analyse, follow_memory_stack).
 """
 import copy
 
@@ -25,7 +27,12 @@ NEW_STACK = -0x100000    # slot offsets after code sets SP itself: far from anyt
 # may meet there (The Simpsons' Z80, whose failed self test loops back to its LD SP); off by default, where such
 # ways are an error (decompile_sound.py sets it from the profile's SOUND_STACK_RESTARTS)
 RESTARTS = False
-MEMORY_SP = 32           # the register SP becomes in a function whose stack stays in memory (V60 only)
+MEMORY_SP = 32           # the register SP becomes in a function whose stack stays in memory (the V60's; the
+                         # 68000's with the profile's ASSEMBLY_STACKS)
+# a processor whose calls the IR leaves without their push (the 68000's: "a call leaves SP where it was"): in a
+# function whose stack stays in memory, MEMORY_SP makes room for the return address where it starts and takes it
+# back where it returns, as the call and the return would (m68000/decompile.py sets it with ASSEMBLY_STACKS)
+IMPLICIT_RETURN_ADDRESS = False
 LEFT_CALLER = 33         # a register the V60 does not have: set when the function just called returned for
                          # its caller too (link_caller_exits)
 
@@ -78,24 +85,28 @@ def mentions_sp(expression):
     return any(isinstance(node, ir.Reg) and node.index == cpu.current.sp for node in ir.walk(expression))
 
 
-def analyse(function):
+def analyse(function, force=False):
     """Rewrites 'function' in place; returns the SP offset at the start of each block. A function whose
     stack addresses serve as values (an address into the frame handed on, SP set to a register that walked
     the frame) keeps its stack in memory instead: SP becomes MEMORY_SP, a register the whole program
     shares, and pushes, pops and [SP] accesses go to memory, as on the V60 (code the game never calls is
-    all that does it)."""
+    all that does it); 'force' keeps it in memory whatever the slots would do (a function that calls one
+    whose stack is in memory and reaches into its caller's: m68000/decompile.py)."""
     if MEMORY_SP not in cpu.current.registers:
         return slots(function)
     saved = copy.deepcopy(function.blocks)
-    try:
-        found = slots(function)
-        if not leftovers(function):
-            return found
-    except StackError:
-        pass
-    function.blocks = saved
+    if not force:
+        try:
+            found = slots(function)
+            if not leftovers(function):
+                return found
+        except StackError:
+            pass
+        function.blocks = saved
     function.exits_caller = False
     function.memory_stack = True
+    if IMPLICIT_RETURN_ADDRESS:
+        follow_memory_stack(function)
 
     def change(node):
         if isinstance(node, ir.Reg) and node.index == cpu.current.sp:
@@ -108,6 +119,88 @@ def analyse(function):
             ir.map_statement(statement, change)
         ir.map_statement(block.end, change)
     return {label: 0 for label in function.blocks}
+
+
+def moved_sp(amount, register=None):
+    """SP (or 'register', MEMORY_SP once SP has become it) moved by 'amount' bytes (follow_memory_stack's room
+    for the return address)"""
+    bits = cpu.current.address_bits
+    register = cpu.current.sp if register is None else register
+    return ir.SetReg(register, ir.op("add", (ir.Reg(register, bits), ir.const(amount & ((1 << bits) - 1), bits)), bits))
+
+
+def follow_memory_stack(function):
+    """For a stack in memory where calls leave no push in the IR (IMPLICIT_RETURN_ADDRESS): room for the return
+    address where the function starts, taken back where it returns or hands over to a tail call (whose callee
+    makes its own); none where a routine has popped its return address already (return_popped). And, as far as SP
+    can be followed from where the function starts, what it does to its caller's stack: function.stack_neutral,
+    False when a return leaves SP elsewhere than where the call found it (a routine that hands results back on the
+    stack, 008B5A's digits, or that returns past its caller); a return past it (SP above the return address: a
+    stream handler that drops its own return address and what its caller saved, 01382E) leaves its caller too
+    (leaves_caller, link_caller_exits). Its callers keep their stack in memory as well (m68000/decompile.py)."""
+    size = cpu.current.return_address_bytes
+    offsets = memory_offsets(function)
+    function.stack_neutral = True
+    for label, block in function.blocks.items():
+        end = block.end
+        popped = getattr(end, "return_popped", False)
+        if isinstance(end, ir.Return):
+            sp = offsets.get(label)
+            if sp is not None:
+                back = sp - size if popped else sp    # where SP is from the start once the return has popped
+                if back != 0:
+                    function.stack_neutral = False
+                if back > 0:
+                    function.exits_caller = True
+                    end.leaves_caller = True
+            if not popped:
+                taken = moved_sp(size)
+                taken.origin = getattr(end, "origin", None)
+                block.statements.append(taken)
+        elif isinstance(end, ir.TailCall):
+            sp = offsets.get(label)
+            if sp is not None and sp != 0:
+                # (a jump on to code that returns with SP elsewhere: 01382E's, on to its caller's 013168)
+                function.stack_neutral = False
+                if sp > 0:
+                    function.exits_caller = True
+                    end.leaves_caller = True
+            taken = moved_sp(size)
+            taken.origin = getattr(end, "origin", None)
+            block.statements.append(taken)
+    room = moved_sp(-size)
+    room.origin = function.entry
+    function.blocks[function.entry].statements.insert(0, room)
+
+
+def memory_offsets(function):
+    """{label: SP's offset from where the function starts at the block's end}, as far as it can be followed: a
+    block where SP is set to what no offset says (a register that walked the frame) and those it leads to that
+    nothing else reaches with a known SP have none"""
+    start = {function.entry: 0}
+    ends = {}
+    pending = [function.entry]
+    while pending:
+        label = pending.pop()
+        sp = start[label]
+        temps = {}
+        for statement in function.blocks[label].statements:
+            if sp is None:
+                break
+            if isinstance(statement, ir.SetTemp):
+                offset = offset_of(statement.value, sp, temps)
+                if offset is not None:
+                    temps[statement.temp.name] = offset
+            elif isinstance(statement, ir.SetReg) and statement.index == cpu.current.sp:
+                sp = offset_of(statement.value, sp, temps)
+        if sp is None:
+            continue
+        ends[label] = sp
+        for successor in function.blocks[label].successors():
+            if successor not in start:
+                start[successor] = sp
+                pending.append(successor)
+    return ends
 
 
 def slots(function):
@@ -172,6 +265,17 @@ def slots(function):
             return None
         for statement in statements + [block.end]:
             ir.map_statement(statement, opaque)
+        if getattr(block.end, "return_popped", False):
+            # (a routine that popped its return address itself: where SP is once a return would have)
+            sp -= cpu.current.return_address_bytes
+        elif isinstance(block.end, ir.Return) and sp == -cpu.current.return_address_bytes:
+            # a return to what the function itself pushed (Sunset Riders' Z80, 0EFF: "push hl" of a channel's
+            # record in RAM, then "ret c"): a jump to a place the C does not know, which the program's
+            # invalid_jump() takes, the pushed value popped first
+            pushed = ir.Stack(sp, cpu.current.address_bits)
+            statements.append(ir.Effect("invalid_jump", (ir.zext(pushed, 32),)))
+            statements[-1].origin = getattr(block.end, "origin", None)
+            sp = 0
         if isinstance(block.end, ir.Return) and sp == cpu.current.return_address_bytes:
             function.exits_caller = True
             block.end.leaves_caller = True
@@ -249,6 +353,13 @@ def link_caller_exits(functions):
             rest = type(block)(("after", label, found), block.statements[found + 1:], block.end)
             back = type(block)(("left", label, found), [], ir.Return())
             back.end.origin = origin
+            if IMPLICIT_RETURN_ADDRESS and getattr(function, "memory_stack", False) and not any(
+                    getattr(functions.get(target & 0xFFFFFF), "memory_stack", False) for target in targets(call)):
+                # (a stack in memory whose room for the return address a callee that kept its own in slots has
+                # not taken: the return takes it, as follow_memory_stack's do; one that kept it in memory has)
+                taken = moved_sp(cpu.current.return_address_bytes, MEMORY_SP)
+                taken.origin = origin
+                back.statements.append(taken)
             clear = ir.SetReg(LEFT_CALLER, ir.const(0))
             clear.origin = origin
             block.statements = block.statements[:found] + [clear, call]

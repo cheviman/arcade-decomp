@@ -4,9 +4,9 @@
 Name:        function.py
 Description: the 68000 program split into functions, and each one as a control-flow graph of IR blocks for the
              decompiler
-Version:     0.1.0
+Version:     0.2.0
 Created:     29-10-2026
-Modified:    29-10-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 Program takes what the static analysis finds (m68000/analysis.py, symbols.txt, no traces) and splits it into
@@ -58,6 +58,13 @@ REPLACED_CODE = getattr(game_profile, "REPLACED_CODE", {})
 # the devices that do something when read (TMNT's K051960 in its ROM readback mode): a read there stays, its value
 # used or not
 EFFECT_READ_AREAS = list(getattr(game_profile, "EFFECT_READ_AREAS", ()))
+# the profile's ASSEMBLY_STACKS, off by default, for a program written by hand (no compiler's frames nor stack
+# arguments: not the memory-stack branch's MEMORY_STACK, which is for those): a function whose stack the slots
+# cannot follow keeps it in memory
+# (decompiler/stack.py) instead of stopping at a lost_stack() there; a routine that pops its own return address
+# and goes back through the register it popped it into returns (Sunset Riders' 008B5A, which hands its digits back
+# on the stack)
+ASSEMBLY_STACKS = getattr(game_profile, "ASSEMBLY_STACKS", False)
 MEMORY_MODES = ("indirect", "disp", "index", "postinc", "predec")
 SHIFTS = ("asl", "asr", "lsl", "lsr")
 
@@ -343,6 +350,8 @@ class Builder:
         own return address popped into the register a jump with no known target goes through (a routine that
         hands its results back on the stack: 0021E6), or a frame made with LINK"""
         operands = instruction.operands
+        if ASSEMBLY_STACKS:
+            return False    # (the stack stays in memory there: decompiler/stack.py)
         if instruction.mnemonic == "link":
             return True    # (a frame through a register the stack's slots do not follow: 00218A's)
         if len(operands) != 2 or operands[1].mode != "areg":
@@ -354,6 +363,25 @@ class Builder:
             return any(other.mnemonic == "jmp" and other.operands[0].mode == "indirect"
                        and other.operands[0].reg == destination.reg and not self.analysis.targets(other.address)
                        for other in body.values())
+        return False
+
+    def pops_own_return(self, jump, body):
+        """True for "jmp (An)" with no known target in a routine that pops its return address into An
+        ("movea.l (A7)+, An") before it, An left alone in between: 008B5A"""
+        operand = jump.operands[0]
+        if operand.mode != "indirect" or self.analysis.targets(jump.address):
+            return False
+        for address in sorted(body):
+            if address >= jump.address:
+                return False
+            instruction = body[address]
+            source, destination = (instruction.operands + [None, None])[:2] if len(instruction.operands) == 2 \
+                else (None, None)
+            if instruction.mnemonic == "movea" and source is not None and source.mode == "postinc" \
+                    and source.reg == "A7" and destination.mode == "areg" and destination.reg == operand.reg:
+                popped = address
+                return all(operand.reg not in analysis.writes(body[other])
+                           for other in body if popped < other < jump.address)
         return False
 
     def transfer(self, entry, target):
@@ -433,6 +461,12 @@ class Builder:
             if not choices:
                 raise lift.Unsupported(f"{address:06X}: {instruction.text} goes to no code the analysis finds")
             statements.append(ir.Call(address=target, choices=choices, return_address=following))
+            return None
+        if mnemonic == "jmp" and ASSEMBLY_STACKS and self.pops_own_return(instruction, self.program.bodies[function.entry]):
+            # (back through the register the routine popped its return address into: a return whose address
+            # is off the stack already, stack.py's return_popped)
+            block.end = ir.Return()
+            block.end.return_popped = True
             return None
         if mnemonic == "jmp":
             lifter = lift.Lifter(instruction, prefix=f"t{address:06X}_")

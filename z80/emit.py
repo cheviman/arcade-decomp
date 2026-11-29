@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the sound program's functions as C, through the decompiler's writer
-Version:     0.1.0
+Version:     0.2.0
 Created:     13-10-2026
-Modified:    01-11-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the Z80's memory and
@@ -253,6 +253,9 @@ class SoundWriter(emit.FunctionWriter):
         if name == "move_block":
             source, destination, count, upward = (self.exact(arg) for arg in args)
             return [f"move_block({source}, {destination}, {count}, {upward});"]
+        if name == "invalid_jump":
+            # (a return to what the function pushed: stack.py's returns_to_pushed)
+            return [f"{cpu.current.invalid_jump}({self.exact(args[0])});"]
         raise emit.EmitError(f"{self.function.name}: effect {name}")
 
 
