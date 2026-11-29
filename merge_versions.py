@@ -4,9 +4,9 @@
 Name:        merge_versions.py
 Description: merges the decompiled C of the versions of a game's program into one tree that runs any of them,
              picked when the game runs
-Version:     0.2.0
+Version:     0.3.0
 Created:     27-11-2026
-Modified:    28-11-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/merge_versions.py [--out DIR]   (the game's shim: the versions and their trees from its profile)
@@ -20,6 +20,12 @@ against its own scenarios; this writes the C of all of them in one:
     several calls the copy they share where they share one, and the dispatcher NAME (versions.c, a switch on the
     profile's selector) where they do not, and reads an address through NAME, which picks it (VERSIONED in the
     runtime's support headers); code every version shares does the same;
+  - a function a port's console build puts its own in place of (CONSOLE_ORIGINAL(NAME), from its console/replaced.txt)
+    is the console's in every version: a variant's copies are written as for any other, every call is to NAME (the
+    console's), and the dispatcher of all its copies is CONSOLE_ORIGINAL(NAME), the original the console's calls (the
+    board's build has no console: there it is NAME), over the copies with the first version's signature (a version
+    whose copy takes or gives other values keeps its own, which its code calls: said as the merge runs); a board's function (BOARD_ORIGINAL) is called by nothing and gets
+    no dispatcher;
   - "alike" is the same text meaning the same thing: a macro whose text differs between versions that is no address
     (a forced name) and a structure whose shape differs are each version's own (NAME_TAG, struct NAME_TAG), and two
     versions write a function alike only if those it uses are the same in both;
@@ -38,6 +44,8 @@ from collections import OrderedDict
 from pathlib import Path
 
 SIGNATURE = re.compile(r"^[A-Za-z_][\w \*]*\b(\w+)\s*\((.*)\)\s*$")
+# (a definition the board's or a console's build puts its own in place of: KIND_ORIGINAL(name)(parameters))
+ORIGINAL = re.compile(r"\b(BOARD|CONSOLE)_ORIGINAL\((\w+)\)\((.*)\)\s*$")
 DEFINE = re.compile(r"^#define (\w+)")
 STRUCT = re.compile(r"^(struct|union) (\w+)$")
 ASSERT = re.compile(r"^_Static_assert\(sizeof\(struct (\w+)\)")
@@ -81,17 +89,23 @@ def parse_file(path):
     funcs = OrderedDict()
     for comment_start, sig_idx, end_idx in func_entries:
         m = SIGNATURE.match(lines[sig_idx])
-        name = m.group(1)
-        board = re.search(r"BOARD_ORIGINAL\((\w+)\)", lines[sig_idx])
-        if board:
-            name = board.group(0)    # (the board's own runs in its place: nothing calls the original)
+        name, params, console = m.group(1), m.group(2), False
+        original = ORIGINAL.search(lines[sig_idx])
+        if original:
+            params = original.group(3)
+            if original.group(1) == "BOARD":
+                name = f"BOARD_ORIGINAL({original.group(2)})"   # (the board's own runs in its place: nothing
+                # calls the original)
+            else:
+                name, console = original.group(2), True     # (the console's own calls it: its versions' dispatcher)
         comment = lines[comment_start:sig_idx]
         body = lines[sig_idx:end_idx + 1]
         funcs[name] = {
             "comment": comment,
             "body": body,
             "sig": lines[sig_idx],
-            "params": m.group(2),
+            "params": params,
+            "console": console,
         }
 
     return header, funcs
@@ -242,19 +256,48 @@ def merge_functions(dirs, out_dir, tags, selector, bound, forced, structs, defin
     if clashes:
         raise SystemExit("names a variant's copy would take: " + ", ".join(clashes))
 
+    # (a console's function is the console's in every version: its copies are its versions' and the dispatcher, which
+    # code calls NAME, is the original the console's calls)
+    console = {name for tree in functions for name, f in tree.items() if f["console"]}
+    partial = sorted(name for name in console if name not in shared and name not in variants)
+    if partial:
+        raise SystemExit("functions a console puts its own in place of that some versions lack: " + ", ".join(partial))
+
     callable_variants = sorted((name for name in variants if "(" not in name), key=len, reverse=True)
     call = re.compile(r"\b(" + "|".join(map(re.escape, callable_variants)) + r")(\s*\()") if callable_variants else None
     dispatched = {}     # {dispatcher's name: (the variant's name, the indexes of its groups it picks among)}
     group_index = {name: {version: index for index, group in enumerate(found) for version in group}
                    for name, found in groups.items() if name in variants}
 
+    # (the console's function stands for the copies with the first version's signature: a version whose copy takes or
+    # gives other values keeps its own, the arcade's, which its code calls)
+    def signature_of(f):
+        return tuple(get_param_types(f["params"])), get_return_type(f["sig"])
+
+    console_picked = {}
+    for name in sorted(console & variants):
+        first = signature_of(functions[groups[name][0][0]][name])
+        console_picked[name] = tuple(index for index, group in enumerate(groups[name])
+                                     if signature_of(functions[group[0]][name]) == first)
+        own = [tags[version] for index in range(len(groups[name])) if index not in console_picked[name]
+               for version in groups[name][index]]
+        if own:
+            print(f"{name}: the console's in place of {' '.join(tags[v] for i in console_picked[name] for v in groups[name][i])}"
+                  f"; {' '.join(own)} keep their own (another signature)")
+    console_versions = {name: sorted(version for index in picked for version in groups[name][index])
+                        for name, picked in console_picked.items()}
+
     def dispatcher(name, versions):
-        """The dispatcher code written for these versions calls: NAME when it picks among all of the variant's copies,
-        NAME_TAG_TAG (the tags of its copies) when among some (code of some versions only: their copies may take
-        what the others' do not)"""
+        """The dispatcher code written for these versions calls: NAME when it picks among all of the variant's copies
+        (or, for a console's function, among those the console's stands for), NAME_TAG_TAG (the tags of its copies)
+        when among some (code of some versions only: their copies may take what the others' do not)"""
         picked = tuple(sorted({group_index[name][version] for version in versions}))
-        own = name if len(picked) == len(groups[name]) \
-            else name + "_" + "_".join(tags[groups[name][index][0]] for index in picked)
+        if name in console_picked:
+            own = name if picked == console_picked[name] \
+                else name + "_" + "_".join(tags[groups[name][index][0]] for index in picked)
+        else:
+            own = name if len(picked) == len(groups[name]) \
+                else name + "_" + "_".join(tags[groups[name][index][0]] for index in picked)
         dispatched[own] = (name, picked)
         return own
 
@@ -271,6 +314,8 @@ def merge_functions(dirs, out_dir, tags, selector, bound, forced, structs, defin
         first = tags[versions[0]]
 
         def calls(match):
+            if match.group(1) in console_picked and set(versions) <= set(console_versions[match.group(1)]):
+                return dispatcher(match.group(1), console_versions[match.group(1)]) + match.group(2)
             copies = {copy_of_version[match.group(1)][version] for version in versions}
             if len(copies) == 1:
                 return copies.pop() + match.group(2)
@@ -292,7 +337,9 @@ def merge_functions(dirs, out_dir, tags, selector, bound, forced, structs, defin
     def written(name, f, versions, copy=None):
         line_of = namer(versions)
         body = [line_of(line) for line in f["body"]]
-        if copy is not None:
+        if copy is not None and f["console"]:
+            body[0] = body[0].replace(f"CONSOLE_ORIGINAL({name})", copy, 1)
+        elif copy is not None:
             # (the copy's own name in its signature, which the calls' rename leaves when the versions differ)
             body[0] = re.sub(r"\b" + re.escape(name) + r"(\s*\()", copy + r"\1", body[0], count=1) \
                 if "(" not in name else body[0].replace(name, copy, 1)
@@ -330,7 +377,9 @@ def merge_functions(dirs, out_dir, tags, selector, bound, forced, structs, defin
         with open(table, encoding="utf-8") as f:
             for line in f.read().splitlines():
                 for m in call.finditer(line):
-                    dispatcher(m.group(1), range(count))
+                    dispatcher(m.group(1), console_versions.get(m.group(1), range(count)))
+    for name, versions in console_versions.items():
+        dispatcher(name, versions)
 
     clashes = sorted(own for own, (name, _) in dispatched.items() if own != name and own in taken)
     if clashes:
@@ -374,7 +423,8 @@ def merge_functions(dirs, out_dir, tags, selector, bound, forced, structs, defin
             else:
                 body += [f"\t\treturn {target};"]
         body.append("\t}")
-        versions_lines += ["", f"{ret} {own}({first['params']})", "{"] + body + ["}"]
+        defined = f"CONSOLE_ORIGINAL({own})" if own in console else own
+        versions_lines += ["", f"{ret} {defined}({first['params']})", "{"] + body + ["}"]
     with open(os.path.join(out_dir, "versions.c"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(versions_lines) + "\n")
     return {"shared": len(shared), "variants": len(variants),
@@ -550,8 +600,8 @@ def signatures(out_dir, skips=()):
         for i, line in enumerate(lines[:-1]):
             m = SIGNATURE.match(line)
             if m and lines[i + 1] == "{" and not line.startswith(("#", "/*", " ", "\t")):
-                board = re.search(r"BOARD_ORIGINAL\(\w+\)", line)
-                found[board.group(0) if board else m.group(1)] = line
+                original = ORIGINAL.search(line)
+                found[f"{original.group(1)}_ORIGINAL({original.group(2)})" if original else m.group(1)] = line
     return found
 
 
@@ -569,9 +619,11 @@ def merge_prototypes(headers, out_dir, tags, skips=()):
         if not m:
             out.append(line)
             continue
-        board = re.search(r"BOARD_ORIGINAL\((\w+)\)", line)
-        if board:
-            for key in [board.group(0)] + [f"BOARD_ORIGINAL({board.group(1)}_{tag})" for tag in tags]:
+        original = re.search(r"\b(BOARD|CONSOLE)_ORIGINAL\((\w+)\)", line)
+        if original:
+            kind, name = original.group(1), original.group(2)
+            copies = [f"BOARD_ORIGINAL({name}_{tag})" if kind == "BOARD" else f"{name}_{tag}" for tag in tags]
+            for key in [original.group(0)] + copies:
                 if key in merged and key not in written:
                     out.append(merged[key] + ";")
                     written.add(key)
