@@ -1231,8 +1231,12 @@ class FunctionWriter:
                     name = self.vars.use_name(base)
                     if name is None:
                         continue
+                    # (a parameter walked along values is a number, but one along the program's data's values
+                    # of a kind memory.ROM_PARAM_KINDS names)
                     if field[0] in pointers.BOARD_STRUCTS or (with_params and field[0] in pointers.ELEMENTS
-                                                             and field[0] != memory.CODE_LIST_ELEMENTS):
+                                                             and field[0] != memory.CODE_LIST_ELEMENTS
+                                                             and not (field[0] in memory.ROM_PARAM_KINDS
+                                                                      and field[0] in pointers.ROM_STRUCTS)):
                         mixed.add(name)
                         continue
                     if field[3] or field[0] in pointers.ELEMENTS:
@@ -1359,6 +1363,21 @@ class FunctionWriter:
                         value = value.args[0]
                     if kind is not None and isinstance(value, ir.Reg):
                         found.setdefault(self.vars.use_name(value), set()).add(kind)
+            for statement in block.statements + ([block.end] if block.end is not None else []):
+                # (a variable given to a callee's parameter that points at the program's data of a kind
+                # memory.ROM_PARAM_KINDS names: the ROM parameters' closure)
+                if not memory.ROM_PARAM_KINDS or not isinstance(statement, (ir.Call, ir.TailCall)) \
+                        or statement.target is None:
+                    continue
+                target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+                self.current = statement
+                for index, kind in self.emitter.param_structs.get(target, {}).items():
+                    if kind not in memory.ROM_PARAM_KINDS or kind not in pointers.ROM_STRUCTS \
+                            or index in self.context:
+                        continue
+                    name = self.vars.implicit_name(statement, index)
+                    if name is not None:
+                        found.setdefault(name, set()).add(kind)
         self.current = writing
         found.pop(None, None)
         return found

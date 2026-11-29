@@ -132,6 +132,13 @@ ROM_FIELD_SYNCS = frozenset()
 # ROM_FIELDS at the same distance, with the same type. host_of(view) is the host part of the object's at that place:
 # the family's members there and the view's (struct VIEW_host NAME) share it in union object_host
 ROM_VIEWS = {}
+# the structures and elements kinds of the program ROM's data whose links the C passes through parameters as
+# typed pointers: a parameter a function walks along values of one of these elements kinds is a pointer to them
+# in its signature (as one it reads a record of the program's data through is already), and a variable a caller
+# gives a parameter that points at one of these kinds, every definition of which is a link of that kind (a table
+# of them by name, a pointer of that kind), is that pointer too (OutRunners' test mode texts: text =
+# test_mode_menu_text; test_mode_draw_texts(character, text)). Needs ROM_FIELDS. Empty: off
+ROM_PARAM_KINDS = frozenset()
 # the program ROM's tables that hold only code: a named table of 32-bit elements with a count, every word the
 # entry of a function the state's code fields may hold. The C keeps them as arrays of the functions'
 # numbers (enum game_function) in table.c, not as tables the assets supply. Needs CODE_FIELDS. False: off
