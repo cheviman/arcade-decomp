@@ -230,6 +230,8 @@ class Names(NamedTuple):
     windows: dict = None    # (function name, low, high) -> (macro, its other arguments): the function's
                             # unsigned test of a value against that range, as the runtime's
                             # MACRO(value, ...) (window lines)
+    record_array_names: dict = None  # (struct, offset) -> the name of the record_arrays' field ('field STRUCT OFFSET
+                                     # NAME STRUCT2[]'): the C reads the records through it (crash_physics->crash_entries)
 
 
 def load_names(path, registers=None):
@@ -307,7 +309,7 @@ def load_names(path, registers=None):
     'registers' ({name: number}) lets param and local lines name a register by its name (hl, iy) on a
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
-                  set(), {}, set(), set(), {}, {}, {}, set(), set(), {})
+                  set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {})
     registers = registers or {}
 
     def register_number(text):
@@ -478,6 +480,7 @@ def load_names(path, registers=None):
             if array is not None and array.group(1) not in VALUE_TYPES and not array.group(2) and len(parts) == 5:
                 # (records of another structure that follow the record, as many as it says)
                 names.record_arrays[(parts[1], int(parts[2], 16))] = array.group(1)
+                names.record_array_names[(parts[1], int(parts[2], 16))] = parts[3]
                 continue
             if array is not None and array.group(1) in VALUE_TYPES:
                 parts[4] = array.group(1)

@@ -414,8 +414,28 @@ class Printer:
                 value = self.emit(args[0])
                 return Value(f"!{value.text}", UNARY, True, "int") if name == "eq" else value
             symbol = "==" if name == "eq" else "!="
+            rom_field = getattr(self.names, "rom_field_pointer", None)
+            if rom_field is not None and args[1] == ir.Const(0, args[1].bits) and isinstance(args[0], ir.Op) \
+                    and args[0].name == "or":
+                # (values put together and tested for 0, one of them a ROM field's pointer: each tested, NULL for
+                # the pointer; (a | b) == 0 is a == 0 && b == 0)
+                operands, pending = [], [args[0]]
+                while pending:
+                    one = pending.pop(0)
+                    if isinstance(one, ir.Op) and one.name == "or":
+                        pending[0:0] = list(one.args)
+                    else:
+                        operands.append(one)
+                if any(rom_field(operand) is not None for operand in operands):
+                    tests = [self.emit(ir.op(name, (operand, ir.Const(0, operand.bits)), node.bits)).text
+                             for operand in operands]
+                    return Value((" && " if name == "eq" else " || ").join(tests),
+                                 LOGICAL_AND if name == "eq" else LOGICAL_OR, True, "int")
             kept = self.kept_against_zero(args[0], args[1])
             if kept is not None:
+                tested = self.mixed_against_zero(kept, args[0], args[1], name == "eq")
+                if tested is not None:
+                    return tested
                 return Value(f"{kept} {symbol} NULL", EQUALITY, True, "int")    # (a pointer the C keeps, or none)
             left, right = self.exact(args[0]), self.exact(args[1])
             return Value(f"{self.wrap(left, RELATION)} {symbol} {self.wrap(right, RELATION)}", EQUALITY, True, "int")
@@ -430,12 +450,14 @@ class Printer:
             if name == "ule" and left_node == ir.Const(1, left_node.bits) and not isinstance(right_node, ir.Const):
                 kept = self.kept_against_zero(right_node, ir.Const(0, 32))
                 if kept is not None:
-                    return Value(f"{kept} != NULL", EQUALITY, True, "int")
+                    tested = self.mixed_against_zero(kept, right_node, ir.Const(0, 32), False)
+                    return tested if tested is not None else Value(f"{kept} != NULL", EQUALITY, True, "int")
                 return Value(f"{self.wrap(self.exact(right_node), RELATION)} != 0u", EQUALITY, True, "int")
             if name == "ult" and right_node == ir.Const(1, right_node.bits) and not isinstance(left_node, ir.Const):
                 kept = self.kept_against_zero(left_node, ir.Const(0, 32))
                 if kept is not None:
-                    return Value(f"{kept} == NULL", EQUALITY, True, "int")
+                    tested = self.mixed_against_zero(kept, left_node, ir.Const(0, 32), True)
+                    return tested if tested is not None else Value(f"{kept} == NULL", EQUALITY, True, "int")
                 return Value(f"{self.wrap(self.exact(left_node), RELATION)} == 0u", EQUALITY, True, "int")
             left, right = self.exact(left_node), self.exact(right_node)
             if isinstance(left_node, ir.Const) and not isinstance(right_node, ir.Const):
@@ -523,6 +545,22 @@ class Printer:
                 name = kept(one)
                 if name is not None:
                     return name
+        return None
+
+    def mixed_against_zero(self, kept, left, right, equal):
+        """The test for 0 of a field that holds a link or a number (memory.ROM_MIXED) whose pointer is 'kept',
+        when one side reads it (or a variable it was read into) and the other is 0: both the pointer and the
+        number (kept == NULL && number == 0u); else None."""
+        number = getattr(self.names, "mixed_zero", None)
+        if number is None:
+            return None
+        for one, other in ((left, right), (right, left)):
+            if isinstance(other, ir.Const) and other.value == 0:
+                found = number(one)
+                if found is not None:
+                    if equal:
+                        return Value(f"{kept} == NULL && {found} == 0u", LOGICAL_AND, True, "int")
+                    return Value(f"{kept} != NULL || {found} != 0u", LOGICAL_OR, True, "int")
         return None
 
     def pointer_base(self, node):

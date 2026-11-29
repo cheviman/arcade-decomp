@@ -148,6 +148,9 @@ RECORD_OFFSETS = False         # with RECORD_POINTERS: a number of records worke
                                # rather than rom_pointer()
 SCOPED_ARRAYS = {}             # (struct, family, offset) -> (bits, count): a family's field that is an array
 FIELD_ARRAYS = {}              # (struct, offset) -> (bits, count): a field that is an array of 'count' elements
+RECORD_ARRAYS = {}             # (struct, offset) -> (name, records): the records of another structure that follow a
+                               # record of the program ROM's at its end, its member records[] (crash_physics's
+                               # crash_entries): a pointer to its end is name's
                                # of 'bits' (None: it goes on past the record's end), read STRUCT(p)->field[i]
 MEMBERS = {}                   # struct -> {offset: (name, structure, count)}: a structure inside another
                                # (symbols.txt "member"), read outer->name.field or outer->name[k].field
@@ -1878,6 +1881,9 @@ class Layouts:
             if struct not in order:
                 for _, inner, _ in self.nested.get(struct, {}).values():
                     after_its_members(inner)
+                for (outer, _offset), (_name, records) in RECORD_ARRAYS.items():
+                    if outer == struct:
+                        after_its_members(records)    # (its member records[] needs them whole)
                 order.append(struct)
         for struct in STRUCTS:
             after_its_members(struct)
@@ -1894,6 +1900,9 @@ class Layouts:
             region = self.region(struct)
             if region is None:
                 lines += self.member_lines(struct, members, 0, size, "\t")
+                if (struct, size) in RECORD_ARRAYS:
+                    name, records = RECORD_ARRAYS[(struct, size)]
+                    lines.append(f"\tstruct {records} {name}[];")
             else:
                 if any(offset < region < offset + bits // 8 for offset, bits, _ in members):
                     raise ValueError(f"{struct}: a field runs into the families' views at {region:X}")
