@@ -249,6 +249,28 @@ class Program(recompile.Program):
         return {entry: named.get(entry, f"func_{entry:06X}") for entry in self.entries}
 
 
+LINK_SAVES = -0x7F000000    # (frame_statements' slots: far from any the stack's own offsets give)
+
+
+def frame_statements(instruction):
+    """LINK and UNLK with ASSEMBLY_STACKS: the frame in memory as the 68000 makes it (SP down by the register's 4
+    bytes, the register at SP, SP down by the frame's size; and back), but the register LINK saves kept in a slot of
+    its own for UNLK to put back (LINK_SAVES + 4 times the register), not in the memory the stack is in, which nothing
+    else reads: with its stack in memory a function would otherwise read the register to store it there and hand it on
+    to every caller as something it takes (008B5A's A3, which the data flow found carried from a routine to the next)"""
+    sp = ir.Reg(lift.SP, 32)
+
+    def moved(amount):
+        return ir.SetReg(lift.SP, ir.op("add", (sp, ir.const(amount & 0xFFFFFFFF, 32)), 32))
+    if instruction.mnemonic == "link":
+        areg, displacement = instruction.operands
+        index = lift.register(areg.reg)
+        return [ir.SetStack(LINK_SAVES + 4 * index, ir.Reg(index, 32), 32), moved(-4), ir.SetReg(index, sp),
+                moved(displacement.value)]
+    index = lift.register(instruction.operands[0].reg)
+    return [ir.SetReg(lift.SP, ir.Reg(index, 32)), ir.SetReg(index, ir.Stack(LINK_SAVES + 4 * index, 32)), moved(4)]
+
+
 class Builder:
     """Lifts the functions of a Program"""
 
@@ -480,6 +502,9 @@ class Builder:
             if mnemonic == "rte":
                 statements.append(ir.Effect("return_from_exception", ()))
             block.end = ir.Return()
+            return None
+        if mnemonic in ("link", "unlk") and ASSEMBLY_STACKS:
+            statements += frame_statements(instruction)
             return None
         if mnemonic == "movem" and self.stack_movem(statements, instruction):
             return None

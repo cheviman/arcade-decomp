@@ -177,12 +177,13 @@ def memory_offsets(function):
     """{label: SP's offset from where the function starts at the block's end}, as far as it can be followed: a
     block where SP is set to what no offset says (a register that walked the frame) and those it leads to that
     nothing else reaches with a known SP have none"""
-    start = {function.entry: 0}
+    start = {function.entry: (0, {})}
     ends = {}
     pending = [function.entry]
     while pending:
         label = pending.pop()
-        sp = start[label]
+        sp, frames = start[label]
+        frames = dict(frames)    # {register: the offset it holds}: LINK's frame register, "lea (A7), A3"
         temps = {}
         for statement in function.blocks[label].statements:
             if sp is None:
@@ -192,13 +193,21 @@ def memory_offsets(function):
                 if offset is not None:
                     temps[statement.temp.name] = offset
             elif isinstance(statement, ir.SetReg) and statement.index == cpu.current.sp:
-                sp = offset_of(statement.value, sp, temps)
+                value = statement.value
+                sp = frames.get(value.index) if isinstance(value, ir.Reg) and value.index != cpu.current.sp \
+                    else offset_of(value, sp, temps)
+            elif isinstance(statement, ir.SetReg):
+                offset = offset_of(statement.value, sp, temps)
+                if offset is None:
+                    frames.pop(statement.index, None)
+                else:
+                    frames[statement.index] = offset
         if sp is None:
             continue
         ends[label] = sp
         for successor in function.blocks[label].successors():
             if successor not in start:
-                start[successor] = sp
+                start[successor] = (sp, frames)
                 pending.append(successor)
     return ends
 
