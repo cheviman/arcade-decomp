@@ -9,10 +9,12 @@ Created:     05-11-2026
 Modified:    05-11-2026
 Author:      Sebastian Toyos
 
-Usage: python tools/disassemble.py [rom folder or .zip] [--trace executed.txt ...]   (the game's shim; default
-       ROM: rom/). Writes build/listing/BINARY.s and build/listing/report.txt. --trace adds the places a real run
-       executed (konami/reference/kref --trace) to check the analysis against them: how many it finds, and
-       executed places that fall inside an instruction it decoded (one of the two readings is wrong).
+Usage: python tools/disassemble.py [rom folder or .zip] [--trace executed.txt ...] [--symbols FILE] [--out DIR]
+       (the game's shim; default ROM: rom/). Writes build/listing/BINARY.s and build/listing/report.txt. --trace
+       adds the places a real run executed (konami/reference/kref --trace) to check the analysis against them: how
+       many it finds, and executed places that fall inside an instruction it decoded (one of the two readings is
+       wrong). --symbols and --out are for another version of the game: its symbols.txt (the game's own by
+       default), and the folder its listing and report go to.
 
 The CPU sees 64 KB: its program's last banks fixed at 8000-FFFF and one bank at a time in the window at
 6000-7FFF, which the CPU's output lines choose (SETLN). An instruction's place is its offset in the program
@@ -221,6 +223,7 @@ class Analysis:
         self.entry_fields = {}      # {place of a table entry's code address: the place it holds}
         self.from_flow = set()      # block starts the walk reaches by a branch, a jump, a call or a vector
         self.from_table = set()     # and by a table's entry
+        self.backward_targets = set()   # the places entries read before a table's address (a negative index) hold
         self.unresolved = {}        # {place: what} of the jumps and calls the analysis cannot follow
         self.entry_states = {}      # what the registers and the bank can hold where a block starts
         self.work = deque()
@@ -263,9 +266,9 @@ class Analysis:
             instruction = self.decode(bank, cpu)
             if instruction.flow == dis.FLOW_INVALID:
                 return False
-            if instruction.mnemonic == "PULLS":
+            if instruction.mnemonic == "pulls":
                 return True
-            if instruction.mnemonic == "PUSHS" or instruction.mnemonic == "LEAS":
+            if instruction.mnemonic in ("pushs", "leas"):
                 return False
             if any(operand.mode == "indexed" and operand.reg == "S" for operand in instruction.operands):
                 return True
@@ -399,6 +402,8 @@ class Analysis:
                         break
                     low, high = self.table_spans.get(table, (table, table))
                     self.table_spans[table] = (min(low, record_place), max(high, record_place + length))
+                    if index < 0:
+                        self.backward_targets.add(target)
                 entries.append((value, entry_bank))
                 target = place_of(entry_bank, value)
                 if target is not None and value not in UNUSED_ENTRIES:
@@ -842,6 +847,18 @@ class Analysis:
                             bad.add(second)
                         elif place in by_flow and start not in by_flow:
                             bad.add(first)
+            # an entry read backwards at a place the code just before it runs into, which no call and no line of
+            # symbols.txt makes an entry: the middle of a routine (the 2 players version's stage 7 boss's states took
+            # 079423, a label of move_objects after its "SEX", and the knight's steps 07BD0A, after "LEAX #$00C0,X";
+            # the base has an instruction's middle at both)
+            called = {place_of(bank_of(start), instruction.target) for start, instruction in self.instructions.items()
+                      if instruction.flow == dis.FLOW_CALL and instruction.target is not None}
+            ends = {start + instruction.length: start for start, instruction in self.instructions.items()}
+            for target in self.backward_targets:
+                before = ends.get(target)
+                if target in by_flow and target not in called and target not in self.symbols and before in by_flow \
+                        and self.instructions[before].flow in (dis.FLOW_NORMAL, dis.FLOW_BRANCH):
+                    bad.add(target)
             if inside <= self.data_starts and cut <= self.code_starts and bad <= self.bad_entries \
                     and covered <= self.code_behind:
                 self.finish()
@@ -857,7 +874,8 @@ class Analysis:
         """What the coverage (the core's coverage.py) reads: every byte of code -> the place of its instruction
         (owner), the places of the code addresses of the tables (data_words, -> the place each holds), the data
         fields of the tables symbols.txt describes (data_fields), and the bytes whose layout is known (described):
-        the vectors, the tables of code and the bytes of the tables of banks read with them"""
+        the vectors, the tables of code and the bytes of the tables of banks read with them; and the fill symbols.txt
+        names ('ADDRESS fill BYTES': a byte left between two routines, which no other bank repeats)"""
         self.owner = {}
         self.data_words = dict(self.entry_fields)
         self.data_fields = {}
@@ -874,6 +892,9 @@ class Analysis:
         self.described += [(place, place + 1) for place in sorted(self.bank_entries)]
         for address, symbol in self.symbols.items():
             layout = symbol.layout
+            if symbol.kind == "fill":
+                self.fill.append((address, address + int(symbol.name, 0)))
+                continue
             if symbol.kind != "data" or layout is None or layout.count is None:
                 continue
             bank = bank_of(address)
@@ -956,13 +977,20 @@ def main():
         position = arguments.index("--trace")
         traces.append(Path(arguments[position + 1]))
         del arguments[position:position + 2]
-    source = Path(arguments[0]) if arguments else ROOT / "rom"
+    # (another version of the game: its own symbols.txt, and a folder for its listing and report)
+    options = {}
+    for option in ("--symbols", "--out"):
+        if option in arguments:
+            position = arguments.index(option)
+            options[option] = Path(arguments[position + 1])
+            del arguments[position:position + 2]
+    source = Path(arguments[0]) if arguments else game_profile.ROM
     image = rom.build_program(rom.load_set(source))
-    symbols_path = ROOT / "symbols.txt"
+    symbols_path = options.get("--symbols", game_profile.SYMBOLS)
     symbols = load_symbols(symbols_path) if symbols_path.exists() else {}
     analysis = Analysis(image, symbols)
     analysis.run()
-    out = ROOT / "build" / "listing"
+    out = options.get("--out", game_profile.LISTING)
     out.mkdir(parents=True, exist_ok=True)
     write_listing(analysis, out / f"{game_profile.BINARY}.s")
     executed = load_trace(traces)[0] if traces else None
