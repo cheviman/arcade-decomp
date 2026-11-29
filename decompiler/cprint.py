@@ -414,6 +414,23 @@ class Printer:
                 value = self.emit(args[0])
                 return Value(f"!{value.text}", UNARY, True, "int") if name == "eq" else value
             symbol = "==" if name == "eq" else "!="
+            rom_field = getattr(self.names, "rom_field_pointer", None)
+            if rom_field is not None and args[1] == ir.Const(0, args[1].bits) and isinstance(args[0], ir.Op) \
+                    and args[0].name == "or":
+                # (values put together and tested for 0, one of them a ROM field's pointer: each tested, NULL for
+                # the pointer; (a | b) == 0 is a == 0 && b == 0)
+                operands, pending = [], [args[0]]
+                while pending:
+                    one = pending.pop(0)
+                    if isinstance(one, ir.Op) and one.name == "or":
+                        pending[0:0] = list(one.args)
+                    else:
+                        operands.append(one)
+                if any(rom_field(operand) is not None for operand in operands):
+                    tests = [self.emit(ir.op(name, (operand, ir.Const(0, operand.bits)), node.bits)).text
+                             for operand in operands]
+                    return Value((" && " if name == "eq" else " || ").join(tests),
+                                 LOGICAL_AND if name == "eq" else LOGICAL_OR, True, "int")
             kept = self.kept_against_zero(args[0], args[1])
             if kept is not None:
                 return Value(f"{kept} {symbol} NULL", EQUALITY, True, "int")    # (a pointer the C keeps, or none)

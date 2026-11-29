@@ -306,7 +306,21 @@ class Names:
         found = self.writer.kept_node(node)
         if found is not None and found[0] in self.writer.walks and self.writer.walk_offset(node.index):
             return None
-        return found[0] if found is not None else None
+        if found is None:
+            return self.rom_field_pointer(node)    # (a ROM field's: its pointer in the host part)
+        return found[0]
+
+    def rom_field_pointer(self, node):
+        """The C of the host part's pointer when 'node' reads a ROM field (memory.ROM_FIELDS) whole, else None."""
+        writer = self.writer
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits") and node.bits >= 32:
+            node = node.args[0]
+        if not (writer.emitter.rom_fields or writer.emitter.record_fields) or not isinstance(node, ir.Load) \
+                or node.bits != 32:
+            return None
+        place = writer.memory(node.address, node.bits, id(node))
+        field = writer.rom_field(place[0]) if place is not None else None
+        return writer.rom_host(field[0], field[1], field[2]) if field is not None else None
 
     def link(self, load):
         """True if 'load' reads a field or variable that holds the low half of an object's address."""
@@ -1248,6 +1262,17 @@ class FunctionWriter:
                         added = True
                 if not added:
                     break
+            if self.emitter.rom_fields or self.emitter.record_fields:
+                # (the ROM fields' closure: a variable a ROM field's pointer is read into or stored from, every
+                # definition of which is a link of one kind of the program's data, is a pointer of that kind)
+                linked = self.rom_field_variables()
+                for name, values in definitions.items():
+                    if name in kinds or name not in linked or name in excluded or name in mixed \
+                            or name in walked or name in other_definitions:
+                        continue
+                    produced = {self.rom_link_kind(value, before, linked[name]) for value, before in values}
+                    if len(produced) == 1 and None not in produced:
+                        kinds[name] = produced.pop()
         walks = {}
         walk_parameters = ({self.vars.entry_name(value[1]) for value in self.params if value[0] == "r"}
                            if with_params else
@@ -1270,6 +1295,60 @@ class FunctionWriter:
                 if name is not None:
                     kinds[name] = struct
         return kinds
+
+    def rom_field_kind(self, field):
+        """The structure a ROM field (memory.ROM_FIELDS) points at for pointers.py's note of an access, or None
+        for an access to no ROM field."""
+        if field is None or field[0] not in pointers.STRUCTS:
+            return None
+        if field[0] == "object":
+            family = self.field_family(field)
+            found = next((f for f in self.emitter.rom_fields if (f[0], f[2]) == (family, field[1])), None)
+            target = pointers.SCOPED_TARGETS.get(("object", family, field[1])) if found is not None else None
+        else:
+            found = next((f for f in self.emitter.record_fields if (f[0], f[2]) == (field[0], field[1])), None)
+            target = pointers.TARGETS.get((field[0], field[1])) if found is not None else None
+        return pointers.link_kind(target[0])[0] if target is not None else None
+
+    def rom_field_variables(self):
+        """{name: the structures of the ROM fields}: the variables a ROM field's value is read into (name =
+        record->field) or a ROM field is given from (record->field = name, name plus a constant)."""
+        found = {}
+        writing = self.current
+        for block in self.function.blocks.values():
+            for statement in block.statements:
+                self.current = statement
+                if isinstance(statement, ir.SetReg) and isinstance(statement.value, ir.Load):
+                    kind = self.rom_field_kind(self.fields.get(id(statement.value)))
+                    if kind is not None:
+                        found.setdefault(self.vars.def_name(statement, statement.index), set()).add(kind)
+                elif isinstance(statement, ir.Store):
+                    kind = self.rom_field_kind(self.fields.get(id(statement)))
+                    value = statement.value
+                    while isinstance(value, ir.Op) and (value.name in ("zext", "fits", "trunc") or value.name in (
+                            "add", "sub") and isinstance(value.args[1], ir.Const)):
+                        value = value.args[0]
+                    if kind is not None and isinstance(value, ir.Reg):
+                        found.setdefault(self.vars.use_name(value), set()).add(kind)
+        self.current = writing
+        found.pop(None, None)
+        return found
+
+    def rom_link_kind(self, value, state, wanted):
+        """The structure of the program ROM's (a record or an "elements" kind) a definition gives its variable a
+        link to: a ROM field read, a link read out of the program's data that symbols.txt types, or the address
+        of a table of the program's data of one of the structures 'wanted' (the ROM fields' the variable goes
+        to); else None."""
+        if isinstance(value, ir.Const):
+            return next((kind for kind in sorted(wanted)
+                         if self.named_place(value.value & 0xFFFFFF, kind) is not None), None)
+        if not isinstance(value, ir.Load) or value.bits != pointers.POINTER_BITS:
+            return None
+        kind = self.rom_field_kind(self.fields.get(id(value)))
+        if kind is None:
+            target = pointers.target_of(value.address, state, value.bits)
+            kind = pointers.link_kind(target)[0] if target is not None else None
+        return kind if kind in pointers.ROM_STRUCTS else None
 
     def typed_definition_kind(self, value, state, known):
         """The state structure kind a local definition proves it carries, or None."""
@@ -1554,6 +1633,45 @@ class FunctionWriter:
                     return (base if joint == "->" else f"&{base}"), None, member, kind[0], kind[1]
         return None
 
+    def object_store_sync(self, statement, field, base_text, place):
+        """The sync after a store into an object's bytes (not through a ROM field's own name) that covers a slot
+        of some family's ROM field: object_sync_field(base, &place), which makes that one slot of the host part
+        again from the bytes, by the object's live family; None when there is nothing to make again: no
+        family holds a ROM field there, or the object's family is known (the function's own object, or the
+        family of the handler it gives it) and holds none there. A store of the known family's own ROM field
+        under another name (the field written as a number) and one of fewer bytes than the field into an
+        object of no known family (the bytes it leaves are the frame start's, not the host part's) are refused.
+        Each store not synced is noted (Emitter.unsynced_stores) for write_c, which checks it against the family
+        the projection gives the handlers whose closure the function is in."""
+        offset = field[1]
+        size = statement.bits // 8
+        if "[" in place[len(base_text):]:
+            # (an element of an array by an index: anywhere in the array, up to the next field)
+            later = [start for start in self.emitter.layouts.names["object"] if start > offset]
+            for scoped in self.emitter.layouts.scoped.get("object", {}).values():
+                later += [start for start in scoped if start > offset]
+            size = max(size, (min(later) if later else 0x100) - offset)
+        covered = [rom for rom in self.emitter.rom_fields if offset < rom[2] + 4 and offset + size > rom[2]]
+        if not covered:
+            return None
+        family = self.field_family(field, statement)
+        own = isinstance(field[2], ir.Reg) and field[2].index in self.own.get(id(statement), frozenset())
+        if family is not None:
+            held = [rom for rom in covered if rom[0] == family]
+            if not held:
+                self.emitter.unsynced_stores.setdefault(self.function.entry, []).append(
+                    (place, offset, size, own))
+                return None
+            raise SystemExit(f"ROM_FIELDS: {self.function.name}: {place} writes {family}.{held[0][1]} "
+                             f"(offset {held[0][2]:X}) as a number")
+        if "[" in place[len(base_text):]:
+            raise SystemExit(f"ROM_FIELDS: {self.function.name}: {place} writes an array over a ROM field "
+                             f"(offset {covered[0][2]:X}) in an object of no known family")
+        if any(offset > rom[2] or offset + size < rom[2] + 4 for rom in covered):
+            raise SystemExit(f"ROM_FIELDS: {self.function.name}: {place} writes {size} bytes of a ROM field's 4 "
+                             f"(offset {covered[0][2]:X}) in an object of no known family")
+        return f"object_sync_field({base_text}, &{place});"
+
     @staticmethod
     def rom_host(base, family, member):
         """The C of a ROM field's pointer in its record's host part."""
@@ -1614,6 +1732,35 @@ class FunctionWriter:
                             count = moved // size
                             return host if not count else f"{host} + {count}" if count > 0 else f"{host} - {-count}"
                         raise SystemExit(f"ROM_FIELDS: {self.function.name}: {host} read as a pointer to {struct} {moved} bytes on")
+        if (self.emitter.rom_fields or self.emitter.record_fields) and isinstance(base, ir.Op) \
+                and base.name == "add" and not offset:
+            # (a ROM field's pointer moved by a count of bytes the code works out: whole records of it, the count
+            # shifted or multiplied by their size, RACE_CAR_RIDER(r12)->seat_places + (view << 4))
+            for field_load, count in ((base.args[0], base.args[1]), (base.args[1], base.args[0])):
+                if not isinstance(field_load, ir.Load):
+                    continue
+                place = self.memory(field_load.address, field_load.bits, id(field_load))
+                field = self.rom_field(place[0]) if place is not None else None
+                if field is None:
+                    continue
+                base_text, family, member, fstruct, fbias = field
+                host = self.rom_host(base_text, family, member)
+                size = pointers.STRUCTS[fstruct]
+                records = None
+                if fstruct == struct and not fbias and isinstance(count, ir.Op) \
+                        and isinstance(count.args[1], ir.Const):
+                    amount = count.args[1].value
+                    if count.name == "shl" and size & (size - 1) == 0 and (1 << amount) % size == 0:
+                        shift = amount - (size.bit_length() - 1)
+                        inner = self.expr(count.args[0])
+                        records = f"({inner} << {shift})" if shift else inner
+                    elif count.name == "mul" and amount % size == 0:
+                        records = f"{self.expr(count.args[0])} * {amount // size}" if amount != size \
+                            else self.expr(count.args[0])
+                if records is None:
+                    raise SystemExit(f"ROM_FIELDS: {self.function.name}: {host} read as a pointer to {struct} moved "
+                                     f"by {self.expr(count)} bytes, no count of whole records")
+                return f"{host} + {records}"
         if isinstance(node, ir.Const) and memory.CODE_LIST_ELEMENTS is not None \
                 and struct == memory.CODE_LIST_ELEMENTS and node.value in self.emitter.code_lists:
             return self.emitter.code_lists[node.value][0]
@@ -3243,22 +3390,14 @@ class FunctionWriter:
                 if self.emitter.rom_fields:
                     store_field = self.fields.get(id(statement))
                     parts = target[0].rpartition("->")
-                    if store_field is not None and store_field[0] == "object" and parts[0] \
-                            and parts[2] in self.emitter.layouts.names["object"].values():
+                    if store_field is not None and store_field[0] == "object" and parts[0]:
                         # (a store memory.ROM_FIELD_SYNCS names: the end of a clear of the object's bytes)
-                        if (self.function.name, parts[2]) in memory.ROM_FIELD_SYNCS:
+                        if parts[2] in self.emitter.layouts.names["object"].values() \
+                                and (self.function.name, parts[2]) in memory.ROM_FIELD_SYNCS:
                             return [assigned, f"object_sync({parts[0]});"]
-                        # (an object of a known family with no ROM field keeps nothing in its host part)
-                        if self.field_family(store_field, statement) in \
-                                {None} | {field[0] for field in self.emitter.rom_fields}:
-                            field_offset = next((off for off, nm in self.emitter.layouts.names["object"].items()
-                                                 if nm == parts[2]), None)
-                            if field_offset is not None:
-                                store_start = field_offset
-                                store_end = field_offset + statement.bits // 8
-                                for fam, mem, off, ctype, bias in self.emitter.rom_fields:
-                                    if store_start < off + 4 and store_end > off:
-                                        return [assigned, f"object_sync({parts[0]});"]
+                        synced = self.object_store_sync(statement, store_field, parts[0], target[0])
+                        if synced is not None:
+                            return [assigned, synced]
                 return [assigned]
             text = self.stored(value, statement.bits)
             device = self.emitter.memory.device(address) if address is not None else None
@@ -3987,9 +4126,19 @@ class FunctionWriter:
                 depth -= 1
             elif line[index] == "," and not depth:
                 break
-        if not line[first:index].strip():
+        argument = line[first:index].strip()
+        if not argument:
             raise SystemExit(f"ROM_FIELD_SYNCS: {self.function.name}: {line} takes no address to sync after")
-        return [f"host_sync_at({line[first:index].strip()});"]
+        # (the address of a record the C keeps a pointer to, of a structure with a host part: its own sync)
+        found = re.fullmatch(r"address_of\((\w+)\)", argument)
+        if found is not None:
+            name = found.group(1)
+            struct = self.local_pointers.get(name) or next(
+                (self.emitter.pointer_struct(index) for index in self.context
+                 if self.emitter.context_name(index) == name), None)
+            if struct in self.emitter.record_structs:
+                return [f"{struct}_sync({name});"]
+        return [f"host_sync_at({argument});"]
 
     def call(self, statement):
         if statement.target is not None:
@@ -4364,6 +4513,9 @@ class Emitter:
                                     # memory.CODE_FIELDS: FUNCTION_name, its number in the state)
         self.rom_fields = []        # (family, member, offset, ctype, bias) of memory.ROM_FIELDS (decompile.py)
         self.record_fields = []     # (struct, member, offset, ctype, bias) of its struct.member entries
+        self.record_structs = set()  # the structures of record_fields with a host part in the state (not views)
+        self.unsynced_stores = {}   # entry -> [(place, offset, size, own)]: stores over a slot of another family's
+        #                             ROM field with no sync (object_store_sync), for write_c's check
         self.code_table_names = frozenset()    # the program ROM's tables of code (memory.CODE_TABLES): the C
                                     # keeps them as arrays of the functions' numbers
         self.code_lists = {}        # the program ROM's lists of code (memory.CODE_LIST_ELEMENTS):

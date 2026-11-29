@@ -115,6 +115,12 @@ ROM_FIELDS = frozenset()
 # argument (an address: object_sync_at), and after each store of struct object's own member 'name' there (the last
 # of a clear the code makes itself, start_object's slot), that object (object_sync)
 ROM_FIELD_SYNCS = frozenset()
+# the structures that are views of some of an object family's ROM fields (a structure the code points into the
+# object with, race_car_rider over race_car's driver_places): view -> {name: "object.family.member"}, the family's
+# ROM field where each place of the view starts, every field in it one of the view's "view.member" entries of
+# ROM_FIELDS at the same distance, with the same type. host_of(view) is the host part of the object's at that place:
+# the family's members there and the view's (struct VIEW_host NAME) share it in union object_host
+ROM_VIEWS = {}
 # the program ROM's tables that hold only code: a named table of 32-bit elements with a count, every word the
 # entry of a function the state's code fields may hold. The C keeps them as arrays of the functions'
 # numbers (enum game_function) in table.c, not as tables the assets supply. Needs CODE_FIELDS. False: off
