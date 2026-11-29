@@ -464,23 +464,42 @@ def merge_header(headers, bound, forced, structs, tags, unions=()):
     shape differs as one of each version's, tagged; a structure of the profile's unions as one with every view"""
     versions = [dict(items(header)) for header in headers]
     ends = [max(i for i, line in enumerate(header) if line.startswith("#endif")) for header in headers]
-    # (the first version's items as it has them, blank lines and repeats too, then the ones a later version adds in
-    # its order)
-    order = [key for key, _ in items(headers[0][:ends[0]])]
-    seen = set(order)
+    # (the first version's items as it has them, blank lines and repeats too; one a later version adds goes right after
+    # what comes before it in that version, the last define, structure or other line it shares: inside the same packed
+    # section of the header, next to its kin)
+    base_order = [key for key, _ in items(headers[0][:ends[0]])]
+    seen = set(base_order)
+    after = OrderedDict()       # {anchor key (None: the start): [keys a later version adds after it]}
     for header, end in zip(headers[1:], ends[1:]):
+        anchor = None
         for key, _ in items(header[:end]):
-            if key not in seen and key[0] != "line":
-                seen.add(key)
-                order.append(key)
+            if key in seen:
+                if key[0] != "line":
+                    anchor = key
+                continue
+            if key[0] == "line":
+                continue
+            seen.add(key)
+            after.setdefault(anchor, []).append(key)
+            anchor = key
+    later = {key for keys in after.values() for key in keys}
+    order, placed = [], set()
+
+    def place(key):
+        order.append(key)
+        if key not in placed:
+            placed.add(key)
+            for added in after.get(key, ()):
+                place(added)
+    for added in after.get(None, ()):
+        place(added)
+    for key in base_order:
+        place(key)
     over = re.compile(r"\bstruct (" + "|".join(map(re.escape, sorted(structs))) + r")\b") if structs else None
     out = []
-    first_later = len(items(headers[0][:ends[0]]))
-    for index, key in enumerate(order):
+    for key in order:
         kind, name = key
-        if index == first_later:
-            out += ["", "/* what the later versions add */"]
-        if index >= first_later and kind == "struct":
+        if key in later and kind == "struct":
             out.append("")
         found = [(version, found[key]) for version, found in enumerate(versions) if key in found]
         lines = found[0][1]
@@ -515,7 +534,7 @@ def merge_header(headers, bound, forced, structs, tags, unions=()):
         else:
             out += [tagged_structs(line, structs, tags[found[0][0]]) for line in lines] \
                 if key not in versions[0] else lines
-        if index >= first_later and kind == "struct":
+        if key in later and kind == "struct":
             out.append("")
     out += headers[0][ends[0]:]
     return out
