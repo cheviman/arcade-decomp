@@ -140,13 +140,14 @@ class Builder:
     def close_transfers(self, function):
         """Branch targets in other functions get a block of their own with the tail call."""
         def resolve(target, origin):
-            if target in function.blocks:
-                return target
+            # (the loop's top first: a branch back to it from the main loop's own code returns to the board too)
             if target == self.loop:
                 label = ("wait", target)
                 if label not in function.blocks:
                     function.blocks[label] = Block(label, end=ir.Return())
                 return label
+            if target in function.blocks:
+                return target
             if target in self.entries:
                 label = ("tail", target)
                 if label not in function.blocks:
@@ -278,6 +279,10 @@ class Builder:
             return
         if mnemonic == "reti":
             # the handler enables interrupts right before it (EI), so copying IFF2 to IFF1 changes nothing
+            block.end = ir.Return()
+            return
+        if mnemonic == "retn":
+            # the NMI's return: IFF1 back from IFF2 is the board's, which took the NMI (runtime: after the call)
             block.end = ir.Return()
             return
         raise lift.Unsupported(f"{address:04X}: {instruction.text}")

@@ -617,7 +617,8 @@ def reads_kept(statement, register, keep):
     for expression in ir.statement_expressions(statement):
         bits = statement.bits if isinstance(statement, ir.Store) and expression is statement.value else 32
         dataflow.demanded(expression, dataflow.width(bits), found, temps)
-    return any(variable[:2] == ("r", register) and keep & bits for variable in found
+    # (a flag the statement reads too, ("f", name), has no part)
+    return any(variable[:2] == ("r", register) and keep & bits for variable in found if len(variable) == 3
                for part, bits in dataflow.PARTS if variable[2] == part)
 
 

@@ -22,6 +22,13 @@ from . import cpu
 
 NEW_STACK = -0x100000    # slot offsets after code sets SP itself: far from anything the caller's stack holds
 MEMORY_SP = 32           # the register SP becomes in a function whose stack stays in memory (V60 only)
+# how many return addresses a function may drop before it returns (its caller's, its caller's caller's...): a game's
+# program that drops two (a Z80 sound driver's "pop af; pop af; ret") sets 2
+MAX_LEAVE = 1
+# a caller that returns because its callee went back past it counts LEFT_CALLER down as it does, so that what is
+# left for its own caller is what the callee asked for (off: it is left as it was, which a caller that checks it
+# after another call could take for its own; a Z80 sound driver's event reader, its main loop)
+COUNT_LEFT_CALLER = False
 LEFT_CALLER = 33         # a register the V60 does not have: set when the function just called returned for
                          # its caller too (link_caller_exits)
 
@@ -167,9 +174,10 @@ def slots(function):
             return None
         for statement in statements + [block.end]:
             ir.map_statement(statement, opaque)
-        if isinstance(block.end, ir.Return) and sp == cpu.current.return_address_bytes:
+        if isinstance(block.end, ir.Return) and sp > 0 and sp % cpu.current.return_address_bytes == 0 \
+                and sp // cpu.current.return_address_bytes <= MAX_LEAVE:
             function.exits_caller = True
-            block.end.leaves_caller = True
+            block.end.leaves_caller = sp // cpu.current.return_address_bytes    # (1: past its caller)
         elif isinstance(block.end, (ir.Return, ir.InterruptReturn)) and sp != 0 and sp != NEW_STACK * stacks:
             # (code that set up a stack of its own may hand over to its caller with that stack in place: the
             # Z80's reset gives the board its main loop)
@@ -199,24 +207,39 @@ def link_caller_exits(functions):
     goes back past its caller, to the caller's caller; so does one that ends by jumping to such a function.
     In C it sets LEFT_CALLER on that way out, and a call of it is followed by a return when it is set (the
     caller clears it before the call): {entry: function}, rewritten in place."""
-    exiting = {entry for entry, function in functions.items() if getattr(function, "exits_caller", False)}
+    def targets(call):
+        return [call.target] if call.target is not None else list(call.choices)
+
+    # how many callers each function may go back past: its own ways out, a tail call's target's, and one fewer
+    # than a callee's that goes back past more than its caller (MAX_LEAVE)
+    levels = {}
+    for entry, function in functions.items():
+        found = [int(block.end.leaves_caller) for block in function.blocks.values()
+                 if getattr(block.end, "leaves_caller", False)]
+        if found:
+            levels[entry] = max(found)
     changed = True
     while changed:
         changed = False
         for entry, function in functions.items():
-            if entry not in exiting and any(isinstance(block.end, ir.TailCall) and block.end.target & 0xFFFFFF in exiting
-                                            for block in function.blocks.values()):
-                exiting.add(entry)
+            reached = levels.get(entry, 0)
+            for block in function.blocks.values():
+                if isinstance(block.end, ir.TailCall):
+                    reached = max(reached, levels.get(block.end.target & 0xFFFFFF, 0))
+                for statement in block.statements:
+                    if isinstance(statement, ir.Call):
+                        reached = max(reached, max((levels.get(target & 0xFFFFFF, 0) for target in targets(statement)),
+                                                   default=0) - 1)
+            if reached > levels.get(entry, 0):
+                levels[entry] = reached
                 changed = True
+    exiting = set(levels)
     for function in functions.values():
         for block in function.blocks.values():
             if getattr(block.end, "leaves_caller", False):
-                leave = ir.SetReg(LEFT_CALLER, ir.const(1))
+                leave = ir.SetReg(LEFT_CALLER, ir.const(int(block.end.leaves_caller)))
                 leave.origin = getattr(block.end, "origin", None)
                 block.statements.append(leave)
-
-    def targets(call):
-        return [call.target] if call.target is not None else list(call.choices)
 
     for function in functions.values():
         pending = list(function.blocks)
@@ -230,7 +253,11 @@ def link_caller_exits(functions):
             call = block.statements[found]
             origin = getattr(call, "origin", None)
             rest = type(block)(("after", label, found), block.statements[found + 1:], block.end)
-            back = type(block)(("left", label, found), [], ir.Return())
+            # (a callee that may go back past more callers than this one: one fewer to go when this one returns)
+            deeper = COUNT_LEFT_CALLER or max(levels.get(target & 0xFFFFFF, 0) for target in targets(call)) > 1
+            back = type(block)(("left", label, found),
+                               [ir.SetReg(LEFT_CALLER, ir.op("sub", (ir.Reg(LEFT_CALLER), ir.const(1)), 32))] if deeper else [],
+                               ir.Return())
             back.end.origin = origin
             clear = ir.SetReg(LEFT_CALLER, ir.const(0))
             clear.origin = origin
