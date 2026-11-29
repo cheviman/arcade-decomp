@@ -2,9 +2,9 @@
  *    Name:        kvideo_053245.h
  *    Description: reference video of Sunset Riders' board: MAME's K052109, K053244/K053245 and K053251 drawing
  *                 the board model's frames, as MAME's tmnt2.cpp draws ssriders'
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     28-11-2026
- *    Modified:    28-11-2026
+ *    Modified:    29-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -43,6 +43,20 @@ const uint32_t *kv_frame(void);
 
 /* FNV-1a hash of the last frame's pixels (red, green, blue of each) */
 uint64_t kv_frame_hash(void);
+
+/* kref --graphics-uses: from now on the frames drawn mark the tiles and sprite cells they show (one with a pixel
+   other than pen 0 in it: a tile the K052109's tilemaps fetch inside the visible area, a cell of a sprite of the
+   K053244's buffer whose place on the screen touches it) and the palettes (0-127, the palette RAM's color / 16)
+   they show with */
+void kv_uses_start(void);
+
+/* What the frames drawn since the last call showed for the first time, a line each: "tile CODE LAYER PALETTE"
+   (CODE in hex, LAYER 0 the fixed layer, 1 layer A, 2 layer B) and "sprite CODE PALETTE" (a code is a line again
+   with another palette or layer), and "palette P C0 ... C15" when palette P's 16 colors (the palette RAM's xBGR
+   555 words, in hex) have stayed the same KV_PALETTE_SETTLES frames (a fade's end, a scene's colors) or were the
+   brightest of a fade that falls again without standing still, as colors other than it was last written with */
+#define KV_PALETTE_SETTLES 8
+const char *kv_uses_take(void);
 
 #ifdef __cplusplus
 }

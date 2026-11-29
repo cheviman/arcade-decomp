@@ -5,7 +5,7 @@
  *                 per frame
  *    Version:     0.1.0
  *    Created:     29-10-2026
- *    Modified:    28-11-2026
+ *    Modified:    29-11-2026
  *    Author:      Sebastian Toyos
  *
  *    Not part of the game. Usage:
@@ -51,6 +51,10 @@
  *    --graphics-uses draws every frame with the game's own video and writes the tiles and sprite cells a frame
  *    shows for the first time (a pixel other than pen 0), with the frame and the game's state, attract step,
  *    scene and area then: what each scene shows, to put the assets' tiles and sprites in sheets by subject.
+ *    A game without its own video yet whose reference video marks what it draws (K_GRAPHICS_KEY in reference.cmake,
+ *    video/kvideo_053245.cpp's kv_uses_start) has it too: the reference's chips draw every frame and write each
+ *    tile and sprite cell a frame first shows with a palette, and the palettes' colors as they settle, with the
+ *    frame and the game's bytes K_GRAPHICS_KEY names.
  *
  *    --sound-hashes, --sound-wav and --sound-trace run the sound board (sound/ksound.cpp: MAME's Z80, K007232
  *    and uPD7759, ymfm's YM2151, the title music): for each frame the hash of the samples the sources made
@@ -632,6 +636,9 @@ int main(int argc, char **argv)
 			video_check_path = argv[++index];
 		else if (argument == "--graphics-uses" && has_value)
 			graphics_uses_path = argv[++index];
+#elif defined(K_REFERENCE_USES)
+		else if (argument == "--graphics-uses" && has_value)
+			graphics_uses_path = argv[++index];
 #endif
 #endif // kref: video
 		else if (argument == "--sound-check")
@@ -762,7 +769,13 @@ int main(int argc, char **argv)
 	static KB(frame) own_frame;
 #endif
 	uint64_t video_differences = 0, first_difference = 0;
+#ifdef K_REFERENCE_USES
+	// --graphics-uses without the game's own video: the reference's chips mark what they draw (kv_uses_start)
+	const bool reference_uses = !graphics_uses_path.empty();
+	const bool video = video_hashes.is_open() || !video_dump_frames.empty() || video_check.is_open() || reference_uses;
+#else
 	const bool video = video_hashes.is_open() || !video_dump_frames.empty() || video_check.is_open();
+#endif
 	if (video)
 		kv_attach();
 	// --graphics-uses: the game's own video draws every frame, marking the tiles and sprite cells it shows
@@ -789,6 +802,25 @@ int main(int argc, char **argv)
 #else
 	(void)tiles_shown; (void)tiles_written; (void)sprites_shown; (void)sprites_written;
 	(void)tile_palettes; (void)sprite_palettes; (void)video_differences; (void)first_difference;
+#ifdef K_REFERENCE_USES
+	static const uint32_t graphics_key[] = { K_GRAPHICS_KEY };
+	if (reference_uses)
+	{
+		graphics_uses.open(graphics_uses_path);
+		graphics_uses << "# the tiles and sprite cells the frames show first (kref --graphics-uses, the reference's chips):"
+			" tile CODE LAYER PALETTE FRAME KEY or sprite CODE PALETTE FRAME KEY, a line for each code's first palette"
+			" (and a tile's first layer: 0 the fixed layer, 1 layer A, 2 layer B); palette P C0 ... C15 FRAME KEY, the"
+			" palette RAM's palette P (0-127) when its colors settle; KEY the work RAM's bytes at";
+		for (uint32_t address : graphics_key)
+		{
+			char text[12];
+			std::snprintf(text, sizeof(text), " %06X", unsigned(address));
+			graphics_uses << text;
+		}
+		graphics_uses << '\n';
+		kv_uses_start();
+	}
+#endif
 #endif
 #endif // kref: video
 #ifndef K_NO_SOUND // kref: sound
@@ -851,8 +883,29 @@ int main(int argc, char **argv)
 	// the frame's hashes are taken
 	auto vblank_start = [&]() {
 #ifndef K_NO_VIDEO // kref: video
+#ifdef K_REFERENCE_USES
+		if (video)
+			kv_vblank_start(video_hashes.is_open() || video_dump_frames.count(frame) != 0 || video_check.is_open()
+				|| reference_uses);
+		if (reference_uses)
+		{
+			// what the frame showed first, with the frame and the key
+			char suffix[16 + 3 * std::size(graphics_key)];
+			int length = std::snprintf(suffix, sizeof(suffix), " %" PRIu64 " ", frame);
+			for (uint32_t address : graphics_key)
+				length += std::snprintf(suffix + length, sizeof(suffix) - size_t(length), "%02X", *KB(work_ram_byte)(address));
+			for (const char *line = kv_uses_take(); *line;)
+			{
+				const char *end = std::strchr(line, '\n');
+				graphics_uses.write(line, end - line);
+				graphics_uses << suffix << '\n';
+				line = end + 1;
+			}
+		}
+#else
 		if (video)
 			kv_vblank_start(video_hashes.is_open() || video_dump_frames.count(frame) != 0 || video_check.is_open());
+#endif
 #ifndef K_NO_GAME_VIDEO
 		if (video_check.is_open())
 		{

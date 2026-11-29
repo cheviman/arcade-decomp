@@ -3,9 +3,9 @@
 #              Konami's own CPU (the 053248: The Simpsons) on MAME's cores: kref (the original program on MAME's
 #              CPU core against the game's board model) and the oracles of the CPU's disassembler (and of the
 #              68000's lift)
-# Version:     0.2.0
+# Version:     0.3.0
 # Created:     29-10-2026
-# Modified:    28-11-2026
+# Modified:    29-11-2026
 # Author:      Sebastian Toyos
 #
 # The game's CMakeLists.txt includes it when its reference tools are on, after it has made the board's
@@ -23,8 +23,12 @@
 #                        video/kvideo.cpp) or 053245 (Sunset Riders' K053244/K053245 and K053251,
 #                        video/kvideo_053245.cpp, on the board model's <board>/machine.h)
 #   K_GAME_VIDEO         OFF for a game without its own video yet (<board>/video.h): kref draws the reference's
-#                        frames (--video-hashes, --video-dump) but has no --video-check or --graphics-uses
+#                        frames (--video-hashes, --video-dump) but has no --video-check, nor --graphics-uses but by
+#                        K_GRAPHICS_KEY
 #                        (default ON)
+#   K_GRAPHICS_KEY       (optional, with K_GAME_VIDEO OFF and K_VIDEO_CHIPS 053245) the work RAM's addresses of the
+#                        bytes kref --graphics-uses writes with each use: the reference's chips mark the tiles and
+#                        sprite cells they draw (kvideo_053245's kv_uses_start); unset, no --graphics-uses
 #   K_REFERENCE_SOUND    OFF for a board whose sound neither ksound (Z80, YM2151, K007232, uPD7759) nor
 #                        ksound_053260 (Z80, YM2151, K053260) models: kref then runs without the sound board
 #                        (default ON)
@@ -219,6 +223,10 @@ if(K_VIDEO_CHIPS STREQUAL "053245")
 # MAME's K052109, K053244/K053245 and K053251 drawing the board model's frames (video/kvideo_053245.cpp)
 add_library(kvideo_reference STATIC ${K_REFERENCE}/video/kvideo_053245.cpp)
 list(APPEND K_KREF_DEFINITIONS K_VIDEO_053245)
+if(K_GRAPHICS_KEY AND DEFINED K_GAME_VIDEO AND NOT K_GAME_VIDEO)
+	string(REPLACE ";" "," K_GRAPHICS_KEY_LIST "${K_GRAPHICS_KEY}")
+	list(APPEND K_KREF_DEFINITIONS K_REFERENCE_USES "K_GRAPHICS_KEY=${K_GRAPHICS_KEY_LIST}")
+endif()
 else()
 # MAME's K052109 and K051960 drawing the board model's frames: the frames the game's video has to match
 add_library(kvideo_reference STATIC ${K_REFERENCE}/video/kvideo.cpp)
