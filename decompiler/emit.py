@@ -326,7 +326,7 @@ class Names:
         """(C text, signed) for memory with a name, or None. A read of several fields' bytes at once is
         those fields put together (composed_read)."""
         found = self.writer.memory(load.address, load.bits, id(load))
-        if found is not None and self.writer.emitter.rom_fields \
+        if found is not None and (self.writer.emitter.rom_fields or self.writer.emitter.record_fields) \
                 and self.writer.rom_field(found[0]) is not None:
             raise SystemExit(f"ROM_FIELDS: {self.writer.function.name}: {found[0]} read as a number")
         if found is not None and found[0].startswith(("AS", "AT")) and cprint.part_read(found[0]) is None:
@@ -1536,16 +1536,28 @@ class FunctionWriter:
         return f"{self.pointer_from(struct)}({name})"
 
     def rom_field(self, text):
-        """(base, family, member, struct, bias) when text ends with ->{family}.{member} of a ROM field; else None."""
-        if not self.emitter.rom_fields:
-            return None
+        """(base, family, member, struct, bias) when text ends with ->{family}.{member} of a ROM field, or
+        with ->{member} or .{member} of a structure's with no families (family None, base a pointer to the
+        record: &screen->car for screen->car.handling); else None."""
         for family, member, offset, ctype, bias in self.emitter.rom_fields:
             suffix = f"->{family}.{member}"
             if text.endswith(suffix) and len(text) > len(suffix):
                 base = text[:-len(suffix)]
                 kind = pointers.link_kind(pointers.SCOPED_TARGETS[("object", family, offset)][0])
                 return base, family, member, kind[0], kind[1]
+        for struct, member, offset, ctype, bias in self.emitter.record_fields:
+            for joint in ("->", "."):
+                suffix = f"{joint}{member}"
+                if text.endswith(suffix) and len(text) > len(suffix):
+                    base = text[:-len(suffix)]
+                    kind = pointers.link_kind(pointers.TARGETS[(struct, offset)][0])
+                    return (base if joint == "->" else f"&{base}"), None, member, kind[0], kind[1]
         return None
+
+    @staticmethod
+    def rom_host(base, family, member):
+        """The C of a ROM field's pointer in its record's host part."""
+        return f"host_of({base})->{family}.{member}" if family is not None else f"host_of({base})->{member}"
 
     def pointer_from(self, struct):
         """The runtime's function that gives a pointer to a 'struct' for an address: rom_pointer for the
@@ -1588,7 +1600,7 @@ class FunctionWriter:
             inside = self.place_in(name, own, base, offset, struct) if offset >= 0 else None
             if inside is not None:
                 return inside
-        if self.emitter.rom_fields and isinstance(base, ir.Load):
+        if (self.emitter.rom_fields or self.emitter.record_fields) and isinstance(base, ir.Load):
             place = self.memory(base.address, base.bits, id(base))
             if place is not None:
                 field = self.rom_field(place[0])
@@ -1597,7 +1609,7 @@ class FunctionWriter:
                     if fstruct == struct:
                         moved = offset + fbias
                         size = pointers.STRUCTS[struct]
-                        host = f"host_of({base_text})->{family}.{member}"
+                        host = self.rom_host(base_text, family, member)
                         if moved % size == 0:
                             count = moved // size
                             return host if not count else f"{host} + {count}" if count > 0 else f"{host} - {-count}"
@@ -1683,6 +1695,8 @@ class FunctionWriter:
         through the function's own object: &current_object->sunset_fade.fade_slots[0]), cast where its values
         are of the other signedness; None where none is there."""
         layouts = self.emitter.layouts
+        if pointers.RECORD_ARRAYS.get((own, offset), (None, None))[1] == struct:
+            return f"{name}->{pointers.RECORD_ARRAYS[(own, offset)][0]}"    # (the records that follow it)
         inside = layouts.member_at(own, offset, struct)
         if inside is not None:
             return f"&{name}->{inside}"
@@ -2714,7 +2728,8 @@ class FunctionWriter:
         walking = isinstance(base, ir.Reg) and self.own_web(base) and self.vars.use_name(base) in self.walks
         held = self.kept_node(base) if (not base_offset or walking) and table is None and block is None else None
         kept = held is not None and held[1] == struct
-        if not kept and self.emitter.rom_fields and table is None and block is None and not base_offset \
+        if not kept and (self.emitter.rom_fields or self.emitter.record_fields) and table is None \
+                and block is None and not base_offset \
                 and isinstance(base, ir.Load):
             place = self.memory(base.address, base.bits, id(base))
             if place is not None:
@@ -2722,7 +2737,7 @@ class FunctionWriter:
                 if field is not None:
                     base_text, family, member, fstruct, fbias = field
                     if fstruct == struct:
-                        held = (f"host_of({base_text})->{family}.{member}", struct)
+                        held = (self.rom_host(base_text, family, member), struct)
                         kept = True
         if table is not None:
             # a table of records by its name: hud_gauge_positions_3p[player].y
@@ -3193,18 +3208,18 @@ class FunctionWriter:
                     if isinstance(constant, ir.Load) and self.code_field(id(constant), constant.address):
                         return [f"{target[0]} = {text};"]    # (a code field read: the number it holds)
                     return [f"{target[0]} = function_number({text});"]
-                if self.emitter.rom_fields:
+                if self.emitter.rom_fields or self.emitter.record_fields:
                     field = self.rom_field(target[0])
                     if field is not None:
                         base_text, family, member, fstruct, fbias = field
-                        host = f"host_of({base_text})->{family}.{member}"
+                        host = self.rom_host(base_text, family, member)
                         constant = statement.value
                         while isinstance(constant, ir.Op) and constant.name in ("zext", "fits", "trunc"):
                             constant = constant.args[0]
                         if isinstance(constant, ir.Const) and constant.value == 0:
                             return [f"{host} = NULL;"]
                         text = self.pointer_value(constant, fstruct, -fbias)
-                        if text.startswith(("rom_pointer(", "pointer_to(")):
+                        if text.startswith("pointer_to("):
                             raise SystemExit(f"ROM_FIELDS: {self.function.name}: no typed pointer for {host} = {text}")
                         if text == f"{host} + 1":
                             return [f"{host}++;"]
@@ -3956,8 +3971,9 @@ class FunctionWriter:
 
     def call_syncs(self, callee, line):
         """After a call of 'callee' (a function or a support.h helper such as move_halfwords) that
-        memory.ROM_FIELD_SYNCS names for this function, a clear of an object's bytes by address: the line that
-        makes the object's host part again from its bytes, object_sync_at(the call's first argument); else []."""
+        memory.ROM_FIELD_SYNCS names for this function, a clear of a record's bytes by address: the line that
+        makes the host part of the record there again from its bytes, host_sync_at(the call's first argument);
+        else []."""
         if (self.function.name, callee) not in memory.ROM_FIELD_SYNCS:
             return []
         first = line.find("(") + 1
@@ -3973,7 +3989,7 @@ class FunctionWriter:
                 break
         if not line[first:index].strip():
             raise SystemExit(f"ROM_FIELD_SYNCS: {self.function.name}: {line} takes no address to sync after")
-        return [f"object_sync_at({line[first:index].strip()});"]
+        return [f"host_sync_at({line[first:index].strip()});"]
 
     def call(self, statement):
         if statement.target is not None:
@@ -4347,6 +4363,7 @@ class Emitter:
         self.code_addresses = {}    # address of code calls through memory slots reach -> NAME_ADDRESS (with
                                     # memory.CODE_FIELDS: FUNCTION_name, its number in the state)
         self.rom_fields = []        # (family, member, offset, ctype, bias) of memory.ROM_FIELDS (decompile.py)
+        self.record_fields = []     # (struct, member, offset, ctype, bias) of its struct.member entries
         self.code_table_names = frozenset()    # the program ROM's tables of code (memory.CODE_TABLES): the C
                                     # keeps them as arrays of the functions' numbers
         self.code_lists = {}        # the program ROM's lists of code (memory.CODE_LIST_ELEMENTS):

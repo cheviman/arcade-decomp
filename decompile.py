@@ -1001,6 +1001,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     pointers.UNALIGNED = set(known.unaligned)    # (of those, the ones at addresses not a multiple of their width)
     pointers.RECORD_TABLES = dict(known.record_tables)
     pointers.FIELD_ARRAYS = {key: (int(known.fields[key][1][1:]), count) for key, count in known.field_arrays.items()}
+    # (a member records[] only where C allows it: records with no array past their own end, of a structure no table,
+    # array or other structure holds whole)
+    held_whole = {struct for _name, struct in known.record_tables.values()} \
+        | {inner for _name, inner, _count in known.members.values()}
+    pointers.RECORD_ARRAYS = {
+        key: (known.record_array_names[key], records) for key, records in known.record_arrays.items()
+        if not any(s == records and count is None for (s, _o), count in known.field_arrays.items())
+        and not any(s == records for (s, _o) in known.record_arrays)
+        and key[0] not in held_whole}
     pointers.SCOPED_ARRAYS = {(struct, family, offset): (int(known.scoped[(struct, family)][offset][1][1:]), count)
                               for (struct, family, offset), count in known.scoped_arrays.items()}
     pointers.MEMBERS = {}
@@ -1110,8 +1119,33 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if not memory.CODE_FIELDS:
             raise SystemExit("ROM_FIELDS: an object's family comes from its handler, a code field (memory.CODE_FIELDS)")
         rom_fields = []
+        record_fields = []
         for entry in sorted(memory.ROM_FIELDS):
             parts = entry.split(".")
+            if len(parts) == 2:
+                # (a field of a structure with no families: the same in every record, struct car's)
+                struct, member = parts
+                if struct == "object" or struct not in emitter.layouts.names:
+                    raise SystemExit(f"ROM_FIELDS: {entry} is no struct.member of a structure with no families")
+                offset = next((off for off, name in emitter.layouts.names[struct].items() if name == member), None)
+                if offset is None or offset % 4:
+                    raise SystemExit(f"ROM_FIELDS: {entry} is no field of struct {struct}")
+                # (the C's text of a place names it: no other structure or family may have a member of its name)
+                for other, names_of in emitter.layouts.names.items():
+                    if other != struct and member in names_of.values():
+                        raise SystemExit(f"ROM_FIELDS: {entry}: struct {other} has a member {member} too")
+                for other, families in emitter.layouts.scoped.items():
+                    for family, scoped in families.items():
+                        if any(name == member for name, _bits, _signed in scoped.values()):
+                            raise SystemExit(f"ROM_FIELDS: {entry}: {other}.{family} has a member {member} too")
+                target = pointers.TARGETS.get((struct, offset))
+                if target is None or target[1] != 32:
+                    raise SystemExit(f"ROM_FIELDS: {entry} holds no 32-bit link")
+                kind = pointers.link_kind(target[0])
+                if kind[0] not in pointers.ROM_STRUCTS:
+                    raise SystemExit(f"ROM_FIELDS: {entry} points at no ROM structure")
+                record_fields.append((struct, member, offset, emitter.pointer_ctype(kind[0]), kind[1]))
+                continue
             if len(parts) != 3:
                 raise SystemExit(f"ROM_FIELDS: {entry} is no struct.family.member")
             struct, family, member = parts
@@ -1139,11 +1173,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             rom_fields.append((family, member, offset, ctype, bias))
         rom_fields.sort(key=lambda f: (f[0], f[2]))
         rom_families = sorted(set(f[0] for f in rom_fields))
+        record_fields.sort(key=lambda f: (f[0], f[2]))
+        record_structs = sorted(set(f[0] for f in record_fields))
         emitter.rom_fields = rom_fields
+        emitter.record_fields = record_fields
     else:
         rom_fields = []
         rom_families = []
+        record_fields = []
+        record_structs = []
         emitter.rom_fields = []
+        emitter.record_fields = []
     if memory.CODE_TABLES:
         # (a table of code holds functions' numbers: nothing of it is ROM data the assets supply)
         if not memory.CODE_FIELDS:
@@ -1383,7 +1423,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for function, name in sorted(memory.ROM_FIELD_SYNCS):
         # (a pair that syncs nothing: a name misspelt, or a clear the C writes another way)
         lines = next((texts[entry] for entry in texts if emitter.names.get(entry) == function), "").splitlines()
-        if not any(name in line and after.strip().startswith("object_sync") for line, after in zip(lines, lines[1:])):
+        if not any(name in line and after.strip().startswith(("object_sync", "host_sync_at"))
+                   for line, after in zip(lines, lines[1:])):
             raise SystemExit(f"ROM_FIELD_SYNCS: ({function}, {name}): {function} has no {name} with a sync after it")
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
@@ -1491,7 +1532,28 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                          for _offset, (name, inner, count) in sorted(nested.get(memory.STATE, {}).items())]
         for block_struct, text, count in object_roots:
             object_places += places(block_struct, "object", text, count, [])
+    record_places = {}
+    if record_fields and memory.HOST:
+        record_roots = [(block_struct, f"{memory.STATE}->{name}", count)
+                        for _address, name, block_struct, count in memory.STATE_BLOCKS
+                        if block_struct is not None]
+        record_roots += [(inner, f"{memory.STATE}->{name}", count)
+                         for _offset, (name, inner, count) in sorted(nested.get(memory.STATE, {}).items())]
+        for struct in record_structs:
+            found = []
+            for block_struct, text, count in record_roots:
+                found += places(block_struct, struct, text, count, [])
+            if not found:
+                raise SystemExit(f"ROM_FIELDS: no struct {struct} in the state")
+            if any(loops for _text, loops in found):
+                raise SystemExit(f"ROM_FIELDS: arrays of struct {struct} are not supported")
+            record_places[struct] = [text for text, _loops in found]
     host_lines = named.host_declaration() if memory.HOST else []
+    if (rom_fields or record_fields) and memory.HOST:
+        generic = []
+        declarations = []
+        world_members = []
+        union_lines = []
     if rom_fields and memory.HOST:
         union_lines = [
             "/* an object's fields that hold an address in the program ROM, as the pointers the C keeps (memory.ROM_FIELDS):",
@@ -1514,7 +1576,6 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 prev_end = slot + 1
             union_lines.append("\t} " + family + ";")
         union_lines.append("};")
-        world_members = []
         for text, loops in object_places:
             if len(loops) > 1:
                 raise SystemExit("ROM_FIELDS: nested object arrays are not supported")
@@ -1524,13 +1585,33 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 world_members.append(f"\tunion object_host {name}[0x{loops[0]:X}];")
             else:
                 world_members.append(f"\tunion object_host {name};")
-        declarations = [
+        declarations += [
             "union object_host *object_host(const struct object *object);",
-            "#define host_of(record) _Generic((record), struct object *: object_host, const struct object *: object_host)(record)",
             "void object_sync(const struct object *object);",
-            "void object_sync_at(uint32_t address);",
         ]
-        host_lines = union_lines + [""] + host_lines
+        generic.append("struct object *: object_host, const struct object *: object_host")
+    if record_fields and memory.HOST:
+        for struct in record_structs:
+            union_lines += [
+                "",
+                f"/* a struct {struct}'s fields that hold an address in the program ROM, as the pointers the C keeps",
+                f"   (memory.ROM_FIELDS): host_of({struct}) is the {struct}'s, and the projection puts the addresses into its bytes */",
+                f"struct {struct}_host",
+                "{",
+            ]
+            for _struct, member, _offset, ctype, _bias in (f for f in record_fields if f[0] == struct):
+                union_lines.append(f"\t{ctype}{member};")
+            union_lines.append("};")
+            for text in record_places[struct]:
+                world_members.append(f"\tstruct {struct}_host {text.partition('->')[2].replace('.', '_')};")
+            declarations.append(f"struct {struct}_host *{struct}_host(const struct {struct} *{struct});")
+            generic.append(f"struct {struct} *: {struct}_host, const struct {struct} *: {struct}_host")
+    if (rom_fields or record_fields) and memory.HOST:
+        declarations += [
+            "#define host_of(record) _Generic((record), " + ", ".join(generic) + ")(record)",
+            "void host_sync_at(uint32_t address);",
+        ]
+        host_lines = (union_lines[1:] if union_lines[:1] == [""] else union_lines) + [""] + host_lines
         struct_idx = host_lines.index(f"struct {memory.HOST}")
         close_idx = host_lines.index("};", struct_idx)
         host_lines[close_idx:close_idx] = world_members
@@ -1891,10 +1972,93 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("\tobject_unproject(object, object_host(object));")
                 proj_block.append("}")
                 proj_block.append("")
-                proj_block.append("/* the same for the object at an address, after a clear of its bytes by address (memory.ROM_FIELD_SYNCS) */")
-                proj_block.append("void object_sync_at(uint32_t address)")
-                proj_block.append("{")
-                proj_block.append("\tobject_sync((const struct object *)ram(address));")
+                proj += proj_block
+            if record_fields:
+                proj_block = []
+                if not rom_fields:
+                    proj_block += [
+                        "/* the address the original holds for a pointer into the program's data, 'bias' bytes into the record it",
+                        "   points at (0 for none) */",
+                        "static uint32_t rom_address(const void *pointer, uint32_t bias)",
+                        "{",
+                        "\treturn pointer == NULL ? 0u : address_of(pointer) + bias;",
+                        "}",
+                        "",
+                        "/* the pointer for such an address: the record 'bias' bytes before it (none for 0) */",
+                        "static const void *rom_place(uint32_t address, uint32_t bias)",
+                        "{",
+                        "\treturn address == 0u ? NULL : rom_pointer(address - bias);",
+                        "}",
+                        "",
+                    ]
+                proj_block += [
+                    "/* a record's link: the pointer for an address of the program's data, 'bias' bytes into the record it",
+                    "   points at; none for 0 or for a value that is no such address (with no family to tell when a record's",
+                    "   bytes are live, they hold whatever the code wrote: the test mode's memory test's patterns) */",
+                    "static const void *rom_link(uint32_t address, uint32_t bias)",
+                    "{",
+                    "\treturn address == 0u ? NULL : rom_pointer_if_any(address - bias);",
+                    "}",
+                    "",
+                    "/* the address for a record's link: the pointer's; for none, what the bytes hold when that is no link (so",
+                    "   that any value the code wrote by address comes back as it was) */",
+                    "static uint32_t rom_link_address(const void *pointer, uint32_t held, uint32_t bias)",
+                    "{",
+                    "\treturn pointer != NULL || rom_link(held, bias) != NULL ? rom_address(pointer, bias) : held;",
+                    "}",
+                    "",
+                ]
+                for struct in record_structs:
+                    fields_of = [f for f in record_fields if f[0] == struct]
+                    proj_block.append(f"/* a struct {struct}'s ROM fields into its bytes: the addresses the original holds there */")
+                    proj_block.append(f"static void {struct}_project(struct {struct} *record, const struct {struct}_host *host)")
+                    proj_block.append("{")
+                    for _struct, member, _offset, _ctype, bias in fields_of:
+                        proj_block.append(f"\trecord->{member} = rom_link_address(host->{member}, record->{member}, {bias}u);")
+                    proj_block.append("}")
+                    proj_block.append("")
+                    proj_block.append(f"/* and back: the pointers from its bytes */")
+                    proj_block.append(f"static void {struct}_unproject(const struct {struct} *record, struct {struct}_host *host)")
+                    proj_block.append("{")
+                    for _struct, member, _offset, _ctype, bias in fields_of:
+                        proj_block.append(f"\thost->{member} = rom_link(record->{member}, {bias}u);")
+                    proj_block.append("}")
+                    proj_block.append("")
+                    proj_block.append(f"/* the host part of a struct {struct} of the state's (host_of): its struct {struct}_host in "
+                                      f"struct {memory.HOST}, by its place */")
+                    proj_block.append(f"struct {struct}_host *{struct}_host(const struct {struct} *{struct})")
+                    proj_block.append("{")
+                    for text in record_places[struct]:
+                        proj_block.append(f"\tif ({struct} == &{text})")
+                        proj_block.append(f"\t\treturn &{memory.HOST}->{text.partition('->')[2].replace('.', '_')};")
+                    proj_block.append(f"\tboard_outside(address_of({struct}));")
+                    proj_block.append("}")
+                    proj_block.append("")
+                proj += proj_block
+            if rom_fields or record_fields:
+                proj_block = [
+                    "/* the host part of the record at an address made again from its bytes, after a clear of them by address",
+                    "   (memory.ROM_FIELD_SYNCS) */",
+                    "void host_sync_at(uint32_t address)",
+                    "{",
+                ]
+                if record_fields:
+                    proj_block.append("\tconst void *place = ram(address);")
+                    proj_block.append("")
+                    for struct in record_structs:
+                        for text in record_places[struct]:
+                            name = text.partition("->")[2].replace(".", "_")
+                            proj_block.append(f"\tif (place == &{text})")
+                            proj_block.append("\t{")
+                            proj_block.append(f"\t\t{struct}_unproject(&{text}, &{memory.HOST}->{name});")
+                            proj_block.append("\t\treturn;")
+                            proj_block.append("\t}")
+                    if rom_fields:
+                        proj_block.append("\tobject_sync((const struct object *)place);")
+                    else:
+                        proj_block.append("\tboard_outside(address);")
+                else:
+                    proj_block.append("\tobject_sync((const struct object *)ram(address));")
                 proj_block.append("}")
                 proj_block.append("")
                 proj += proj_block
@@ -1913,6 +2077,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         name = text.partition("->")[2].replace(".", "_")
                         object_project_lines.append(f"\tobject_project(&{text}, &{memory.HOST}->{name});")
                         object_unproject_lines.append(f"\tobject_unproject(&{text}, &{memory.HOST}->{name});")
+            for struct in record_structs:
+                for text in record_places[struct]:
+                    name = text.partition("->")[2].replace(".", "_")
+                    object_project_lines.append(f"\t{struct}_project(&{text}, &{memory.HOST}->{name});")
+                    object_unproject_lines.append(f"\t{struct}_unproject(&{text}, &{memory.HOST}->{name});")
             proj += named.host_projection()
             proj.append("")
             for index, line in enumerate(proj):
@@ -1920,7 +2089,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     end = index
                     while proj[end] != "}":
                         end += 1
-                    if rom_fields:
+                    if rom_fields or record_fields:
                         proj[end:end] = object_project_lines + conversions("function_address")
                     else:
                         proj[end:end] = conversions("function_address")
@@ -1930,7 +2099,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     start = index
                     while proj[start] != "{":
                         start += 1
-                    if rom_fields:
+                    if rom_fields or record_fields:
                         proj[start + 1:start + 1] = conversions("address_function") + object_unproject_lines
                     else:
                         proj[start + 1:start + 1] = conversions("address_function")
