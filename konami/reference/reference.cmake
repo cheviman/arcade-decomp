@@ -3,9 +3,9 @@
 #              Konami's own CPU (the 053248: The Simpsons) on MAME's cores: kref (the original program on MAME's
 #              CPU core against the game's board model) and the oracles of the CPU's disassembler (and of the
 #              68000's lift)
-# Version:     0.1.0
+# Version:     0.2.0
 # Created:     29-10-2026
-# Modified:    05-11-2026
+# Modified:    28-11-2026
 # Author:      Sebastian Toyos
 #
 # The game's CMakeLists.txt includes it when its reference tools are on, after it has made the board's
@@ -17,8 +17,14 @@
 # and may set:
 #   K_BOARD              the prefix of the board model's names (ssriders: ssriders_read16, "ssriders/machine.h");
 #                        unset, TMNT's (kref.cpp's KB macros)
-#   K_REFERENCE_VIDEO    OFF for a board whose chips kvideo (K052109 + K051960) does not draw: kref then runs
-#                        without the video reference and without the game's own video (default ON)
+#   K_REFERENCE_VIDEO    OFF for a board whose chips no kvideo draws: kref then runs without the video reference
+#                        and without the game's own video (default ON)
+#   K_VIDEO_CHIPS        the board's video chips beside the K052109: 051960 (the default: TMNT's K051960/K051937,
+#                        video/kvideo.cpp) or 053245 (Sunset Riders' K053244/K053245 and K053251,
+#                        video/kvideo_053245.cpp, on the board model's <board>/machine.h)
+#   K_GAME_VIDEO         OFF for a game without its own video yet (<board>/video.h): kref draws the reference's
+#                        frames (--video-hashes, --video-dump) but has no --video-check or --graphics-uses
+#                        (default ON)
 #   K_REFERENCE_SOUND    OFF for a board whose sound neither ksound (Z80, YM2151, K007232, uPD7759) nor
 #                        ksound_053260 (Z80, YM2151, K053260) models: kref then runs without the sound board
 #                        (default ON)
@@ -50,6 +56,9 @@ if(NOT K_CPU)
 endif()
 if(NOT K_SOUND_CHIPS)
 	set(K_SOUND_CHIPS 007232)
+endif()
+if(NOT K_VIDEO_CHIPS)
+	set(K_VIDEO_CHIPS 051960)
 endif()
 
 # The sound boards' Z80: system32/reference's copy of MAME's core, whose steps are written from z80.lst at build
@@ -203,8 +212,17 @@ if(K_BOARD)
 endif()
 
 if(K_REFERENCE_VIDEO)
+if(DEFINED K_GAME_VIDEO AND NOT K_GAME_VIDEO)
+	list(APPEND K_KREF_DEFINITIONS K_NO_GAME_VIDEO)
+endif()
+if(K_VIDEO_CHIPS STREQUAL "053245")
+# MAME's K052109, K053244/K053245 and K053251 drawing the board model's frames (video/kvideo_053245.cpp)
+add_library(kvideo_reference STATIC ${K_REFERENCE}/video/kvideo_053245.cpp)
+list(APPEND K_KREF_DEFINITIONS K_VIDEO_053245)
+else()
 # MAME's K052109 and K051960 drawing the board model's frames: the frames the game's video has to match
 add_library(kvideo_reference STATIC ${K_REFERENCE}/video/kvideo.cpp)
+endif()
 target_include_directories(kvideo_reference
 	PUBLIC ${K_REFERENCE}/video
 	PRIVATE ${K_RUNTIME_INCLUDE} ${K_REFERENCE}/mame/emu ${K_REFERENCE}/mame/util ${K_REFERENCE}/mame/konami)

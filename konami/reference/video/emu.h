@@ -1,17 +1,18 @@
 /**
  *    Name:        emu.h
  *    Description: minimal stand-in for MAME's emu.h, enough to build MAME's tilemap and drawgfx code and the
- *                 Konami video chips (K052109, K051960) alone
- *    Version:     0.1.0
+ *                 Konami video chips (K052109, K051960, K053246/K053247, K053244/K053245, K053251) alone
+ *    Version:     0.2.0
  *    Created:     29-10-2026
- *    Modified:    29-10-2026
+ *    Modified:    28-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
  *    kvideo.cpp includes it, and MAME's files after it, inside a namespace of their own (kv), so that their
  *    names keep away from the 68000 core's stand-ins in the same program; every standard header they use is
  *    included before that. The rendering is MAME's own (util/bitmap, util/palette, emu/drawgfx, emu/tilemap):
- *    what stands in here is the device framework around it. A device's ROM region is the host's (set_target),
+ *    what stands in here is the device framework around it. A device's ROM region is the host's (set_target, or
+ *    set_host_region by the device's tag before the device is made),
  *    graphics are decoded as MAME's device_gfx_interface::decode_gfx does (digfx.cpp), the palette is MAME's
  *    palette_t with a group for shadows and one for highlights (dipalette.cpp), and the screen is one screen
  *    whose VBLANK callbacks the host fires. Saving state, timers and device callbacks do nothing.
@@ -217,12 +218,30 @@ public:
 	static constexpr const char *DUMMY_TAG = "";
 };
 
-// A device's ROM region: the host gives it (set_target)
+// The ROM regions the host gives by the device's tag before it makes the device: a device's own region
+// (DEVICE_SELF) that its class keeps to itself, as the K053244's sprite ROM
+struct host_region
+{
+	std::string tag;
+	const void *base;
+	size_t bytes;
+};
+inline std::vector<host_region> &host_regions()
+{
+	static std::vector<host_region> regions;
+	return regions;
+}
+inline void set_host_region(const char *tag, const void *base, size_t bytes)
+{
+	host_regions().push_back(host_region{ tag, base, bytes });
+}
+
+// A device's ROM region: the host gives it (set_target), or set_host_region did by the device's tag
 template <typename T>
 class region_ptr_finder
 {
 public:
-	region_ptr_finder(device_t &owner, const char *tag) { (void)owner; (void)tag; }
+	region_ptr_finder(device_t &owner, const char *tag);
 	void set_target(T *target, size_t length) { m_target = target; m_length = length; }
 	bool found() const { return m_target != nullptr; }
 	size_t length() const { return m_length; }
@@ -335,6 +354,16 @@ private:
 	std::list<emu_timer> m_timers;
 };
 
+template <typename T>
+region_ptr_finder<T>::region_ptr_finder(device_t &owner, const char *tag)
+{
+	if (std::string(tag) != DEVICE_SELF)
+		return;
+	for (const host_region &region : host_regions())
+		if (region.tag == owner.tag())
+			set_target(static_cast<T *>(const_cast<void *>(region.base)), region.bytes / sizeof(T));
+}
+
 // The palette: MAME's palette_t with its groups (normal, shadows, highlights), as device_palette_interface
 // allocates it for an indexed screen with shadows and highlights (dipalette.cpp)
 class device_palette_interface
@@ -366,14 +395,19 @@ public:
 	pen_t pen(int index) const { return pens()[index]; }
 	const pen_t *shadow_table() const { return m_shadow_table ? m_shadow_table : m_shadow_array.data(); }
 	// the shadow table the drawing takes (dipalette's presets: 0 the shadows, 1 the highlights)
-	void set_shadow_mode(int mode) { m_shadow_table = mode == 1 ? m_highlight_array.data() : m_shadow_array.data(); }
-	int shadow_mode() const { return 0; }
+	void set_shadow_mode(int mode)
+	{
+		m_shadow_mode = mode == 1 ? 1 : 0;
+		m_shadow_table = m_shadow_mode == 1 ? m_highlight_array.data() : m_shadow_array.data();
+	}
+	int shadow_mode() const { return m_shadow_mode; }
 	bool shadows_enabled() const { return true; }
 	bool hilights_enabled() const { return true; }
 	bool highlights_enabled() const { return true; }    // (the name the K053247 uses)
 	void set_shadow_factor(double factor) { m_palette->group_set_contrast(1, float(factor)); }
 	void set_highlight_factor(double factor) { m_palette->group_set_contrast(2, float(factor)); }
 	void set_pen_color(pen_t pen, rgb_t color) { m_palette->entry_set_color(pen, color); }
+	void set_pen_contrast(pen_t pen, double contrast) { m_palette->entry_set_contrast(pen, float(contrast)); }
 	// (an indirect palette's: the Konami boards have none)
 	u32 transpen_mask(gfx_element &gfx, u32 color, indirect_pen_t transcolor) const
 	{
@@ -388,6 +422,7 @@ private:
 	std::vector<pen_t> m_shadow_array;
 	std::vector<pen_t> m_highlight_array;
 	const pen_t *m_shadow_table = nullptr;
+	int m_shadow_mode = 0;
 };
 
 // MAME's digfx.h: graphics layouts and decoding tables

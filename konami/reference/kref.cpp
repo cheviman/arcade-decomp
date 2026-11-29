@@ -5,7 +5,7 @@
  *                 per frame
  *    Version:     0.1.0
  *    Created:     29-10-2026
- *    Modified:    29-10-2026
+ *    Modified:    28-11-2026
  *    Author:      Sebastian Toyos
  *
  *    Not part of the game. Usage:
@@ -106,7 +106,11 @@
 #endif
 #endif // kref: sound
 #ifndef K_NO_VIDEO // kref: video
+#ifdef K_VIDEO_053245
+#include "kvideo_053245.h"
+#else
 #include "kvideo.h"
+#endif
 #endif // kref: video
 #ifndef K_NO_FRAME_WAIT // kref: frame-wait
 #include KB_HEADER(frame.h)
@@ -114,7 +118,9 @@
 #include KB_HEADER(machine.h)
 #include KB_HEADER(script.h)
 #ifndef K_NO_VIDEO // kref: video
+#ifndef K_NO_GAME_VIDEO // the game's own video, when it has one
 #include KB_HEADER(video.h)
+#endif
 #endif // kref: video
 #ifndef K_NO_SOUND // kref: sound
 #ifdef K_GAME_SOUND_BOARD
@@ -621,10 +627,12 @@ int main(int argc, char **argv)
 #ifndef K_NO_VIDEO // kref: video
 		else if (argument == "--video-hashes" && has_value)
 			video_hashes_path = argv[++index];
+#ifndef K_NO_GAME_VIDEO
 		else if (argument == "--video-check" && has_value)
 			video_check_path = argv[++index];
 		else if (argument == "--graphics-uses" && has_value)
 			graphics_uses_path = argv[++index];
+#endif
 #endif // kref: video
 		else if (argument == "--sound-check")
 			sound_check = true;
@@ -750,7 +758,9 @@ int main(int argc, char **argv)
 	std::ofstream video_check;
 	if (!video_check_path.empty())
 		video_check.open(video_check_path);
+#ifndef K_NO_GAME_VIDEO
 	static KB(frame) own_frame;
+#endif
 	uint64_t video_differences = 0, first_difference = 0;
 	const bool video = video_hashes.is_open() || !video_dump_frames.empty() || video_check.is_open();
 	if (video)
@@ -760,6 +770,7 @@ int main(int argc, char **argv)
 	static uint8_t tiles_shown[GAME_TILES_SIZE / 32], tiles_written[GAME_TILES_SIZE / 32];
 	static uint8_t sprites_shown[GAME_SPRITES_SIZE / 128], sprites_written[GAME_SPRITES_SIZE / 128];
 	static uint8_t tile_palettes[GAME_TILES_SIZE / 32], sprite_palettes[GAME_SPRITES_SIZE / 128];
+#ifndef K_NO_GAME_VIDEO
 	if (!graphics_uses_path.empty())
 	{
 		graphics_uses.open(graphics_uses_path);
@@ -775,6 +786,10 @@ int main(int argc, char **argv)
 	const bool own_video = video_check.is_open() || graphics_uses.is_open();
 	if (own_video)
 		KB(video_reset)();
+#else
+	(void)tiles_shown; (void)tiles_written; (void)sprites_shown; (void)sprites_written;
+	(void)tile_palettes; (void)sprite_palettes; (void)video_differences; (void)first_difference;
+#endif
 #endif // kref: video
 #ifndef K_NO_SOUND // kref: sound
 	std::ofstream sound_hashes;
@@ -826,8 +841,10 @@ int main(int argc, char **argv)
 #ifndef K_NO_VIDEO // kref: video
 		if (video)
 			kv_vblank_end();
+#ifndef K_NO_GAME_VIDEO
 		if (own_video)
 			KB(video_vblank_end)();
+#endif
 #endif // kref: video
 	};
 	// VBLANK begins (line 240): the frame is drawn, the board takes its events and the controls change, and
@@ -836,6 +853,7 @@ int main(int argc, char **argv)
 #ifndef K_NO_VIDEO // kref: video
 		if (video)
 			kv_vblank_start(video_hashes.is_open() || video_dump_frames.count(frame) != 0 || video_check.is_open());
+#ifndef K_NO_GAME_VIDEO
 		if (video_check.is_open())
 		{
 			KB(video_vblank_start)(&own_frame);
@@ -874,6 +892,7 @@ int main(int argc, char **argv)
 					sprites_written[code] = 1;
 				}
 		}
+#endif
 #endif // kref: video
 		KB(vblank_start)();
 		KB(script_apply)(script, KB(board).frame);
