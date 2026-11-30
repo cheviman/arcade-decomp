@@ -1,15 +1,18 @@
 """
 Name:        stack.py
 Description: follows the V60 stack pointer through each function and turns stack memory into slots
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    20-10-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 The game passes nothing on the stack: it saves registers there (PUSH, PUSHM) and the V60 keeps return
 addresses there. Knowing how far SP is from where it stood when the function started, every push,
 pop and [SP] access becomes a numbered slot (ir.Stack / ir.SetStack) that data flow treats like a
-register, and SP itself drops out. Slot 0 holds the caller's return address. A call leaves SP where
+register, and SP itself drops out. A frontend that asks for it (analyse's 'addresses': the x86's, whose
+compiled C hands the addresses of its locals on) gets a function whose stack addresses serve as values
+lifted too: its slots as ever, each address an ir.Op FRAME_ADDRESS of its offset, which the frontend
+turns into a place in memory for the slots those addresses reach. Slot 0 holds the caller's return address. A call leaves SP where
 it was. Code that sets SP to an address of its own (boot) starts a new stack there. A function that
 drops its own return address before returning (add.w #4, SP; rsr) returns from its caller as well:
 link_caller_exits makes its callers return too.
@@ -31,6 +34,7 @@ MAX_LEAVE = 1
 COUNT_LEFT_CALLER = False
 LEFT_CALLER = 33         # a register the V60 does not have: set when the function just called returned for
                          # its caller too (link_caller_exits)
+FRAME_ADDRESS = "frame_address"   # an ir.Op: the address of the stack slot at its offset (analyse's 'addresses')
 
 
 class StackError(Exception):
@@ -66,11 +70,11 @@ def redirect(end, old, new):
         end.cases = {case: new if target == old else target for case, target in end.cases.items()}
 
 
-def slot_reader(sp):
+def slot_reader(sp, temps=None):
     """A rebuild() change that turns reads of stack memory into slots."""
     def change(node):
         if isinstance(node, ir.Load):
-            offset = offset_of(node.address, sp)
+            offset = offset_of(node.address, sp, temps)
             if offset is not None:
                 return ir.Stack(offset, node.bits)
         return None
@@ -81,21 +85,33 @@ def mentions_sp(expression):
     return any(isinstance(node, ir.Reg) and node.index == cpu.current.sp for node in ir.walk(expression))
 
 
-def analyse(function):
+def analyse(function, addresses=False):
     """Rewrites 'function' in place; returns the SP offset at the start of each block. A function whose
     stack addresses serve as values (an address into the frame handed on, SP set to a register that walked
     the frame) keeps its stack in memory instead: SP becomes MEMORY_SP, a register the whole program
-    shares, and pushes, pops and [SP] accesses go to memory, as on the V60 (code the game never calls is
-    all that does it)."""
+    shares, and pushes, pops and [SP] accesses go to memory, as on the V60. With 'addresses', one whose
+    SP is known everywhere and serves only as such addresses (a local's handed to a callee: "lea ecx,
+    [esp+8]") has its slots all the same, each address an ir.Op FRAME_ADDRESS of the slot's offset, and
+    their offsets in function.frame_addresses: the frontend keeps the slots they reach in memory
+    (tools/x86/arguments.py). Without it, or where that fails, the stack stays in memory as before."""
     if MEMORY_SP not in cpu.current.registers:
         return slots(function)
     saved = copy.deepcopy(function.blocks)
+    function.frame_addresses = set()
     try:
         found = slots(function)
         if not leftovers(function):
             return found
+        if addresses:
+            function.blocks = copy.deepcopy(saved)
+            taken = set()
+            found = slots(function, taken)
+            if not leftovers(function) and taken:
+                function.frame_addresses = taken
+                return found
     except StackError:
         pass
+    function.frame_addresses = set()
     function.blocks = saved
     function.exits_caller = False
     function.memory_stack = True
@@ -113,8 +129,57 @@ def analyse(function):
     return {label: 0 for label in function.blocks}
 
 
-def slots(function):
-    """The stack as slots: see analyse()."""
+def frame_values(node, sp, temps, taken):
+    """'node' with every stack address in it, the largest part that is one (SP or a temporary that holds
+    one, moved by a constant), a FRAME_ADDRESS of its offset, which goes into 'taken'. An address moved by
+    an index and a constant ([esp + eax*4 + 8]) takes the constant into the slot's offset."""
+    bits = cpu.current.address_bits
+    offset = offset_of(node, sp, temps)
+    if offset is not None:
+        taken.add(offset)
+        return ir.op(FRAME_ADDRESS, (ir.const(offset & 0xFFFFFFFF),), bits)
+    if isinstance(node, ir.Op) and node.name == "add" and node.bits == bits and isinstance(node.args[1], ir.Const) \
+            and isinstance(node.args[0], ir.Op) and node.args[0].name == "add" and node.args[0].bits == bits:
+        for base, index in (node.args[0].args, node.args[0].args[::-1]):
+            if offset_of(base, sp, temps) is not None:
+                moved = frame_values(ir.op("add", (base, node.args[1]), bits), sp, temps, taken)
+                return ir.op("add", (moved, frame_values(index, sp, temps, taken)), bits)
+    if isinstance(node, ir.Load):
+        address = frame_values(node.address, sp, temps, taken)
+        return node if address is node.address else ir.Load(address, node.bits)
+    if isinstance(node, ir.Op):
+        args = tuple(frame_values(arg, sp, temps, taken) for arg in node.args)
+        return node if all(new is old for new, old in zip(args, node.args)) else ir.Op(node.name, args, node.bits)
+    return node
+
+
+def frame_statement(statement, sp, temps, taken):
+    """frame_values() over what 'statement' reads, in place; but for the flags, which those of "add esp, 8"
+    set from a stack address no one uses: they keep the marker slots() leaves."""
+    if isinstance(statement, ir.SetFlag):
+        return
+    if not any(mentions_sp(expression) or any(isinstance(node, ir.Temp) and node.name in temps
+                                              for node in ir.walk(expression))
+               for expression in ir.statement_expressions(statement)):
+        return
+    if isinstance(statement, (ir.SetTemp, ir.SetReg, ir.SetStack)):
+        statement.value = frame_values(statement.value, sp, temps, taken)
+    elif isinstance(statement, ir.Store):
+        statement.address = frame_values(statement.address, sp, temps, taken)
+        statement.value = frame_values(statement.value, sp, temps, taken)
+    elif isinstance(statement, ir.Effect):
+        statement.args = tuple(frame_values(arg, sp, temps, taken) for arg in statement.args)
+    elif isinstance(statement, ir.Call) and statement.address is not None:
+        statement.address = frame_values(statement.address, sp, temps, taken)
+    elif isinstance(statement, ir.Branch):
+        statement.condition = frame_values(statement.condition, sp, temps, taken)
+    elif isinstance(statement, (ir.Switch, ir.ComputedJump)):
+        statement.address = frame_values(statement.address, sp, temps, taken)
+
+
+def slots(function, taken=None):
+    """The stack as slots: see analyse(). 'taken': a set, for the offsets of the stack addresses that
+    serve as values (analyse's 'addresses'), which become FRAME_ADDRESS ops; None, as they always were."""
     function.exits_caller = False
     stacks = 0
     start = {function.entry: 0}
@@ -129,6 +194,7 @@ def slots(function):
         sp = start[label]
         statements = []
         temps = {}
+        known = temps if taken is not None else None     # stack temporaries followed in addresses too
         for statement in block.statements:
             if isinstance(statement, ir.SetTemp):
                 offset = offset_of(statement.value, sp, temps)
@@ -154,18 +220,25 @@ def slots(function):
                 sp += 8 + frame.value
                 continue
             if isinstance(statement, ir.Store):
-                offset = offset_of(statement.address, sp)
+                offset = offset_of(statement.address, sp, known)
                 if offset is not None:
-                    value = ir.rebuild(statement.value, slot_reader(sp))
+                    value = ir.rebuild(statement.value, slot_reader(sp, known))
                     slot = ir.SetStack(offset, value, statement.bits)
                     if hasattr(statement, "origin"):
                         slot.origin = statement.origin    # the instruction that stores it ("local" lines)
+                    if taken is not None:
+                        frame_statement(slot, sp, temps, taken)
+                        slot.at_sp = offset == sp       # a push (or a store where SP stands), not a local
                     statements.append(slot)
                     continue
-            ir.map_statement(statement, slot_reader(sp))
+            ir.map_statement(statement, slot_reader(sp, known))
+            if taken is not None:
+                frame_statement(statement, sp, temps, taken)
             statements.append(statement)
         block.statements = statements
-        ir.map_statement(block.end, slot_reader(sp))
+        ir.map_statement(block.end, slot_reader(sp, known))
+        if taken is not None:
+            frame_statement(block.end, sp, temps, taken)
         # a stack address that still serves as a value (the flags of "add.w #4, SP") has none in C: it
         # becomes a marker the C writer refuses, so it has to turn out unused
         def opaque(node):
