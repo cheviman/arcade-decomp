@@ -36,7 +36,8 @@ extern "C" {
 void ks_attach(void);
 
 /* Keeps the Z80's time with the timing model of the game's own sound board (runtime/src/sound_cpu.c): the
-   table tools/decompile_sound.py writes (build/sound/timing.txt), right after ks_attach. Whether it read one */
+   table tools/decompile_sound.py writes (build/sound/timing.txt), right after ks_attach. Whether it read one
+   (never on a board whose clocks differ unless it was built with K_SOUND_CPU_CLOCK) */
 bool ks_use_timing(const char *path);
 
 /* Runs the sound board up to board time 'time' (with the timing model: up to the main loop's top past it) */

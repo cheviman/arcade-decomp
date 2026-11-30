@@ -3,7 +3,7 @@
  *    Description: development reference: runs the original 68000 program on MAME's 68000 core against the
  *                 runtime's model of a Konami board (MAME's tmnt.cpp family), to find code and record state
  *                 per frame
- *    Version:     0.1.0
+ *    Version:     0.1.1
  *    Created:     29-10-2026
  *    Modified:    29-11-2026
  *    Author:      Sebastian Toyos
@@ -73,7 +73,8 @@
  *    assets in --assets' folder, assets/ by default), fed the same commands at the same times, and writes
  *    "FRAME REFERENCE_SAMPLES REFERENCE_RAM OWN_SAMPLES OWN_RAM" hashes a frame (the --sound-hashes ones); it
  *    prints how many frames differ, and for the first one what differs. It needs --sound-timing, and a kref
- *    built with the game's sound program (K_GAME_SOUND in reference.cmake).
+ *    built with the game's sound program (K_GAME_SOUND in reference.cmake). In a game without assets yet
+ *    (K_GAME_ASSETS OFF) the game's sound board reads the ROM set's image and --assets says nothing to it.
  *
  *    --assets-check loads the game's assets from FOLDER (runtime/src/assets.c, what the game reads instead of
  *    the ROM) and compares what they give with the ROM set's regions: the tiles, the sprites, the samples,
@@ -371,6 +372,12 @@ void run_until(reference_cpu &cpu, uint64_t cycle)
 #ifndef K_NO_SOUND // kref: sound
 // --sound-board-check: the game's own sound board runs beside the reference's, on the same commands
 bool g_sound_board = false;
+// where the Z80's RAM starts, for the bytes that differ: the K053260's boards' at F000, TMNT's at 8000
+#ifdef K_SOUND_053260
+#define K_SOUND_RAM_START 0xF000u
+#else
+#define K_SOUND_RAM_START 0x8000u
+#endif
 void (*g_reference_sound_irq)(void) = nullptr;
 
 void raise_both_sound_irqs()
@@ -703,6 +710,7 @@ int main(int argc, char **argv)
 			std::cerr << usage;
 			return 1;
 		}
+#ifndef K_NO_ASSETS // kref: assets
 		// the own sound board reads the program's data from the game's assets (the samples they hold are the
 		// ROM set's, byte for byte: --assets-check)
 		if (const char *problem = assets_load(own_assets_folder.c_str()))
@@ -710,6 +718,8 @@ int main(int argc, char **argv)
 			std::cerr << "The assets in " << own_assets_folder << " do not load: " << problem << '\n';
 			return 1;
 		}
+#endif // kref: assets
+		// (a game without assets yet, K_GAME_ASSETS OFF: its sound board runs on the ROM set's image, game/data.h)
 		g_sound_board = true;
 #else
 		std::cerr << "This kref has no game sound board to compare\n";
@@ -978,8 +988,14 @@ int main(int argc, char **argv)
 					std::cerr << "sound board check, frame " << frame << ": the " << (samples != own_samples ? "samples" : "")
 						<< (samples != own_samples && ram != own_ram ? " and the " : "") << (ram != own_ram ? "Z80's RAM" : "")
 						<< " differ; Z80 cycles " << ks_z80_cycles() << " and " << KB(sound_z80_cycles)() << '\n';
+#ifdef K_SOUND_053260
+					// (two sources on this board: ksound_053260 and the game's sound board fill the first two)
+					static const char *const sources[4] = { "YM2151", "K053260", "", "" };
+					uint64_t reference_sources[4] = {}, own_sources[4] = {};
+#else
 					static const char *const sources[4] = { "YM2151", "K007232", "uPD7759", "title music" };
 					uint64_t reference_sources[4], own_sources[4];
+#endif
 					ks_frame_source_hashes(reference_sources);
 					KB(sound_source_hashes)(own_sources);
 					for (int source = 0; source < 4; source++)
@@ -988,10 +1004,10 @@ int main(int argc, char **argv)
 					int shown = 0;
 					for (size_t at = 0; at < sizeof(KB(board).sound_ram) && shown < 16; at++)
 						if (KB(board).sound_ram[at] != KB(sound).ram[at]
-							&& (0x8000u + at < KBC(SOUND_STACK_START) || 0x8000u + at >= KBC(SOUND_STACK_END)))
+							&& (K_SOUND_RAM_START + at < KBC(SOUND_STACK_START) || K_SOUND_RAM_START + at >= KBC(SOUND_STACK_END)))
 						{
 							char bytes[48];
-							std::snprintf(bytes, sizeof(bytes), "  %04X: %02X and %02X\n", unsigned(0x8000u + at),
+							std::snprintf(bytes, sizeof(bytes), "  %04X: %02X and %02X\n", unsigned(K_SOUND_RAM_START + at),
 								KB(board).sound_ram[at], KB(sound).ram[at]);
 							std::cerr << bytes;
 							shown++;
