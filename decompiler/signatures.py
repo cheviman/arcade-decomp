@@ -1,9 +1,9 @@
 """
 Name:        signatures.py
 Description: the C signature of every function: its parameters and the results it hands back
-Version:     0.1.0
+Version:     0.1.1
 Created:     11-10-2026
-Modified:    27-10-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 The game passes values in registers, as hand-written assembly does. In C:
@@ -115,7 +115,9 @@ def written_before_calls(flow, entry):
 
 def provided_inputs(flow, written):
     """Parameters of every function: the inputs some caller sets before calling it, or holds as a
-    parameter of its own (a value handed down through a function that does not touch it)."""
+    parameter of its own (a value handed down through a function that does not touch it), or an interrupt's
+    handler takes of the code it interrupts (dataflow's handler_registers: what a function it calls reads of it
+    is the handler's to hand down, not one no caller sets)."""
     inputs = {entry: scratch(summary.reads) for entry, summary in flow.summaries.items()}
     params = {entry: set() for entry in flow.functions}
     changed = True
@@ -123,10 +125,11 @@ def provided_inputs(flow, written):
         changed = False
         provided = {entry: set() for entry in flow.functions}
         for entry, calls in written.items():
+            taken = scratch(flow.summaries[entry].taken)
             for call, before in calls:
                 if call.slot is not None:
                     continue    # a slot call passes nothing
-                available = scratch(before) | params[entry]
+                available = scratch(before) | params[entry] | taken
                 for target in flow.call_targets(call):
                     if target in provided:
                         provided[target] |= available

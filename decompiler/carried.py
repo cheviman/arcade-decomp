@@ -2,7 +2,7 @@
 Name:        carried.py
 Description: what the registers carry from one function to another for later code to read, part by part: those
              parts of the registers become global variables in C, the rest stay locals and parameters
-Version:     0.3.0
+Version:     0.4.0
 Created:     01-11-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -38,6 +38,16 @@ gives its callers back what they had in it, the carried parts too. Those are in 
 runs may change: put_back_copies() writes the copy that keeps it ("saved_x = x;" where the function starts, "x =
 saved_x;" where it ends), as the push and the pop did. What else a function does to its stack needs none: where it
 keeps it in memory, its pushes and pops are in its code as they are.
+
+What only an interrupt's handlers read is nothing the code leaves for later code to read, so its last write was one
+nothing reads, and it never got to the global. With the data flow's handler_registers (dataflow.py), what they read
+is live where one may come, and here as well: 'handled' is what the data flow found they read, a value that only an
+interrupt reads is used as any other (what comes in to a function is joined to what its callers set, or is a seed),
+and the results of a call that may run several functions (the main loop's jobs, through a table) are cut
+(CUT_OWN_PORTS) so that the copy after it takes what the one that ran leaves: not where one of them leaves what was
+there (the copy would put in the global an older value of the register), and with all of them leaving it in one
+place, the global or the register. split() stops if a value they read is neither in the global nor copied to it
+where an interrupt may come, or is in another global than the handler's.
 """
 from v60 import ir
 
@@ -344,6 +354,12 @@ class Analysis:
             for index, part in self.entries.get(handler, ()):
                 if ("entry", handler, index, part) in self.used:
                     handled.add((index, part))
+        if flow.handler_registers:
+            handled = {(index, part) for _, index, part in flow.handler_reads() if index in self.registers}
+            for uses in self.uses.values():
+                for _, use, index, part, reaching in uses:
+                    if use == ("interrupt",) and (index, part) in handled:
+                        self.used.update(reaching)
         self.handled = handled
         own_reads, called = self.own_ports() if CUT_OWN_PORTS else (set(), {})
         for entry, uses in self.uses.items():
@@ -369,11 +385,21 @@ class Analysis:
                       if definition in read_after for target in targets}
             for _, _, index, part, definition in self.call_definitions:
                 targets = self.call_targets_of.get(definition, ())
-                if targets and all((target, index, part) not in self.passes and (target, index, part) in wanted
-                                   for target in targets):
+                if flow.handler_registers and any(("r", index, part) not in flow.summaries[target].writes
+                                                  for target in targets if target in flow.summaries):
+                    cut = False    # (one leaves what was there, wherever it is: the copy would take the register's)
+                else:
+                    cut = targets and all((target, index, part) not in self.passes
+                                          and (target, index, part) in wanted for target in targets)
+                if cut:
                     # (a result every function the call may run works out itself, which a caller reads for itself:
                     # a copy takes it)
                     self.cut_definitions.add(definition)
+                    if flow.handler_registers:
+                        # (from one place: where all of them leave it, not some in the global and some in the register)
+                        for target in targets:
+                            self.union.join(("port", "out", targets[0], index, part),
+                                            ("port", "out", target, index, part))
                     continue
                 for target in targets:
                     self.union.join(definition, ("port", "out", target, index, part))
@@ -638,6 +664,7 @@ class Analysis:
                 found[other] = found.get(other, 0) | PARTS[part][1]
         # the copies: id(statement) -> {(to, from): bits} before it, and after it
         before, after = {}, {}
+        cut_off = []    # what the interrupts' handlers would not find in their global
 
         def copy(table, key, to, source, part):
             if to == source:
@@ -651,6 +678,16 @@ class Analysis:
                 if use == ("interrupt",) and (index, part) not in self.handled:
                     continue
                 here = place(next(iter(reaching)), index)
+                if use == ("interrupt",) and self.flow.handler_registers:
+                    # (what the handlers read has to be in their global there, or go to it just before)
+                    there = {place(("entry", handler, index, part), index) for handler in self.flow.interrupt_handlers
+                             if ("r", index, part) in self.flow.summaries[handler].taken}
+                    kept = {virtual.get((index, self.group(definition))) if web(definition) in local_webs
+                            else place(definition, index) for definition in reaching}
+                    if len(there | kept) != 1 or None in there | kept:
+                        cut_off.append(f"{entry:06X}: the interrupts' handlers read part {part} of "
+                                       f"{cpu.current.register_names.get(index, index)} there, which is not in "
+                                       "the global they read it from")
                 if (key, use[1] if len(use) > 1 else None, index, part) in self.cut_uses:
                     # (a parameter the callee reads for itself: in its register, or the global its class is in)
                     there = place(("entry", use[1], index, part), index)
@@ -660,6 +697,8 @@ class Analysis:
                     there = virtual.get((index, self.group(next(iter(reaching)))))
                     if there is not None:
                         copy(before, key, there, index, part)
+        if cut_off:
+            raise ValueError("\n".join(sorted(set(cut_off))))    # (nothing has been moved yet)
         for _, statement_id, index, part, definition in self.call_definitions:
             if definition not in self.cut_definitions:
                 continue
@@ -817,6 +856,8 @@ class Analysis:
                     return f"it goes on in {end.target & 0xFFFFFF:06X}, which changes the register"
             elif not block.successors() and not isinstance(end, (ir.Return, ir.InterruptReturn)):
                 return f"it ends in a {type(end).__name__}"
+        if self.flow.handler_registers:
+            return None    # (preserved.py has left the push and the pop where an interrupt may come after it)
         if not any(register == index for register, _ in self.handled):
             return None
         # an interrupt's handlers read the register: where one may come once the global has changed, the pop may have

@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.4.0
+Version:     0.5.0
 Created:     29-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -138,6 +138,12 @@ CARRIED = getattr(game_profile, "CARRIED_REGISTERS", False)
 # the function (decompiler/carried.py, put_back_copies). Without it carry() lists such functions and stops; with it,
 # only for those a copy cannot be written for
 CARRIED_PUT_BACK = getattr(game_profile, "CARRIED_PUT_BACK", False)
+# the profile's CARRIED_HANDLER_READS, off by default (it does nothing without CARRIED_REGISTERS): what the interrupts'
+# handlers read of the registers of the code they interrupt is live wherever an interrupt may come, so that the last
+# value the code leaves there, which nothing else may read, gets to the global they read it from (Sunset Riders' D5,
+# which the job that clears the screen, 05ABA4, leaves as its rows' width: 001EF2 draws with the font its low byte
+# picks, 009042). The parts they read are worked out (decompiler/dataflow.py, handler_registers)
+CARRIED_HANDLER_READS = getattr(game_profile, "CARRIED_HANDLER_READS", False)
 # the profile's HANDLER_WRAPPERS, off by default: a vector's handler that takes parameters (Sunset Riders' TRAP #2 and
 # #3, 001EA4 and 001EBC, which start the game again at 001150 with the registers as they are, while what the registers
 # carry is still the functions' parameters: a round without CARRIED_REGISTERS) is in table.c through a function that
@@ -229,11 +235,15 @@ def analyse(program, built):
     signatures.OPEN = open_entries(program, built)
     flow.declared = declared_results(program, signatures.OPEN)
     flow.solve()
-    while sum(len(preserved.analyse(function, flow.call_writes, context=signatures.CONTEXT))
+    handler_reads = CARRIED and CARRIED_HANDLER_READS
+    while sum(len(preserved.analyse(function, flow.call_writes, context=signatures.CONTEXT, interrupted=handler_reads))
               for function in built.values()):
         flow.solve()
     changed = sum(conditions.recover(function, flow) for function in built.values())
-    if changed:
+    if handler_reads:
+        # (only from here on: what comes before asks nothing of what is read, and this solves from nothing)
+        flow.handler_registers = frozenset(range(15))
+    if changed or handler_reads:
         flow.reset()
         flow.solve()
     flow.conditions_recovered = changed
@@ -481,9 +491,21 @@ def carry(program, built, flow, found):
                          f"runs carries ({(REPORTS / PUT_BACK_REPORT).relative_to(ROOT).as_posix()}), the first: "
                          f"{entry:06X} puts back {cpu.current.register_names.get(index)}, part of which the code it "
                          "runs carries")
-    moved = analysis.split(built, virtual)
+    try:
+        moved = analysis.split(built, virtual)
+    except ValueError as problem:
+        raise SystemExit(str(problem))
     if not moved:
         return flow, found, {}
+    # (what each interrupt's handler reads of the registers of the code it interrupts: CARRIED_HANDLER_READS)
+    taken = {handler: set(flow.summaries[handler].taken) for handler in flow.interrupt_handlers}
+    if flow.handler_registers:
+        found_parts = sorted({variable[1:] for variables in taken.values() for variable in variables})
+        print("handlers:   read of the code they interrupt " + (", ".join(
+            f"{cpu.current.register_names.get(index, index)} "
+            + "+".join(str(part) for other, part in found_parts if other == index)
+            for index in sorted({index for index, _ in found_parts})) or "nothing")
+              + " (0 low byte, 1 the next one, 2 high word)")
     used = {number: key for key, number in virtual.items() if number in moved}
     if CARRIED_PUT_BACK:
         # (and no function.preserved has a virtual register: a caller of one that keeps a copy would hide from it
@@ -516,6 +538,14 @@ def carry(program, built, flow, found):
                              if key in virtual and virtual[key] in used for part in parts)
     flow.declared = declared_results(program, signatures.OPEN)
     flow.solve()
+    # (what the handlers read is in the globals now: what one still read of it in a register would be 0 in its C.
+    # Before the signatures, so that what starts at 0 in a function they call shows too. Parts they did not read may
+    # show up here, as every carried part is live where an interrupt may come from now on: none of them matters)
+    left = sorted({(handler, variable[1]) for handler, variables in taken.items()
+                   for variable in flow.summaries[handler].base & variables})
+    if left:
+        raise SystemExit("the interrupts' handlers still read registers of the code they interrupt: " + ", ".join(
+            f"{handler:06X} {cpu.current.register_names.get(index, index)}" for handler, index in left))
     flow.conditions_recovered = recovered
     return flow, signatures.compute(flow), {number: (key[0], None if key[1] is None else program.names[key[1]])
                                             for number, key in sorted(used.items())}

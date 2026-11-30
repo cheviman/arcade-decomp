@@ -1,9 +1,9 @@
 """
 Name:        dataflow.py
 Description: what each function reads, writes and hands back in registers and flags, across the program
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    01-11-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 Variables are the parts of the V60 registers (("r", n, part): part 0 is bits 0-7, part 1 bits 8-15,
@@ -35,6 +35,15 @@ results only when they did; their callers test R0 right away ("tb R0", or "test.
 zero). A summary also keeps what a function always writes on its exits where the low byte, the low
 halfword or the whole of R0 ends up zero, and where it does not, so the caller's side of such a test
 takes only the matching results as written.
+
+An interrupt's handlers may read registers the code they interrupt left (the font Sunset Riders' VBLANK handler
+draws with, by the byte the last job left in D5). With handler_registers (the registers to look at, none by
+default), what they read of those as they start (Summary.taken, by part: with nothing live where they end, so what
+they only put back is none of it, and whatever starts at 0 in C included) is live wherever an interrupt may come:
+the code that leaves it hands it back, as it does what a caller reads. It is worked out with the summaries: none at
+first, and when a handler's grows, the functions an interrupt may come in are solved again, until none changes. A
+handler that may be interrupted too reads, as any other code, what the next one takes of it; so that this alone
+keeps nothing in it, narrow() starts again from nothing at least once.
 """
 from collections import deque
 
@@ -414,6 +423,8 @@ class Summary:
         # ("r", n, part) it hands back -> what it reads for that part (PASSES_BY_PART), where the register's other
         # parts are handed back too (otherwise the register's passes say it)
         self.part_passes = {}
+        # an interrupt's handler: what it reads of the registers the code it interrupts left (handler_registers)
+        self.taken = set()
 
     def key(self):
         outcomes = tuple(sorted((mask, zero, frozenset(value) if value is not None else None)
@@ -421,7 +432,7 @@ class Summary:
         passes = tuple(sorted((key, frozenset(value)) for key, value in self.passes.items()))
         part_passes = tuple(sorted((key, frozenset(value)) for key, value in self.part_passes.items()))
         return (frozenset(self.reads), frozenset(self.writes), frozenset(self.always), outcomes,
-                frozenset(self.base), passes, part_passes)
+                frozenset(self.base), passes, part_passes, frozenset(self.taken))
 
 
 class Program:
@@ -435,6 +446,10 @@ class Program:
         self.context = frozenset(variable for index in context for variable in register_parts(index, FULL))
         self.summaries = {entry: Summary() for entry in functions}
         self.slot_targets = self.code_pointer_slots()
+        # the registers of which what the interrupts' handlers read is live where one may come (the module's notes):
+        # none by default; the ones a driver keeps in globals for them (m68000/decompile.py, CARRIED_HANDLER_READS).
+        # To be set before solving from nothing (reset)
+        self.handler_registers = frozenset()
         # inputs that start at 0 in C (signatures.py): not read from the caller, so not live at its calls
         self.zeroed = {}
         # live where each function ends: what it hands back to its callers (solve)
@@ -534,6 +549,14 @@ class Program:
                 # a value not handed back yet (the outputs still grow): everything it may read
                 reads |= summary.reads if found is None else found
         return reads
+
+    def handler_reads(self):
+        """What the interrupts' handlers read of the registers of the code they interrupt (handler_registers)"""
+        found = set()
+        if self.handler_registers:
+            for handler in self.interrupt_handlers:
+                found |= self.summaries[handler].taken
+        return found
 
     def call_writes(self, call):
         return {(v[0], v[1]) if v[0] == "r" else v for v in self.call_effect(call)[1]}
@@ -667,10 +690,10 @@ class Program:
             count = register_parts(statement.args[4].value, FULL)
             return set(), count | register_parts(28, FULL), count
         if name in INTERRUPT_EFFECTS:
-            # the handlers interrupt the code without taking anything from it or leaving anything in its
-            # registers, which they save and put back; they share the context registers
+            # the handlers interrupt the code without taking anything from it (but with handler_registers) or
+            # leaving anything in its registers, which they save and put back; they share the context registers
             _, writes, _ = self.combine(self.interrupt_handlers)
-            return set(self.context), writes & self.context, set()
+            return set(self.context) | self.handler_reads(), writes & self.context, set()
         return set(), set(), set()
 
     def statement_writes(self, statement):
@@ -865,6 +888,10 @@ class Program:
             return {variable for variable in found[function.entry] if variable[0] in ("r", "f")
                     and (variable[0], variable[1]) not in zeroed}
         handed = self.exit_live.get(entry, frozenset())
+        if self.handler_registers and entry in self.interrupt_handlers:
+            found = self.liveness(entry, exit_live=frozenset())[0] if handed else live_in
+            summary.taken = {variable for variable in found[function.entry]
+                             if variable[0] == "r" and variable[1] in self.handler_registers}
         summary.base = entry_reads(frozenset()) if handed else set(summary.reads)
         if summary.base != summary.reads:
             for key in {(variable[0], variable[1]) for variable in handed}:
@@ -1039,10 +1066,13 @@ class Program:
         may read (target_reads), and what that makes live after other calls stays among their outputs once they
         settle: TMNT's queue_sound kept A6 among them, which no caller reads after it. The outputs are taken for
         what each function hands back, and the summaries solved again from nothing, as long as that hands back
-        less. Returns True if a round needed more than it had (solve goes on growing from there)"""
-        for _ in range(rounds):
+        less (with handler_registers, once at least, even if it would not: what a handler reads may be there only
+        because it may interrupt itself). Returns True if a round needed more than it had (solve goes on growing
+        from there)"""
+        for done in range(rounds):
             narrower = {entry: frozenset(outputs[entry]) for entry in self.functions}
-            if all(narrower[entry] == self.exit_live.get(entry, frozenset()) for entry in self.functions):
+            if all(narrower[entry] == self.exit_live.get(entry, frozenset()) for entry in self.functions) \
+                    and (done or not self.handler_registers):
                 return False
             self.exit_live = narrower
             self.summaries = {entry: Summary() for entry in self.functions}

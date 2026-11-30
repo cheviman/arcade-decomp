@@ -2,9 +2,9 @@
 Name:        preserved.py
 Description: finds registers a function saves on the stack and puts back before every return, and
              removes the saving and the putting back
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    20-10-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 A register is preserved when, on every path to every return, it holds again the value it had when the
@@ -13,18 +13,22 @@ local) cannot have its caller's value changed by the callee, so the push that sa
 put it back are dropped; the register stays free for the function's own use in between, and the
 function no longer counts as writing it (function.preserved, read by dataflow.py). A context register
 is a global variable in C, seen by every function the callee calls in between: its save and restore
-only go when nothing writes it in between, and otherwise stay as a saved copy in the C. Works on the
-stack slots stack.py makes, before data flow.
+only go when nothing writes it in between, and otherwise stay as a saved copy in the C. Where an
+interrupt's handler may read what the code it interrupts holds ('interrupted'), a save and restore also
+stay if one may come once the register is put back: without them it would find what the function had in it
+before. Works on the stack slots stack.py makes, before data flow.
 """
 from v60 import ir
 
 from . import cpu
 
 
-def analyse(function, call_writes, registers=None, context=()):
+def analyse(function, call_writes, registers=None, context=(), interrupted=False):
     """Registers the function preserves; their saves and restores are removed from 'function' and added
     to function.preserved. 'call_writes(call)' gives the variables a call may write, from the callees'
-    summaries; 'context' lists the registers that are global variables in C."""
+    summaries; 'context' lists the registers that are global variables in C; 'interrupted', whether an
+    interrupt's handler may read the others (the clean up takes out the copies that stay for it, if none
+    does)."""
     if not hasattr(function, "preserved"):
         function.preserved = set()
     found = []
@@ -35,7 +39,8 @@ def analyse(function, call_writes, registers=None, context=()):
         if traced is None:
             continue
         found.append(register)
-        if any(read_after(function, label, register, traced[1]) for label in function.blocks):
+        if any(read_after(function, label, register, traced[1]) for label in function.blocks) \
+                or interrupted and interrupted_after(function, register, traced[1]):
             # the function uses what it puts back: the copy stays in its C, its callers' value is safe
             continue
         removed = set().union(*traced)
@@ -146,6 +151,28 @@ def read_after(function, label, register, restores):
                 return True
             if not isinstance(block.end, (ir.Return, ir.InterruptReturn)):
                 work += [(successor, 0) for successor in block.successors()]
+    return False
+
+
+def interrupted_after(function, register, restores):
+    """True if an interrupt may come after a restore, before the function returns or writes the register
+    again (one that may come in a function it calls there is read_after's, as any call)."""
+    start = {function.entry: False}    # block -> the register may be as a restore left it
+    work = [function.entry]
+    while work:
+        label = work.pop()
+        restored = start[label]
+        for statement in function.blocks[label].statements:
+            if id(statement) in restores:
+                restored = True
+            elif isinstance(statement, ir.SetReg) and statement.index == register:
+                restored = False
+            elif restored and isinstance(statement, ir.Effect) and statement.name in cpu.current.interrupt_effects:
+                return True
+        for successor in function.blocks[label].successors():
+            if successor not in start or restored and not start[successor]:
+                start[successor] = restored
+                work.append(successor)
     return False
 
 

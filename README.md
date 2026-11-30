@@ -46,7 +46,8 @@ Nothing here is a game's: no ROM, no names, no data.
   (the profile's `WORK_RAM_AREA`, `PROGRAM_AREA`, `HARDWARE`, `EFFECT_READ_AREAS`, `INTERRUPT_STACK_SWITCH`,
   `INTERRUPT_SAVES`, `SUPERVISOR_CODE`, `TRAP_STATUS`). What the registers carry between routines that no call links
   is in globals (`CARRIED_REGISTERS`); with `CARRIED_PUT_BACK`, a function that puts back a register keeps a copy of
-  its global, where what it runs changes it.
+  its global, where what it runs changes it, and with `CARRIED_HANDLER_READS` what the interrupts' handlers read of
+  the code they interrupt gets to its global too.
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as
