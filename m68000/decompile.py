@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.3.2
+Version:     0.3.3
 Created:     29-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -283,6 +283,20 @@ PUT_BACK_REPORT = "carried_put_back.txt"
 PUT_BACK_LISTED = 40    # (the most places a carried value's list names; the rest are counted)
 
 
+def label_order(label):
+    """A block's label where they are sorted: most are addresses, the blocks made for a jump or a call are tuples
+    (("tail", 0x013032))"""
+    return (1, 0, repr(label)) if isinstance(label, tuple) else (0, label, "")
+
+
+def label_text(label):
+    """A block's label in a report"""
+    if isinstance(label, tuple):
+        return " ".join(f"{part:06X}" if isinstance(part, int) and part >= 0x100 else label_text(part)
+                        if isinstance(part, tuple) else str(part) for part in label)
+    return f"{label:06X}"
+
+
 def put_back_report(program, built, analysis, cases):
     """The lines that say, for every function that puts back a register part of which the code it runs carries
     ('cases': [(function, register)], what carry() cannot write), what there is to know to settle it: the carried
@@ -363,10 +377,11 @@ def put_back_report(program, built, analysis, cases):
             lines.append(f"  an interrupt's handlers read it of the code they interrupt: {parts_text(interrupt)}")
         lines.append(f"  loaded ({len(loads)}; the function, the block, the constant if it is one):")
         for (function, label, value), parts in sorted(
-                loads.items(), key=lambda load: (load[0][0], load[0][1], -1 if load[0][2] is None else load[0][2])
+                loads.items(), key=lambda load: (load[0][0], label_order(load[0][1]),
+                                                 -1 if load[0][2] is None else load[0][2])
         )[:PUT_BACK_LISTED]:
             constant = "" if value is None else f" = {value:06X}"
-            lines.append(f"    {function_name(function)}  block {label:06X}{constant}  {parts_text(parts)}")
+            lines.append(f"    {function_name(function)}  block {label_text(label)}{constant}  {parts_text(parts)}")
         if len(loads) > PUT_BACK_LISTED:
             lines.append(f"    and {len(loads) - PUT_BACK_LISTED} more")
         lines.append("  put back by:")
@@ -375,7 +390,7 @@ def put_back_report(program, built, analysis, cases):
             for (what, where), parts in found.items():
                 if what == "sets":
                     label, value = where
-                    said.append(f"sets it in block {label:06X}" + ("" if value is None else f" = {value:06X}"))
+                    said.append(f"sets it in block {label_text(label)}" + ("" if value is None else f" = {value:06X}"))
                 elif what == "calls":
                     said.append(f"runs {function_name(where)}")
                 else:
@@ -416,8 +431,13 @@ def carry(program, built, flow, found):
     if put_back:
         # (all of them at once, each with what its carried value is made of: the analysis is not cached, and a run
         # that stopped at the first cost a whole run for each)
-        lines = put_back_report(program, built, analysis, put_back)
+        # (their list first, on its own: the report after it says more of each, and what it could not write of one
+        # would lose them all)
         REPORTS.mkdir(parents=True, exist_ok=True)
+        (REPORTS / PUT_BACK_REPORT).write_text("".join(
+            f"{entry:06X} {program.names.get(entry, '?')} puts back {cpu.current.register_names.get(index)}\n"
+            for entry, index in put_back), encoding="ascii")
+        lines = put_back_report(program, built, analysis, put_back)
         (REPORTS / PUT_BACK_REPORT).write_text("\n".join(lines) + "\n", encoding="ascii")
         print("\n".join(lines))
         entry, index = put_back[0]
@@ -1090,7 +1110,7 @@ def piece_names():
         return found
     for line in layout.read_text(encoding="ascii").splitlines():
         parts = line.split()
-        if len(parts) >= 2 and not line.startswith("#") and not (len(parts) >= 3 and parts[2] in unnamed):
+        if len(parts) >= 2 and not line.startswith("#") and not (len(parts) >= 3 and parts[-1] in unnamed):
             found[int(parts[1], 16)] = parts[0]
     return found
 
