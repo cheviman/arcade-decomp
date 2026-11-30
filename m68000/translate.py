@@ -4,9 +4,9 @@
 Name:        translate.py
 Description: translates a 68000 program into C, one C function per function and an instruction at a time:
              the translation scaffold of a game on a 68000
-Version:     0.1.0
+Version:     0.2.0
 Created:     29-10-2026
-Modified:    29-10-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/recompile.py [rom folder or .zip]   (the core's recompile.py runs this when the game's
@@ -30,9 +30,10 @@ instructions that change the flow is written here:
   - a jump through a register asks the runtime: to a return address a call waits for, it is a return; to
     the start of a function, a tail call.
 The board's frame runs where the game's main loop idles (the profile's FRAME_WAIT: the instruction that
-finds nothing to do, where the runtime moves the board to its next VBLANK when the program idles), and an
-interrupt the board raised is taken after that instruction, as MAME's core takes it; after an instruction
-that writes the status register too, which may unmask one. Instructions take no time.
+finds nothing to do, where the runtime moves the board to its next VBLANK when the program idles) and at each
+of its OTHER_FRAME_WAITS, and an interrupt the board raised is taken after that instruction, as MAME's core
+takes it; after an instruction that writes the status register too, which may unmask one. Instructions take
+no time.
 """
 import importlib
 import sys
@@ -63,6 +64,11 @@ VECTORS = range(1, 48)
 FRAME_WAIT = getattr(game_profile, "FRAME_WAIT", None)
 FRAME_WAITS = () if FRAME_WAIT is None else (FRAME_WAIT,) if isinstance(FRAME_WAIT, int) else tuple(FRAME_WAIT)
 SPIN_WAITS = isinstance(FRAME_WAIT, (tuple, list))
+# where else the program waits for what only a frame changes ({the instruction that reads it: its name in the
+# decompiled C}, none by default: m68000/function.py). Each is as the main loop's idle point, not a branch: before the
+# instruction the runtime asks whether the program is idle there (program_frame_wait_at(ADDRESS)), and an interrupt
+# comes after it
+OTHER_FRAME_WAITS = dict(getattr(game_profile, "OTHER_FRAME_WAITS", {}))
 # the game's code the board's runtime puts its own in place of: {start: (the runtime's function, where the
 # game's code goes on)} (TMNT: the boot's ROM test, which sums chips the game does not have)
 REPLACED_CODE = getattr(game_profile, "REPLACED_CODE", {})
@@ -145,6 +151,7 @@ class Program(recompile.Program):
         # first instruction of the loop
         self.wait_points = set(FRAME_WAITS) if not SPIN_WAITS else {
             key(instructions[wait].target) for wait in FRAME_WAITS if wait in instructions}
+        self.wait_points |= set(OTHER_FRAME_WAITS)
 
     def successors(self, instruction):
         """Addresses execution can go on at inside the same function"""
@@ -242,6 +249,8 @@ class FunctionWriter:
         if address in FRAME_WAITS and not SPIN_WAITS:
             # the main loop finds nothing to do: the board moves on to its next frame
             lines.insert(0, "program_frame_wait();")
+        if address in OTHER_FRAME_WAITS:
+            lines.insert(0, f"program_frame_wait_at({const(address)});")
         if not lines:
             return ["/* nothing to do */"]
         if len(lines) == 1:
@@ -285,6 +294,11 @@ def main(arguments):
         if SPIN_WAITS and (instruction.flow not in (dis.FLOW_BRANCH, dis.FLOW_JUMP) or instruction.target is None
                            or key(instruction.target) >= wait):
             raise SystemExit(f"game_profile.py: FRAME_WAIT {wait:06X} is no branch back to a loop")
+    for wait in OTHER_FRAME_WAITS:
+        instruction = program.analysis.instructions.get(wait)
+        if instruction is None or instruction.flow != dis.FLOW_NORMAL:
+            raise SystemExit(f"game_profile.py: OTHER_FRAME_WAITS {wait:06X} is no instruction of the program that "
+                             "goes on to the next one")
 
     out_dir = ROOT / "build" / "generated"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -298,6 +312,9 @@ def main(arguments):
         + (f"#define PROGRAM_FRAME_WAIT {const(FRAME_WAIT)}\n\n" if isinstance(FRAME_WAIT, int) else
            "/* the frame waits: the branches of the loops that spin (program_frame_wait_at) */\n"
            + "".join(f"#define PROGRAM_FRAME_WAIT_{wait:06X} {const(wait)}\n" for wait in FRAME_WAITS) + "\n")
+        + ("/* the waits for a frame other than the main loop's (program_frame_wait_at) */\n"
+           + "".join(f"#define PROGRAM_FRAME_WAIT_{wait:06X} {const(wait)}\n" for wait in sorted(OTHER_FRAME_WAITS))
+           + "\n" if OTHER_FRAME_WAITS else "")
         + "".join(f"void {function}(void);    /* the runtime's, in place of {start:06X} */\n"
                   for start, (function, _) in sorted(REPLACED_CODE.items()))
         + "\n" + "\n".join(prototypes) + "\n\n#endif\n",

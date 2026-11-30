@@ -3,9 +3,9 @@
 #              Konami's own CPU (the 053248: The Simpsons) on MAME's cores: kref (the original program on MAME's
 #              CPU core against the game's board model) and the oracles of the CPU's disassembler (and of the
 #              68000's lift)
-# Version:     0.3.1
+# Version:     0.3.2
 # Created:     29-10-2026
-# Modified:    29-11-2026
+# Modified:    30-11-2026
 # Author:      Sebastian Toyos
 #
 # The game's CMakeLists.txt includes it when its reference tools are on, after it has made the board's
@@ -40,6 +40,10 @@
 #   K_GAME_ASSETS        OFF for a game without game/assets.h yet: no --assets check (default ON)
 #   K_GAME_FRAME_WAIT    OFF for a board without <board>/frame.h (the address of the program's wait for the
 #                        frame): --timing runs the CPU's cycles only (default ON)
+#   K_SEVERAL_FRAME_WAITS  ON for a 68000 program that waits for a frame in more places than its main loop: for
+#                        --timing frames, <board>_frame_idle_at(ADDRESS) of <board>/frame.h says whether the
+#                        instruction there is a wait that finds nothing to do, in place of <BOARD>_FRAME_WAIT and
+#                        <board>_frame_idle() (default OFF)
 #   K_GAME_DIP           OFF for a board with a test switch (<board>_board.test_switch) instead of DIP switches
 #                        (default ON)
 #   K_GAME_SOUND         (optional) the game's own sound board's library, for kref --sound-board-check
@@ -212,6 +216,9 @@ foreach(K_PART ASSETS FRAME_WAIT DIP)
 		list(APPEND K_KREF_DEFINITIONS K_NO_${K_PART})
 	endif()
 endforeach()
+if(K_SEVERAL_FRAME_WAITS)
+	list(APPEND K_KREF_DEFINITIONS K_SEVERAL_FRAME_WAITS)
+endif()
 if(K_BOARD)
 	string(TOUPPER ${K_BOARD} K_BOARD_UPPER)
 	list(APPEND K_KREF_DEFINITIONS K_BOARD=${K_BOARD} K_BOARD_UPPER=${K_BOARD_UPPER})

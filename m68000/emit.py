@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the 68000 program's functions as C, through the decompiler's writer
-Version:     0.1.0
+Version:     0.3.0
 Created:     29-10-2026
-Modified:    29-10-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the 68000's memory, its effects
@@ -31,8 +31,11 @@ their ends (decompiler/pointers.py, REVERSED): OBJECT(address) is ram(address, s
 of the program's data data_record(address, sizeof(...)), the host's place of the record's bytes the other way
 round (game/support.h). A record past the one a pointer is in is reached by moving the pointer.
 
-Effects: frame_wait() where the main loop finds nothing to do, take_interrupts() after it and after a write of
-the status register (write_sr), return_from_exception() before RTE.
+Effects: frame_wait() where the main loop finds nothing to do, frame_wait_at(NAME) at each of the profile's
+OTHER_FRAME_WAITS, take_interrupts() after them and after a write of the status register (write_sr),
+return_from_exception() before RTE. With the profile's TRAP_STATUS (m68000/function.py) a TRAP's handler reads the
+status register it found with read_status(), keeps it in caller_status and writes it back, and the status register's
+parts are written by name: STATUS_SUPERVISOR, STATUS_MASK(level).
 """
 import re
 
@@ -46,6 +49,11 @@ import game_profile
 
 WORK_RAM_AREA = getattr(game_profile, "WORK_RAM_AREA", (0x060000, 0x064000))
 PROGRAM_AREA = getattr(game_profile, "PROGRAM_AREA", (0x000000, 0x060000))
+# the waits for a frame other than the main loop's, {address: name} (m68000/function.py)
+OTHER_FRAME_WAITS = dict(getattr(game_profile, "OTHER_FRAME_WAITS", {}))
+# the status register's parts by name (game/support.h), and what a TRAP's handler found there (m68000/function.py)
+TRAP_STATUS = getattr(game_profile, "TRAP_STATUS", False)
+STATUS_SUPERVISOR, STATUS_MASK = 0x2000, 0x0700
 SHIFT_KINDS = ("asl", "asr", "lsl", "lsr", "rol", "ror", "roxl", "roxr")
 # what the driver (m68000/decompile.py) gives the memory names: the bytes of the code, where the pieces of the
 # program's data start (the assets' layout), and how far before a piece a base the code indexes from may be
@@ -299,6 +307,35 @@ class Memory(memory.Memory):
         return super().scalar(items, address, bits)
 
 
+def status_parts(value, whole=False):
+    """The C for a number of the status register's bits, [its parts by name]: the mode and the interrupt mask
+    ('whole': a value of the register, whose mask is said at 0 too), or None where it has any other bit"""
+    if value & ~(STATUS_SUPERVISOR | STATUS_MASK):
+        return None
+    parts = ["STATUS_SUPERVISOR"] if value & STATUS_SUPERVISOR else []
+    if whole or value & STATUS_MASK:
+        parts.append(f"STATUS_MASK({(value & STATUS_MASK) >> 8}u)")
+    return parts or None
+
+
+def status_change(value):
+    """For a value of the status register with some of its parts set or cleared, (the value before, "|=" or "&=", the
+    C of the other side, with '~' for the parts an "and" clears), else None"""
+    if not isinstance(value, ir.Op) or value.name not in ("and", "or") or not isinstance(value.args[1], ir.Const):
+        return None
+    number = value.args[1].value
+    parts = status_parts(number if value.name == "or" else ~number & 0xFFFF)
+    if parts is None:
+        return None
+    if value.name == "or":
+        return value.args[0], "|=", " | ".join(parts)
+    return value.args[0], "&=", "~" + (parts[0] if len(parts) == 1 else f"({' | '.join(parts)})")
+
+
+def reads_status(value):
+    return any(isinstance(node, ir.Op) and node.name == "helper:read_status" for node in ir.walk(value))
+
+
 class Printer(emit.Printer):
     def operator(self, node):
         if node.name in ("carry_add", "overflow_add", "carry_sub", "overflow_sub"):
@@ -309,6 +346,8 @@ class Printer(emit.Printer):
 
     def helper(self, name, args, bits):
         values = [self.exact(arg).text for arg in args]
+        if name == "read_status":
+            return cprint.Value("read_status()", cprint.PRIMARY, True, "u32")
         base, _, part = name.partition("_")
         if base in SHIFT_KINDS:
             function = {"": "m68k_shift", "cy": "m68k_shift_carry", "ov": "m68k_shift_overflow"}[part]
@@ -324,12 +363,42 @@ class Writer(emit.FunctionWriter):
         super().__init__(*args, **kwargs)
         self.printer = Printer(self)
 
+    def keeps_status(self, offset):
+        return any(reads_status(statement.value) for statement in self.slot_stores(offset))
+
+    def slot_hint(self, offset):
+        if TRAP_STATUS and self.keeps_status(offset):
+            return self.emitter.local_name(self.vars.unused("caller_status"))
+        return super().slot_hint(offset)
+
+    def status_text(self, value):
+        """C for a value written to the status register, its parts by name with TRAP_STATUS"""
+        if TRAP_STATUS and isinstance(value, ir.Const):
+            parts = status_parts(value.value, whole=True)
+            if parts is not None:
+                return " | ".join(parts)
+        change = status_change(value) if TRAP_STATUS else None
+        if change is not None:
+            before, operation, text = change
+            return f"{self.exact(before)} {operation[0]} {text}"
+        return self.exact(value)
+
+    def statement(self, statement):
+        if TRAP_STATUS and isinstance(statement, ir.SetStack) and self.keeps_status(statement.offset):
+            # what a TRAP's handler changes of the status register it goes back with
+            change = status_change(statement.value)
+            if change is not None and change[0] == ir.Stack(statement.offset, statement.bits):
+                self.current = statement
+                return [f"{self.slot_name(change[0])} {change[1]} {change[2]};"]
+        return super().statement(statement)
+
     def effect(self, statement):
         name = statement.name
         if name == "frame_wait":
-            return ["frame_wait();"]
+            return [f"frame_wait_at({OTHER_FRAME_WAITS[statement.args[0].value]});" if statement.args
+                    else "frame_wait();"]
         if name == "write_sr":
-            return [f"write_status({self.exact(statement.args[0])});"]
+            return [f"write_status({self.status_text(statement.args[0])});"]
         if name == "return_from_exception":
             return ["return_from_exception();"]
         if name == "stop":

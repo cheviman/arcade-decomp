@@ -37,14 +37,14 @@ Nothing here is a game's: no ROM, no names, no data.
   instructions or every valid opcode (`--all-opcodes`), and the C the translator writes of them too (`--c`).
   `m68000/emit_c.py` writes the IR as C, and `m68000/translate.py` is the 68000's translation scaffold, which
   `recompile.py` runs for a game whose profile says `TRANSLATOR = "m68000.translate"` (with `FRAME_WAIT`, the
-  instruction where the game's main loop idles). The 68000's decompiler is `m68000/decompile.py`, which
+  instruction where the game's main loop idles, and `OTHER_FRAME_WAITS`, where else it waits for a frame). The 68000's decompiler is `m68000/decompile.py`, which
   `decompile.py` runs for a game whose profile says `DECOMPILER = "m68000.decompile"`: `m68000/function.py`
   splits the program into functions and lifts them into the decompiler's blocks (calls and returns as C has
   them, the jumps through registers as switches of the code they reach, the boot's routines that keep their
   return address in a register as calls), and `m68000/emit.py` writes them over the board's work RAM, which
   the game keeps the other way round so that a big-endian value is a plain C lvalue of a little-endian host
   (the profile's `WORK_RAM_AREA`, `PROGRAM_AREA`, `HARDWARE`, `EFFECT_READ_AREAS`, `INTERRUPT_STACK_SWITCH`,
-  `SUPERVISOR_CODE`).
+  `SUPERVISOR_CODE`, `TRAP_STATUS`).
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as
