@@ -4,9 +4,9 @@
 Name:        function.py
 Description: the 68000 program split into functions, and each one as a control-flow graph of IR blocks for the
              decompiler
-Version:     0.3.0
+Version:     0.4.0
 Created:     29-10-2026
-Modified:    29-11-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 Program takes what the static analysis finds (m68000/analysis.py, symbols.txt, no traces) and splits it into
@@ -31,6 +31,7 @@ said as calls and returns, as the C has them:
     return frame to the user's stack, is left out too (the C has no stack), and RTE and RTR are returns;
   - the profile's FRAME_WAIT, where the main loop finds nothing to do, waits for the next frame before its
     instruction (Effect frame_wait) and takes the interrupts after it (take_interrupts), as the scaffold does;
+    so does each of its OTHER_FRAME_WAITS (Effect frame_wait ADDRESS);
     after an instruction that writes the status register, the interrupts it lets through are taken too.
 The status register's mode bit swaps the stack pointers on the 68000: the C has one stack (the decompiler's
 slots), so a write of the status register is the interrupt mask and the flags (write_sr), and USP is never read
@@ -48,6 +49,11 @@ from . import lift
 
 VECTORS = range(1, 48)
 FRAME_WAIT = getattr(game_profile, "FRAME_WAIT", None)
+# the profile's OTHER_FRAME_WAITS, none by default: where else than in its main loop the program waits for what only a
+# frame changes (Sunset Riders' 00170E, the test switch its boot waits to be let go): {the instruction that reads it:
+# its name in the C, from the board's frame.h}, frame_wait_at(NAME). They are not the branches of loops that spin a
+# tuple in FRAME_WAIT gives the scaffold (m68000/translate.py)
+OTHER_FRAME_WAITS = dict(getattr(game_profile, "OTHER_FRAME_WAITS", {}))
 # where the interrupt handler moves its return frame to the user's stack ("move USP, A6" ... "move A6, USP"):
 # (first, past the last) instruction left out
 INTERRUPT_STACK_SWITCH = getattr(game_profile, "INTERRUPT_STACK_SWITCH", None)
@@ -76,6 +82,10 @@ SHIFTS = ("asl", "asr", "lsl", "lsr")
 
 def key(address):
     return address & 0xFFFFFF
+
+
+def waits_for_frame(address):
+    return address == FRAME_WAIT or address in OTHER_FRAME_WAITS
 
 
 class Found(analysis.Analysis):
@@ -150,6 +160,10 @@ class Program(recompile.Program):
         self.analysis.pointer_tables = {}
         self.analysis.table_targets = {}
         instructions = self.analysis.instructions
+        for wait in OTHER_FRAME_WAITS:
+            if wait not in instructions or instructions[wait].flow != dis.FLOW_NORMAL:
+                raise SystemExit(f"game_profile.py: OTHER_FRAME_WAITS {wait:06X} is no instruction of the program that "
+                                 "goes on to the next one")
         self.handlers = [key(self.mem.r32(4 * vector)) for vector in VECTORS]
         self.find_register_returns()
 
@@ -367,7 +381,7 @@ class Builder:
             if instruction.flow in (dis.FLOW_BRANCH, dis.FLOW_JUMP, dis.FLOW_RETURN) \
                     or address in self.program.register_calls:
                 leaders.add(following)
-            if instruction.mnemonic in ("divu", "divs", "chk", "trap", "trapv") or address == FRAME_WAIT:
+            if instruction.mnemonic in ("divu", "divs", "chk", "trap", "trapv") or waits_for_frame(address):
                 leaders.add(following)    # (the exception's call goes on there)
         return leaders & set(body)
 
@@ -457,6 +471,8 @@ class Builder:
             return None    # (the return frame moved to the user's stack: the C has no stack)
         if address == FRAME_WAIT:
             statements.append(ir.Effect("frame_wait", ()))
+        elif address in OTHER_FRAME_WAITS:
+            statements.append(ir.Effect("frame_wait", (ir.const(address),)))
 
         if self.lost_stack(instruction, self.program.bodies[function.entry]):
             # (the program would go on with a stack the C does not have: it stops)
@@ -581,7 +597,7 @@ class Builder:
             target_block.end = ir.Branch(control.condition, key(control.target), following)
         elif control.kind != "next":
             raise lift.Unsupported(f"{address:06X}: {instruction.text}")
-        elif writes_sr or address == FRAME_WAIT:
+        elif writes_sr or waits_for_frame(address):
             target_block.statements.append(ir.Effect("take_interrupts", ()))
         if ended is not None and ended.end is None:
             ended.end = ir.Goto(following)

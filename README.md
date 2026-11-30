@@ -37,7 +37,7 @@ Nothing here is a game's: no ROM, no names, no data.
   instructions or every valid opcode (`--all-opcodes`), and the C the translator writes of them too (`--c`).
   `m68000/emit_c.py` writes the IR as C, and `m68000/translate.py` is the 68000's translation scaffold, which
   `recompile.py` runs for a game whose profile says `TRANSLATOR = "m68000.translate"` (with `FRAME_WAIT`, the
-  instruction where the game's main loop idles). The 68000's decompiler is `m68000/decompile.py`, which
+  instruction where the game's main loop idles, and `OTHER_FRAME_WAITS`, where else it waits for a frame). The 68000's decompiler is `m68000/decompile.py`, which
   `decompile.py` runs for a game whose profile says `DECOMPILER = "m68000.decompile"`: `m68000/function.py`
   splits the program into functions and lifts them into the decompiler's blocks (calls and returns as C has
   them, the jumps through registers as switches of the code they reach, the boot's routines that keep their

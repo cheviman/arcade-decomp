@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the 68000 program's functions as C, through the decompiler's writer
-Version:     0.1.0
+Version:     0.2.0
 Created:     29-10-2026
-Modified:    29-10-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the 68000's memory, its effects
@@ -31,8 +31,9 @@ their ends (decompiler/pointers.py, REVERSED): OBJECT(address) is ram(address, s
 of the program's data data_record(address, sizeof(...)), the host's place of the record's bytes the other way
 round (game/support.h). A record past the one a pointer is in is reached by moving the pointer.
 
-Effects: frame_wait() where the main loop finds nothing to do, take_interrupts() after it and after a write of
-the status register (write_sr), return_from_exception() before RTE.
+Effects: frame_wait() where the main loop finds nothing to do, frame_wait_at(NAME) at each of the profile's
+OTHER_FRAME_WAITS, take_interrupts() after them and after a write of the status register (write_sr),
+return_from_exception() before RTE.
 """
 import re
 
@@ -46,6 +47,8 @@ import game_profile
 
 WORK_RAM_AREA = getattr(game_profile, "WORK_RAM_AREA", (0x060000, 0x064000))
 PROGRAM_AREA = getattr(game_profile, "PROGRAM_AREA", (0x000000, 0x060000))
+# the waits for a frame other than the main loop's, {address: name} (m68000/function.py)
+OTHER_FRAME_WAITS = dict(getattr(game_profile, "OTHER_FRAME_WAITS", {}))
 SHIFT_KINDS = ("asl", "asr", "lsl", "lsr", "rol", "ror", "roxl", "roxr")
 # what the driver (m68000/decompile.py) gives the memory names: the bytes of the code, where the pieces of the
 # program's data start (the assets' layout), and how far before a piece a base the code indexes from may be
@@ -327,7 +330,8 @@ class Writer(emit.FunctionWriter):
     def effect(self, statement):
         name = statement.name
         if name == "frame_wait":
-            return ["frame_wait();"]
+            return [f"frame_wait_at({OTHER_FRAME_WAITS[statement.args[0].value]});" if statement.args
+                    else "frame_wait();"]
         if name == "write_sr":
             return [f"write_status({self.exact(statement.args[0])});"]
         if name == "return_from_exception":

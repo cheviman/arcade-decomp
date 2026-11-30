@@ -3,9 +3,9 @@
  *    Description: development reference: runs the original 68000 program on MAME's 68000 core against the
  *                 runtime's model of a Konami board (MAME's tmnt.cpp family), to find code and record state
  *                 per frame
- *    Version:     0.1.1
+ *    Version:     0.1.2
  *    Created:     29-10-2026
- *    Modified:    29-11-2026
+ *    Modified:    30-11-2026
  *    Author:      Sebastian Toyos
  *
  *    Not part of the game. Usage:
@@ -24,7 +24,8 @@
  *
  *    --timing frames, the default, runs the program the way the translated and the decompiled game run it, as
  *    system32/reference/s32ref does: instructions take no time, and the board moves on to its next frame only
- *    where the program has nothing to do (runtime/include/tmnt/frame.h: the main loop finds no job): VBLANK
+ *    where the program has nothing to do (runtime/include/tmnt/frame.h: the main loop finds no job; with
+ *    K_SEVERAL_FRAME_WAITS, reference.cmake's, wherever the board's frame.h says): VBLANK
  *    ends and begins there, and the program takes the IRQ5 it raises after that instruction. --timing cycles
  *    keeps MAME's pace: the 68000 runs its cycles a line at a time (512 of them, 64 us), VBLANK ends at line
  *    16 and begins at line 240. Either way a frame ends when VBLANK begins, where the board takes its events
@@ -321,7 +322,11 @@ void on_instruction(offs_t pc)
 #ifndef K_NO_FRAME_WAIT // kref: frame-wait
 	if (g_frame_timing)
 	{
+#ifdef K_SEVERAL_FRAME_WAITS
+		if (KB(frame_idle_at)(pc & 0xFFFFFF))
+#else
 		if ((pc & 0xFFFFFF) == KBC(FRAME_WAIT) && KB(frame_idle)())
+#endif
 		{
 			g_instructions_at_frame = g_instructions;
 			g_frame_wait();
