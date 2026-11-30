@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.2.1
+Version:     0.3.1
 Created:     29-10-2026
 Modified:    29-11-2026
 Author:      Sebastian Toyos
@@ -258,6 +258,113 @@ def by_value(found):
     return arguments
 
 
+PUT_BACK_REPORT = "carried_put_back.txt"
+PUT_BACK_LISTED = 40    # (the most places a carried value's list names; the rest are counted)
+
+
+def put_back_report(program, built, analysis, cases):
+    """The lines that say, for every function that puts back a register part of which the code it runs carries
+    ('cases': [(function, register)], what carry() cannot write), what there is to know to settle it: the carried
+    values those functions go through, each with what makes it carried (where it is read before anything sets it),
+    where it is loaded, and the functions that put it back with what they run that carries it. The classes of one
+    register (a class is of one part) that share a read, a load or a place in a function are one value here"""
+    register_names = cpu.current.register_names
+    part_names = {0: "low byte", 1: "high byte of the low word", 2: "high word"}
+
+    def function_name(entry):
+        return f"{entry:06X} {program.names.get(entry, '?')}"
+
+    def parts_text(parts):
+        return "all of it" if len(parts) == len(part_names) else ", ".join(part_names[part] for part in sorted(parts))
+
+    sources = analysis.carried_sources()
+    reasons = {case: analysis.carried_through(built[case[0]], case[1]) for case in cases}
+    # the values: the classes joined by what they share
+    values = carried.Union()
+    shared = {}
+    for case, found in reasons.items():
+        for position, (_, _, classes) in enumerate(found):
+            for root in classes:
+                values.join(shared.setdefault(("case", case, position), root), root)
+    for root in [root for found in reasons.values() for _, _, classes in found for root in classes]:
+        _, seeds, _, loads = sources[root]
+        for key in [("seed", function) for function, _ in seeds] + [("load", place) for place in loads]:
+            values.join(shared.setdefault(key + (sources[root][0],), root), root)
+    grouped = {}
+    for case, found in reasons.items():
+        for what, where, classes in found:
+            for root, parts in classes.items():
+                group = grouped.setdefault(values.find(root), {"classes": set(), "cases": {}})
+                group["classes"].add(root)
+                group["cases"].setdefault(case, {}).setdefault((what, where), set()).update(parts)
+    for root in sources:
+        if root in values.parent and values.find(root) in grouped:
+            grouped[values.find(root)]["classes"].add(root)
+    ordered = sorted(grouped.values(), key=lambda group: min(group["cases"]))
+    lines = [f"Functions that put back a register, part of which the code they run carries (CARRIED_REGISTERS): "
+             f"{len(cases)}, carried values: {len(ordered)}.",
+             "The C of such a function would need a saved copy of the global the value is kept in, which the "
+             "decompiler does not write.",
+             "A value is carried because some function reads it before anything sets it and no caller of that "
+             "function sets it (listed",
+             "first under each value): a case goes away when those reads do (a caller the analysis did not find, a "
+             "call through a",
+             f"register), not by naming the value. A register line of {SYMBOLS.name} names a carried value "
+             "('register RN NAME') or gives",
+             "what FUNCTION hands from one routine it runs to the next a global of its own ('register RN NAME "
+             "FUNCTION'): here is what",
+             "each would be about, the function, the register, and where the value is loaded.",
+             "All the cases are of one analysis, before anything is moved: none hides or makes up another. What "
+             "settles one changes",
+             "what is carried, though, so the next run may list fewer cases than are left here, or others.", ""]
+    for number, group in enumerate(ordered, 1):
+        register = register_names.get(sources[next(iter(group["classes"]))][0])
+        carried_parts, seeds, interrupt, loads = set(), {}, set(), {}
+        for root in group["classes"]:
+            _, class_seeds, class_interrupt, class_loads = sources[root]
+            for key, parts in class_seeds.items():
+                seeds.setdefault(key, set()).update(parts)
+                carried_parts |= parts
+            interrupt |= class_interrupt
+            for key, parts in class_loads.items():
+                loads.setdefault(key, set()).update(parts)
+        lines.append(f"{register}, carried value {number} of {len(ordered)} ({parts_text(carried_parts)}): "
+                     f"{len(group['cases'])} functions put it back")
+        lines.append(f"  carried because it is read before anything sets it ({len(seeds)}):")
+        for (function, explicit), parts in sorted(seeds.items())[:PUT_BACK_LISTED]:
+            why = f"register {register} NAME {program.names.get(function, '?')}, {SYMBOLS.name}" if explicit \
+                else "an interrupt's handler: what the code it interrupts left" \
+                if function in analysis.flow.interrupt_handlers else "no caller sets it"
+            lines.append(f"    {function_name(function)}  {parts_text(parts)} ({why})")
+        if len(seeds) > PUT_BACK_LISTED:
+            lines.append(f"    and {len(seeds) - PUT_BACK_LISTED} more")
+        if interrupt:
+            lines.append(f"  an interrupt's handlers read it of the code they interrupt: {parts_text(interrupt)}")
+        lines.append(f"  loaded ({len(loads)}; the function, the block, the constant if it is one):")
+        for (function, label, value), parts in sorted(
+                loads.items(), key=lambda load: (load[0][0], load[0][1], -1 if load[0][2] is None else load[0][2])
+        )[:PUT_BACK_LISTED]:
+            constant = "" if value is None else f" = {value:06X}"
+            lines.append(f"    {function_name(function)}  block {label:06X}{constant}  {parts_text(parts)}")
+        if len(loads) > PUT_BACK_LISTED:
+            lines.append(f"    and {len(loads) - PUT_BACK_LISTED} more")
+        lines.append("  put back by:")
+        for (entry, _), found in sorted(group["cases"].items()):
+            said = []
+            for (what, where), parts in found.items():
+                if what == "sets":
+                    label, value = where
+                    said.append(f"sets it in block {label:06X}" + ("" if value is None else f" = {value:06X}"))
+                elif what == "calls":
+                    said.append(f"runs {function_name(where)}")
+                else:
+                    said.append("takes it from its caller")
+                said[-1] += f" ({parts_text(parts)})"
+            lines.append(f"    {function_name(entry)}: " + "; ".join(said))
+        lines.append("")
+    return lines[:-1]
+
+
 def carry(program, built, flow, found):
     """What the registers carry from one function to a later one in the virtual registers, global variables in C
     (decompiler/carried.py), and the data flow and signatures solved again with them: (flow, signatures, {register:
@@ -282,11 +389,21 @@ def carry(program, built, flow, found):
     # a function that puts a register back gives its callers what they had: the virtual register too, which is a
     # global the code it calls in between may change, so none of that may happen (it would be a saved copy in the C)
     carrying = analysis.carried_parts()
-    for entry, function in built.items():
-        for index in set(getattr(function, "preserved", ())) & set(carrying):
-            if analysis.carries_through(function, index):
-                raise SystemExit(f"{entry:06X} puts back {cpu.current.register_names.get(index)}, part of which the "
-                                 "code it runs carries")
+    put_back = [(entry, index) for entry, function in built.items()
+                for index in sorted(set(getattr(function, "preserved", ())) & set(carrying))
+                if analysis.carries_through(function, index)]
+    if put_back:
+        # (all of them at once, each with what its carried value is made of: the analysis is not cached, and a run
+        # that stopped at the first cost a whole run for each)
+        lines = put_back_report(program, built, analysis, put_back)
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        (REPORTS / PUT_BACK_REPORT).write_text("\n".join(lines) + "\n", encoding="ascii")
+        print("\n".join(lines))
+        entry, index = put_back[0]
+        raise SystemExit(f"{len(put_back)} cases of a function that puts back a register, part of which the code it "
+                         f"runs carries ({(REPORTS / PUT_BACK_REPORT).relative_to(ROOT).as_posix()}), the first: "
+                         f"{entry:06X} puts back {cpu.current.register_names.get(index)}, part of which the code it "
+                         "runs carries")
     moved = analysis.split(built, virtual)
     if not moved:
         return flow, found, {}

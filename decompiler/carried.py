@@ -2,9 +2,9 @@
 Name:        carried.py
 Description: what the registers carry from one function to another for later code to read, part by part: those
              parts of the registers become global variables in C, the rest stay locals and parameters
-Version:     0.1.0
+Version:     0.2.0
 Created:     01-11-2026
-Modified:    01-11-2026
+Modified:    29-11-2026
 Author:      Sebastian Toyos
 
 A routine can leave something in a register that a later one, which no call links to it, reads before it sets it:
@@ -463,6 +463,75 @@ class Analysis:
                     if any(carried(("port", kind, target, index, part)) for kind in ("in", "out") for part, _ in PARTS):
                         return True
         return any(carried(("entry", function.entry, index, part)) for part, _ in PARTS)
+
+    def carried_through(self, function, index):
+        """What makes carries_through true, spelt out for a report, in the order it looks: [(what, where, {class:
+        its parts found there})]. 'what' is "sets" (an assignment of the function: 'where' is (its block, the
+        constant it loads or None)), "calls" (a function it calls or goes on in that takes or hands back a carried
+        part: 'where' is that function, once) or "takes" (what it finds in the register where it starts: 'where'
+        is None). The classes are those carried_sources describes"""
+        seeded = self.seeded()
+
+        def classes(keys):
+            found = {}
+            for key in keys:
+                if key in self.union.parent and self.union.find(key) in seeded:
+                    found.setdefault(self.union.find(key), set()).add(key[-1])
+            return found
+        reasons = []
+        seen = set()
+        for label, block in function.blocks.items():
+            for statement in block.statements + [block.end]:
+                if isinstance(statement, ir.SetReg) and statement.index == index:
+                    found = classes(("def", id(statement), index, part) for part, _ in PARTS)
+                    if found:
+                        value = statement.value.value if isinstance(statement.value, ir.Const) else None
+                        reasons.append(("sets", (label, value), found))
+                if isinstance(statement, ir.Call):
+                    targets = self.flow.call_targets(statement)
+                elif isinstance(statement, ir.TailCall):
+                    targets = [statement.target]
+                else:
+                    continue
+                for target in targets:
+                    if target in seen:
+                        continue
+                    seen.add(target)
+                    found = classes(("port", kind, target, index, part) for kind in ("in", "out") for part, _ in PARTS)
+                    if found:
+                        reasons.append(("calls", target, found))
+        found = classes(("entry", function.entry, index, part) for part, _ in PARTS)
+        if found:
+            reasons.append(("takes", None, found))
+        return reasons
+
+    def carried_sources(self):
+        """{carried class: (its register, seeds, interrupt, loads)}, for a report of what a class is made of.
+        'seeds' is what makes it carried, {(function, explicit): parts}: the function reads those parts of the
+        register where it starts and no caller sets them, or, 'explicit', a register line of the symbols names it;
+        'interrupt' the parts an interrupt's handlers read of the code they interrupt; 'loads' the assignments of
+        the class, {(function, block, the constant loaded or None): parts}"""
+        seeded = self.seeded()
+        places = {}
+        for entry, function in self.built.items():
+            for label, block in function.blocks.items():
+                for statement in block.statements:
+                    if isinstance(statement, ir.SetReg) and statement.index in self.registers:
+                        value = statement.value.value if isinstance(statement.value, ir.Const) else None
+                        places[id(statement)] = (entry, label, value)
+        found = {}
+        for item in list(self.union.parent):
+            root = self.union.find(item)
+            if root not in seeded:
+                continue
+            register, seeds, interrupt, loads = found.setdefault(root, (item[-2], {}, set(), {}))
+            if item[0] == "port" and item[1] == "seed":
+                seeds.setdefault((item[2], item in self.explicit), set()).add(item[-1])
+            elif item[0] == "port" and item[1] == "interrupt":
+                interrupt.add(item[-1])
+            elif item[0] == "def" and item in self.set_definitions and item[1] in places:
+                loads.setdefault(places[item[1]], set()).add(item[-1])
+        return found
 
     def carried_parts(self):
         """{register: the parts of it some carried class holds}"""
