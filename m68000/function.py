@@ -4,7 +4,7 @@
 Name:        function.py
 Description: the 68000 program split into functions, and each one as a control-flow graph of IR blocks for the
              decompiler
-Version:     0.5.1
+Version:     0.5.2
 Created:     29-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -306,6 +306,23 @@ class Program(recompile.Program):
 
 
 LINK_SAVES = -0x7F000000    # (frame_statements' slots: far from any the stack's own offsets give)
+
+
+def pushes_long(instruction):
+    """Whether the instruction is a MOVE of a long to the stack ("move.l A5, -(A7)")"""
+    if instruction.mnemonic != "move" or instruction.size != "l":
+        return False
+    destination = instruction.operands[1]
+    return destination.mode == "predec" and destination.reg == "A7"
+
+
+class LongPush(lift.Lifter):
+    """Lifts a MOVE of a long to the stack, which writes it whole: the decompiler's slots are as wide as what is
+    pushed, and what takes it back reads a long ("movea.l (A7)+, A5"). The bus's order of its halves (lift.py's,
+    the low one first) does not matter to the stack, as with MOVEM's (stack_movem)"""
+
+    def write_long_low_first(self, address, value):
+        self.emit(ir.Store(address, value, 32))
 
 
 def frame_statements(instruction):
@@ -615,7 +632,7 @@ class Builder:
         if mnemonic == "dbcc":
             return self.decrement_and_branch(block, instruction)
 
-        lifter = lift.Lifter(instruction, prefix=f"t{address:06X}_")
+        lifter = (LongPush if pushes_long(instruction) else lift.Lifter)(instruction, prefix=f"t{address:06X}_")
         try:
             lift.lift_instruction(lifter, instruction)
         except lift.Unsupported as problem:
