@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.3.4
+Version:     0.4.0
 Created:     29-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -133,6 +133,11 @@ ASSEMBLY_STACKS = functions.ASSEMBLY_STACKS
 # the profile's CARRIED_REGISTERS, off by default: what the registers carry from one function to a later one that no
 # call links to it (decompiler/carried.py) is in global variables, part by part, the rest in locals and parameters
 CARRIED = getattr(game_profile, "CARRIED_REGISTERS", False)
+# the profile's CARRIED_PUT_BACK, off by default: a function that puts back a register (its push and pop) while what it
+# runs changes the global the register's carried parts are in keeps a copy of the global, put back on every way out of
+# the function (decompiler/carried.py, put_back_copies). Without it carry() lists such functions and stops; with it,
+# only for those a copy cannot be written for
+CARRIED_PUT_BACK = getattr(game_profile, "CARRIED_PUT_BACK", False)
 # the profile's HANDLER_WRAPPERS, off by default: a vector's handler that takes parameters (Sunset Riders' TRAP #2 and
 # #3, 001EA4 and 001EBC, which start the game again at 001150 with the registers as they are, while what the registers
 # carry is still the functions' parameters: a round without CARRIED_REGISTERS) is in table.c through a function that
@@ -401,6 +406,36 @@ def put_back_report(program, built, analysis, cases):
     return lines[:-1]
 
 
+def keep_put_back(program, analysis, used):
+    """The copies of the carried globals the functions that put back their registers keep (CARRIED_PUT_BACK), in
+    place, and their list, in PUT_BACK_REPORT; with any that cannot be written, listed as well, it stops"""
+    written, refused = analysis.put_back_copies(used)
+
+    def function_name(entry):
+        return f"{entry:06X} {program.names.get(entry, '?')}"
+
+    def value_name(number):
+        index, seed = used[number]
+        return cpu.current.register_names.get(index, f"r{index}") + ("" if seed is None else f" of {seed:06X}")
+    lines = [f"Copies that cannot be written of the globals the registers' carried parts are in: {len(refused)}."]
+    lines += [f"    {function_name(entry)} puts back {value_name(number)}: {problem}"
+              for entry, number, problem in refused]
+    count = len({entry for entry, _ in written})
+    lines += ["", f"Copies written (CARRIED_PUT_BACK): {len(written)}, in {count} functions, each with the functions "
+              "that change the global (itself, or what it calls or goes on in).",
+              "The C has only those whose value something reads after the function."]
+    for (entry, number), sources in sorted(written.items()):
+        places = " ".join(f"{source:06X}" for source in sorted(sources)[:PUT_BACK_LISTED])
+        more = f" and {len(sources) - PUT_BACK_LISTED} more" if len(sources) > PUT_BACK_LISTED else ""
+        lines.append(f"    {function_name(entry)} puts back {value_name(number)}: {places}{more}")
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    (REPORTS / PUT_BACK_REPORT).write_text("\n".join(lines) + "\n", encoding="ascii")
+    report = (REPORTS / PUT_BACK_REPORT).relative_to(ROOT).as_posix()
+    if refused:
+        raise SystemExit("\n".join(lines[:len(refused) + 1] + [f"({report} has the ones it could write too)"]))
+    print(f"put back:   {len(written)} copies of carried globals, in {count} functions ({report})")
+
+
 def carry(program, built, flow, found):
     """What the registers carry from one function to a later one in the virtual registers, global variables in C
     (decompiler/carried.py), and the data flow and signatures solved again with them: (flow, signatures, {register:
@@ -423,11 +458,12 @@ def carry(program, built, flow, found):
     if max(virtual.values()) >= 64:
         raise SystemExit("more carried registers than the decompiler numbers")
     # a function that puts a register back gives its callers what they had: the virtual register too, which is a
-    # global the code it calls in between may change, so none of that may happen (it would be a saved copy in the C)
+    # global the code it calls in between may change: with CARRIED_PUT_BACK the C keeps a copy of it (keep_put_back,
+    # once it is known what changes each), without it none of that may happen
     carrying = analysis.carried_parts()
     put_back = [(entry, index) for entry, function in built.items()
                 for index in sorted(set(getattr(function, "preserved", ())) & set(carrying))
-                if analysis.carries_through(function, index)]
+                if analysis.carries_through(function, index)] if not CARRIED_PUT_BACK else []
     if put_back:
         # (all of them at once, each with what its carried value is made of: the analysis is not cached, and a run
         # that stopped at the first cost a whole run for each)
@@ -449,9 +485,14 @@ def carry(program, built, flow, found):
     if not moved:
         return flow, found, {}
     used = {number: key for key, number in virtual.items() if number in moved}
-    for function in built.values():
-        kept = set(getattr(function, "preserved", ()))
-        function.preserved = kept | {number for number, key in used.items() if key[0] in kept}
+    if CARRIED_PUT_BACK:
+        # (and no function.preserved has a virtual register: a caller of one that keeps a copy would hide from it
+        # that its own callers read the global, and the copy would go as one nothing reads)
+        keep_put_back(program, analysis, used)
+    else:
+        for function in built.values():
+            kept = set(getattr(function, "preserved", ()))
+            function.preserved = kept | {number for number, key in used.items() if key[0] in kept}
     profile = cpu.current
     # (a value a function keeps a while in a virtual register before the global's is a local named after the global,
     # screen_x_high_2: the virtual register's number, r41, is no name)

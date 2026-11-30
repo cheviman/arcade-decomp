@@ -2,9 +2,9 @@
 Name:        carried.py
 Description: what the registers carry from one function to another for later code to read, part by part: those
              parts of the registers become global variables in C, the rest stay locals and parameters
-Version:     0.2.0
+Version:     0.3.0
 Created:     01-11-2026
-Modified:    29-11-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 A routine can leave something in a register that a later one, which no call links to it, reads before it sets it:
@@ -32,6 +32,12 @@ parts that stay (draw_box_frame counts the tile offset up in D1's word and leave
 value stays a local of the function, copied into the virtual register before a call or an interrupt that reads it
 and where the function ends: "(tile_offset & 0xFF) | (v & 0xFF00)" at every use would say the same less plainly. The
 data flow is then solved again with the virtual registers among the context ones.
+
+A function that puts back a register (preserved.py took its push and pop out, or left them as a copy of its own)
+gives its callers back what they had in it, the carried parts too. Those are in a global now, which what the function
+runs may change: put_back_copies() writes the copy that keeps it ("saved_x = x;" where the function starts, "x =
+saved_x;" where it ends), as the push and the pop did. What else a function does to its stack needs none: where it
+keeps it in memory, its pushes and pops are in its code as they are.
 """
 from v60 import ir
 
@@ -47,6 +53,9 @@ FULL = dataflow.FULL
 # takes in every function a carried value goes through, and with them the values those functions are handed for
 # themselves); the 68000's (m68000/decompile.py, the profile's CARRIED_CUTS)
 CUT_OWN_PORTS = False
+# the slots of put_back_copies: SAVED_SLOTS + 4 times the virtual register, far from any the stack's own offsets give
+# (and from the 68000's LINK_SAVES, m68000/function.py)
+SAVED_SLOTS = -0x7E000000
 
 
 class Union:
@@ -192,6 +201,7 @@ class Analysis:
         self.demand = {}             # (id(statement), id(register node)) -> the bits the statement wants of it
         self.node_uses = []          # (id(statement), register node, part, definitions reaching)
         self.statements = []         # the statements analysed (kept, so that no new one takes their id)
+        self.end_copies = {}         # id(block) -> how many copies split() put right before its end
         for entry, function in built.items():
             self.function(entry, function, exit_live_of(flow, function, signatures[entry].results), arguments)
         self.join()
@@ -728,10 +738,123 @@ class Analysis:
                         ir.map_statement(statement, reader(statement))
                         statements.append(statement)
                     statements += copies(statement, after.get(id(statement), {}))
-                statements += copies(block.end, before.get(id(block.end), {}))
+                last = copies(block.end, before.get(id(block.end), {}))
+                self.end_copies[id(block)] = len(last)
+                statements += last
                 block.statements = statements
                 ir.map_statement(block.end, reader(block.end))
         return moved
+
+    def put_back_copies(self, used):
+        """Writes, once split() has moved the carried parts, the copies of them the functions that put back their
+        registers need: for each virtual register ('used': {its number: (register, group)}) and each function that
+        puts back its register (function.preserved, whole) and changes the global, itself or through what it runs, the
+        global kept in a slot of the function's where it starts and put back where it ends: at each return (those
+        after a call that left the function too: the register has its caller's value there, or it would not be
+        preserved) and before each jump to another function, but before the copies split() made there for that
+        function. Nothing else says that a function leaves a virtual register alone (it has to be in no
+        function.preserved): the data flow follows the copies as any write, through the callers' callers to what
+        reads the global, and takes out those nothing reads.
+
+        Returns ({(function, virtual register): what changes the global, as functions}, [(function, virtual register,
+        why not)] of the copies it cannot write; those functions are left as they were)"""
+        runs = {entry: self.run_by(function) for entry, function in self.built.items()}
+        callers = {}
+        for entry, targets in runs.items():
+            for target in targets:
+                callers.setdefault(target, set()).add(entry)
+        written, refused = {}, []
+        for number, (index, _) in sorted(used.items()):
+            keeping = {entry for entry, function in self.built.items()
+                       if index in getattr(function, "preserved", ())}
+            writing = {entry for entry, function in self.built.items()
+                       if any(isinstance(statement, ir.SetReg) and statement.index == number
+                              for block in function.blocks.values() for statement in block.statements)}
+            # the functions that may leave the global changed for their callers
+            changing = writing - keeping
+            pending = list(changing)
+            while pending:
+                for caller in callers.get(pending.pop(), ()):
+                    if caller not in changing and caller not in keeping:
+                        changing.add(caller)
+                        pending.append(caller)
+            for entry in sorted(keeping):
+                sources = runs[entry] & changing | ({entry} & writing)
+                if not sources:
+                    continue
+                problem = self.put_back_problem(self.built[entry], number, index, changing)
+                if problem is None:
+                    written[(entry, number)] = sources
+                else:
+                    refused.append((entry, number, problem))
+        # (only now: what a function writes says which of the others need a copy)
+        for entry, number in written:
+            self.put_back_copy(self.built[entry], number)
+        return written, refused
+
+    def run_by(self, function):
+        """The functions 'function' calls or goes on in"""
+        found = set()
+        for block in function.blocks.values():
+            for statement in block.statements:
+                if isinstance(statement, ir.Call):
+                    found.update(self.flow.call_targets(statement))
+            if isinstance(block.end, ir.TailCall):
+                found.add(block.end.target & 0xFFFFFF)
+        return found
+
+    def put_back_problem(self, function, number, index, changing):
+        """Why put_back_copies cannot keep virtual register 'number' (of register 'index') through 'function', or None.
+        'changing': the functions that may leave it changed"""
+        blocks = function.blocks
+        if any(function.entry in block.successors() for block in blocks.values()):
+            return "it goes back to its first block, where the copy would be taken again"
+        for block in blocks.values():
+            end = block.end
+            if isinstance(end, ir.TailCall):
+                summary = self.flow.summaries.get(end.target & 0xFFFFFF)
+                if summary is not None and any(variable[:2] == ("r", index) for variable in summary.writes):
+                    return f"it goes on in {end.target & 0xFFFFFF:06X}, which changes the register"
+            elif not block.successors() and not isinstance(end, (ir.Return, ir.InterruptReturn)):
+                return f"it ends in a {type(end).__name__}"
+        if not any(register == index for register, _ in self.handled):
+            return None
+        # an interrupt's handlers read the register: where one may come once the global has changed, the pop may have
+        # put the register back already (it is no longer in the code to tell), and the copy is put back only at the end
+        starts = {function.entry: False}
+        work = [function.entry]
+        while work:
+            label = work.pop()
+            changed = starts[label]
+            for statement in blocks[label].statements:
+                if isinstance(statement, ir.SetReg) and statement.index == number:
+                    changed = True
+                elif isinstance(statement, ir.Call) and changing & set(self.flow.call_targets(statement)):
+                    changed = True
+                elif isinstance(statement, ir.Effect) and statement.name in self.interrupt_effects and changed:
+                    origin = getattr(statement, "origin", None)
+                    return "an interrupt's handler, which reads the register, may come after it has changed" \
+                        + ("" if origin is None else f", at {origin:06X}")
+            for successor in blocks[label].successors():
+                if successor not in starts or changed and not starts[successor]:
+                    starts[successor] = changed
+                    work.append(successor)
+        return None
+
+    def put_back_copy(self, function, number):
+        """Keeps virtual register 'number' through 'function' (put_back_copies)"""
+        slot = SAVED_SLOTS + 4 * number
+        for block in function.blocks.values():
+            if not isinstance(block.end, (ir.Return, ir.InterruptReturn, ir.TailCall)):
+                continue
+            put_back = ir.SetReg(number, ir.Stack(slot, 32))
+            origin = getattr(block.end, "origin", None)
+            if origin is not None:
+                put_back.origin = origin
+            block.statements.insert(len(block.statements) - self.end_copies.get(id(block), 0), put_back)
+        kept = ir.SetStack(slot, ir.Reg(number, 32), 32)
+        kept.origin = function.entry
+        function.blocks[function.entry].statements.insert(0, kept)
 
     def split_write(self, statement, virtual, change, global_webs, moved):
         """The statements that write what 'statement' (a SetReg of a register with a virtual one) writes: the parts
