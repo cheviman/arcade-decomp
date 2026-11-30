@@ -4,7 +4,7 @@
 Name:        function.py
 Description: the 68000 program split into functions, and each one as a control-flow graph of IR blocks for the
              decompiler
-Version:     0.5.2
+Version:     0.6.0
 Created:     29-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -29,8 +29,10 @@ said as calls and returns, as the C has them:
     is what it changes at (A7) and what RTE writes back;
   - an interrupt handler that saves the registers in fixed memory (movem.l Dn-An, abs) and puts them back before
     it returns gives the interrupted code its registers back: the C has them in its own variables, so those
-    two moves are left out; a stretch the profile's INTERRUPT_STACK_SWITCH names, where the handler moves its
-    return frame to the user's stack, is left out too (the C has no stack), and RTE and RTR are returns;
+    two moves are left out, where the save is the handler's first instruction or the profile's INTERRUPT_SAVES names
+    it (the runtime keeps the globals the registers' values are in around the handler); a stretch the profile's
+    INTERRUPT_STACK_SWITCH names, where the handler moves its return frame to the user's stack, is left out too (the
+    C has no stack), and RTE and RTR are returns;
   - the profile's FRAME_WAIT, where the main loop finds nothing to do, waits for the next frame before its
     instruction (Effect frame_wait) and takes the interrupts after it (take_interrupts), as the scaffold does;
     so does each of its OTHER_FRAME_WAITS (Effect frame_wait ADDRESS);
@@ -60,6 +62,11 @@ OTHER_FRAME_WAITS = dict(getattr(game_profile, "OTHER_FRAME_WAITS", {}))
 # where the interrupt handler moves its return frame to the user's stack ("move USP, A6" ... "move A6, USP"):
 # (first, past the last) instruction left out
 INTERRUPT_STACK_SWITCH = getattr(game_profile, "INTERRUPT_STACK_SWITCH", None)
+# the profile's INTERRUPT_SAVES, none by default: the saves of the interrupted code's registers in fixed memory that
+# are not their handler's first instruction (Sunset Riders' 001F42 "movem.l D0-D7/A0-A6, $104700.l", which 001FA4 takes
+# back, after a part of the handler that keeps them on the stack), left out with the moves that take them back, as the
+# ones a handler starts with are. One that is not safe to leave out stops the decompiler (Builder.later_save)
+INTERRUPT_SAVES = tuple(getattr(game_profile, "INTERRUPT_SAVES", ()))
 # the code the program runs in supervisor mode only (the reset's, the interrupt handlers'): (first, past the last)
 # stretches where a privileged instruction needs no check of the mode
 SUPERVISOR_CODE = getattr(game_profile, "SUPERVISOR_CODE", ())
@@ -325,6 +332,40 @@ class LongPush(lift.Lifter):
         self.emit(ir.Store(address, value, 32))
 
 
+def named_registers(instruction):
+    """The registers an instruction's operands name"""
+    return {name for operand in instruction.operands
+            for name in (operand.reg, operand.index, *operand.registers) if name}
+
+
+def runs_code(instruction):
+    """Whether an instruction may run other code and come back: a call, or an exception's handler"""
+    return instruction.flow == dis.FLOW_CALL or instruction.mnemonic in ("trap", "trapv", "chk", "divu", "divs")
+
+
+def registers_kept(instruction, intact, pushed):
+    """(the registers that hold what they did where the code started, what MOVEM has pushed, the last one last:
+    (its registers, those 'intact' then), None where it is not followed) after 'instruction', from before it. A
+    register an instruction names may be changed, and any register by a call, which leaves the stack as it was"""
+    operands = instruction.operands
+    if instruction.mnemonic == "movem" and instruction.size == "l":
+        first, second = operands
+        if first.mode == "reglist" and second.mode == "predec" and second.reg == "A7":
+            return intact, None if pushed is None else pushed + ((first.registers, intact),)
+        if second.mode == "reglist" and first.mode == "postinc" and first.reg == "A7":
+            listed = frozenset(second.registers)
+            if pushed and pushed[-1][0] == second.registers:
+                return intact - listed | listed & pushed[-1][1], pushed[:-1]
+            return intact - listed, None
+    if runs_code(instruction):
+        return frozenset(), pushed
+    named = named_registers(instruction)
+    if "A7" in named or instruction.mnemonic in ("link", "unlk", "pea") \
+            or any(operand.mode == "sr" for operand in operands):
+        pushed = None
+    return intact - named, pushed
+
+
 def frame_statements(instruction):
     """LINK and UNLK with ASSEMBLY_STACKS: the frame in memory as the 68000 makes it (SP down by the register's 4
     bytes, the register at SP, SP down by the frame's size; and back), but the register LINK saves kept in a slot of
@@ -402,7 +443,93 @@ class Builder:
                     and instruction.operands[1].registers == first.operands[0].registers]
             if back:
                 found |= {handler, *back}
+        for save in INTERRUPT_SAVES:
+            found |= self.later_save(save)
         return found
+
+    def later_save(self, save):
+        """{'save' (INTERRUPT_SAVES), the moves that take back what it saves}. They are left out, so the registers stay
+        what the handler leaves in them where it would have taken them back: each has to hold at the save what the
+        interrupted code had, every way on from it has to take them back, and after that the handler may not use
+        them. Anything else stops the decompiler"""
+        def refuse(why):
+            raise SystemExit(f"game_profile.py: INTERRUPT_SAVES {save:06X} {why}")
+
+        bodies, successors = self.program.bodies, self.program.successors
+        interrupts = {self.program.handlers[VECTORS.index(vector)] for vector in INTERRUPT_VECTORS}
+        owners = [entry for entry, body in bodies.items() if save in body]
+        if not owners or not set(owners) <= interrupts:
+            refuse("is in no interrupt's handler, or in other code too")
+        if len(owners) > 1:
+            refuse("is in more than one interrupt's handler")
+        handler = owners[0]
+        body = bodies[handler]
+        move = body[save]
+        if move.mnemonic != "movem" or move.size != "l" or move.operands[0].mode != "reglist" \
+                or move.operands[1].mode not in ("abs_short", "abs_long") or "A7" in move.operands[0].registers:
+            refuse(f"({move.text}) is no MOVEM of registers, as longs and without A7, to a fixed address")
+        listed, place = move.operands[0].registers, key(move.operands[1].value)
+        back = {address for address, instruction in body.items()
+                if instruction.mnemonic == "movem" and instruction.size == "l"
+                and instruction.operands[0].mode in ("abs_short", "abs_long")
+                and key(instruction.operands[0].value) == place and instruction.operands[1].registers == listed}
+        if not back:
+            refuse(f"({move.text}) has no MOVEM of its handler that takes the same registers back")
+        if any(back & set(other) for entry, other in bodies.items() if entry != handler):
+            refuse("is taken back in code another function has too")
+        for address, instruction in self.analysis.instructions.items():
+            if address not in back | {save} and instruction.mnemonic not in ("lea", "pea") and any(
+                    operand.mode in ("abs_short", "abs_long") and 0 <= key(operand.value) - place < 4 * len(listed)
+                    for operand in instruction.operands):
+                refuse(f"keeps the registers where {address:06X} ({instruction.text}) reads or writes")
+
+        # from the handler's start to the save
+        states = {handler: (frozenset(listed), ())}
+        work = [handler]
+        while work:
+            address = work.pop()
+            if address == save:
+                continue
+            intact, pushed = registers_kept(body[address], *states[address])
+            for successor in successors(body[address]):
+                if successor not in body:
+                    continue
+                old = states.get(successor)
+                new = (intact, pushed) if old is None \
+                    else (old[0] & intact, old[1] if old[1] == pushed else None)
+                if new != old:
+                    states[successor] = new
+                    work.append(successor)
+        if save not in states:
+            refuse("is where nothing from its handler's start leads")
+        changed = set(listed) - states[save][0]
+        if changed:
+            refuse(f"saves {' '.join(sorted(changed))}, which the handler may have changed before it")
+        if back & set(states):
+            refuse(f"is taken back ({min(back & set(states)):06X}) on a way that does not save it")
+
+        # from the save to where they are taken back, and from there on
+        seen, work = set(), [(successor, False) for successor in successors(move)]
+        work += [(successor, True) for address in back for successor in successors(body[address])]
+        while work:
+            address, taken = work.pop()
+            if (address, taken) in seen or (address in back and not taken):
+                continue
+            seen.add((address, taken))
+            instruction = body.get(address)
+            if instruction is None:
+                refuse(f"goes on at {address:06X}, in another function, "
+                       + ("after" if taken else "before") + " the registers are taken back")
+            following = successors(instruction)
+            if taken and (runs_code(instruction) or named_registers(instruction) & set(listed)):
+                refuse(f"has {address:06X} ({instruction.text}) use the registers, or run other code, after they are "
+                       "taken back")
+            if not taken and (address == save or not following):
+                refuse(f"gets to {address:06X} ({instruction.text}) with the registers not taken back")
+            if taken and instruction.flow != dis.FLOW_RETURN and not following:
+                refuse(f"gets to {address:06X} ({instruction.text}), which goes nowhere known")
+            work += [(successor, taken) for successor in following]
+        return {save, *back}
 
     def build(self, entry):
         body = self.program.bodies[entry]
