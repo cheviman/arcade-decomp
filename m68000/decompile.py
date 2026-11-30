@@ -209,10 +209,9 @@ def follow_stacks(built):
             returns = stack.Returns(originals, {entry: function.name for entry, function in built.items()})
         except stack.StackError as problem:
             raise SystemExit(str(problem))
-        memory = force_memory_stacks(built, originals, returns)
-        problems = returns.problems(memory)
-        for entry in memory:
-            returns.mark(built[entry])
+        problems = returns.problems(force_memory_stacks(built, originals, returns))
+        for function in built.values():
+            returns.mark(function)
     return returns, stack.link_caller_exits(built), problems
 
 

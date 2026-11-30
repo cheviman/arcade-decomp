@@ -1,7 +1,7 @@
 """
 Name:        stack.py
 Description: follows the V60 stack pointer through each function and turns stack memory into slots
-Version:     0.3.0
+Version:     0.3.1
 Created:     11-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -333,10 +333,12 @@ class Returns:
         return f"{address:06X}" if isinstance(address, int) else str(address)
 
     def problems(self, memory):
-        """What the C cannot say of the stack, a line each: a call that comes back with SP in more than one place;
-        and, of the functions whose stack is in memory ('memory', their entries) and the calls of them, a way back
-        past more than the caller or into what the caller pushed, an end that leaves the caller on some ways only,
-        and a jump to another function with SP away from the return address that nothing says how it ends"""
+        """What the C cannot say of the stack, a line each: a call that comes back with SP in more than one place; a
+        call of a function that goes back past more than its caller (LEFT_CALLER is one level: a caller that was
+        left comes back to its own) or into what its caller pushed; a jump to another function with SP away from the
+        return address, where the other leaves its caller too (two levels, or none) or nothing says how it ends;
+        and an end that leaves the caller on some ways only. The returns of the functions with slots are the slots'
+        to check (a return two ways share has one for each there): 'memory', the entries of the others"""
         size = cpu.current.return_address_bytes
         found = []
         for entry in sorted(self.blocks):
@@ -349,8 +351,6 @@ class Returns:
                     found.append(f"{here} comes back with SP in different places: " + "; ".join(
                         f"{self.name(target)} leaves {signed(self.comes_back(target))}"
                         for target in targets if self.comes_back(target)))
-                if entry not in memory and not memory & set(targets):
-                    continue
                 for target in targets:
                     for at in sorted({at for at, _ in self.ways_of(target) if at is not None and at > 0}):
                         for sp in sorted(sp for sp in places if sp is not None and sp - size + at != 0):
@@ -358,10 +358,10 @@ class Returns:
                                          f"{at:+d} of its own return address, "
                                          + ("past more than its caller" if sp - size + at > 0
                                             else "which is what its caller pushed"))
-            if entry not in memory:
-                continue
             for label, places in self.ends[entry].items():
                 end = self.blocks[entry][label].end
+                if entry not in memory and not isinstance(end, ir.TailCall):
+                    continue
                 here = f"{name}, the end at {self.where(label, end)}"
                 if len(self.leaves(entry, label)) > 1:
                     found.append(f"{here}, with SP at {signed(places)}: it goes back past its caller on some of its "
@@ -381,8 +381,12 @@ class Returns:
         return found
 
     def mark(self, function):
-        """Says on a function whose stack is in memory (analyse) which of its ends leave its caller too"""
+        """Says on a function, once its stack is slots or in memory (analyse), which of its ends leave its caller too:
+        every jump to another function, and the returns where its stack is in memory (the slots have said theirs,
+        a return two ways share in a block of its own for each)"""
         for label, block in function.blocks.items():
+            if not getattr(function, "memory_stack", False) and not isinstance(block.end, ir.TailCall):
+                continue
             if True in self.leaves(function.entry, label):
                 function.exits_caller = True
                 block.end.leaves_caller = True
@@ -505,11 +509,13 @@ def link_caller_exits(functions):
     goes back past its caller, to the caller's caller; so does one that ends by jumping to such a function.
     In C it sets LEFT_CALLER on that way out, and a call of it is followed by a return when it is set (the
     caller clears it before the call): {entry: function}, rewritten in place. With IMPLICIT_RETURN_ADDRESS, where
-    a function with its stack in memory drops its return address and jumps to another (Returns.leaves), it sets
-    LEFT_CALLER once the other has returned, as that may clear it for a call of its own (01306E's jump to 013032,
-    which calls 01306E again); and the return of a caller clears it: it comes back to its own caller, which may
-    look at it for what another of its ways, or another function of the same call, does (01306E, left by 01382E
-    but not leaving 013032; 04B060, left by 04B7DE, beside 04B61A in 04AF92's call)."""
+    a function drops its return address and jumps to another (Returns.leaves), the jump is a call and a return, and
+    LEFT_CALLER is set between them, whatever the other function leaves in it: the two may share it, and the other
+    may use it for calls of its own (01306E's jump to 013032, 0130DC, whose loop clears it before each call of
+    01306E). One that leaves its caller too would go back past two, which LEFT_CALLER cannot say (Returns.problems).
+    And the return of a caller that was left clears it: it comes back to its own caller, which may look at it for
+    what another of its ways, or another function of the same call, does (01306E, left by 01382E but not leaving
+    013032; 04B060, left by 04B7DE, beside 04B61A in 04AF92's call)."""
     exiting = {entry for entry, function in functions.items() if getattr(function, "exits_caller", False)}
     changed = True
     while changed:
