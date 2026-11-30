@@ -1390,6 +1390,27 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 return kind in pointers.STRUCTS and kind not in pointers.ROM_STRUCTS \
                     and kind not in pointers.BOARD_STRUCTS
 
+            def rom_param(kind):
+                # (a link of the program's data of a kind memory.ROM_PARAM_KINDS names: the ROM parameters)
+                return kind in memory.ROM_PARAM_KINDS and kind in pointers.ROM_STRUCTS
+
+            def rom_held(caller, statement, index):
+                # what the caller gives the parameter 'index' at 'statement', with its own variables typed again
+                # (the ROM parameters' closure types the variables it passes to such a parameter)
+                kinds = caller.pointer_locals()
+                previous = caller.current
+                caller.current = statement
+                try:
+                    caller_name = caller.implicit_value(index)
+                    held = kinds.get(caller_name)
+                    if held is None:
+                        held = caller.kept_pointer(index)
+                    if held is None and caller_name is not None and caller_name == caller.vars.entry_name(index):
+                        held = emitter.param_structs.get(caller.entry, {}).get(index)
+                finally:
+                    caller.current = previous
+                return held
+
             callers = {}
             for caller in writers.values():
                 for block in caller.function.blocks.values():
@@ -1447,7 +1468,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                         valid = False
                                         break
                                     kind = emitter.param_structs.get(target, {}).get(arguments[0][1])
-                                    if not state_pointer(kind):
+                                    if not state_pointer(kind) and not rom_param(kind):
                                         valid = False
                                         break
                                     uses.append(kind)
@@ -1464,6 +1485,18 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         if not entry_callers:
                             continue
                         kind = uses[0]
+                        if rom_param(kind):
+                            # (every caller passes a link of that kind, once its variables are typed by it)
+                            held_here = emitter.param_structs.setdefault(entry, {})
+                            held_here[index] = kind
+                            if all(rom_held(caller, statement, index) == kind
+                                   for caller, statement in entry_callers):
+                                added = True
+                            else:
+                                del held_here[index]
+                                if not held_here:
+                                    del emitter.param_structs[entry]
+                            continue
                         for caller, statement in entry_callers:
                             previous = caller.current
                             caller.current = statement
