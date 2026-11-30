@@ -4,7 +4,7 @@
 Name:        function.py
 Description: the 68000 program split into functions, and each one as a control-flow graph of IR blocks for the
              decompiler
-Version:     0.4.0
+Version:     0.5.0
 Created:     29-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -24,7 +24,9 @@ said as calls and returns, as the C has them:
     function, the code at 'back' goes on in its caller;
   - an exception an instruction may take (a division by zero, CHK) is a call of the vector's handler on that
     condition; the check of a privileged instruction in user mode is left out where the program runs it in
-    supervisor mode only (the reset and the interrupt handlers: the profile's SUPERVISOR_CODE);
+    supervisor mode only (the reset and the interrupt handlers: the profile's SUPERVISOR_CODE). With the profile's
+    TRAP_STATUS, a TRAP's handler that goes back with RTE keeps the status register it found in a variable, which
+    is what it changes at (A7) and what RTE writes back;
   - an interrupt handler that saves the registers in fixed memory (movem.l Dn-An, abs) and puts them back before
     it returns gives the interrupted code its registers back: the C has them in its own variables, so those
     two moves are left out; a stretch the profile's INTERRUPT_STACK_SWITCH names, where the handler moves its
@@ -48,6 +50,7 @@ from . import disassembler as dis
 from . import lift
 
 VECTORS = range(1, 48)
+INTERRUPT_VECTORS = range(24, 32)    # the spurious interrupt's and the autovectors
 FRAME_WAIT = getattr(game_profile, "FRAME_WAIT", None)
 # the profile's OTHER_FRAME_WAITS, none by default: where else than in its main loop the program waits for what only a
 # frame changes (Sunset Riders' 00170E, the test switch its boot waits to be let go): {the instruction that reads it:
@@ -76,6 +79,14 @@ ASSEMBLY_STACKS = getattr(game_profile, "ASSEMBLY_STACKS", False)
 # left there), stops the program at invalid_jump() of the register's value, as a jump through a table past its
 # entries does. Without it the C writer refuses the function (structure.py: "block end ComputedJump")
 UNKNOWN_JUMPS_STOP = getattr(game_profile, "UNKNOWN_JUMPS_STOP", False)
+# the profile's TRAP_STATUS, off by default: a TRAP whose handler goes back with RTE is a call that leaves the status
+# register as the handler leaves the one the exception pushed (Sunset Riders' TRAP #0 and #1, 001E90 "ori.w #$600, (A7)"
+# and 001E9A "andi.w #$f8ff, (A7)": the interrupt mask of the code that takes them). The handler starts by keeping
+# read_status(), and RTE is write_status() of it, then the interrupts it lets through: no return_from_exception(),
+# which is for the interrupts' handlers (the runtime runs those, and keeps what they interrupted). A handler that never
+# goes back with RTE stays as it is (TRAP #2 and #3, 001EA4 and 001EBC). Without it what the handler does to (A7) is
+# lost: the C has no exception's frame
+TRAP_STATUS = getattr(game_profile, "TRAP_STATUS", False)
 MEMORY_MODES = ("indirect", "disp", "index", "postinc", "predec")
 SHIFTS = ("asl", "asr", "lsl", "lsr")
 
@@ -290,6 +301,26 @@ def frame_statements(instruction):
     return [ir.SetReg(lift.SP, ir.Reg(index, 32)), ir.SetReg(index, ir.Stack(LINK_SAVES + 4 * index, 32)), moved(4)]
 
 
+def moved_stack(amount):
+    """SP up by 'amount' bytes"""
+    return ir.SetReg(lift.SP, ir.op("add", (ir.Reg(lift.SP), lift.const(amount & 0xFFFFFFFF)), 32))
+
+
+def keep_status(first):
+    """What the exception does as a TRAP's handler starts (TRAP_STATUS): the status register pushed (on top of the
+    address the call stands for), and, unless the handler's 'first' instruction sets it whole, the supervisor's mode"""
+    pushed = ir.Load(ir.Reg(lift.SP), 16)
+    statements = [moved_stack(-2), ir.Store(ir.Reg(lift.SP), ir.op("helper:read_status", (), 16), 16)]
+    if first.mnemonic != "move" or first.operands[1].mode != "sr":
+        statements.append(ir.Effect("write_sr", (ir.op("or", (pushed, lift.const(lift.SR_S, 16)), 16),)))
+    return statements
+
+
+def put_back_status():
+    """RTE in such a handler: the status register it pulls, and the interrupts that lets through"""
+    return [ir.Effect("write_sr", (ir.Load(ir.Reg(lift.SP), 16),)), moved_stack(2), ir.Effect("take_interrupts", ())]
+
+
 class Builder:
     """Lifts the functions of a Program"""
 
@@ -300,6 +331,17 @@ class Builder:
         self.entries = program.entries
         self.handlers = set(program.handlers)
         self.saved = self.saved_registers()
+        self.status_handlers = self.find_status_handlers()
+
+    def find_status_handlers(self):
+        """The TRAPs' handlers that go back with RTE, with TRAP_STATUS. Not one that is an interrupt's too: the
+        runtime runs it, not a call, and return_from_exception() puts back what it interrupted"""
+        if not TRAP_STATUS:
+            return set()
+        traps = {self.program.handlers[VECTORS.index(lift.VECTOR_TRAP + number)] for number in range(16)}
+        interrupts = {self.program.handlers[VECTORS.index(vector)] for vector in INTERRUPT_VECTORS}
+        return {handler for handler in traps - interrupts
+                if any(instruction.mnemonic == "rte" for instruction in self.program.bodies.get(handler, {}).values())}
 
     def saved_registers(self):
         """The interrupt handlers' moves of every register to fixed memory and back (movem.l regs, abs at the
@@ -359,6 +401,15 @@ class Builder:
         for block in self.extra_blocks:
             function.blocks[block.label] = block
         self.close_transfers(function)
+        if entry in self.status_handlers:
+            if any(isinstance(block.end, ir.TailCall) or entry in block.successors()
+                   for block in function.blocks.values()):
+                raise lift.Unsupported(f"{entry:06X}: a TRAP's handler goes on in another function or back to its start, "
+                                       "which TRAP_STATUS does not follow")
+            kept = keep_status(body[entry])
+            for statement in kept:
+                statement.origin = entry
+            function.blocks[entry].statements[:0] = kept
         # (the code after a stack the C cannot follow, which nothing else in the function reaches, goes)
         reached, work = set(), [entry]
         while work:
@@ -524,7 +575,9 @@ class Builder:
             block.end = ir.Switch(target, {choice: choice for choice in choices}) if choices else ir.ComputedJump(target)
             return None
         if mnemonic in ("rts", "rtr", "rte"):
-            if mnemonic == "rte":
+            if mnemonic == "rte" and function.entry in self.status_handlers:
+                statements += put_back_status()
+            elif mnemonic == "rte":
                 statements.append(ir.Effect("return_from_exception", ()))
             block.end = ir.Return()
             return None
@@ -585,6 +638,14 @@ class Builder:
         if exception is not None:
             # the exception: its handler runs, then the code goes on after the instruction
             condition, handler, resume = exception
+            if mnemonic == "trap" and handler in self.status_handlers:
+                # a TRAP that comes back (always taken): RTE gives the code its own flags back
+                flags = [(name, ir.Temp(f"t{address:06X}_{number}_kept", 1))
+                         for number, name in enumerate(lift.FLAGS, 1)]
+                block.statements += [ir.SetTemp(kept, ir.Flag(name)) for name, kept in flags]
+                block.statements.append(ir.Call(target=handler, return_address=resume))
+                block.statements += [ir.SetFlag(name, kept) for name, kept in flags]
+                return None
             taken = ("exception", address)
             self.extra_blocks.append(Block(taken, [ir.Call(target=handler, return_address=resume)], ir.Goto(resume)))
             if control.kind != "next":
