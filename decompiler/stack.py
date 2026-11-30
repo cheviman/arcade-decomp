@@ -1,9 +1,9 @@
 """
 Name:        stack.py
 Description: follows the V60 stack pointer through each function and turns stack memory into slots
-Version:     0.2.1
+Version:     0.3.0
 Created:     11-10-2026
-Modified:    29-11-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 The game passes nothing on the stack: it saves registers there (PUSH, PUSHM) and the V60 keeps return
@@ -14,7 +14,8 @@ it was. Code that sets SP to an address of its own (boot) starts a new stack the
 drops its own return address before returning (add.w #4, SP; rsr) returns from its caller as well:
 link_caller_exits makes its callers return too. A return to what the function itself pushed goes to a
 place the C does not know: invalid_jump(). Where the slots cannot follow SP, the stack stays in memory
-(analyse, follow_memory_stack).
+(analyse, follow_memory_stack); there, a function may leave its caller's stack elsewhere than the call found it,
+and where each one goes back to and leaves SP is worked out for the whole program together (Returns).
 """
 import copy
 
@@ -133,39 +134,12 @@ def moved_sp(amount, register=None):
 def follow_memory_stack(function):
     """For a stack in memory where calls leave no push in the IR (IMPLICIT_RETURN_ADDRESS): room for the return
     address where the function starts, taken back where it returns or hands over to a tail call (whose callee
-    makes its own); none where a routine has popped its return address already (return_popped). And, as far as SP
-    can be followed from where the function starts, what it does to its caller's stack: function.stack_neutral,
-    False when a return leaves SP elsewhere than where the call found it (a routine that hands results back on the
-    stack, 008B5A's digits, or that returns past its caller); a return past it (SP above the return address: a
-    stream handler that drops its own return address and what its caller saved, 01382E) leaves its caller too
-    (leaves_caller, link_caller_exits). Its callers keep their stack in memory as well (m68000/decompile.py)."""
+    makes its own); none where a routine has popped its return address already (return_popped). Where the function
+    goes back to, and which of its ends leave its caller too, is Returns'."""
     size = cpu.current.return_address_bytes
-    offsets = memory_offsets(function)
-    function.stack_neutral = True
-    for label, block in function.blocks.items():
+    for block in function.blocks.values():
         end = block.end
-        popped = getattr(end, "return_popped", False)
-        if isinstance(end, ir.Return):
-            sp = offsets.get(label)
-            if sp is not None:
-                back = sp - size if popped else sp    # where SP is from the start once the return has popped
-                if back != 0:
-                    function.stack_neutral = False
-                if back > 0:
-                    function.exits_caller = True
-                    end.leaves_caller = True
-            if not popped:
-                taken = moved_sp(size)
-                taken.origin = getattr(end, "origin", None)
-                block.statements.append(taken)
-        elif isinstance(end, ir.TailCall):
-            sp = offsets.get(label)
-            if sp is not None and sp != 0:
-                # (a jump on to code that returns with SP elsewhere: 01382E's, on to its caller's 013168)
-                function.stack_neutral = False
-                if sp > 0:
-                    function.exits_caller = True
-                    end.leaves_caller = True
+        if isinstance(end, ir.TailCall) or isinstance(end, ir.Return) and not getattr(end, "return_popped", False):
             taken = moved_sp(size)
             taken.origin = getattr(end, "origin", None)
             block.statements.append(taken)
@@ -174,43 +148,244 @@ def follow_memory_stack(function):
     function.blocks[function.entry].statements.insert(0, room)
 
 
-def memory_offsets(function):
-    """{label: SP's offset from where the function starts at the block's end}, as far as it can be followed: a
-    block where SP is set to what no offset says (a register that walked the frame) and those it leads to that
-    nothing else reaches with a known SP have none"""
-    start = {function.entry: (0, {})}
-    ends = {}
-    pending = [function.entry]
-    while pending:
-        label = pending.pop()
-        sp, frames = start[label]
-        frames = dict(frames)    # {register: the offset it holds}: LINK's frame register, "lea (A7), A3"
-        temps = {}
-        for statement in function.blocks[label].statements:
-            if sp is None:
-                break
-            if isinstance(statement, ir.SetTemp):
-                offset = offset_of(statement.value, sp, temps)
-                if offset is not None:
-                    temps[statement.temp.name] = offset
-            elif isinstance(statement, ir.SetReg) and statement.index == cpu.current.sp:
-                value = statement.value
-                sp = frames.get(value.index) if isinstance(value, ir.Reg) and value.index != cpu.current.sp \
-                    else offset_of(value, sp, temps)
-            elif isinstance(statement, ir.SetReg):
-                offset = offset_of(statement.value, sp, temps)
-                if offset is None:
-                    frames.pop(statement.index, None)
-                else:
-                    frames[statement.index] = offset
-        if sp is None:
-            continue
-        ends[label] = sp
-        for successor in function.blocks[label].successors():
-            if successor not in start:
-                start[successor] = (sp, frames)
-                pending.append(successor)
-    return ends
+def call_targets(call):
+    """The functions a call may go to (none when nothing says)"""
+    return {target & 0xFFFFFF for target in ([call.target] if call.target is not None else call.choices)}
+
+
+def moved(place, amount):
+    """A place of the stack 'amount' bytes on; None, a place nothing follows, with either of them"""
+    return None if place is None or amount is None else place + amount
+
+
+def signed(places):
+    """Places of the stack as a message writes them: -6, +0, +48, ? (not followed)"""
+    return ", ".join("?" if place is None else f"{place:+d}"
+                     for place in sorted(places, key=lambda place: (place is None, place or 0)))
+
+
+class Returns:
+    """Where the functions of a program go back to and where they leave SP, worked out together, for a processor
+    whose calls the IR leaves without their push (IMPLICIT_RETURN_ADDRESS): 'blocks' is {entry: the function's
+    blocks as lifted}, whatever the slots or the stack in memory make of them later, and 'names' {entry: its name}.
+
+    ways[entry] is the set of the function's ways back, (at, left) each. 'at' is where the return address it goes
+    back through is, from its own: 0 is its own, so it comes back to its caller; over 0, one its callers pushed, so
+    it goes back past its caller; under 0, something it pushed itself. 'left' is where SP is then, from where it was
+    before the call. A return takes the address off where SP is, so the two are the same and a function that comes
+    back to its caller with one leaves SP where it was, 0. Only a routine that pops its own return address itself
+    (return_popped) comes back with SP elsewhere: Sunset Riders' 008B5A, (0, -6), with its six digits on the stack.
+    Where SP is not known, 'at' and 'left' are None: for a return, whose address nothing then tells, it is its own
+    caller's (SP is where it was), as for every call: the routines that draw those digits, "lea (A3), A7; rts" after
+    reading them through A3 (008C2E).
+
+    Each call of a function moves SP by what its ways that come back to the caller leave, so the sets are worked
+    out again for the callers of each one whose ways changed, until none does. They start empty (a function that
+    calls itself, or one that calls it back, comes back by its other ways) and only grow; SP that goes on changing
+    (a loop that pushes) has no end, and stops the analysis (MOST_PLACES)."""
+
+    MOST_PLACES = 32
+
+    def __init__(self, blocks, names):
+        self.blocks = blocks
+        self.names = names
+        self.ways = {entry: set() for entry in blocks}
+        self.ends = {}      # {entry: {label: the places of SP at the block's end}}
+        self.calls = {}     # {entry: {(label, position): the places of SP at that call}}
+        callers = {}
+        for entry, found in blocks.items():
+            for block in found.values():
+                for statement in block.statements + [block.end]:
+                    if isinstance(statement, ir.Call):
+                        targets = call_targets(statement)
+                    elif isinstance(statement, ir.TailCall):
+                        targets = {statement.target & 0xFFFFFF}
+                    else:
+                        continue
+                    for target in targets:
+                        callers.setdefault(target, set()).add(entry)
+        pending = sorted(blocks)
+        waiting = set(pending)
+        while pending:
+            entry = pending.pop()
+            waiting.remove(entry)
+            ways = self.follow(entry)
+            if ways != self.ways[entry]:
+                if len(ways) > self.MOST_PLACES:
+                    raise StackError(f"{names[entry]}: SP does not settle: it goes back with it at "
+                                     + signed({left for _, left in ways}))
+                self.ways[entry] = ways
+                for caller in sorted(callers.get(entry, ())):
+                    if caller not in waiting:
+                        waiting.add(caller)
+                        pending.append(caller)
+
+    def ways_of(self, target):
+        """A function's ways back; those of one the program does not have, the ones every call is taken to have"""
+        return self.ways.get(target, {(0, 0)})
+
+    def comes_back(self, target):
+        """Where a call of 'target' that comes back leaves SP, from where it was before: {place or None}, empty for
+        a function that never comes back to its caller"""
+        return {0 if at is None else left for at, left in self.ways_of(target) if not at}
+
+    def follow(self, entry):
+        """A function's ways back, with what the functions it calls are known to do so far; its ends' and its calls'
+        places of SP (ends, calls) on the way. Every way through it is followed apart, by its place of SP and the
+        registers that hold one ("lea (A7), A3", LINK's): where two meet with SP in different places, both go on"""
+        size = cpu.current.return_address_bytes
+        blocks = self.blocks[entry]
+        ways = set()
+        ends = self.ends[entry] = {}
+        calls = self.calls[entry] = {}
+        places = {}         # {(label, position): the places of SP found there}
+        seen = set()
+        pending = []
+
+        def go_on(label, position, sp, registers):
+            state = (label, position, sp, frozenset(registers.items()))
+            if state in seen:
+                return
+            seen.add(state)
+            pending.append(state)
+            found = places.setdefault((label, position), set())
+            found.add(sp)
+            if len(found) > self.MOST_PLACES:
+                raise StackError(f"{self.names[entry]}: SP does not settle at {self.where(label)}: " + signed(found))
+
+        go_on(entry, 0, 0, {})
+        while pending:
+            label, position, sp, registers = pending.pop()
+            registers = dict(registers)
+            temps = {}
+            block = blocks[label]
+            for index in range(position, len(block.statements)):
+                statement = block.statements[index]
+                if isinstance(statement, ir.Call):
+                    calls.setdefault((label, index), set()).add(sp)
+                    targets = call_targets(statement)
+                    for left in set().union(*map(self.comes_back, targets)) if targets else {0}:
+                        go_on(label, index + 1, moved(sp, left), registers)
+                    # (a call's way past this function's own code is a way back of this function's too: from here
+                    # the callee's return address is at sp - size)
+                    for target in targets:
+                        ways |= {(moved(at, moved(sp, -size)), moved(left, moved(sp, -size)))
+                                 for at, left in self.ways_of(target) if at is not None and at > 0}
+                    break
+                if isinstance(statement, ir.SetTemp):
+                    offset = offset_of(statement.value, sp, temps)
+                    if offset is not None:
+                        temps[statement.temp.name] = offset
+                elif isinstance(statement, ir.SetReg) and statement.index == cpu.current.sp:
+                    value = statement.value
+                    sp = registers.get(value.index) if isinstance(value, ir.Reg) and value.index != cpu.current.sp \
+                        else offset_of(value, sp, temps)
+                elif isinstance(statement, ir.SetReg):
+                    offset = offset_of(statement.value, sp, temps)
+                    if offset is None:
+                        registers.pop(statement.index, None)
+                    else:
+                        registers[statement.index] = offset
+            else:
+                ends.setdefault(label, set()).add(sp)
+                end = block.end
+                if isinstance(end, ir.Return) and getattr(end, "return_popped", False):
+                    ways.add((0, moved(sp, -size)))
+                elif isinstance(end, ir.Return):
+                    ways.add((sp, sp))
+                elif isinstance(end, ir.TailCall):
+                    # (the other function's return address is where SP is)
+                    ways |= {(moved(at, sp), moved(left, sp)) for at, left in self.ways_of(end.target & 0xFFFFFF)}
+                elif not block.successors():
+                    ways.add((None, None))
+                for successor in block.successors():
+                    go_on(successor, 0, sp, registers)
+        return ways
+
+    def neutral(self, entry):
+        """Whether the function only comes back to its caller, with SP where the call found it"""
+        return all(way in ((0, 0), (None, None)) for way in self.ways[entry])
+
+    def leaves(self, entry, label):
+        """Whether the ways through a block's end go back past the caller, {True, False} when some do and some do
+        not: a return with SP over the function's own return address (a stream handler that drops its own and what
+        its caller saved, 01382E), or a jump to another function with SP there, where the other comes back to its
+        caller (01306E's jump to 013032 after "lea ($4, A7), A7", 0130DC). With SP at its own return address, what
+        the other function does is its own, and it says so (link_caller_exits)"""
+        end = self.blocks[entry][label].end
+        found = set()
+        for sp in self.ends[entry].get(label, ()):
+            if isinstance(end, ir.Return):
+                found.add(sp is not None and sp > 0 and not getattr(end, "return_popped", False))
+            elif isinstance(end, ir.TailCall):
+                found |= {bool(sp) and at is not None and at + sp > 0
+                          for at, _ in self.ways_of(end.target & 0xFFFFFF)}
+        return found
+
+    def name(self, target):
+        """A function as a message writes it"""
+        return self.names.get(target, f"{target:06X}")
+
+    def where(self, label, statement=None):
+        """A block, or a statement of it, as a message writes it: its address"""
+        address = getattr(statement, "origin", None)
+        address = label if address is None else address
+        return f"{address:06X}" if isinstance(address, int) else str(address)
+
+    def problems(self, memory):
+        """What the C cannot say of the stack, a line each: a call that comes back with SP in more than one place;
+        and, of the functions whose stack is in memory ('memory', their entries) and the calls of them, a way back
+        past more than the caller or into what the caller pushed, an end that leaves the caller on some ways only,
+        and a jump to another function with SP away from the return address that nothing says how it ends"""
+        size = cpu.current.return_address_bytes
+        found = []
+        for entry in sorted(self.blocks):
+            name = self.names[entry]
+            for (label, index), places in self.calls[entry].items():
+                call = self.blocks[entry][label].statements[index]
+                targets = sorted(call_targets(call))
+                here = f"{name}, the call at {self.where(label, call)}"
+                if len(set().union(*map(self.comes_back, targets))) > 1:
+                    found.append(f"{here} comes back with SP in different places: " + "; ".join(
+                        f"{self.name(target)} leaves {signed(self.comes_back(target))}"
+                        for target in targets if self.comes_back(target)))
+                if entry not in memory and not memory & set(targets):
+                    continue
+                for target in targets:
+                    for at in sorted({at for at, _ in self.ways_of(target) if at is not None and at > 0}):
+                        for sp in sorted(sp for sp in places if sp is not None and sp - size + at != 0):
+                            found.append(f"{here}, with SP at {sp:+d}: {self.name(target)} goes back through "
+                                         f"{at:+d} of its own return address, "
+                                         + ("past more than its caller" if sp - size + at > 0
+                                            else "which is what its caller pushed"))
+            if entry not in memory:
+                continue
+            for label, places in self.ends[entry].items():
+                end = self.blocks[entry][label].end
+                here = f"{name}, the end at {self.where(label, end)}"
+                if len(self.leaves(entry, label)) > 1:
+                    found.append(f"{here}, with SP at {signed(places)}: it goes back past its caller on some of its "
+                                 "ways and not on others")
+                if not isinstance(end, ir.TailCall):
+                    continue
+                target = end.target & 0xFFFFFF
+                for sp in sorted(sp for sp in places if sp):
+                    for at in sorted({at for at, _ in self.ways_of(target)}, key=lambda at: (at is not None, at or 0)):
+                        if at is None and sp < 0:
+                            continue    # (it takes what is on top of the return address and returns: 008C2E's digits)
+                        if at is None or at != 0 or sp < 0:
+                            found.append(f"{here} goes on in {self.name(target)} with SP at {sp:+d}, and that goes "
+                                         "back through "
+                                         + ("an address nothing follows" if at is None
+                                            else f"{at:+d} of the place SP is at"))
+        return found
+
+    def mark(self, function):
+        """Says on a function whose stack is in memory (analyse) which of its ends leave its caller too"""
+        for label, block in function.blocks.items():
+            if True in self.leaves(function.entry, label):
+                function.exits_caller = True
+                block.end.leaves_caller = True
 
 
 def slots(function):
@@ -329,7 +504,12 @@ def link_caller_exits(functions):
     """A function that drops its own return address and returns (exits_caller: "add.w #4, SP; rsr", 001544)
     goes back past its caller, to the caller's caller; so does one that ends by jumping to such a function.
     In C it sets LEFT_CALLER on that way out, and a call of it is followed by a return when it is set (the
-    caller clears it before the call): {entry: function}, rewritten in place."""
+    caller clears it before the call): {entry: function}, rewritten in place. With IMPLICIT_RETURN_ADDRESS, where
+    a function with its stack in memory drops its return address and jumps to another (Returns.leaves), it sets
+    LEFT_CALLER once the other has returned, as that may clear it for a call of its own (01306E's jump to 013032,
+    which calls 01306E again); and the return of a caller clears it: it comes back to its own caller, which may
+    look at it for what another of its ways, or another function of the same call, does (01306E, left by 01382E
+    but not leaving 013032; 04B060, left by 04B7DE, beside 04B61A in 04AF92's call)."""
     exiting = {entry for entry, function in functions.items() if getattr(function, "exits_caller", False)}
     changed = True
     while changed:
@@ -342,8 +522,16 @@ def link_caller_exits(functions):
     for function in functions.values():
         for block in function.blocks.values():
             if getattr(block.end, "leaves_caller", False):
+                origin = getattr(block.end, "origin", None)
+                if isinstance(block.end, ir.TailCall):
+                    call = ir.Call(target=block.end.target)
+                    call.origin = origin
+                    block.statements.append(call)
+                    block.end = ir.Return()
+                    block.end.origin = origin
+                    block.end.leaves_caller = True
                 leave = ir.SetReg(LEFT_CALLER, ir.const(1))
-                leave.origin = getattr(block.end, "origin", None)
+                leave.origin = origin
                 block.statements.append(leave)
 
     def targets(call):
@@ -370,6 +558,10 @@ def link_caller_exits(functions):
                 taken = moved_sp(cpu.current.return_address_bytes, MEMORY_SP)
                 taken.origin = origin
                 back.statements.append(taken)
+            if IMPLICIT_RETURN_ADDRESS:
+                stays = ir.SetReg(LEFT_CALLER, ir.const(0))
+                stays.origin = origin
+                back.statements.append(stays)
             clear = ir.SetReg(LEFT_CALLER, ir.const(0))
             clear.origin = origin
             block.statements = block.statements[:found] + [clear, call]

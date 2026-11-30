@@ -3,15 +3,18 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.3.1
+Version:     0.3.2
 Created:     29-10-2026
-Modified:    29-11-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
-Usage: python tools/decompile.py [rom folder or .zip] [--check] [--checks] [--trace] [--out DIR] [--symbols FILE]
-                                 [--variables FILE]
+Usage: python tools/decompile.py [rom folder or .zip] [--check] [--stacks] [--checks] [--trace] [--out DIR]
+                                 [--symbols FILE] [--variables FILE]
        (the core's decompile.py runs this when the game's profile says DECOMPILER = "m68000.decompile")
   --check     build every function's IR and report what does not lift, without writing anything
+  --stacks    only follow the stack (ASSEMBLY_STACKS): which functions keep it in memory and what each leaves on it,
+              which leave their caller and which look at left_caller, without writing anything (stack_report.py);
+              1 when there is something the C cannot say
   --checks    a jump through a table with an index the table does not have stops the program (invalid_jump)
   --trace     every function and block reports itself when it runs (game_trace, runtime/src/game_program.c: the
               last ones are shown when the program stops)
@@ -67,6 +70,7 @@ from . import analysis  # noqa: E402
 from . import emit  # noqa: E402
 from . import function as functions  # noqa: E402
 from . import lift  # noqa: E402
+from . import stack_report  # noqa: E402
 
 ROOT = game_profile.ROOT
 SYMBOLS = ROOT / "symbols.txt"
@@ -192,14 +196,31 @@ def declared_results(program, open_entries):
     return found
 
 
-def analyse(program, built):
-    """Stack slots, preserved registers and the data flow summaries, in place"""
+def follow_stacks(built):
+    """The functions' stack as slots or, with ASSEMBLY_STACKS, in memory, in place, and the returns after the calls of
+    those that leave their caller: (the stack.Returns of the program, None without ASSEMBLY_STACKS; the functions
+    that may leave their caller; what the C cannot say of the stack, a line each)"""
     originals = {entry: copy.deepcopy(function.blocks) for entry, function in built.items()} if ASSEMBLY_STACKS else {}
     for function in built.values():
         stack.analyse(function)
+    returns, problems = None, []
     if ASSEMBLY_STACKS:
-        force_memory_stacks(built, originals)
-    stack.link_caller_exits(built)
+        try:
+            returns = stack.Returns(originals, {entry: function.name for entry, function in built.items()})
+        except stack.StackError as problem:
+            raise SystemExit(str(problem))
+        memory = force_memory_stacks(built, originals, returns)
+        problems = returns.problems(memory)
+        for entry in memory:
+            returns.mark(built[entry])
+    return returns, stack.link_caller_exits(built), problems
+
+
+def analyse(program, built):
+    """Stack slots, preserved registers and the data flow summaries, in place"""
+    problems = follow_stacks(built)[2]
+    if problems:
+        raise SystemExit("\n".join(["what the C cannot say of the stack (--stacks lists the rest):"] + problems))
     flow = dataflow.Program(built, program.analysis, interrupt_handlers(program), signatures.CONTEXT)
     signatures.OPEN = open_entries(program, built)
     flow.declared = declared_results(program, signatures.OPEN)
@@ -215,14 +236,15 @@ def analyse(program, built):
     return flow
 
 
-def force_memory_stacks(built, originals):
+def force_memory_stacks(built, originals, returns):
     """A function whose stack is in memory and that leaves its caller's elsewhere than the call found it (results
-    handed back on the stack, a return past its caller: stack.follow_memory_stack) has callers whose stack is in
-    memory as well, for it to find there what they left or to leave there what they find: those whose slots could
-    follow theirs are analysed again, from their blocks as lifted, with their stack in memory (ASSEMBLY_STACKS)"""
+    handed back on the stack, a return past its caller: 'returns', the program's stack.Returns) has callers whose
+    stack is in memory as well, for it to find there what they left or to leave there what they find: those whose
+    slots could follow theirs are analysed again, from their blocks as lifted ('originals'), with their stack in
+    memory (ASSEMBLY_STACKS). The functions whose stack is in memory then"""
     while True:
         reaching = {entry for entry, function in built.items()
-                    if getattr(function, "memory_stack", False) and not getattr(function, "stack_neutral", True)}
+                    if getattr(function, "memory_stack", False) and not returns.neutral(entry)}
         callers = set()
         for entry, function in built.items():
             if getattr(function, "memory_stack", False):
@@ -238,7 +260,7 @@ def force_memory_stacks(built, originals):
                     if {target & 0xFFFFFF for target in targets} & reaching:
                         callers.add(entry)
         if not callers:
-            return
+            return {entry for entry, function in built.items() if getattr(function, "memory_stack", False)}
         for entry in callers:
             function = built[entry]
             function.blocks = copy.deepcopy(originals[entry])
@@ -437,6 +459,19 @@ def carry(program, built, flow, found):
     flow.conditions_recovered = recovered
     return flow, signatures.compute(flow), {number: (key[0], None if key[1] is None else program.names[key[1]])
                                             for number, key in sorted(used.items())}
+
+
+def report_stacks(program):
+    """--stacks: what stack_report.py says of the program's stack; 1 when a function does not lift or there is
+    something the C cannot say"""
+    if not ASSEMBLY_STACKS:
+        raise SystemExit("--stacks: the profile has no ASSEMBLY_STACKS")
+    built, failures = build_functions(program)
+    returns, exiting, problems = follow_stacks(built)
+    print("\n".join(stack_report.lines(built, returns, exiting, problems)))
+    for entry, problem in failures:
+        print(f"does not lift: {entry:06X}  {problem}")
+    return 1 if failures or problems else 0
 
 
 def check(program):
@@ -1079,12 +1114,15 @@ def main(arguments):
             else:
                 variables_path = value
     checking = "--check" in arguments
+    stacks = "--stacks" in arguments
     tracing = "--trace" in arguments
-    arguments = [argument for argument in arguments if argument not in ("--check", "--checks", "--trace")]
+    arguments = [argument for argument in arguments if argument not in ("--check", "--stacks", "--checks", "--trace")]
     configure()
     started = time.time()
     program = load_program(Path(arguments[0]) if arguments else ROOT / "rom")
     print(f"analysis:   {len(program.entries)} functions, {time.time() - started:.0f} s")
+    if stacks:
+        return report_stacks(program)
     if checking:
         return check(program)
     return write_c(program, out_dir, variables_path, tracing)
