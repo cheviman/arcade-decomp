@@ -156,6 +156,18 @@ RECORD_ARRAYS = {}             # (struct, offset) -> (name, records): the record
                                # of 'bits' (None: it goes on past the record's end), read STRUCT(p)->field[i]
 MEMBERS = {}                   # struct -> {offset: (name, structure, count)}: a structure inside another
                                # (symbols.txt "member"), read outer->name.field or outer->name[k].field
+LINK_RECORDS = {}              # struct -> [(name, offset, what, detail, count)]: the record kinds of the program ROM's
+                               # whose records the game's loader makes as native structs (memory.ROM_LINK_RECORDS;
+                               # decompile.py): what is "link" (detail the kind it leads to) or "value" (detail
+                               # (bits, signed)); count None for one value, n for an array of n, 0 for an array
+                               # past the record's end
+LINK_MIXED = {}                # (struct, member) -> the number's name: a link member of those that holds a number at
+                               # other times (memory.ROM_LINK_MIXED), read in place by that name
+LINK_TABLE_KINDS = {}          # name -> the kind of LINK_RECORDS a table of links (LINK_TABLES) leads to, or None
+                               # where its records are read in place (decompile.py; memory.table_registry)
+RECORD_ARRAY_READS = False     # a constant read past a record whose records follow it (RECORD_ARRAYS) is a field of
+                               # one of them, through the record's member (frames->pieces[0].sprite), not a field of
+                               # the next record of its run (decompile.py: with memory.ROM_LINK_RECORDS on)
 
 
 BASES = {}                     # name -> address of the program's data, for "STRUCT@NAME" (decompile.py)
@@ -782,6 +794,28 @@ def target_of(address, state, bits):
     return found[0] if found is not None and found[1] == bits else None
 
 
+def records_after_access(address, state):
+    """access()'s answer for a constant read past a record whose records of another structure follow it
+    (RECORD_ARRAYS), from the record's start, with RECORD_ARRAY_READS on: a field of one of those records, reached
+    through the record's member for them (frames->pieces[0].sprite; the note's eighth element says so, for emit's
+    field_access and pointer_locals); None for any other access."""
+    if not RECORD_ARRAY_READS or not isinstance(address, ir.Op) or address.name != "add" \
+            or not isinstance(address.args[1], ir.Const) or not isinstance(address.args[0], ir.Reg):
+        return None
+    kind = state.get(address.args[0].index)
+    if kind is None or kind[0] not in STRUCTS or kind[1] != 0 or (kind[0], STRUCTS[kind[0]]) not in RECORD_ARRAYS:
+        return None
+    offset = address.args[1].value
+    if offset < STRUCTS[kind[0]] or offset >= 0x80000000:
+        return None
+    name, records = RECORD_ARRAYS[(kind[0], STRUCTS[kind[0]])]
+    record, inside = divmod(offset - STRUCTS[kind[0]], STRUCTS[records])
+    found = in_field_array(records, inside, address.args[0], 0, None)
+    if found[1] != inside:
+        return None
+    return found[:5] + (ir.Const(record, 32), None, (kind[0], name))
+
+
 def access(address, state, zeros=None):
     """(struct, offset of the field, base register, how far into the struct the base points, the family of
     the structure or None) for a memory access at 'address', or None. Through a pointer to a variable:
@@ -796,6 +830,9 @@ def access(address, state, zeros=None):
         if rebuilt != address:
             folded = ir.rebuild(rebuilt, fold)
             return ("global", folded)
+    found = records_after_access(address, state)
+    if found is not None:
+        return found
     # a record by its number, or an element of a field that is an array, before "into the ROM, no more": a
     # table of records plus a row and a column is both
     found = indexed_access(address, state, zeros=zeros)
@@ -1893,6 +1930,8 @@ class Layouts:
             size = STRUCTS[struct]
             if struct in ELEMENTS:
                 continue    # (an array of plain values: no structure)
+            if struct in LINK_RECORDS:
+                continue    # (a native struct the loader fills: below, outside the packing)
             fields = self.fields.get(struct, {})
             if struct not in self.names:
                 self.names[struct], self.signed[struct] = {}, {}
@@ -1933,9 +1972,41 @@ class Layouts:
             lines.append("")
         lines.append("#pragma pack(pop)")
         lines.append("")
+        if LINK_RECORDS:
+            lines += ["/* the records of the program's data the loader makes as native structs (memory.ROM_LINK_RECORDS):",
+                      "   their links the pointers the C keeps, their values at their C widths, laid out as the host does;",
+                      "   the chips' bytes stay in the pieces, and table.c's game_record_kinds say where each member comes",
+                      "   from */"]
+            for struct in order:
+                if struct not in LINK_RECORDS:
+                    continue
+                lines += [f"struct {struct}", "{"]
+                for name, offset, what, detail, count in LINK_RECORDS[struct]:
+                    if what == "link":
+                        pointed = f"const struct {detail} *" if detail not in ELEMENTS \
+                            else f"const {element_ctype(detail, self.TYPES)} *"
+                        if count == 0:
+                            # (the links after the record: the loader's array of pointers, and the words in place
+                            # where they hold a number at other times, LINK_MIXED)
+                            lines.append(f"\t{pointed}const *{name};")
+                            number = LINK_MIXED.get((struct, name))
+                            if number is not None:
+                                lines.append(f"\tconst {'int' if self.signed[struct][offset] else 'uint'}32_t *{number};")
+                            continue
+                        lines.append(f"\t{pointed}{name};" if count is None else f"\t{pointed}{name}[0x{count:X}];")
+                        continue
+                    bits, signed = detail
+                    kind = f"int{bits}_t" if signed else f"uint{bits}_t"
+                    lines.append(f"\t{kind} {name};" if count is None else f"\t{kind} {name}[0x{count:X}];")
+                lines += ["};", ""]
+            lines += ["/* the kinds, by the number table.c's descriptors (game_record_kinds) and the loader (rom_view) know",
+                      "   them by */",
+                      "enum rom_record_kind", "{"]
+            lines += [f"\tROM_RECORD_{struct}," for struct in order if struct in LINK_RECORDS]
+            lines += ["\tROM_RECORD_COUNT", "};", ""]
         for struct, size in STRUCTS.items():
-            if struct in ELEMENTS:
-                continue
+            if struct in ELEMENTS or struct in LINK_RECORDS:
+                continue    # (a native struct has no size of the program's)
             what = "the program ROM's records" if struct in ROM_STRUCTS else \
                 "the board's memory" if struct in BOARD_STRUCTS else "the game's blocks"
             lines.append(f"_Static_assert(sizeof(struct {struct}) == 0x{size:X}, "
@@ -1945,6 +2016,8 @@ class Layouts:
                              f"\"{name} at its place in struct {struct}\");")
         lines.append("")
         for struct in STRUCTS:
+            if struct in LINK_RECORDS:
+                continue    # (no view is made from an address: the loader makes them)
             lines.append(f"#define {struct.upper()}(address) ({self.pointer_type(struct)}(address))")
         if RECORD_TABLES:
             lines += ["", "/* the program ROM's tables of records, by name: name[i].field */"]

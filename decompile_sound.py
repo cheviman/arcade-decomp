@@ -99,6 +99,8 @@ def configure():
     memory.ROM_FIELD_SYNCS = frozenset()
     memory.ROM_LINK_TABLES = frozenset()
     memory.ROM_LINK_NUMBERS = frozenset()
+    memory.ROM_LINK_RECORDS = frozenset()
+    memory.ROM_LINK_MIXED = {}
 
 
 def build_functions(program):

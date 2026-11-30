@@ -131,7 +131,8 @@ def parse_layout(attributes, where):
 
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
-              "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "exit", "member")    # names for the decompiled C (load_names; file lines:
+              "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "exit", "member",
+              "handback")    # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
 
@@ -232,6 +233,11 @@ class Names(NamedTuple):
                             # MACRO(value, ...) (window lines)
     record_array_names: dict = None  # (struct, offset) -> the name of the record_arrays' field ('field STRUCT OFFSET
                                      # NAME STRUCT2[]'): the C reads the records through it (crash_physics->crash_entries)
+    handbacks: dict = None  # (function name, register number) -> (name, structure or None): a register the function
+                            # takes as one value and hands back as another ('handback FUNCTION RN NAME [STRUCT]'):
+                            # what comes in is a parameter by value (its param line's name), what goes out a result
+                            # of its own, NAME, a pointer to STRUCT where one is given (race_car_put_frame's R13: the
+                            # palette's number in, the palette's words out)
 
 
 def load_names(path, registers=None):
@@ -309,7 +315,7 @@ def load_names(path, registers=None):
     'registers' ({name: number}) lets param and local lines name a register by its name (hl, iy) on a
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
-                  set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {})
+                  set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {}, handbacks={})
     registers = registers or {}
 
     def register_number(text):
@@ -449,6 +455,14 @@ def load_names(path, registers=None):
             if len(parts) == 5:
                 names.param_structs[(parts[1], register_number(parts[2]))] = parts[4]
             continue
+        if parts[0] == "handback":
+            if len(parts) not in (4, 5) or register_number(parts[2]) is None or not parts[3].isidentifier():
+                raise SystemExit(f"{where}: expected 'handback FUNCTION RN NAME [STRUCT]'")
+            key = (parts[1], register_number(parts[2]))
+            if key in names.handbacks:
+                raise SystemExit(f"{where}: {parts[1]}'s {parts[2]} is handed back as '{names.handbacks[key][0]}' already")
+            names.handbacks[key] = (parts[3], parts[4] if len(parts) == 5 else None)
+            continue
         if parts[0] == "local":
             spots = parts[2].split(",") if len(parts) in (5, 6) else []
             value = parts[3] if len(parts) in (5, 6) else ""
@@ -558,6 +572,10 @@ def load_names(path, registers=None):
     for (pointed, _) in list(names.targets.values()) + list(names.scoped_targets.values()):
         if not structure(pointed) and pointed not in ("rom", "io"):
             raise SystemExit(f"{path.name}: points at '{pointed}', which is no struct (nor 'rom' or 'io')")
+    for (function, register), (_name, pointed) in names.handbacks.items():
+        if pointed is not None and pointed not in names.structs:
+            raise SystemExit(f"{path.name}: {function}'s R{register} is handed back as a pointer to '{pointed}', which is "
+                             "no struct")
     for (function, _), pointed in names.param_structs.items():
         if not structure(pointed) and pointed not in ("rom", "io"):
             raise SystemExit(f"{path.name}: a parameter of {function} points at '{pointed}', which is no struct "

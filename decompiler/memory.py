@@ -131,6 +131,20 @@ ROM_LINK_TABLES = frozenset()
 # holds (its result handed back through a pointer, race_car_put_frame's *p_palette): address_of(NAME[i]). Every
 # other read as a number stops the decompile, and so does a pair that no read uses
 ROM_LINK_NUMBERS = frozenset()
+# the record kinds of the program ROM's data whose records the game's loader makes as native structs (a descriptor
+# each in table.c, game_record_kinds: where each member lies in the V70's record and in the struct, and the kind
+# its link leads to), their links the pointers the C keeps: car_handling->steering[wheel], not
+# WHEEL_STEERING(car_handling->steering)[wheel]. Every way the C reaches a record of such a kind gives the view: a
+# table of links (ROM_LINK_TABLES), a table of records, a ROM field, a typed local or parameter; the pieces keep the
+# chips' bytes. A record of the kind read as bytes, a member read at another width, a pointer to one made from a
+# number (rom_pointer, a data_at cast, record_at) stops the decompile: nothing is half native. Needs LOADED_TABLES.
+# Empty: off
+ROM_LINK_RECORDS = frozenset()
+# "kind.member": the number's name, for a link member of a kind of ROM_LINK_RECORDS that is an array past the
+# record's end and holds a number at other times (sprite_animation's frames: a frame's link when positive, else an
+# order): the C reads frames[i] where it wants the pointer (NULL where the entry is no link) and frame_orders[i],
+# the words in place, where it wants the number. Empty: none
+ROM_LINK_MIXED = {}
 # (function, name): the clears of an object's bytes the C follows by making the object's host part again from
 # its bytes: after each call of the function or helper 'name' in 'function', the object at the call's first
 # argument (an address: object_sync_at), and after each store of struct object's own member 'name' there (the last
@@ -974,6 +988,61 @@ def table_registry(tables, digits, prefix="game"):
                   f"const void **const {prefix}_link_tables[] =", "{"]
         lines += [f"\t&{name}_data," for name in links]
         lines += ["};", "", f"const size_t {prefix}_link_table_count = {len(links)};"]
+    if pointers.LINK_RECORDS:
+        lines += record_kinds(links, tables, prefix)
+    return lines
+
+
+def record_kinds(links, tables, prefix):
+    """The C of the registry of the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS,
+    pointers.LINK_RECORDS): the kind each table of links leads to, a descriptor for each kind (its members: where
+    each lies in the V70's record and in the struct, what it is, the kind its link leads to), and the tables of
+    records of those kinds."""
+    def kind_name(kind):
+        return f"ROM_RECORD_{kind}" if kind in pointers.LINK_RECORDS else "ROM_RECORD_NONE"
+
+    lines = ["", "/* the kinds those tables lead to: the loader makes pointers to native records (game_record_kinds)",
+             "   where the kind is one, to the pieces' bytes elsewhere (ROM_RECORD_NONE) */",
+             f"const unsigned {prefix}_link_table_kinds[] =", "{"]
+    lines += [f"\t{kind_name(pointers.LINK_TABLE_KINDS.get(name))}," for name in links]
+    lines += ["};", "",
+              "/* the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS): each member's place",
+              "   in the record as the V70 holds it and in the struct, what it is (a value, a link, the links after",
+              "   the record, the words after it in place), its width and count, and the kind its link leads to */"]
+    for kind, members in sorted(pointers.LINK_RECORDS.items()):
+        rows = []
+        for name, offset, what, detail, count in members:
+            place = f"offsetof(struct {kind}, {name})"
+            if what == "link" and count == 0:
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINKS_AFTER, 4u, 0u, {kind_name(detail)} }},")
+                number = pointers.LINK_MIXED.get((kind, name))
+                if number is not None:
+                    rows.append(f"\t{{ 0x{offset:02X}u, offsetof(struct {kind}, {number}), ROM_MEMBER_WORDS_AFTER, 4u, 0u, "
+                                "ROM_RECORD_NONE },")
+                continue
+            if what == "link":
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINK, 4u, {count or 1}u, {kind_name(detail)} }},")
+                continue
+            rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_VALUE, {detail[0] // 8}u, {count or 1}u, ROM_RECORD_NONE }},")
+        lines += [f"static const rom_record_member {kind}_members[] =", "{"] + rows + ["};", ""]
+    lines += [f"const rom_record_kind {prefix}_record_kinds[ROM_RECORD_COUNT] =", "{"]
+    for kind, members in sorted(pointers.LINK_RECORDS.items()):
+        count = sum(2 if what == "link" and c == 0 and (kind, name) in pointers.LINK_MIXED else 1
+                    for name, _offset, what, _detail, c in members)
+        lines.append(f"\t[ROM_RECORD_{kind}] = {{ \"{kind}\", 0x{pointers.STRUCTS[kind]:X}u, sizeof(struct {kind}), "
+                     f"{kind}_members, {count}u }},")
+    lines += ["};", "", f"const size_t {prefix}_record_kind_count = ROM_RECORD_COUNT;"]
+    records = [(name, struct) for _address, (name, struct) in sorted(pointers.RECORD_TABLES.items())
+               if struct in pointers.LINK_RECORDS and any(name == other for _a, other in tables)]
+    lines += ["", "/* the tables of records of those kinds (table NAME KIND): the loader sets their pointers to the",
+              "   native records */"]
+    if records:
+        lines += [f"const game_record_table {prefix}_record_tables[] =", "{"]
+        lines += [f"\t{{ &{name}_data, ROM_RECORD_{struct} }}," for name, struct in records]
+        lines += ["};"]
+    else:
+        lines.append(f"const game_record_table {prefix}_record_tables[1] = {{ {{ NULL, ROM_RECORD_NONE }} }};")
+    lines += ["", f"const size_t {prefix}_record_table_count = {len(records)};"]
     return lines
 
 
