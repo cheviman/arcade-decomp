@@ -781,6 +781,7 @@ def twin(function, notes):
     know as they know the original: its nodes are its own, the notes about them the original's."""
     made = {}
     copied = copy.deepcopy(function, made)
+    structure.KEPT.append((made, copied))    # (the notes know the copy's nodes by their id)
     for note in notes:
         for key in list(note):
             if isinstance(key, int) and key in made:
@@ -888,7 +889,8 @@ def rom_code_lists(program, code_addresses):
 
 class OtherWayRefused(Exception):
     """A way of writing a function other than its first that the ROM fields' checks refuse (their SystemExit
-    'ROM_FIELDS: ...'): pointers.py's notes are the first way's, so the other is skipped."""
+    'ROM_FIELDS: ...') or the tables of links' ('ROM_LINK_TABLES: ...'): pointers.py's notes are the first way's,
+    so the other is skipped."""
 
 
 def other_way(writer):
@@ -897,7 +899,7 @@ def other_way(writer):
     try:
         return writer.write()
     except SystemExit as stop:
-        if isinstance(stop.code, str) and stop.code.startswith("ROM_FIELDS:"):
+        if isinstance(stop.code, str) and stop.code.startswith(("ROM_FIELDS:", "ROM_LINK_TABLES:")):
             raise OtherWayRefused(stop.code) from None
         raise
 
@@ -1094,6 +1096,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                               signatures.CONTEXT, known.targets, hints, site_hints, scoped_targets, families,
                               global_families)
     fields, accesses = typing.run()
+    for entry, function in built.items():
+        structure.keep_noted(function, (live_after[entry], fields[entry]))
     through = [(hit[1], hit[2]) for found_fields in fields.values() for hit in found_fields.values()
                if hit[0] == "global"]
     data_names = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "data"}
@@ -1296,6 +1300,24 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         emitter.record_fields = []
         emitter.global_fields = []
         emitter.rom_mixed = {}
+    # the tables of links the loader makes arrays of pointers of: each one's kind, from its line of symbols.txt
+    pointers.LINK_TABLES = {}
+    emitter.link_tables = {}
+    for name in sorted(memory.ROM_LINK_TABLES):
+        if not memory.LOADED_TABLES:
+            raise SystemExit("ROM_LINK_TABLES: the game's loader makes them (memory.LOADED_TABLES)")
+        key = next((("global", address) for address, item in named.tables.items() if item.name == name
+                    and item.bits == 32), None)
+        key = key or next(((kind, 0) for other, kind in known.record_tables.values()
+                           if other == name and kind in known.arrays), None)
+        target = known.targets.get(key) if key is not None else None
+        if target is None or target[1] != 32:
+            raise SystemExit(f"ROM_LINK_TABLES: {name} is no table of 32-bit links")
+        kind = pointers.link_kind(target[0])
+        if kind[0] not in pointers.ROM_STRUCTS or kind[1] or len(kind) != 2:
+            raise SystemExit(f"ROM_LINK_TABLES: {name}'s links lead to no record of the program ROM's")
+        pointers.LINK_TABLES[name] = emitter.pointer_ctype(kind[0])
+        emitter.link_tables[name] = kind[0]
     if memory.CODE_TABLES:
         # (a table of code holds functions' numbers: nothing of it is ROM data the assets supply)
         if not memory.CODE_FIELDS:
@@ -1565,6 +1587,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for entry in set(joined) | set(redispatched) | split:
         if entry in texts and emitter.shared_results.get(emitter.names.get(entry)):
             texts[entry] = writers[entry].write()
+    for function, name in sorted(memory.ROM_LINK_NUMBERS - emitter.link_numbers_used):
+        raise SystemExit(f"ROM_LINK_TABLES: ({function}, {name}) of ROM_LINK_NUMBERS is no read of the C")
     for function, name in sorted(memory.ROM_FIELD_SYNCS):
         # (a pair that syncs nothing: a name misspelt, or a clear the C writes another way)
         lines = next((texts[entry] for entry in texts if emitter.names.get(entry) == function), "").splitlines()

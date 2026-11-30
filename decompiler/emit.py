@@ -378,7 +378,8 @@ class Names:
         if found is not None and found[0] in self.writer.walks and self.writer.walk_offset(node.index):
             return None
         if found is None:
-            return self.rom_field_pointer(node)    # (a ROM field's: its pointer in the host part)
+            # (a ROM field's: its pointer in the host part; a table of links': its element)
+            return self.rom_field_pointer(node) or self.link_pointer(node)
         return found[0]
 
     def rom_field_pointer(self, node):
@@ -393,6 +394,11 @@ class Names:
         place = writer.memory(node.address, node.bits, id(node))
         field = writer.rom_field(place[0]) if place is not None else None
         return writer.rom_host(field[0], field[1], field[2]) if field is not None else None
+
+    def link_pointer(self, node):
+        """The C of the pointer 'node' reads whole out of a table of links (memory.ROM_LINK_TABLES), else None."""
+        found = self.writer.link_element(node)
+        return found[0] if found is not None else None
 
     def mixed_zero(self, node):
         """The C of the number of a field that holds a link or a number (memory.ROM_MIXED) that 'node' reads,
@@ -424,6 +430,13 @@ class Names:
             if number is not None:
                 return number, False    # (a field that holds a number at times, read as one: the bytes')
             raise SystemExit(f"ROM_FIELDS: {self.writer.function.name}: {found[0]} read as a number")
+        table = self.writer.link_table_of(found[0]) if found is not None else None
+        if table is not None:
+            pair = (self.writer.function.name, table)
+            if pair in memory.ROM_LINK_NUMBERS and self.writer.link_element(load) is not None:
+                self.writer.emitter.link_numbers_used.add(pair)
+                return f"address_of({found[0]})", False
+            raise SystemExit(f"ROM_LINK_TABLES: {self.writer.function.name}: {found[0]} read as a number")
         if found is not None and found[0].startswith(("AS", "AT")) and cprint.part_read(found[0]) is None:
             composed = self.writer.composed_read(load.address, load.bits, id(load))
             if composed is not None:
@@ -1353,9 +1366,10 @@ class FunctionWriter:
                         added = True
                 if not added:
                     break
-            if self.emitter.rom_fields or self.emitter.record_fields:
-                # (the ROM fields' closure: a variable a ROM field's pointer is read into or stored from, every
-                # definition of which is a link of one kind of the program's data, is a pointer of that kind)
+            if self.emitter.rom_fields or self.emitter.record_fields or self.emitter.link_tables:
+                # (the ROM fields' closure: a variable a ROM field's pointer is read into or stored from, or an
+                # element of a table of links is read into, every definition of which is a link of one kind of
+                # the program's data, is a pointer of that kind)
                 linked = self.rom_field_variables()
                 rom_closure = self.__dict__.setdefault("rom_closure_locals", set())
                 while True:
@@ -1416,6 +1430,12 @@ class FunctionWriter:
         for block in self.function.blocks.values():
             for statement in block.statements:
                 self.current = statement
+                if isinstance(statement, ir.SetReg) and self.emitter.link_tables:
+                    # (a variable a table of links' element is read into: text = test_mode_menu_headings[heading])
+                    link = self.link_element(statement.value)
+                    if link is not None:
+                        found.setdefault(self.vars.def_name(statement, statement.index), set()).add(link[1])
+                        continue
                 if isinstance(statement, ir.SetReg) and isinstance(statement.value, ir.Load):
                     kind = self.rom_field_kind(self.fields.get(id(statement.value)))
                     if kind is not None and self.emitter.rom_mixed:
@@ -1741,6 +1761,75 @@ class FunctionWriter:
             return f"({self.emitter.pointer_ctype(struct)}){name}"
         return f"{self.pointer_from(struct)}({name})"
 
+    def link_table_of(self, text):
+        """The table of links (memory.ROM_LINK_TABLES) 'text', the C of a read, reads an element of, NAME[i]
+        (NAME where it is read whole), or a part of one (TABLE16(NAME, i), AS16(NAME[i])); None for any other
+        read, one through an element's pointer too (NAME[i]->member, NAME[i][j])."""
+        if not self.emitter.link_tables:
+            return None
+        found = re.match(r"(?:[A-Z]+[0-9]+S?[(])?([A-Za-z_][A-Za-z_0-9]*)", text)
+        if found is None or found.group(1) not in self.emitter.link_tables:
+            return None
+        rest, depth = text[found.end():], 0
+        for index, char in enumerate(rest):
+            depth += (char == "[") - (char == "]")
+            if depth == 0:
+                if char == "]" and rest[index + 1:index + 2] in ("[", "-"):
+                    return None
+                break
+        return found.group(1)
+
+    def link_element(self, node):
+        """(C, structure) of the pointer 'node' reads when it is a whole element of a table of links
+        (memory.ROM_LINK_TABLES): (sprite_palettes[current_object->palette], sprite_palette_words); else None."""
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits") and node.bits >= 32:
+            node = node.args[0]
+        if not self.emitter.link_tables or not isinstance(node, ir.Load) or node.bits != pointers.POINTER_BITS:
+            return None
+        place = self.memory(node.address, node.bits, id(node))
+        name = self.link_table_of(place[0]) if place is not None else None
+        if name is None or not place[0].startswith(name):
+            return None    # (a part of one, which nothing may read)
+        return place[0], self.emitter.link_tables[name]
+
+    def link_moved(self, node, offset, struct):
+        """C for a pointer to a 'struct' the sum 'node' and 'offset' bytes more give from an element of a table of
+        links (link_element): the element plus the whole elements of its kind each term is, or the record a
+        number of bytes into what it points at (record_at) where a term is not whole ones (pointers.
+        RECORD_OFFSETS); None where 'node' has no such element."""
+        terms = []
+
+        def gather(part):
+            nonlocal offset
+            if isinstance(part, ir.Op) and part.name == "add" and part.bits == pointers.POINTER_BITS:
+                gather(part.args[0])
+                gather(part.args[1])
+            elif isinstance(part, ir.Const):
+                offset += part.value - (1 << 32 if part.value >= 0x80000000 else 0)
+            else:
+                terms.append(part)
+        gather(node)
+        links = [(term, self.link_element(term)) for term in terms]
+        links = [(term, found) for term, found in links if found is not None]
+        if not links:
+            return None
+        link, (text, held) = links[0]
+        size = pointers.STRUCTS[struct]
+        if len(links) > 1 or held != struct:
+            raise SystemExit(f"ROM_LINK_TABLES: {self.function.name}: {text}, a pointer to {held}, read as one to {struct}")
+        others = [term for term in terms if term is not link]
+        counts = [pointers.scaled_count(term, size) for term in others]
+        if offset % size or None in counts:
+            if offset or not pointers.RECORD_OFFSETS or not others:
+                raise SystemExit(f"ROM_LINK_TABLES: {self.function.name}: {text} moved by what is no whole number of "
+                                 f"{struct}")
+            return self.record_bytes(text, others)
+        records = offset // size
+        text += f" + {records}" if records > 0 else f" - {-records}" if records < 0 else ""
+        for count in counts:
+            text += f" + {self.printer.wrap(self.printer.any(count), cprint.ADD)}"
+        return text
+
     def rom_field(self, text):
         """(base, family, member, struct, bias) when text ends with ->{family}.{member} of a ROM field, or
         with ->{member} or .{member} of a structure's with no families (family None, base a pointer to the
@@ -1961,6 +2050,10 @@ class FunctionWriter:
                     raise SystemExit(f"ROM_FIELDS: {self.function.name}: {host} read as a pointer to {struct} moved "
                                      f"by {self.expr(count)} bytes, no count of whole records")
                 return f"{host} + {records}"
+        if self.emitter.link_tables:
+            moved = self.link_moved(base, offset, struct)
+            if moved is not None:
+                return moved
         if isinstance(node, ir.Const) and memory.CODE_LIST_ELEMENTS is not None \
                 and struct == memory.CODE_LIST_ELEMENTS and node.value in self.emitter.code_lists:
             return self.emitter.code_lists[node.value][0]
@@ -3203,6 +3296,11 @@ class FunctionWriter:
                     if fstruct == struct:
                         held = (self.rom_host(base_text, family, member), struct)
                         kept = True
+        if not kept and table is None and block is None and not base_offset:
+            # through a pointer a table of links holds (sprite_animations[animation]->frame_time)
+            link = self.link_element(base)
+            if link is not None and link[1] == struct:
+                held, kept = link, True
         if table is not None:
             # a table of records by its name: hud_gauge_positions_3p[player].y
             pointer = table[0]
@@ -4939,6 +5037,9 @@ class Emitter:
         self.record_structs = set()  # the structures of record_fields with a host part in the state (not views)
         self.global_fields = []     # (name, address, ctype, bias, struct) of its global.NAME entries
         self.rom_mixed = {}         # (struct or "global", link member) -> the number's name (memory.ROM_MIXED)
+        self.link_tables = {}       # name -> structure: the tables of links the loader makes arrays of pointers of
+        #                             (memory.ROM_LINK_TABLES)
+        self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.global_place_names = {}    # each name the C gives a global_fields place -> its entry's name
         self.unsynced_stores = {}   # entry -> [(place, offset, size, own)]: stores over a slot of another family's
         #                             ROM field with no sync (object_store_sync), for write_c's check

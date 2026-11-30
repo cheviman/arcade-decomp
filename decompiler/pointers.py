@@ -140,6 +140,8 @@ ELEMENTS = {}                  # structure -> element type: an array of one valu
 UNALIGNED = set()              # of those, the ones the program keeps at addresses that are not a multiple of
                                # their width ("elements ... unaligned"): read through a type of alignment 1
 RECORD_TABLES = {}             # program ROM address -> (name, ROM structure): a table of records, name[i].field
+LINK_TABLES = {}               # name -> the C type of its links: a table of links the game's loader makes an array of
+                               # pointers of (memory.ROM_LINK_TABLES; decompile.py)
 RECORD_POINTERS = False        # a pointer the C keeps to a record of one of those tables, the table's address
                                # plus whole records, reads &name[i] (the table itself) rather than rom_pointer()
 RECORD_OFFSETS = False         # with RECORD_POINTERS: a number of records worked out in fewer bits ((uint8_t)(x *
@@ -1952,6 +1954,9 @@ class Layouts:
                 lines.append(f"#define {name}_ADDRESS 0x{address:0{digits}X}u")
                 if memory.LOADED_TABLES:
                     lines.append(f"extern const void *{name}_data;")
+                    if name in LINK_TABLES:
+                        lines.append(f"#define {name} (({LINK_TABLES[name]}const *){name}_data)")
+                        continue
                     lines.append(f"#define {name} ({self.pointer_type(struct).rpartition(')')[0]})({name}_data))")
                     continue
                 lines.append(f"#define {name} ({self.pointer_type(struct)}({name}_ADDRESS))")

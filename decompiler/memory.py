@@ -121,6 +121,16 @@ ROM_FIELDS = frozenset()
 # bytes'; a test for 0 tests both (pointer == NULL && number == 0). The projection writes the pointer's address only
 # when there is one, and takes the bytes back as a link when they hold an address of the program's data. Empty: off
 ROM_MIXED = {}
+# the tables of the program ROM's data that hold links (32-bit addresses of its data; symbols.txt types them: a
+# u32 table with a target, or a table of an elements kind with one) and that the C reads as arrays of pointers: the
+# game's loader makes each one's array from its piece of the assets (table.c's game_link_tables names them), and the
+# C reads the pointer, car_handlings[model]->steering. A read of one as a number, or moved by what is no whole
+# number of elements, stops the decompile. Needs LOADED_TABLES. Empty: off
+ROM_LINK_TABLES = frozenset()
+# (function, table): the reads of a table of ROM_LINK_TABLES that function still needs as the number the original
+# holds (its result handed back through a pointer, race_car_put_frame's *p_palette): address_of(NAME[i]). Every
+# other read as a number stops the decompile, and so does a pair that no read uses
+ROM_LINK_NUMBERS = frozenset()
 # (function, name): the clears of an object's bytes the C follows by making the object's host part again from
 # its bytes: after each call of the function or helper 'name' in 'function', the object at the call's first
 # argument (an address: object_sync_at), and after each store of struct object's own member 'name' there (the last
@@ -787,6 +797,12 @@ class Memory:
         if item.signed:
             kind = kind[1:]
         constness = "const " if macro == ROM_MACRO else ""
+        if macro == ROM_MACRO and item.name in pointers.LINK_TABLES:
+            pointed = pointers.LINK_TABLES[item.name] + "const *"    # (an array of the loader's pointers)
+            cast = f"({pointed}){item.name}_data"
+            return [f"#define {item.name}_ADDRESS 0x{item.address:0{ADDRESS_DIGITS}X}u",
+                    f"extern const void *{item.name}_data;",
+                    f"#define {item.name} " + (f"({cast})" if item.indexed else f"(*{cast})")]
         lines = [f"#define {item.name}_ADDRESS 0x{item.address:0{ADDRESS_DIGITS}X}u"]
         if item.state:
             return lines    # (a field of the game's state: state_declaration())
@@ -951,6 +967,13 @@ def table_registry(tables, digits, prefix="game"):
               f"const {prefix}_table {prefix}_tables[] =", "{"]
     lines += [f"\t{{ \"{name}\", 0x{address:0{digits}X}u, &{name}_data }}," for address, name in tables]
     lines += ["};", "", f"const size_t {prefix}_table_count = {len(tables)};"]
+    links = [name for _, name in tables if name in pointers.LINK_TABLES]
+    if links:
+        lines += ["", "/* those of them that hold links into the program's data, which the loader makes arrays of",
+                  "   pointers of (memory.ROM_LINK_TABLES) */",
+                  f"const void **const {prefix}_link_tables[] =", "{"]
+        lines += [f"\t&{name}_data," for name in links]
+        lines += ["};", "", f"const size_t {prefix}_link_table_count = {len(links)};"]
     return lines
 
 
