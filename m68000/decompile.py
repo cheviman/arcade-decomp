@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.3.3
+Version:     0.3.4
 Created:     29-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -632,6 +632,7 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     built, failures = build_functions(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
+    decompiler_emit.SIGNED_TABLES = program.analysis.signed_tables()
     flow = analyse(program, built)
     found = signatures.compute(flow)
     carrying = {}

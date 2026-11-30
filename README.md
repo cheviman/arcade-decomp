@@ -44,7 +44,7 @@ Nothing here is a game's: no ROM, no names, no data.
   return address in a register as calls), and `m68000/emit.py` writes them over the board's work RAM, which
   the game keeps the other way round so that a big-endian value is a plain C lvalue of a little-endian host
   (the profile's `WORK_RAM_AREA`, `PROGRAM_AREA`, `HARDWARE`, `EFFECT_READ_AREAS`, `INTERRUPT_STACK_SWITCH`,
-  `SUPERVISOR_CODE`, `TRAP_STATUS`).
+  `SUPERVISOR_CODE`, `TRAP_STATUS`, `SIGNED_CODE_TABLES`).
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as

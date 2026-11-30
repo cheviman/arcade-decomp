@@ -4,7 +4,7 @@
 Name:        function.py
 Description: the 68000 program split into functions, and each one as a control-flow graph of IR blocks for the
              decompiler
-Version:     0.5.0
+Version:     0.5.1
 Created:     29-10-2026
 Modified:    30-11-2026
 Author:      Sebastian Toyos
@@ -74,6 +74,13 @@ EFFECT_READ_AREAS = list(getattr(game_profile, "EFFECT_READ_AREAS", ()))
 # and goes back through the register it popped it into returns (Sunset Riders' 008B5A, which hands its digits back
 # on the stack)
 ASSEMBLY_STACKS = getattr(game_profile, "ASSEMBLY_STACKS", False)
+# the profile's SIGNED_CODE_TABLES, off by default: a jump or call through a table of code whose base, the address the
+# code loads, is inside a table symbols.txt describes (record=4 code=0) past its first entry goes to any of that
+# table's entries, the ones before the base too, which a negative index reads (Sunset Riders' 023620 "lea $2363c.l,
+# A6", 023626 "movea.l (A6,D7.w), A6" with four of the eight entries of 02362C before 02363C). Without it only the
+# entries from the base on are known, and the C does nothing for the others. The C's switch of such a jump is on the
+# address read, not on the index (decompiler/emit.py, SIGNED_TABLES)
+SIGNED_CODE_TABLES = getattr(game_profile, "SIGNED_CODE_TABLES", False)
 # the profile's UNKNOWN_JUMPS_STOP, off by default: a "jmp (An)" the analysis finds no target of, in code a path of
 # its function reaches (Sunset Riders' 0199FE and 019A50, code nothing calls: the register is whatever their caller
 # left there), stops the program at invalid_jump() of the register's value, as a jump through a table past its
@@ -134,6 +141,24 @@ class Found(analysis.Analysis):
             self.computed_targets.add(address & 0xFFFFFF)
         super().enter(address, state, kind)
 
+    def around(self, base):
+        """The entries of the table of code symbols.txt describes that 'base' is inside of, past its first entry
+        (SIGNED_CODE_TABLES), or ()"""
+        if not SIGNED_CODE_TABLES:
+            return ()
+        for start, symbol in self.symbols.items():
+            layout = symbol.layout if symbol.kind == "data" else None
+            if layout is None or layout.count is None or layout.record != 4 or list(layout.code) != [(0, None)]:
+                continue
+            if start < base < start + 4 * layout.count and (base - start) % 4 == 0:
+                return tuple(self.mem.r32(start + 4 * index) & 0xFFFFFF for index in range(layout.count))
+        return ()
+
+    def signed_tables(self):
+        """The bases of the tables of code a negative index reads too (around())"""
+        return frozenset(value for values in self.computed_values.values() for kind, value in values
+                         if kind == analysis.ENTRY and self.around(value))
+
     def targets(self, address):
         """The code a jump or call through a register at 'address' can reach (sorted), from what the register can
         hold: addresses, entries of tables of code, entries of tables of tables, fields of tables of records"""
@@ -147,6 +172,7 @@ class Found(analysis.Analysis):
                     found.add(key(value + offset))
             elif kind == analysis.ENTRY and offset == 0:
                 found.update(self.code_tables.get(value, ()))
+                found.update(self.around(value))
             elif kind == analysis.ENTRY2 and offset == 0:
                 for table in self.table_tables.get(value, ()):
                     found.update(self.code_tables.get(table, ()))

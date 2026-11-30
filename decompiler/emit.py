@@ -2,9 +2,9 @@
 Name:        emit.py
 Description: writes the decompiled functions as C: one C function per V60 function, registers as C
              variables, results through pointers
-Version:     0.2.0
+Version:     0.2.1
 Created:     11-10-2026
-Modified:    29-11-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 Every function becomes "void name(parameters)", or returns the one value it hands back. Its parameters
@@ -264,6 +264,12 @@ NARROW_STORE_PARTS = False
 DEAD_FLAG_RESULTS = False
 
 
+# the bases of tables of code the program reads with a negative index too, set by the decompiler (the 68000's, the
+# profile's SIGNED_CODE_TABLES): a switch on the index has only the cases from 0 on, and an entry before the base that
+# is one after it as well would have its number there and lose the negative one, so theirs is on the address read
+SIGNED_TABLES = frozenset()
+
+
 def switch_index(value, keys, read32):
     """For a jump through a table: (the index the table is read with, {case address: [index numbers]}),
     or None. Two kinds of table: code at base + index * stride (a run of branches), and code addresses
@@ -287,6 +293,8 @@ def switch_index(value, keys, read32):
         if isinstance(address, ir.Op) and address.name == "add":
             left, right = address.args
             base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)
+            if isinstance(base, ir.Const) and (base.value & 0xFFFFFF) in SIGNED_TABLES:
+                return None
             found = (stride_of(offset) or widened_stride(offset)) if isinstance(base, ir.Const) else None
             if found is None and WIDENED_INDEXES and isinstance(base, ir.Const) and not isinstance(offset, ir.Const):
                 # (an offset in bytes the code works out on its own: the switch is on it, its cases the offsets of
