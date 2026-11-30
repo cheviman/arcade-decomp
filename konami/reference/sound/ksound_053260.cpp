@@ -2,9 +2,9 @@
  *    Name:        ksound_053260.cpp
  *    Description: reference sound board of Konami's boards with a Z80, a YM2151 and a K053260 (The Simpsons,
  *                 Sunset Riders): MAME's Z80 and K053260 and ymfm's YM2151, on the board model
- *    Version:     0.2.0
+ *    Version:     0.3.0
  *    Created:     05-11-2026
- *    Modified:    23-11-2026
+ *    Modified:    29-11-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -34,8 +34,12 @@
  *        HALT waits for the first SH1 pulse 4 cycles after the write of FA00 or later, in halted NOPs of 4
  *        cycles, and the NMI is this code's too (11 cycles, to 0066: the core never sees its line either); an
  *        LDIR's every repeat adds 21; the board stops the Z80 where the main loop's top finds its time past the
- *        board's. The game's own sound board keeps the same rules, so the two compare sample for sample. Only
- *        on a board whose Z80 runs on the chips' clock.
+ *        board's. The game's own sound board keeps the same rules, so the two compare sample for sample. On a
+ *        board whose Z80 has a clock of its own (K_SOUND_CPU_CLOCK: Sunset Riders, whose program has no HALT)
+ *        the NMI is the model's another way, as that game's runtime/src/sound_cpu.c has it: its line is up from
+ *        the reset, a write of the arming's address lowers it, the first SH1 pulse 4 Z80 cycles after that
+ *        write or later raises it, and the Z80 takes it where the next block starts, before the IRQ (11 cycles,
+ *        to 0066, IFF1 off until the handler's RETN); a HALT has no rule there and stops the run.
  *    The Z80's RAM is hashed without its stack (<BOARD>_SOUND_STACK_START-END, <board>/sound_board.h), which the
  *    decompiled program does not keep, and with the two ports the Z80 writes (its answers to the main CPU).
  *
@@ -67,7 +71,9 @@
 // has them: the YM2151's outputs 0 and 1 to the left and to the right (K_MIX_FM0_LEFT...) and the K053260's
 // two each to its side (K_MIX_PCM); unset, The Simpsons' (the YM2151's first output to both sides at 0.5, its
 // second nowhere, the K053260's at 0.5)
-#ifndef K_SOUND_CPU_CLOCK
+#ifdef K_SOUND_CPU_CLOCK
+#define K_SOUND_OWN_CLOCK 1     // (the timing model's NMI is then taken where a block starts: see above)
+#else
 #define K_SOUND_CPU_CLOCK KBC(SOUND_CLOCK)
 #endif
 #ifndef K_MIX_FM0_LEFT
@@ -191,6 +197,10 @@ struct
 	bool stop = false;              // the hook stopped the core at the loop's top
 	bool rewind = false;            // the core fetched the loop top's opcode before it stopped
 	bool line = false;              // the main CPU's IRQ, held until the Z80 takes it
+#ifdef K_SOUND_OWN_CLOCK
+	bool nmi_line = true;           // the NMI's line: up from the reset (machine_reset) until the arming's write
+	bool nmi_pending = false;       // it went up: the Z80 takes it where the next block starts
+#endif
 	int previous = -1;              // the instruction before this one
 	uint8_t previous_opcode = 0;
 	const block_timing *current = nullptr;
@@ -596,6 +606,11 @@ void step_timer(uint64_t cycle)
 		// (the timing model raises the NMI itself, at the HALT that waits for it)
 		if (sh1_up && when >= g_nmi_blocked_until && !g_model.on)
 			g_z80->set_input_line(ks::INPUT_LINE_NMI, ks::ASSERT_LINE);
+#ifdef K_SOUND_OWN_CLOCK
+		// (the timing model's line: an edge only where the arming's write lowered it)
+		if (sh1_up && when >= g_nmi_blocked_until && g_model.on && !g_model.nmi_line)
+			g_model.nmi_line = g_model.nmi_pending = true;
+#endif
 		g_now_override = UINT64_MAX;
 		g_timer_steps++;
 	}
@@ -606,6 +621,9 @@ void arm_nmi()
 {
 	if (!g_model.on)
 		g_z80->set_input_line(ks::INPUT_LINE_NMI, ks::CLEAR_LINE);
+#ifdef K_SOUND_OWN_CLOCK
+	g_model.nmi_line = false;
+#endif
 	g_nmi_blocked_until = now() + kNmiBlock;
 }
 
@@ -647,6 +665,21 @@ void start_block(uint16_t pc)
 	{
 		g_fm->fire(g_model.clock);
 		step_timer(g_model.clock);
+#ifdef K_SOUND_OWN_CLOCK
+		if (g_model.nmi_pending)
+		{
+			// the NMI: its cycles, then the handler's first block starts (the core's RETN brings IFF1 back and
+			// returns to this block, which starts again)
+			g_model.nmi_pending = false;
+			g_z80->interrupt_to(kNmiHandler, pc, true);
+			pc = kNmiHandler;
+			g_instruction = place_of(pc);
+			g_executed[g_instruction] = 1;
+			g_model.clock += kNmiCycles;
+			g_model.previous_opcode = 0;
+			continue;
+		}
+#endif
 		if (!g_z80->interrupts_on() || g_model.previous_opcode == 0xFB || !g_model.line)
 			break;
 		// the interrupt: its cycles, the held line down, then the handler's first block starts
@@ -672,6 +705,11 @@ void start_block(uint16_t pc)
 // handler's block starts; the core runs the handler (RETN) instead of the HALT, back to the instruction after it
 void halt_until_nmi(uint16_t pc)
 {
+#ifdef K_SOUND_OWN_CLOCK
+	// (the pulses below are counted in the Z80's cycles: a board whose Z80 has a clock of its own has no rule here)
+	(void)pc;
+	throw std::runtime_error("the Z80 halts, which the timing model has no rule for on this board");
+#else
 	constexpr uint64_t period = 4 * kTimerClocks;    // SH1's pulses, at every fourth step from the first
 	uint64_t nmi = kTimerClocks;
 	if (g_nmi_blocked_until > kTimerClocks)
@@ -685,6 +723,7 @@ void halt_until_nmi(uint16_t pc)
 	g_model.previous_opcode = 0;
 	start_block(kNmiHandler);
 	g_model.previous = kNmiHandler;
+#endif
 }
 
 void on_instruction(ks::offs_t address)
@@ -851,9 +890,12 @@ extern "C" void ks_attach(void)
 
 extern "C" bool ks_use_timing(const char *path)
 {
-	// (the model counts the K053260's timer in the Z80's cycles: a board whose Z80 has a clock of its own has none)
+#ifndef K_SOUND_OWN_CLOCK
+	// (the model's HALT counts the K053260's timer in the Z80's cycles: with a clock of its own, K_SOUND_CPU_CLOCK,
+	// the NMI is taken where a block starts instead)
 	if (kSoundClock != kChipClock)
 		return false;
+#endif
 	std::ifstream file(path);
 	if (!file)
 		return false;

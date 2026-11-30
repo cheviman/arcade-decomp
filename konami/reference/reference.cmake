@@ -3,7 +3,7 @@
 #              Konami's own CPU (the 053248: The Simpsons) on MAME's cores: kref (the original program on MAME's
 #              CPU core against the game's board model) and the oracles of the CPU's disassembler (and of the
 #              68000's lift)
-# Version:     0.3.0
+# Version:     0.3.1
 # Created:     29-10-2026
 # Modified:    29-11-2026
 # Author:      Sebastian Toyos
@@ -43,6 +43,8 @@
 #   K_GAME_DIP           OFF for a board with a test switch (<board>_board.test_switch) instead of DIP switches
 #                        (default ON)
 #   K_GAME_SOUND         (optional) the game's own sound board's library, for kref --sound-board-check
+#                        (with K_GAME_ASSETS OFF it runs on the ROM set's image; with K_SOUND_CPU_CLOCK the
+#                        reference's timing model takes the NMI where a block starts: sound/ksound_053260.cpp)
 # MAME's sources are MAME 0.289's (mame/, BSD-3-Clause, mame/LICENSE); ymfm's are in ymfm/ (ymfm/LICENSE).
 
 set(K_REFERENCE ${CMAKE_CURRENT_LIST_DIR})
