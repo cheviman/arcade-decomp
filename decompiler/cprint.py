@@ -186,6 +186,11 @@ def page_offset(node, base):
     return None
 
 
+# the starts of the C of a memory read that is made as many times as the original makes it (a function of the bus:
+# "ngp_read"): a range test, which has its value twice, is not written with one
+READ_ONCE = ()
+
+
 def fits16(node):
     """True if 'node' holds no more than 16 bits: a halfword read, a value cut or widened from 16 bits or
     fewer, a mask of them, a small number."""
@@ -689,6 +694,8 @@ class Printer:
         natural = isinstance(value, (ir.Load, ir.Temp)) and value.bits == bits
         printed = self.any(value) if natural else self.exact(value)
         text = self.wrap(printed, SHIFT)
+        if READ_ONCE and any(start in text for start in READ_ONCE):
+            return None
         if printed.signed or printed.ctype == "int":
             first, last = signed_literal(low, bits), signed_literal(low + count - 1, bits)
         else:

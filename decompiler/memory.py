@@ -326,6 +326,11 @@ class Item:
         return f"{STATE}->{self.name}" if self.state else self.name
 
 
+# {address: where its data ends} of the data labels (data_names) whose end is known; what the code reads inside one
+# is a place in it (Memory.within), with no made up name of its own. None: of none
+LABEL_ENDS = None
+
+
 class Memory:
     def __init__(self, names, accesses, data_names=None, own=None, layouts=None):
         """'names': disassemble.Names; 'accesses': (address expression, bits) of every read and write;
@@ -333,6 +338,8 @@ class Memory:
         name the tables that start there; 'own': {family: accesses} of the reads and writes a family of
         functions makes of work RAM it names its own way (scoped global): an indexed one makes the family's
         variable an array, and leaves alone the variable the rest of the program knows there."""
+        self.within = {}      # address of a read inside a table (LABEL_ENDS) -> the table's address
+        self.label_ends = dict(LABEL_ENDS or {})
         self.variables = {}
         self.layouts = layouts
         self.tables = {}
@@ -407,7 +414,8 @@ class Memory:
         self.add_unnamed(self.variables, widths["variables"], lambda address: f"unk_{address:0{ADDRESS_DIGITS}X}")
         data_names = data_names or {}
         self.add_unnamed(self.tables, widths["tables"],
-                         lambda address: data_names.get(address, f"rom_{address:0{ADDRESS_DIGITS}X}"))
+                         lambda address: data_names.get(address, f"rom_{address:0{ADDRESS_DIGITS}X}"),
+                         lambda address, counts: self.add_within(address, counts, data_names))
         self.add_unnamed(self.hardware, widths["hardware"],
                          lambda address: f"{hardware_area(address)}_{address:0{ADDRESS_DIGITS}X}")
         # the board's plain memories: variables of the board, not registers
@@ -520,13 +528,44 @@ class Memory:
             place += size
         return True
 
-    def add_unnamed(self, items, widths, name_of):
+    def add_unnamed(self, items, widths, name_of, add_within=None):
         for address, counts in sorted(widths.items()):
             if address in items or self.inside(items, address) is not None or self.element(items, address):
+                if add_within is not None and address not in items:
+                    self.add_element(address)
+                continue
+            if add_within is not None and add_within(address, counts):
                 continue
             bits = max(counts, key=lambda width: (counts[width], -width))
             items[address] = Item(address, name_of(address), bits)
             items[address].unnamed = True
+
+    def add_within(self, address, counts, data_names):
+        """True if 'address', which would get a made up name, is inside the data of a label of 'data_names', before
+        its end (label_ends). Then it is a place in the label's table, which is made here, as wide as most of the
+        reads ('counts'), if nothing reads it at its start. Only where a read starts counts: how far it goes is for
+        what reads it by its name to prove (an index can take it past the end too)."""
+        start = max((label for label in self.label_ends if label <= address), default=None)
+        if address in data_names or start not in data_names or address >= self.label_ends[start]:
+            return False
+        if start not in self.tables:
+            item = self.tables[start] = Item(start, data_names[start], max(counts, key=lambda width: (counts[width], -width)))
+            item.unnamed = item.indexed = True
+        self.within[address] = start
+        return True
+
+    def add_element(self, address):
+        """Notes an address read inside a table with a number of elements, with LABEL_ENDS: it is written as a place
+        in it (place_within) where it is read by its address. What reads it by its name is as without this."""
+        found = self.element(self.tables, address) if LABEL_ENDS is not None else None
+        if found is not None:
+            self.within[address] = found[0].address
+
+    def place_within(self, address):
+        """(table, how many bytes into it) for an address read inside a label's data or inside a table with a number
+        of elements (within), or None."""
+        item = self.tables.get(self.within.get(address))
+        return (item, address - item.address) if item is not None else None
 
     def drop_unread(self, texts):
         """Forgets the variables and tables with a made-up name (unk_208001, rom_000001) that none of the C
@@ -541,14 +580,15 @@ class Memory:
                             if item.unnamed and item.name not in words and f"{item.name}_ADDRESS" not in words]:
                 del items[address]
 
-    @staticmethod
-    def element(items, address):
+    def element(self, items, address):
         """(array, element number, byte into it) when 'address' falls in an array symbols.txt gives the number
-        of elements of (var NAME[COUNT]), past its first element's start; or None."""
+        of elements of (var NAME[COUNT]), past its first element's start, or is read inside a label's data
+        (place_within: a table that may have no number of elements); or None."""
         for item in items.values():
             if item.count is not None and item.address < address < item.address + item.count * (item.bits // 8):
                 return (item,) + divmod(address - item.address, item.bits // 8)
-        return None
+        place = self.place_within(address) if items is self.tables else None
+        return None if place is None else (place[0],) + divmod(place[1], place[0].bits // 8)
 
     @staticmethod
     def inside(items, address):
@@ -573,11 +613,20 @@ class Memory:
         if outer is not None:
             return cprint.part(bits, outer.c, address - outer.address, outer.bits, outer.signed)
         found = self.element(items, address)
+        if found is not None and found[0].count is None:
+            return self.read_within(address, bits)
         if found is not None:
             array, number, byte = found
             name = f"{array.c}[{number}]"
             return name if byte == 0 and bits == array.bits else cprint.part(bits, name, byte, array.bits, array.signed)
         return None
+
+    def read_within(self, address, bits, index=None):
+        """The C for a read of 'bits' at a place in a label's data (place_within), and the text 'index' more bytes:
+        by the bytes from the table's start (its elements may not start there, and nothing says how many it has)."""
+        item, offset = self.place_within(address)
+        offset = f"0x{offset:X}u" + (f" + {index}" if index is not None else "")
+        return f"TABLE{bits}({item.name}, {offset})" if LOADED_TABLES else f"{ROM_MACRO}{bits}({item.name}_ADDRESS + {offset})"
 
     def access(self, address, bits, index_text, indexed=False, signed_text=None):
         """C for an access of 'bits' at 'address' (an IR expression): (text, signed, is RAM) or None. The
@@ -636,6 +685,8 @@ class Memory:
             return None    # (a signed number only from an element past an array's first, below)
         if base not in items:
             found = self.element(items, base)
+            if found is not None and found[0].count is None:
+                return None if centered else (self.read_within(base, bits, index_text(rest)), False, False)
             following = items.get(base + bits // 8)
             if found is None and following is not None and following.bits == bits and index is not None:
                 # one element before an array, where the code counts from 1 (car_numbers[players_left - 1])

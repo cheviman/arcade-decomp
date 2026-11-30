@@ -41,6 +41,7 @@ from . import memory
 from . import pointers
 from . import signatures
 from . import structure
+from . import tested_calls
 from . import variables
 
 class EmitError(Exception):
@@ -183,6 +184,43 @@ def switch_index(value, keys, read32):
 CHECKED_JUMPS = False
 
 
+# a tail call's returned register that is a global variable of the C in the function that makes the jump, and a
+# local in the one it goes on in: no result of the first, but what runs next reads it there (a scratch context
+# register, signatures.GLOBAL_USERS). On, the value goes to that variable; off, it is dropped
+TAIL_CALL_GLOBALS = False
+
+
+# a function that hands back one flag among several results returns that flag (a yes or no, most of the time), and
+# the rest through pointers. Off, only a function with one result returns it
+RETURN_FLAG = False
+
+
+# a flag a function returns is a bool (it is 0 or 1: a value of one bit), and set right before a return of it, the
+# function returns the value itself. Off, it is a uint32_t, returned from its variable
+RETURN_BOOL = False
+
+
+def returned_directly(body, name):
+    """'body' with "NAME = value; return NAME;" as "return value;" (NAME is a variable of the function: nothing reads
+    it after), true and false for a constant's, and no braces around one that was with it the body of an if."""
+    lines, at = [], 0
+    while at < len(body):
+        found = re.fullmatch(rf"(\t+){name} = (.*);", body[at])
+        if found is None or at + 1 == len(body) or body[at + 1] != f"{found.group(1)}return {name};":
+            lines.append(body[at])
+            at += 1
+            continue
+        indent, value = found.groups()
+        outer = indent[:-1]
+        at += 2
+        if len(lines) > 1 and lines[-1] == outer + "{" and at < len(body) and body[at] == outer + "}" \
+                and re.match(rf"{outer}(?:if \(|else\b)", lines[-2]):
+            lines.pop()
+            at += 1
+        lines.append(f"{indent}return {({'0u': 'false', '1u': 'true'}).get(value, value)};")
+    return lines
+
+
 def checked_default(pad, target):
     """The lines of a switch's default for a jump past its table: none, or the check (CHECKED_JUMPS)."""
     if not CHECKED_JUMPS:
@@ -230,6 +268,35 @@ def largest_value(node):
     return None
 
 
+# with the tables loaded from the game's assets (memory.LOADED_TABLES), a table is read by its name only where the
+# read is known to end inside the length symbols.txt gives it (NAME[COUNT], or one element): anywhere else by the
+# program's address, which the runtime checks (a table's copy ends where it does: past it the C would read whatever
+# the host has there). Off, every read of a named table is by its name
+CHECKED_TABLES = False
+
+
+def largest_offset(node):
+    """largest_value, of a number of elements times their size too (a product or a left shift by a constant
+    that stays inside its width); None when nothing bounds it."""
+    found = largest_value(node) if not (isinstance(node, ir.Op) and node.name in ("add", "zext", "fits")) else None
+    if found is not None or not isinstance(node, ir.Op):
+        return found
+    width = (1 << node.bits) - 1
+    if node.name in ("zext", "fits"):
+        inner = largest_offset(node.args[0])
+        return largest_value(node) if inner is None else min(inner, width)
+    if node.name == "add":
+        bounds = [largest_offset(arg) for arg in node.args]
+        return sum(bounds) if None not in bounds and sum(bounds) <= width else None
+    if node.name in ("mul", "shl") and isinstance(node.args[1], ir.Const):
+        inner = largest_offset(node.args[0])
+        if inner is None or node.name == "shl" and node.args[1].value >= node.bits:
+            return None
+        found = inner * node.args[1].value if node.name == "mul" else inner << node.args[1].value
+        return found if found <= width else None
+    return None
+
+
 def offset_switch(value, keys):
     """For code at base + offset with an offset that is no index times a stride: (the offset, {case address:
     its offset}), or None."""
@@ -263,6 +330,8 @@ class Names:
         return self.writer.use(("f", name))
 
     def control(self, name):
+        if name == TESTED_CALL:
+            return self.writer.tested_text
         return self.writer.control(name)
 
     def temp(self, temp):
@@ -768,6 +837,7 @@ def comment_lines(text, width=105):
 
 CONTROL_MARK = "\x01"    # around a control variable's name while the body is written (name_controls)
 CONTROL_PATTERN = "\x01([^\x01]*)\x01"
+TESTED_CALL = "\x02call"    # the leaf that stands for the call an if tests, in its condition (condition_text)
 
 
 class FunctionWriter:
@@ -791,6 +861,11 @@ class FunctionWriter:
         self.referenced = set()
         self.extra = 0
         self.controls = {}         # control variable of gotos.py -> its C name (control)
+        self.tested_calls = {}     # id of an if -> the call written as its test (tested_calls.py)
+        self.tested_blocks = set()    # ... and the ids of the blocks that end in one, which do not write it
+        self.unread_calls = set()  # ids of the calls written alone: nothing reads the flag they return
+        self.tested_counts = {}    # what became of each call that returns a flag (tested_calls.py)
+        self.tested_text = None    # the C of the one whose condition is being written
         self.forwarded = set()     # variables of results whose caller's pointer goes straight on (forward_results)
         self.not_copied = set()    # results some way out of the function does not copy back (copy_out)
         self.written = None        # the body as the tree gives it, before forward_results (write)
@@ -1974,6 +2049,9 @@ class FunctionWriter:
         table = pointers.RECORD_TABLES.get(address)
         if table is None or table[1] != struct:
             return None
+        if CHECKED_TABLES and terms:
+            raise EmitError(f"{self.function.name}: a pointer to a record of {table[0]} by its number "
+                            "(CHECKED_TABLES does not follow what is read through it)")
         size = pointers.STRUCTS[struct]
         parts = []
         for term in terms:
@@ -2302,6 +2380,77 @@ class FunctionWriter:
         """(C text, signed, an lvalue in work RAM) for an access of 'bits' at 'address' that has a name:
         a variable, a table, or a field of a structure the address points into ('key' finds the access
         in pointers.py's notes)."""
+        found = self.named_memory(address, bits, key)
+        if not CHECKED_TABLES or found is None or found[0].startswith(f"{memory.ROM_MACRO}{bits}("):
+            return found    # (nothing by name, or by the program's address already)
+        read = self.table_read(address, bits, key)
+        if read is None:
+            return found
+        name, end, length, why = read
+        proved = end is not None and length is not None and end <= length
+        if not proved and why is None:
+            why = "no length" if length is None else "no bound" if end is None else f"up to {end} of {length} bytes"
+        self.emitter.table_reads[(self.entry, key)] = (self.function.name, name, found[0], None if proved else why)
+        if proved:
+            return found
+        return f"{memory.ROM_MACRO}{bits}({self.exact(address)})", False, False
+
+    def table_read(self, address, bits, key):
+        """For a read of a table the game loads: (its name, how many bytes of it from its start the read can
+        reach at most or None where nothing bounds it, its length or None where symbols.txt gives none, why it
+        is taken as not bounded where neither says so or None); None for any other access."""
+        size = bits // 8
+        tables = self.emitter.memory.tables
+
+        def length_of(item):
+            return item.count * (item.bits // 8) if item.count is not None else None
+        field = self.fields.get(key)
+        if field is not None and field[0] not in ("table_index",) + tuple(pointers.REGIONS):
+            base = field[2] if len(field) > 2 else None
+            record = pointers.record_table_name(base.value & memory.ADDRESS_MASK) if isinstance(base, ir.Const) else None
+            if record is None:
+                return None
+            first = (len(field) < 6 or field[5] is None or field[5] == ir.Const(0, field[5].bits)) \
+                and (len(field) < 7 or field[6] is None) and not field[3]
+            length = pointers.STRUCTS[record[1]]
+            return record[0], field[1] + size if first else None, length, None if first else "a record past the first"
+        if field is not None and field[0] == "table_index":
+            item = tables.get(memory.own_copy(field[1]))
+            if item is None:
+                return None
+            bound = largest_offset(field[2])
+            return item.name, None if bound is None else bound + size, length_of(item), None
+        value = memory.constant_address(address)
+        if value is not None:
+            value = memory.own_copy(value)
+            rest = ir.Const(0, 32)
+        else:
+            parts = memory.based(address) or memory.paged(address)
+            if parts is None:
+                return None
+            value, rest = memory.own_copy(parts[0]), parts[1]
+        if not memory.program_rom(value):
+            return None
+        item = tables.get(value)
+        start = 0
+        if item is None:
+            found = self.emitter.memory.element(tables, value)
+            item = found[0] if found is not None else None
+            start = value - item.address if item is not None else 0
+        if item is None and memory.constant_address(address) is not None:
+            item = self.emitter.memory.inside(tables, value)
+            start = value - item.address if item is not None else 0
+        if item is None:
+            following = tables.get(value + size)
+            return None if following is None else (following.name, None, length_of(following), "it starts before its table")
+        bound = largest_offset(rest)
+        length = length_of(item)
+        if length is None and isinstance(rest, ir.Const):
+            length = item.bits // 8    # (one element, at its own address)
+        return item.name, None if bound is None else start + bound + size, length, None
+
+    def named_memory(self, address, bits, key):
+        """memory(), with every table the game loads read by its name."""
         if bits not in memory.TYPES:
             return None
         field = self.fields.get(key)
@@ -3388,6 +3537,11 @@ class FunctionWriter:
                 last += 1
             call = found[first - 1] if first > 0 else ""
             ends = last + 1 == len(found) or found[last + 1] == f"{indent}return;"
+            if RETURN_FLAG and not ends:
+                # ("flag = callee(&x); *p_x = x; return flag;": the flag is no variable the pointers are of)
+                flag = re.fullmatch(rf"{indent}(\w+) = \w+\(.*\);", call)
+                ends = flag is not None and found[last + 1] == f"{indent}return {flag.group(1)};" \
+                    and flag.group(1) in {value_name(("f", name)) for name in cpu.current.flags}
             if not ends or not call.startswith(indent) or call[len(indent)] == "\t" or not call.endswith(");") \
                     or len(re.findall(rf"&{name}\b", call)) != 1 or f"p_{param}" in call:
                 continue
@@ -4281,7 +4435,7 @@ class FunctionWriter:
         """The call as a statement; the value it returns goes to its variable."""
         returned = self.emitter.returned(self.emitter.resolve(target, entry)[0])
         call = self.call_expression(target, return_address, entry)
-        if returned is None:
+        if returned is None or id(self.current) in self.unread_calls:
             return f"{call};"
         if returned[0] == "r" and isinstance(self.current, ir.Call):
             live = self.after.get(id(self.current))
@@ -4289,6 +4443,15 @@ class FunctionWriter:
                 return f"{call};"    # nothing reads what it returns
         if returned[0] == "r" and isinstance(self.current, ir.TailCall) \
                 and returned[1] not in self.end_registers(ir.Return()):
+            if TAIL_CALL_GLOBALS and returned[1] in self.context:
+                callee = self.emitter.resolve(target, entry)[0]
+                if self.emitter.result_bits.get(callee, register_bits(returned[1])) < register_bits(returned[1]):
+                    # (its other bits would be lost, where the original's callee leaves the register's)
+                    raise EmitError(f"{self.function.name}: {self.emitter.names[callee]} returns part of "
+                                    f"{self.emitter.context_name(returned[1])}, a global variable here")
+                held = self.emitter.result_structs.get(callee)
+                return (f"{self.emitter.context_name(returned[1])} = "
+                        f"{self.converted(call, held, self.kept_pointer(returned[1]))};")
             return f"{call};"    # a tail call whose value this function does not hand back
         target_name = self.register_set(returned[1]) if returned[0] == "r" else self.use(returned)
         if returned[0] == "r":
@@ -4390,8 +4553,9 @@ class FunctionWriter:
         if isinstance(end, ir.Return):
             return self.copy_out() + [self.return_text()]
         if isinstance(end, ir.TailCall):
-            if self.returned is not None and self.emitter.returned(self.emitter.resolve(end.target, end.entry)[0]) \
-                    == self.returned:
+            # (a function with other results has them to copy back after the call: RETURN_FLAG's)
+            if self.returned is not None and not self.results \
+                    and self.emitter.returned(self.emitter.resolve(end.target, end.entry)[0]) == self.returned:
                 self.not_copied.update(self.results)
                 callee = self.emitter.resolve(end.target, end.entry)[0]
                 call = self.call_expression(end.target, None, end.entry)
@@ -4465,9 +4629,71 @@ class FunctionWriter:
         """A block's statements, as written (an assignment of a variable to itself, two registers that hold one
         variable, does nothing and is left out)"""
         lines = []
-        for statement in node.statements:
+        for statement in self.written_statements(node):
             lines += [line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)]
         return lines
+
+    def written_statements(self, node):
+        """The statements a block writes: all of them, but the call the if after it has as its test."""
+        return node.statements[:-1] if id(node) in self.tested_blocks else node.statements
+
+    # ---- a call written as the test of the if after it (tested_calls.py) ----
+
+    def returned_flag(self, call):
+        """The flag the C function 'call' calls returns, where the call can be written in an expression (one
+        function known, no line to follow the call), else None."""
+        if call.target is None or call.slot is not None:
+            return None
+        target = self.emitter.resolve(call.target & 0xFFFFFF)[0]
+        if target not in self.emitter.signatures or memory.ROM_FIELD_SYNCS:
+            return None
+        returned = self.emitter.returned(target)
+        return returned[1] if returned is not None and returned[0] == "f" else None
+
+    def call_flag(self, target, flag):
+        """(whether the C of a call of 'target' reads the variable of 'flag', whether it sets it)."""
+        value = ("f", flag)
+        if target not in self.emitter.signatures:
+            return True, False
+        return (value in self.emitter.by_value(target) or value in self.emitter.by_pointer(target),
+                value == self.emitter.returned(target))
+
+    def flag_life(self, statement, flag):
+        """(whether the C of 'statement' reads the variable of 'flag', whether it always sets it after that)."""
+        reads = any(tested_calls.reads_flag(value, flag) for value in ir.statement_expressions(statement))
+        if isinstance(statement, ir.SetFlag):
+            return reads, statement.name == flag
+        if isinstance(statement, ir.Call):
+            if statement.slot is not None:
+                return reads, False    # (nothing but the context goes there and back)
+            targets = [statement.target & 0xFFFFFF] if statement.target is not None else statement.choices
+            found = [self.call_flag(self.emitter.resolve(target)[0], flag) for target in targets]
+            return (reads or not found or any(read for read, _ in found),
+                    len(found) == 1 and statement.target is not None and found[0][1])
+        if isinstance(statement, ir.Effect):
+            # (the C of an effect may name the flags where the effect reads or writes them)
+            flow = getattr(self.emitter, "flow", None)
+            if flow is None or any(("f", flag) in found for found in flow.effect(statement)):
+                return True, False
+        return reads, False
+
+    def flag_end(self, end, flag):
+        """Whether the C of a way out of the function reads the variable of 'flag'."""
+        value = ("f", flag)
+        reads = any(tested_calls.reads_flag(expression, flag) for expression in ir.statement_expressions(end))
+        if isinstance(end, ir.TailCall):
+            reads = reads or self.call_flag(self.emitter.resolve(end.target, end.entry)[0], flag)[0]
+        return reads or value in self.results or value == self.returned \
+            or not isinstance(end, (ir.Return, ir.InterruptReturn, ir.TailCall))
+
+    def condition_text(self, node):
+        """The C of an if's condition, with the call it tests in it where that is how it is written."""
+        call = self.tested_calls.get(id(node))
+        if call is None:
+            return self.exact(node.condition)
+        self.current = call
+        self.tested_text = self.call_expression(call.target & 0xFFFFFF, call.return_address)
+        return self.exact(tested_calls.with_value(node.condition, ir.Control(TESTED_CALL)))
 
     def node(self, node, depth, last):
         pad = "\t" * depth
@@ -4480,11 +4706,11 @@ class FunctionWriter:
             if self.emitter.trace and isinstance(node.label, int):
                 lines.append(f"game_trace_block(0x{node.label:06X}u);")
             texts = []
-            for statement in node.statements:
+            for statement in self.written_statements(node):
                 # an assignment of a variable to itself (two registers that hold one variable) does nothing
                 texts.append([line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)])
             if self.emitter.reroll_statements:
-                lines += self.rerolled_statements(node.statements, texts)
+                lines += self.rerolled_statements(self.written_statements(node), texts)
             else:
                 lines += [line for text in texts for line in text]
             if self.emitter.reroll:
@@ -4562,7 +4788,7 @@ class FunctionWriter:
 
     def if_lines(self, node, depth):
         pad = "\t" * depth
-        lines = [pad + f"if ({self.exact(node.condition)})"]
+        lines = [pad + f"if ({self.condition_text(node)})"]
         # an if inside an if with an else takes braces, or the else would belong to the inner one
         needs_braces = bool(node.otherwise) and any(isinstance(inner, structure.If) for inner in node.then)
         lines += self.braced(node.then, depth) if needs_braces else self.body(node.then, depth)
@@ -4599,8 +4825,13 @@ class FunctionWriter:
         """The function's C. Written again (once emitter.shared_results is known), only its last steps run."""
         if self.written is None:
             tree, self.labels = structure.structured(self.function, self.control_name)
+            if tested_calls.ENABLED or tested_calls.DROP_UNREAD:
+                self.tested_calls, self.tested_blocks, self.unread_calls, self.tested_counts = tested_calls.find(
+                    tree, self.returned_flag, self.flag_life, self.flag_end)
             self.written = self.name_controls(self.nodes(tree, 1))
         body = self.forward_results(list(self.written))
+        if RETURN_BOOL and self.returned is not None and self.returned[0] == "f":
+            body = returned_directly(body, value_name(self.returned))
         if body and body[-1] == "\treturn;":
             body.pop()    # running off the end returns as well
         if not self.emitter.definition(self.entry).startswith("void ") and ends_in_switch(body):
@@ -4693,6 +4924,9 @@ class Emitter:
                  trace=False):
         self.memory = memory_
         self.read32 = read32    # reads the program ROM (switch tables)
+        # (function, key of the read) -> (the function's name, the table's, the read by its name, None where it is
+        # known to end inside the table, else why not): what CHECKED_TABLES found, read by its name or not
+        self.table_reads = {}
         self.register_names = {}    # context register -> its name (symbols.txt)
         self.param_widths = {}      # entry -> {register: width of the parameter} (FunctionWriter)
         self.param_pointers = {}    # entry -> the registers symbols.txt says it takes pointers to a structure in
@@ -4992,9 +5226,13 @@ class Emitter:
         return target, entry
 
     def returned(self, entry):
-        """The one value a function hands back, as its return value; None if it has none or several."""
+        """The one value a function hands back, as its return value, or with RETURN_FLAG the one flag among
+        several; None if it has none, or several and none of those."""
         results = self.signatures[entry].results
-        return next(iter(results)) if len(results) == 1 else None
+        if len(results) == 1:
+            return next(iter(results))
+        flags = [value for value in results if value[0] == "f"] if RETURN_FLAG else []
+        return flags[0] if len(flags) == 1 else None
 
     def float_results(self, entry):
         """The values a function hands back in a floating-point register (floats.py): doubles in C."""
@@ -5092,10 +5330,8 @@ class Emitter:
         return ordered(params)
 
     def by_pointer(self, entry):
-        """The results a function hands back through pointers (when it has more than one)."""
-        if self.returned(entry) is not None:
-            return []
-        return ordered(self.signatures[entry].results)
+        """The results a function hands back through pointers: all but the one it returns."""
+        return ordered(self.signatures[entry].results - {self.returned(entry)})
 
     def prototype(self, entry):
         params = []
@@ -5116,6 +5352,7 @@ class Emitter:
             params.append(f"{self.value_type(value, width)} *p_{self.param_name(entry, value)}")
         returned = self.returned(entry)
         kind = "void" if returned is None \
+            else "bool" if RETURN_BOOL and returned[0] == "f" \
             else self.value_type(returned, self.result_bits.get(entry, register_bits(returned[1])) if returned[0] == "r" else 32)
         if self.result_structs.get(entry) is not None:
             kind = self.pointer_ctype(self.result_structs[entry])
