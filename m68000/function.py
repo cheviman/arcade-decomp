@@ -4,7 +4,7 @@
 Name:        function.py
 Description: the 68000 program split into functions, and each one as a control-flow graph of IR blocks for the
              decompiler
-Version:     0.2.0
+Version:     0.3.0
 Created:     29-10-2026
 Modified:    29-11-2026
 Author:      Sebastian Toyos
@@ -65,6 +65,11 @@ EFFECT_READ_AREAS = list(getattr(game_profile, "EFFECT_READ_AREAS", ()))
 # and goes back through the register it popped it into returns (Sunset Riders' 008B5A, which hands its digits back
 # on the stack)
 ASSEMBLY_STACKS = getattr(game_profile, "ASSEMBLY_STACKS", False)
+# the profile's UNKNOWN_JUMPS_STOP, off by default: a "jmp (An)" the analysis finds no target of, in code a path of
+# its function reaches (Sunset Riders' 0199FE and 019A50, code nothing calls: the register is whatever their caller
+# left there), stops the program at invalid_jump() of the register's value, as a jump through a table past its
+# entries does. Without it the C writer refuses the function (structure.py: "block end ComputedJump")
+UNKNOWN_JUMPS_STOP = getattr(game_profile, "UNKNOWN_JUMPS_STOP", False)
 MEMORY_MODES = ("indirect", "disp", "index", "postinc", "predec")
 SHIFTS = ("asl", "asr", "lsl", "lsr")
 
@@ -496,6 +501,10 @@ class Builder:
             statements += lifter.statements
             choices = self.analysis.targets(address)
             # (none: code no path reaches, after a stack the C cannot follow; the C writer refuses one it reaches)
+            if not choices and UNKNOWN_JUMPS_STOP:
+                statements.append(ir.Effect("invalid_jump", (target,)))
+                block.end = ir.Return()
+                return None
             block.end = ir.Switch(target, {choice: choice for choice in choices}) if choices else ir.ComputedJump(target)
             return None
         if mnemonic in ("rts", "rtr", "rte"):

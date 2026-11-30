@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.2.0
+Version:     0.2.1
 Created:     29-10-2026
 Modified:    29-11-2026
 Author:      Sebastian Toyos
@@ -129,6 +129,11 @@ ASSEMBLY_STACKS = functions.ASSEMBLY_STACKS
 # the profile's CARRIED_REGISTERS, off by default: what the registers carry from one function to a later one that no
 # call links to it (decompiler/carried.py) is in global variables, part by part, the rest in locals and parameters
 CARRIED = getattr(game_profile, "CARRIED_REGISTERS", False)
+# the profile's HANDLER_WRAPPERS, off by default: a vector's handler that takes parameters (Sunset Riders' TRAP #2 and
+# #3, 001EA4 and 001EBC, which start the game again at 001150 with the registers as they are, while what the registers
+# carry is still the functions' parameters: a round without CARRIED_REGISTERS) is in table.c through a function that
+# gives it 0 for each, as the reset code gives 001150 its own. Without it such a handler stops the decompiler
+HANDLER_WRAPPERS = getattr(game_profile, "HANDLER_WRAPPERS", False)
 # the virtual registers that hold the carried parts: VIRTUAL_BASE + the register (past the V60's numbers the
 # decompiler knows: R20 and R23 are OutRunners' context registers, R26-R33 its string moves and stack)
 VIRTUAL_BASE = 40
@@ -643,6 +648,10 @@ def write_c(program, out_dir, variables_path=None, trace=False):
             texts[entry] = writer.write()
         except (decompiler_emit.EmitError, GotoError) as problem:
             problems.append((entry, str(problem)))
+        except ValueError as problem:
+            # (a block's end the structure does not know, a jump with no target: listed with the others, each
+            # with its function, where it was a traceback at the first after the whole analysis)
+            problems.append((entry, f"{type(problem).__name__}: {problem}"))
     emitter.shared_results = decompiler_emit.shared_results(texts.values())
     for entry in texts:
         if emitter.shared_results.get(emitter.names.get(entry)):
@@ -719,9 +728,17 @@ def write_c(program, out_dir, variables_path=None, trace=False):
             for address in sorted(set(program.handlers)) if address in names]
     if emitter.wrapper(reset) is not None:
         raise SystemExit("the reset code takes parameters")
-    for handler in set(program.handlers):
-        if emitter.wrapper(handler) is not None:
+    wrappers = []
+    for handler in sorted(set(program.handlers)):
+        wrapper = emitter.wrapper(handler)
+        if wrapper is None:
+            continue
+        if not HANDLER_WRAPPERS:
             raise SystemExit(f"the handler at {handler:06X} takes parameters")
+        # (the profile's HANDLER_WRAPPERS: the handler runs with 0 for what it takes, as code called from a slot)
+        wrappers.append(wrapper)
+        row = f"\t{{ 0x{handler:06X}u, {names[handler]} }},"
+        rows = [f"\t{{ 0x{handler:06X}u, call_{handler:06X} }}," if other == row else other for other in rows]
     loaded = named.loaded_tables()
     context_text = ""
     if CARRIED or ASSEMBLY_STACKS:
@@ -738,7 +755,7 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     (out_dir / "table.c").write_text(
         file_header("table.c", "the code the board runs by address (the vectors' handlers), the reset entry, and "
                     "the tables the game loads by name")
-        + '#include "game.h"\n\n' + context_text +
+        + '#include "game.h"\n\n' + context_text + "".join(wrapper + "\n" for wrapper in wrappers) +
         "/* the handlers of the vectors (the reset, the exceptions, the interrupts), by address */\n"
         "const game_code_entry game_code[] =\n{\n" + "\n".join(rows) + "\n};\n\n"
         f"const size_t game_code_count = {len(rows)};\n\n"

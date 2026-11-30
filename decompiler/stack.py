@@ -1,7 +1,7 @@
 """
 Name:        stack.py
 Description: follows the V60 stack pointer through each function and turns stack memory into slots
-Version:     0.2.0
+Version:     0.2.1
 Created:     11-10-2026
 Modified:    29-11-2026
 Author:      Sebastian Toyos
@@ -70,11 +70,12 @@ def redirect(end, old, new):
         end.cases = {case: new if target == old else target for case, target in end.cases.items()}
 
 
-def slot_reader(sp):
-    """A rebuild() change that turns reads of stack memory into slots."""
+def slot_reader(sp, temps=None):
+    """A rebuild() change that turns reads of stack memory into slots. 'temps': the temporaries that hold a stack
+    address ("move.w (A7)+, D7" keeps the address it reads at in one before it moves SP)."""
     def change(node):
         if isinstance(node, ir.Load):
-            offset = offset_of(node.address, sp)
+            offset = offset_of(node.address, sp, temps)
             if offset is not None:
                 return ir.Stack(offset, node.bits)
         return None
@@ -254,18 +255,18 @@ def slots(function):
                 sp += 8 + frame.value
                 continue
             if isinstance(statement, ir.Store):
-                offset = offset_of(statement.address, sp)
+                offset = offset_of(statement.address, sp, temps)
                 if offset is not None:
-                    value = ir.rebuild(statement.value, slot_reader(sp))
+                    value = ir.rebuild(statement.value, slot_reader(sp, temps))
                     slot = ir.SetStack(offset, value, statement.bits)
                     if hasattr(statement, "origin"):
                         slot.origin = statement.origin    # the instruction that stores it ("local" lines)
                     statements.append(slot)
                     continue
-            ir.map_statement(statement, slot_reader(sp))
+            ir.map_statement(statement, slot_reader(sp, temps))
             statements.append(statement)
         block.statements = statements
-        ir.map_statement(block.end, slot_reader(sp))
+        ir.map_statement(block.end, slot_reader(sp, temps))
         # a stack address that still serves as a value (the flags of "add.w #4, SP") has none in C: it
         # becomes a marker the C writer refuses, so it has to turn out unused
         def opaque(node):
