@@ -98,6 +98,9 @@ def configure():
     memory.ROM_FIELDS = frozenset()
     memory.ROM_FIELD_SYNCS = frozenset()
     memory.ROM_OVERWRITTEN = frozenset()
+    memory.ROM_ALIASES = {}
+    memory.ROM_OBJECT_LINKS = {}
+    memory.ROM_BACK_LISTS = frozenset()
     memory.ROM_LINK_TABLES = frozenset()
     memory.ROM_LINK_NUMBERS = frozenset()
     memory.ROM_LINK_RECORDS = frozenset()

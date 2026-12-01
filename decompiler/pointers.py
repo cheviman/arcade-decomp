@@ -159,12 +159,20 @@ MEMBERS = {}                   # struct -> {offset: (name, structure, count)}: a
 LINK_RECORDS = {}              # struct -> [(name, offset, what, detail, count)]: the record kinds of the program ROM's
                                # whose records the game's loader makes as native structs (memory.ROM_LINK_RECORDS;
                                # decompile.py): what is "link" (detail the kind it leads to) or "value" (detail
-                               # (bits, signed)); count None for one value, n for an array of n, 0 for an array
-                               # past the record's end
+                               # (bits, signed)), "function" (a function's number), "records" (the records after
+                               # it), "closed" (the links after it up to a 0, then a record of their kind, detail),
+                               # "word" (a 24-bit link, the low part of a 32-bit value), "top" (the byte on top of
+                               # one), "object" (the link an object takes, memory.ROM_OBJECT_LINKS; detail the
+                               # name of the number beside it, or None) or "inside" (a structure of plain values;
+                               # detail (its kind, [(the C of one of them, its offset, its bits)])); count None for
+                               # one value, n for an array of n, 0 for an array past the record's end
 LINK_VARIANTS = {}             # struct -> variants.Records: those of them of several sizes, each place in LINK_RECORDS
                                # one of the structure variants.py lays out
 LINK_MIXED = {}                # (struct, member) -> the number's name: a link member of those that holds a number at
                                # other times (memory.ROM_LINK_MIXED), read in place by that name
+CLOSED_LISTS = {}              # elements kind -> the kind its links lead to: the lists of links closed by a 0, with one
+                               # more record of the kind after it, that follow the records of a kind of LINK_RECORDS
+                               # (closed_lists.py; decompile.py)
 LINK_TABLE_KINDS = {}          # name -> the kind of LINK_RECORDS a table of links (LINK_TABLES) leads to, or None
                                # where its records are read in place (decompile.py; memory.table_registry)
 RECORD_ARRAY_READS = False     # a constant read past a record whose records follow it (RECORD_ARRAYS) is a field of
@@ -1996,6 +2004,20 @@ class Layouts:
                     if what == "function":
                         lines.append(f"\tuint32_t {name};")    # (a function's number, enum game_function)
                         continue
+                    if what == "top":
+                        lines.append(f"\tuint8_t {name};")
+                        continue
+                    if what == "inside":
+                        lines.append(f"\tstruct {detail[0]} {name};")
+                        continue
+                    if what == "object":
+                        # (the link an object takes as its function's family keeps it: the kind is the function's)
+                        lines.append(f"\tconst void *{name};")
+                        continue
+                    if what == "closed":
+                        # (the links after the record up to a NULL, then the one to the record after them)
+                        lines.append(f"\tconst struct {detail} *const *{name};")
+                        continue
                     if what == "records":
                         # (the records that follow the record: the loader's pointer to the view of the first, or to the
                         # piece's bytes for a kind read in place)
@@ -2003,7 +2025,7 @@ class Layouts:
                             else f"const {element_ctype(detail, self.TYPES)} *"
                         lines.append(f"\t{pointed}{name};")
                         continue
-                    if what == "link":
+                    if what in ("link", "word"):
                         pointed = "const void *" if detail is None else f"const struct {detail} *" \
                             if detail not in ELEMENTS else f"const {element_ctype(detail, self.TYPES)} *"
                         if count == 0:

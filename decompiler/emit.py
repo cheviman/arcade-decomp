@@ -456,6 +456,10 @@ class Names:
             if number is not None:
                 return number, found[1]
             raise SystemExit(f"ROM_LINK_RECORDS: {self.writer.function.name}: {found[0]} read as a number")
+        if found is not None and self.writer.emitter.link_records and isinstance(load, ir.Load) \
+                and self.writer.word_record(load) is not None:
+            raise SystemExit(f"ROM_LINK_RECORDS: {self.writer.function.name}: {found[0]} and the byte on top of it read "
+                             "as a number")
         if found is not None and found[0].startswith(("AS", "AT")) and cprint.part_read(found[0]) is None:
             composed = self.writer.composed_read(load.address, load.bits, id(load))
             if composed is not None:
@@ -1181,6 +1185,9 @@ class FunctionWriter:
         value is a variable of its own, not the one the register held changed (variables.Variables)."""
         if not self.emitter.link_records or not isinstance(statement, ir.SetReg):
             return False
+        if statement.value == ir.op("and", (ir.Reg(statement.index), ir.Const(0xFFFFFF, 32)), 32) \
+                and statement.index in self.word_registers():
+            return True    # (the link of a value with a byte on top: the record's pointer, then its link)
         moves = getattr(self.fields, "moves", None)
         found = moves.get(id(statement)) if moves else None
         if found is None or found[1] is None or found[1][0] not in pointers.STRUCTS:
@@ -1194,6 +1201,17 @@ class FunctionWriter:
             return True
         following = pointers.RECORD_ARRAYS.get((held[0], pointers.STRUCTS[held[0]]))
         return following is not None and following[1] == after[0] and after[1] == 0
+
+    def word_registers(self):
+        """The registers the function reads a 24-bit link and the byte on top of it into together (word_record)."""
+        if not hasattr(self, "_word_registers"):
+            words = {(kind, offset) for kind, members in self.emitter.link_records.items()
+                     for _name, offset, what, _detail, _count in members if what == "word"}
+            self._word_registers = {
+                statement.index for block in self.function.blocks.values() for statement in block.statements
+                if isinstance(statement, ir.SetReg) and isinstance(statement.value, ir.Load)
+                and (self.fields.get(id(statement.value)) or (None, None))[:2] in words} if words else set()
+        return self._word_registers
 
     def fresh_outputs(self, statement):
         """The registers a call hands back (through pointers, or as the value it returns) that every function
@@ -1824,7 +1842,10 @@ class FunctionWriter:
         the record its value points into."""
         how, amount = walk
         if how == "set":
-            return [f"{name} = {self.pointer_value(statement.value, struct, -amount)};"]
+            text = self.pointer_value(statement.value, struct, -amount)
+            if struct in memory.ROM_BACK_LISTS and text.startswith(f"{name} - "):
+                return [f"{name} -= {text[len(name) + 3:]};"]
+            return [f"{name} = {text};"]
         if amount == 0:
             return []
         if amount in (1, -1):
@@ -1924,6 +1945,8 @@ class FunctionWriter:
         (memory.ROM_LINK_TABLES): (sprite_palettes[current_object->palette], sprite_palette_words); else None."""
         while isinstance(node, ir.Op) and node.name in ("zext", "fits") and node.bits >= 32:
             node = node.args[0]
+        if self.emitter.link_records and isinstance(node, ir.Op):
+            return self.word_link(node)
         if not (self.emitter.link_tables or self.emitter.link_records) or not isinstance(node, ir.Load) \
                 or node.bits != pointers.POINTER_BITS:
             return None
@@ -1953,10 +1976,105 @@ class FunctionWriter:
         place = self.memory(load.address, load.bits, id(load))
         return (place[0], self.emitter.link_elements[field[0]]) if place is not None else None
 
+    def word_members(self, kind):
+        """(the link's member, the kind it leads to, the member of the byte on top) of a native record that is one
+        32-bit value, a 24-bit link with a byte on top (symbols.txt's top lines); None for any other kind."""
+        members = self.emitter.link_records.get(kind, ())
+        link = next((member for member in members if member[2] == "word"), None)
+        if link is None:
+            return None
+        return link[0], link[3], next(member[0] for member in members if member[2] == "top" and member[1] == link[1])
+
+    def word_record(self, load):
+        """(C, structure) of the pointer to the record whose 24-bit link and the byte on top of it the 32-bit 'load'
+        reads together: (&radio_songs[song_number], radio_song); None for any other read."""
+        while isinstance(load, ir.Op) and load.name in ("zext", "fits") and load.bits >= 32:
+            load = load.args[0]
+        field = self.fields.get(id(load)) if self.emitter.link_records and isinstance(load, ir.Load) else None
+        if field is None or field[0] not in self.emitter.link_records or load.bits != 32:
+            return None
+        name = next((member for member, offset, what, _detail, _count in self.emitter.link_records[field[0]]
+                     if what == "word" and offset == field[1]), None)
+        place = self.memory(load.address, load.bits, id(load)) if name is not None else None
+        if place is None:
+            return None
+        for joint, address in (("->", ""), (".", "&")):
+            if place[0].endswith(joint + name):
+                return address + place[0][:-len(joint + name)], field[0]
+        raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: {place[0]} names no member {name}")
+
+    def word_kept(self, node):
+        """(the variable, its kind) when 'node' reads a register every definition of which that reaches there is such
+        a read (word_record): the C's variable is the pointer to the record; None for anything else."""
+        if not self.emitter.link_records or not isinstance(node, ir.Reg) or not hasattr(self, "vars"):
+            return None
+        kinds = set()
+        for definition in self.vars.uses.get(id(node), ()):
+            statement = self.vars.statement_of(definition[1]) if definition[0] == "def" else None
+            found = self.word_record(statement.value) if isinstance(statement, ir.SetReg) else None
+            kinds.add(found[1] if found is not None else None)
+        kind = kinds.pop() if len(kinds) == 1 else None
+        name = self.vars.use_name(node) if kind is not None else None
+        if name is None:
+            return None
+        if getattr(self, "printing", False) and self.local_pointers.get(name) != kind:
+            raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: {name}, a link with a byte on top, is no pointer "
+                             "to its record")
+        return name, kind
+
+    def word_link(self, node):
+        """(C, structure) of the pointer 'node' is when it is the link of such a record, the low 24 bits of the value
+        read whole: (song_entry->title, song_title_record); None for any other value."""
+        if not (isinstance(node, ir.Op) and node.name == "and" and node.args[1] == ir.Const(0xFFFFFF, 32)):
+            return None
+        found = self.word_kept(node.args[0])
+        if found is None:
+            return None
+        link, kind, _top = self.word_members(found[1])
+        return f"{found[0]}->{link}", kind
+
+    def word_top(self, node):
+        """C for the byte on top of such a value, the low byte of the value with its bytes the other way round:
+        song_entry->sound; None for any other value."""
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc"):
+            node = node.args[0]
+        found = self.word_kept(node.args[0]) if isinstance(node, ir.Op) and node.name == "helper:byte_swap" else None
+        return f"{found[0]}->{self.word_members(found[1])[2]}" if found is not None else None
+
+    def refuse_cut_links(self):
+        """Stops the decompile where the function takes a whole link the loader made a pointer of (a table's, a native
+        record's) apart: its low 24 bits, or its bytes the other way round. It holds a byte on top, which the pointer
+        (NULL there) does not have, and no top line says so."""
+        if not (self.emitter.link_tables or self.emitter.link_records):
+            return
+        writing = self.current
+        for block in self.function.blocks.values():
+            for statement in block.statements + ([block.end] if block.end is not None else []):
+                self.current = statement
+                for expression in ir.statement_expressions(statement):
+                    for node in ir.walk(expression):
+                        if not isinstance(node, ir.Op) or node.name != "helper:byte_swap" and not (
+                                node.name == "and" and node.args[1] == ir.Const(0xFFFFFF, 32)):
+                            continue
+                        values = [node.args[0]]
+                        if isinstance(values[0], ir.Reg):
+                            found = [self.vars.statement_of(definition[1]) if definition[0] == "def" else None
+                                     for definition in self.vars.uses.get(id(values[0]), ())]
+                            values = [each.value for each in found if isinstance(each, ir.SetReg)]
+                        for value in values:
+                            link = self.link_element(value)
+                            if link is not None:
+                                raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: {link[0]}, a whole link, taken "
+                                                 "apart: no top line says it has a byte on top")
+        self.current = writing
+
     def link_value_kind(self, node):
         """The kind of the program's data the value 'node' is a link to: a whole element of a table of links or a
         native record's link member (link_element), or one of those plus its record's size, the records that
         follow the record (RECORD_ARRAYS: frames[frame] + 2 is the frame's pieces); None for any other value."""
+        word = self.word_record(node)
+        if word is not None:
+            return word[1]    # (a link with a byte on top, read together: the C has the record they are in)
         found = self.link_element(node)
         if found is not None:
             return found[1] if not self.mixed_link(node) else None
@@ -2104,8 +2222,8 @@ class FunctionWriter:
         if field is None or field[0] not in self.emitter.link_records or load.bits != 32:
             return None
         for name, offset, what, detail, count in self.emitter.link_records[field[0]]:
-            if what != "link":
-                continue
+            if what != "link" and (what != "object" or detail is not None):
+                continue    # (the link an object takes, alone: one to data of any kind; beside a number, the number)
             if field[1] == offset or (count == 0 and field[1] > offset and (field[1] - offset) % 4 == 0):
                 return field[0], name, what, detail, count
         return None
@@ -2348,8 +2466,14 @@ class FunctionWriter:
             return "NULL"    # (no record: the loader makes the views, and 0 is no address of one)
         if isinstance(node, ir.Stack) and not shift and self.slot_kind(node.offset) == struct:
             return self.slot_name(node)    # (a stack slot that holds a pointer of that kind)
+        word = self.word_record(node) if not shift else None
+        if word is not None and word[1] == struct:
+            return word[0]    # (a 24-bit link and the byte on top of it, read together: the record they are in)
         base, offset = constant_parts(node)
         offset += shift
+        back = self.moved_back(base, struct) if not offset and struct in memory.ROM_BACK_LISTS else None
+        if back is not None:
+            return back
         kept = self.kept_node(base)
         if kept is not None and kept[0] in self.walks:
             offset += self.walk_offset(base.index)    # (one that walks its record: from where it points in it)
@@ -2381,6 +2505,12 @@ class FunctionWriter:
                             count = moved // size
                             return host if not count else f"{host} + {count}" if count > 0 else f"{host} - {-count}"
                         raise SystemExit(f"ROM_FIELDS: {self.function.name}: {host} read as a pointer to {struct} {moved} bytes on")
+                    other = self.emitter.rom_aliases.get((family, member))
+                    if other is not None:
+                        if other[1] != struct or offset:
+                            raise SystemExit(f"ROM_ALIASES: {self.function.name}: {place[0]} read as a pointer to "
+                                             f"{struct}, {offset} bytes on")
+                        return self.rom_host(base_text, family, other[0])    # (the link it holds at other times)
         if (self.emitter.rom_fields or self.emitter.record_fields) and isinstance(base, ir.Op) \
                 and base.name == "add" and not offset:
             # (a ROM field's pointer moved by a count of bytes the code works out: whole records of it, the count
@@ -2591,6 +2721,9 @@ class FunctionWriter:
         if name in self.walks:
             return self.walk_place(name, node.index), 32    # (the place in its record it points at)
         if name in self.local_pointers:
+            if self.word_members(self.local_pointers[name]) is not None:
+                raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: {name}, a link with a byte on top, read as a "
+                                 "number")
             return f"address_of({name})", 32    # (a pointer the C keeps, where the C needs the address)
         return name, self.widths.get(name, 32)
 
@@ -3682,6 +3815,9 @@ class FunctionWriter:
                     if fstruct == struct:
                         held = (self.rom_host(base_text, family, member), struct)
                         kept = True
+                    elif self.emitter.rom_aliases.get((family, member), (None, None))[1] == struct:
+                        held = (self.rom_host(base_text, family, self.emitter.rom_aliases[(family, member)][0]), struct)
+                        kept = True
         if not kept and table is None and block is None and not base_offset:
             # through a pointer a table of links holds (sprite_animations[animation]->frame_time)
             link = self.link_element(base)
@@ -3727,7 +3863,11 @@ class FunctionWriter:
                 # (while the C is written: the typing of the locals before it asks for the text of any load)
                 raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: a struct {struct} reached from a number, "
                                  f"{pointer}->{layouts.names.get(struct, {}).get(offset, offset)}")
-            if layouts.fields.get(struct, {}).get(offset) != bits:
+            # (a structure of plain values inside it is as the chips have it: read at any width, if inside it)
+            inside = any(what == "inside" and start <= offset
+                         and offset + bits // 8 <= start + pointers.STRUCTS[detail[0]]
+                         for _name, start, what, detail, _count in self.emitter.link_records[struct])
+            if not inside and layouts.fields.get(struct, {}).get(offset) != bits:
                 raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: struct {struct}'s member at {offset:X} read "
                                  f"as {bits} bits")
         element = struct in pointers.ELEMENTS
@@ -4194,6 +4334,20 @@ class FunctionWriter:
                         constant = statement.value
                         while isinstance(constant, ir.Op) and constant.name in ("zext", "fits", "trunc"):
                             constant = constant.args[0]
+                        taken = self.object_link(constant)
+                        if taken is not None and taken[1] is None:
+                            # (the link the object takes, of the kind its handler's family keeps)
+                            return [self.object_link_store(statement, base_text, taken[0])]
+                        other = self.emitter.rom_aliases.get((family, member))
+                        if other is not None:
+                            # (a slot of two kinds: the pointer of the value's)
+                            kind = self.value_kind(constant)
+                            if kind not in (fstruct, other[1]):
+                                raise SystemExit(f"ROM_ALIASES: {self.function.name}: {target[0]} = "
+                                                 f"{self.printer.any(constant).text if kind is None else kind}: a link to "
+                                                 f"no {fstruct} nor {other[1]}")
+                            if kind == other[1]:
+                                host, fstruct = self.rom_host(base_text, family, other[0]), kind
                         number = self.mixed_number(target[0])
                         if number is not None:
                             # (a field that holds a link or a number: a link is the pointer's; anything else, the
@@ -4252,6 +4406,12 @@ class FunctionWriter:
                 if self.emitter.rom_fields:
                     store_field = self.fields.get(id(statement))
                     parts = target[0].rpartition("->")
+                    taken = self.object_link(statement.value)
+                    if taken is not None and taken[1] is not None and parts[0] \
+                            and store_field is not None and store_field[0] == "object" \
+                            and parts[2] == self.emitter.layouts.names["object"].get(store_field[1]):
+                        # (the number and the link an object takes: its bytes, and the slot of its host part)
+                        return [assigned, self.object_link_store(statement, parts[0], taken[0])]
                     if store_field is not None and store_field[0] == "object" and parts[0]:
                         # (a store memory.ROM_FIELD_SYNCS names: the end of a clear of the object's bytes)
                         if parts[2] in self.emitter.layouts.names["object"].values() \
@@ -4272,6 +4432,117 @@ class FunctionWriter:
         if isinstance(statement, ir.Call):
             return self.call(statement)
         raise EmitError(f"{self.function.name}: cannot write {statement!r}")
+
+    def object_link(self, load):
+        """(C of the pointer, the number's member or None) of the link an object takes (memory.ROM_OBJECT_LINKS) that
+        the 32-bit 'load' reads whole, or the number beside it: (entry->record, "parameter"); None for any other
+        value."""
+        while isinstance(load, ir.Op) and load.name in ("zext", "fits") and load.bits >= 32:
+            load = load.args[0]
+        field = self.fields.get(id(load)) if self.emitter.link_records and isinstance(load, ir.Load) else None
+        if field is None or field[0] not in self.emitter.link_records or load.bits != 32:
+            return None
+        found = next(((name, detail) for name, offset, what, detail, _count in self.emitter.link_records[field[0]]
+                      if what == "object" and offset == field[1]), None)
+        place = self.memory(load.address, load.bits, id(load)) if found is not None else None
+        if place is None:
+            return None
+        if found[1] is None:
+            return place[0], None
+        for joint in ("->", "."):
+            if place[0].endswith(joint + found[1]):
+                return place[0][:-len(found[1])] + found[0], found[1]
+        raise SystemExit(f"ROM_OBJECT_LINKS: {self.function.name}: {place[0]} names no member {found[1]}")
+
+    def object_link_store(self, statement, base_text, text):
+        """The store of 'text', the link an object takes, into its place (memory.ROM_OBJECT_LINKS)."""
+        field = self.fields.get(id(statement))
+        if field is None or field[0] != "object" or statement.bits != 32:
+            raise SystemExit(f"ROM_OBJECT_LINKS: {self.function.name}: {text} stored into no object")
+        self.emitter.object_link_places.add(field[1])
+        return f"host_of({base_text})->{self.emitter.layouts.names['object'].get(field[1])} = {text};"
+
+    def value_kind(self, value):
+        """The kind of the program's data the pointer the C has for 'value' leads to: a link's, a kept pointer's
+        moved by whole records, or the records after its record; None where it has none."""
+        linked = self.link_value_kind(value)
+        if linked is not None:
+            return linked
+        if isinstance(value, ir.Const):
+            found = pointers.record_table_name(value.value & 0xFFFFFF)
+            return found[1] if found is not None and found[2] == 0 else None
+        base, offset = constant_parts(value)
+        kept = self.kept_node(base)
+        if kept is None:
+            return None
+        name, kind = kept
+        if name in self.walks:
+            offset += self.walk_offset(base.index)
+        if offset and (kind, offset) in pointers.RECORD_ARRAYS:
+            return pointers.RECORD_ARRAYS[(kind, offset)][1]
+        return kind if offset % pointers.STRUCTS[kind] == 0 else None
+
+    def moved_back(self, node, struct):
+        """C for a pointer that walks values of 'struct', an elements kind whose negative values are how many bytes
+        the walk goes back (memory.ROM_BACK_LISTS), where 'node' is the pointer plus such a value, read through it and
+        known to be negative by the one test on the way there: palettes - (0u - element) / 2u. None for any other
+        sum."""
+        if not (isinstance(node, ir.Op) and node.name == "add" and node.bits == pointers.POINTER_BITS):
+            return None
+        for pointer, value in (node.args, node.args[::-1]):
+            kept = self.kept_node(pointer)
+            if kept is None or kept[1] != struct or not isinstance(value, ir.Reg) or not self.own_web(value):
+                continue
+            definitions = [self.vars.statement_of(definition[1]) if definition[0] == "def" else None
+                           for definition in self.vars.uses.get(id(value), ())]
+            if len(definitions) != 1 or not isinstance(definitions[0], ir.SetReg):
+                return None
+            read = definitions[0].value
+            if not (isinstance(read, ir.Op) and read.name == "sext" and isinstance(read.args[0], ir.Load)
+                    and (self.fields.get(id(read.args[0])) or (None,))[0] == struct):
+                return None
+            if not self.negative_here(value.index, pointers.STRUCTS[struct] * 8):
+                return None
+            return f"{kept[0]} - (0u - {self.expr(value)}) / {pointers.STRUCTS[struct]}u"
+        return None
+
+    def negative_here(self, index, bits):
+        """True when the only way to the block of the statement being written is a test that register 'index', cut to
+        'bits', is negative, and the block has not set the register before."""
+        found = next(((label, block) for label, block in self.function.blocks.items()
+                      if any(statement is self.current for statement in block.statements)), None)
+        if found is None:
+            return False
+        label, block = found
+        for statement in block.statements:
+            if statement is self.current:
+                break
+            if index in self.vars.statement_defs(statement):
+                return False
+        before = [other for other in self.function.blocks.values() if label in other.successors()]
+        if len(before) != 1 or not isinstance(before[0].end, ir.Branch) \
+                or before[0].end.target == before[0].end.otherwise:
+            return False
+        condition, holds = before[0].end.condition, before[0].end.target == label
+        if not isinstance(condition, ir.Op) or condition.name not in ("lt", "le"):
+            return False
+        left, right = condition.args
+        return self.sign_test(condition.name, left, right, holds, index, bits)
+
+    @staticmethod
+    def sign_test(name, left, right, holds, index, bits):
+        """True when 'left' NAME 'right' ('lt' or 'le', signed), or its opposite when it does not hold, says that
+        register 'index' cut to 'bits' is below 0."""
+        def is_value(node):
+            while isinstance(node, ir.Op) and node.name in ("trunc", "fits", "sext") and node.bits >= bits:
+                node = node.args[0]
+            return isinstance(node, ir.Reg) and node.index == index
+
+        def is_zero(node):
+            return isinstance(node, ir.Const) and node.value == 0
+        if name == "lt" and holds:
+            return is_value(left) and is_zero(right)
+        return name == "le" and not holds and is_zero(left) and is_value(right)
 
     def stored_link(self, statement):
         """The C of the link the 32-bit store 'statement' writes, where its value is a whole link out of the
@@ -4304,6 +4575,9 @@ class FunctionWriter:
         drops them and a wider value says the cut with a cast."""
         if bits >= 32:
             return self.expr(value)
+        top = self.word_top(value) if bits == 8 and self.emitter.link_records else None
+        if top is not None:
+            return top    # (the byte on top of a 24-bit link: a member of its record)
         if isinstance(value, ir.Const):
             if bits == cpu.current.address_bits and value.bits == bits:
                 return self.expr(value)    # a variable as wide as an address may hold one: named if it is
@@ -5392,6 +5666,7 @@ class FunctionWriter:
         """The function's C. Written again (once emitter.shared_results is known), only its last steps run."""
         self.printing = True    # (the text asked for from here on is the C: field_access's refusals hold)
         if self.written is None:
+            self.refuse_cut_links()
             tree, self.labels = structure.structured(self.function, self.control_name)
             if tested_calls.ENABLED or tested_calls.DROP_UNREAD:
                 self.tested_calls, self.tested_blocks, self.unread_calls, self.tested_counts = tested_calls.find(
@@ -5543,6 +5818,9 @@ class Emitter:
         self.function_switches = set()    # the code addresses the C switches on as function numbers (FunctionWriter.
                                     # function_labels): they join the table of functions (decompile.py)
         self.rom_overwritten = set()    # (family, member): the objects' fields of memory.ROM_OVERWRITTEN
+        self.rom_aliases = {}       # (family, member) -> (the other name, the kind it leads to, the C of when the object's
+                                    # bytes say it holds that): the objects' fields of memory.ROM_ALIASES
+        self.object_link_places = set()    # where the code stores the links objects take (memory.ROM_OBJECT_LINKS)
         self.host_setters = set()   # the members of struct object a link of a native record is stored into through a
                                     # generated host_set_MEMBER (FunctionWriter.statement; decompile.py writes them)
         self.replaced = {}          # function name -> the macro its definition is written with (BOARD_ORIGINAL):

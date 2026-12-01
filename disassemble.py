@@ -132,7 +132,7 @@ def parse_layout(attributes, where):
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
               "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "exit", "member",
-              "variant", "handback")    # names for the decompiled C (load_names; file lines:
+              "variant", "handback", "alias", "top")    # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
 
@@ -253,6 +253,12 @@ class Names(NamedTuple):
                             # commands); their fields are the ones every record has
     variant_fields: dict = None  # (structure, case) -> {offset: (name, type, count or None, target or None)}: the
                             # members of a case ('field STRUCT.CASE OFFSET NAME TYPE')
+    aliases: dict = None    # (struct, family, offset) -> (name, structure): another name for a family's 32-bit field,
+                            # a link to another kind than the field's own name's, which it holds at other times ('alias'
+                            # lines)
+    tops: dict = None       # (struct, offset) -> the name of the byte on top of the 24-bit link there ('top' lines)
+    closed_lists: set = None    # the arrays of links that end with a 0, right after which one more record of the kind
+                                # they lead to lies ('elements ... closed')
 
 
 def load_names(path, registers=None):
@@ -269,12 +275,14 @@ def load_names(path, registers=None):
         struct   NAME   SIZE rom         a record of the program ROM (read through rom(), never written)
         struct   NAME   SIZE board       a structure in a memory of the board the code uses as plain memory
                                          (the video RAM, the sprite RAM, the sound program's RAM: board())
-        elements NAME   TYPE [REGION] [unaligned] [STRUCT]  values a pointer walks (TYPE each), in the
+        elements NAME   TYPE [REGION] [unaligned] [STRUCT] [closed]  values a pointer walks (TYPE each), in the
                                          program ROM, or with REGION in the work RAM ("ram") or a memory of
                                          the board ("board"): what is read or written through one is
                                          NAME(p)[i] (STRUCT: what each value points at); "unaligned" where the
                                          program keeps them at addresses that are not a multiple of their
-                                         width (the C's type for them has an alignment of 1)
+                                         width (the C's type for them has an alignment of 1); "closed" for
+                                         links to records of STRUCT that end with a 0, right after which one
+                                         more record of STRUCT lies, where the code goes on from the walk
         field    STRUCT OFFSET NAME TYPE [STRUCT]  one of its fields (OFFSET in hexadecimal); TYPE[N] (N in
                                          hexadecimal) an array of N in the record, TYPE[] (a record of the
                                          program ROM) one that goes on past the record's end, read
@@ -301,6 +309,14 @@ def load_names(path, registers=None):
     it (the game links its structures in the work RAM page by 16-bit addresses); "rom" after a u32 says it
     points into the program ROM. STRUCT.FAMILY (object.eggman_scene) says which family's structure it is:
     what is read through it reads as that family's code reads its own (its scoped fields).
+        alias    object FAMILY OFFSET NAME STRUCT  another name for a family's 32-bit field (a scoped line)
+                                         that holds a link to another kind at other times: NAME is a link to
+                                         STRUCT. The C has the two where memory.ROM_ALIASES says when the
+                                         field holds which; it says nothing otherwise
+        top      STRUCT OFFSET NAME      the 32-bit link of STRUCT at OFFSET has only 24 bits, and the byte on
+                                         top of it is another member, NAME. Where the loader makes such a kind
+                                         native (memory.ROM_LINK_RECORDS) the C has both members; it says
+                                         nothing otherwise
         register RN     NAME             a register the whole program shares (a global variable in C)
         scoped   STRUCT FAMILY OFFSET NAME TYPE [STRUCT]  (TYPE[N]: an array of N) a field as the functions whose names start with
                                          FAMILY use it, in the structure their code runs on (a structure or
@@ -344,7 +360,7 @@ def load_names(path, registers=None):
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
                   set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {}, handbacks={}, variants={},
-                  variant_fields={})
+                  variant_fields={}, aliases={}, tops={}, closed_lists=set())
     registers = registers or {}
 
     def register_number(text):
@@ -427,14 +443,19 @@ def load_names(path, registers=None):
             continue
         if parts[0] == "elements":
             region = parts[3] if len(parts) > 3 and parts[3] in ("rom", "ram", "board") else None
-            pointed = parts[4 if region else 3:]
+            closed = len(parts) > 3 and parts[-1] == "closed"
+            pointed = parts[4 if region else 3:len(parts) - closed]
             unaligned = bool(pointed) and pointed[0] == "unaligned"
             if unaligned:
                 pointed = pointed[1:]
             if len(parts) < 3 or len(pointed) > 1 or not parts[1].isidentifier() or parts[2] not in VALUE_TYPES \
                     or (unaligned and parts[2] in ("u8", "s8")):
-                raise SystemExit(f"{where}: expected 'elements NAME TYPE [rom|ram|board] [unaligned] [STRUCT]' with "
-                                 f"TYPE in {VALUE_TYPES} (wider than a byte when unaligned)")
+                raise SystemExit(f"{where}: expected 'elements NAME TYPE [rom|ram|board] [unaligned] [STRUCT] [closed]' "
+                                 f"with TYPE in {VALUE_TYPES} (wider than a byte when unaligned)")
+            if closed and (parts[2] != "u32" or not pointed or region not in (None, "rom")):
+                raise SystemExit(f"{where}: only links of the program ROM's are closed")
+            if closed:
+                names.closed_lists.add(parts[1])
             if parts[1] in names.structs:
                 raise SystemExit(f"{where}: '{parts[1]}' is a structure already")
             names.structs[parts[1]] = int(parts[2][1:]) // 8
@@ -472,6 +493,20 @@ def load_names(path, registers=None):
                 family[offset] = (parts[4], parts[5])
             if len(parts) == 7:
                 names.scoped_targets[(parts[1], parts[2], int(parts[3], 16))] = (parts[6], int(parts[5][1:]))
+            continue
+        if parts[0] == "alias":
+            if len(parts) != 6 or parts[1] != "object" or not re.fullmatch(r"[0-9A-Fa-f]+", parts[3]) \
+                    or not parts[4].isidentifier():
+                raise SystemExit(f"{where}: expected 'alias object FAMILY OFFSET NAME STRUCT'")
+            key = (parts[1], parts[2], int(parts[3], 16))
+            if key in names.aliases:
+                raise SystemExit(f"{where}: that field is '{names.aliases[key][0]}' too already")
+            names.aliases[key] = (parts[4], parts[5])
+            continue
+        if parts[0] == "top":
+            if len(parts) != 4 or not re.fullmatch(r"[0-9A-Fa-f]+", parts[2]) or not parts[3].isidentifier():
+                raise SystemExit(f"{where}: expected 'top STRUCT OFFSET NAME'")
+            names.tops[(parts[1], int(parts[2], 16))] = parts[3]
             continue
         if parts[0] in ("param", "result"):
             if len(parts) not in (4, 5) or register_number(parts[2]) is None or not parts[3].isidentifier():
@@ -610,6 +645,21 @@ def load_names(path, registers=None):
                                               or cases[variant.after].end):
                 raise SystemExit(f"{path.name}: {struct}'s {case} follows {variant.after}, which is no case that "
                                  "something follows")
+    for (struct, family, offset), (name, pointed) in names.aliases.items():
+        if names.scoped.get((struct, family), {}).get(offset, ("", ""))[1] != "u32" or pointed not in names.rom_structs:
+            raise SystemExit(f"{path.name}: the alias {name} of {struct} {family} at {offset:X} is no name for a 32-bit "
+                             "field of that family, or points at no record of the program ROM's")
+        if any(name == other for other, _kind in names.scoped[(struct, family)].values()):
+            raise SystemExit(f"{path.name}: {struct} {family} has a field {name} already")
+    for (struct, offset), name in names.tops.items():
+        if struct not in names.rom_structs or names.fields.get((struct, offset), ("", ""))[1] != "u32" \
+                or names.targets.get((struct, offset), ("", 0))[0] not in names.rom_structs:
+            raise SystemExit(f"{path.name}: {name} is on top of no link of {struct}, a record of the program ROM's")
+        if any(name == other for (owner, _offset), (other, _kind) in names.fields.items() if owner == struct):
+            raise SystemExit(f"{path.name}: {struct} has a field {name} already")
+    for struct in names.closed_lists:
+        if names.targets[(struct, 0)][0] not in names.rom_structs:
+            raise SystemExit(f"{path.name}: the closed links of {struct} lead to no record of the program ROM's")
     for struct, case in names.variant_fields:
         if case not in names.variants.get(struct, {}):
             raise SystemExit(f"{path.name}: {struct}.{case} has fields and no variant line")

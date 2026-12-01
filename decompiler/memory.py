@@ -145,6 +145,9 @@ ROM_LINK_NUMBERS = frozenset()
 # table of links (ROM_LINK_TABLES), a table of records, a ROM field, a typed local or parameter; the pieces keep the
 # chips' bytes. A record of the kind read as bytes, a member read at another width, a pointer to one made from a
 # number (rom_pointer, a data_at cast, record_at) stops the decompile: nothing is half native. Needs LOADED_TABLES.
+# A 24-bit link with a byte on top (symbols.txt's top lines: OutRunners' radio_songs) is two members of its native
+# record, and a list of links closed by 0 with one more record after it (elements ... closed) after a native record is
+# an array of pointers closed by NULL, then the pointer to that record (closed_lists.py).
 # A kind with cases (symbols.txt's variant lines: records of several sizes in a stream, the road's courses) is native
 # the same way, a struct with the members of all its cases and 'next' (variants.py), its loader's descriptor the
 # cases; without its kind here its variant lines, and the members of its cases, say nothing. Empty: off
@@ -172,6 +175,28 @@ ROM_VIEWS = {}
 # of them by name, a pointer of that kind), is that pointer too (OutRunners' test mode texts: text =
 # test_mode_menu_text; test_mode_draw_texts(character, text)). Needs ROM_FIELDS. Empty: off
 ROM_PARAM_KINDS = frozenset()
+# the objects' ROM fields ("object.FAMILY.MEMBER", of ROM_FIELDS) whose place holds a link to another kind at other
+# times, by another name (symbols.txt's alias line): "object.FAMILY.NAME" -> (the ROM field, what says the place holds
+# NAME's link: "state", the numbers of the object's state, or "handler", the names of the functions its handler is).
+# Only the object's bytes say it, so its host part is worked out from them alone, as any other ROM field's
+# (OutRunners' flashing_scenery: the spawner's record in state 0, then the palettes it cycles through). The C has the
+# two pointers in one slot, each by its name: a read or a store takes the one whose kind the code wants or gives, and
+# stops the decompile where it is neither. The projection leaves the bytes as they are where the slot has no pointer
+# (a place no such link is in: they stay what the code wrote), so the C may not store NULL there. Empty: none
+ROM_ALIASES = {}
+# "KIND.MEMBER" (a 32-bit member of a kind of ROM_LINK_RECORDS, beside its record's one function member): the name of
+# the pointer the loader makes of it, the link as the objects of the function's family keep it at that place of theirs
+# when they start (object_link, in the projection: a native record or the program's data in place; none where they
+# keep none there, or the number is no link). With the member's own name the pointer takes its place; with another the
+# number stays beside it (OutRunners' road object stream: most often the object's record, for one handler a number),
+# and where the code stores the member into an object the C stores both, the number in its bytes and the pointer in
+# the slot of its host part (host_of(object)->parameter). One place of struct object in a game. Empty: none
+ROM_OBJECT_LINKS = {}
+# the elements kinds (signed values of the program ROM's) of which a negative value is how many bytes back, from right
+# after it, the walk of the list goes on, always whole values (OutRunners' flashing_scenery_palettes): where the code
+# adds such a value to the pointer it read it through, and the one test on the way says it is negative, the C moves the
+# pointer by values (palettes -= (0u - element) / 2u), not through its address. Empty: none
+ROM_BACK_LISTS = frozenset()
 # a switch (or a call) on a code address read out of a jump table by an index goes on the index, not on the
 # addresses, in two more cases than without it: the call's table is read in its block (OutRunners' road object
 # stream's command), or the switch's or the call's table is read in the block before, with nothing between that
@@ -1023,6 +1048,7 @@ def record_kinds(links, tables, prefix):
               "/* the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS): each member's place",
               "   in the record as the V70 holds it and in the struct, what it is (a value, a link, the links after",
               "   the record, the words after it in place), its width and count, and the kind its link leads to */"]
+    counts = {}
     for kind, members in sorted(pointers.LINK_RECORDS.items()):
         if kind in pointers.LINK_VARIANTS:
             lines += variant_kind(kind, members, kind_name)
@@ -1037,6 +1063,13 @@ def record_kinds(links, tables, prefix):
             if what == "records":
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_RECORDS_AFTER, 4u, 0u, {kind_name(detail)} }},")
                 continue
+            if what == "inside":
+                rows += [f"\t{{ 0x{at:02X}u, offsetof(struct {kind}, {path}), ROM_MEMBER_VALUE, {bits // 8}u, 1u, "
+                         "ROM_RECORD_NONE }," for path, at, bits in detail[1]]
+                continue
+            if what in ("closed", "word", "top", "object"):
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, {special_member(members, what, detail, kind_name)} }},")
+                continue
             if what == "link" and count == 0:
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINKS_AFTER, 4u, 0u, {kind_name(detail)} }},")
                 number = pointers.LINK_MIXED.get((kind, name))
@@ -1049,10 +1082,10 @@ def record_kinds(links, tables, prefix):
                 continue
             rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_VALUE, {detail[0] // 8}u, {count or 1}u, ROM_RECORD_NONE }},")
         lines += [f"static const rom_record_member {kind}_members[] =", "{"] + rows + ["};", ""]
+        counts[kind] = len(rows)
     lines += [f"const rom_record_kind {prefix}_record_kinds[ROM_RECORD_COUNT] =", "{"]
-    for kind, members in sorted(pointers.LINK_RECORDS.items()):
-        count = sum(2 if what == "link" and c == 0 and (kind, name) in pointers.LINK_MIXED else 1
-                    for name, _offset, what, _detail, c in members)
+    for kind in sorted(pointers.LINK_RECORDS):
+        count = counts.get(kind)
         host_size = f"sizeof(struct {kind})" if kind not in pointers.ELEMENTS \
             else f"sizeof({pointers.element_ctype(kind, pointers.Layouts.TYPES)})"
         size = pointers.STRUCTS[kind]
@@ -1077,15 +1110,36 @@ def record_kinds(links, tables, prefix):
     return lines
 
 
+def special_member(members, what, detail, kind_name):
+    """What record_kinds()'s C says of a member of one of the kinds of its own: what it is, its width, its count and
+    its kind (of the link an object takes, where the record's function lies)."""
+    if what == "object":
+        function = next(offset for _name, offset, other, _detail, _count in members if other == "function")
+        return f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u"
+    if what == "top":
+        return "ROM_MEMBER_TOP_BYTE, 4u, 1u, ROM_RECORD_NONE"
+    if what == "word":
+        return f"ROM_MEMBER_LINK_24, 4u, 1u, {kind_name(detail)}"
+    return f"ROM_MEMBER_LINKS_CLOSED, 4u, 0u, {kind_name(detail)}"
+
+
 def variant_kind(kind, members, kind_name):
     """record_kinds()'s C for a kind of records of several sizes (pointers.LINK_VARIANTS): the members every record
     has, those of each case, and the cases, each with the numbers that pick it and what follows its records."""
     records = pointers.LINK_VARIANTS[kind]
-    described = {offset: (what, detail, count) for _name, offset, what, detail, count in members}
+    described = {offset: (what, detail, count) for _name, offset, what, detail, count in members if what != "object"}
+    objects = {offset: name for name, offset, what, _detail, _count in members if what == "object"}
 
     def rows(found):
         lines = []
         for member in found:
+            if member.place in objects:
+                # (the link an object takes from the member, beside its number or in its place)
+                function = next(other.offset for other in found if described.get(other.place, ("",))[0] == "function")
+                lines.append(f"\t{{ 0x{member.offset:02X}u, offsetof(struct {kind}, {objects[member.place]}), "
+                             f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u }},")
+            if member.place not in described:
+                continue
             what, detail, count = described[member.place]
             width = 4 if what != "value" else detail[0] // 8
             lines.append(f"\t{{ 0x{member.offset:02X}u, offsetof(struct {kind}, {member.name}), "
@@ -1095,9 +1149,9 @@ def variant_kind(kind, members, kind_name):
     lines = [f"static const rom_record_member {kind}_members[] =", "{"] + rows(records.head) + ["};", ""]
     cases = []
     for case, variant in records.cases.items():
-        own = [member for member in records.members[case] if member.name != "next"]
+        own = rows([member for member in records.members[case] if member.name != "next"])
         if own:
-            lines += [f"static const rom_record_member {kind}_{case}_members[] =", "{"] + rows(own) + ["};", ""]
+            lines += [f"static const rom_record_member {kind}_{case}_members[] =", "{"] + own + ["};", ""]
         follows = "ROM_NEXT_NONE, 0u" if variant.end else \
             f"ROM_NEXT_LINK, 0x{records.jumps[case]:02X}u" if case in records.jumps else \
             f"ROM_NEXT_CASE, {list(records.cases).index(records.after[case])}u" if case in records.after else \
