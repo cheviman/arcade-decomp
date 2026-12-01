@@ -161,6 +161,8 @@ LINK_RECORDS = {}              # struct -> [(name, offset, what, detail, count)]
                                # decompile.py): what is "link" (detail the kind it leads to) or "value" (detail
                                # (bits, signed)); count None for one value, n for an array of n, 0 for an array
                                # past the record's end
+LINK_VARIANTS = {}             # struct -> variants.Records: those of them of several sizes, each place in LINK_RECORDS
+                               # one of the structure variants.py lays out
 LINK_MIXED = {}                # (struct, member) -> the number's name: a link member of those that holds a number at
                                # other times (memory.ROM_LINK_MIXED), read in place by that name
 LINK_TABLE_KINDS = {}          # name -> the kind of LINK_RECORDS a table of links (LINK_TABLES) leads to, or None

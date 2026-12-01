@@ -145,7 +145,9 @@ ROM_LINK_NUMBERS = frozenset()
 # table of links (ROM_LINK_TABLES), a table of records, a ROM field, a typed local or parameter; the pieces keep the
 # chips' bytes. A record of the kind read as bytes, a member read at another width, a pointer to one made from a
 # number (rom_pointer, a data_at cast, record_at) stops the decompile: nothing is half native. Needs LOADED_TABLES.
-# Empty: off
+# A kind with cases (symbols.txt's variant lines: records of several sizes in a stream, the road's courses) is native
+# the same way, a struct with the members of all its cases and 'next' (variants.py), its loader's descriptor the
+# cases; without its kind here its variant lines, and the members of its cases, say nothing. Empty: off
 ROM_LINK_RECORDS = frozenset()
 # "kind.member": the number's name, for a link member of a kind of ROM_LINK_RECORDS that is an array past the
 # record's end and holds a number at other times (sprite_animation's frames: a frame's link when positive, else an
@@ -1022,6 +1024,9 @@ def record_kinds(links, tables, prefix):
               "   in the record as the V70 holds it and in the struct, what it is (a value, a link, the links after",
               "   the record, the words after it in place), its width and count, and the kind its link leads to */"]
     for kind, members in sorted(pointers.LINK_RECORDS.items()):
+        if kind in pointers.LINK_VARIANTS:
+            lines += variant_kind(kind, members, kind_name)
+            continue
         rows = []
         for name, offset, what, detail, count in members:
             # (a list of functions: one member, the function's number, at the start of a 4-byte element)
@@ -1050,8 +1055,13 @@ def record_kinds(links, tables, prefix):
                     for name, _offset, what, _detail, c in members)
         host_size = f"sizeof(struct {kind})" if kind not in pointers.ELEMENTS \
             else f"sizeof({pointers.element_ctype(kind, pointers.Layouts.TYPES)})"
-        lines.append(f"\t[ROM_RECORD_{kind}] = {{ \"{kind}\", 0x{pointers.STRUCTS[kind]:X}u, {host_size}, "
-                     f"{kind}_members, {count}u }},")
+        size = pointers.STRUCTS[kind]
+        cases = ", NULL" if pointers.LINK_VARIANTS else ""    # (the cases of a kind of records of several sizes)
+        if kind in pointers.LINK_VARIANTS:
+            size, count = pointers.LINK_VARIANTS[kind].size, len(pointers.LINK_VARIANTS[kind].head)
+            cases = f", &{kind}_variants"
+        lines.append(f"\t[ROM_RECORD_{kind}] = {{ \"{kind}\", 0x{size:X}u, {host_size}, "
+                     f"{kind}_members, {count}u{cases} }},")
     lines += ["};", "", f"const size_t {prefix}_record_kind_count = ROM_RECORD_COUNT;"]
     records = [(name, struct) for _address, (name, struct) in sorted(pointers.RECORD_TABLES.items())
                if struct in pointers.LINK_RECORDS and any(name == other for _a, other in tables)]
@@ -1064,6 +1074,42 @@ def record_kinds(links, tables, prefix):
     else:
         lines.append(f"const game_record_table {prefix}_record_tables[1] = {{ {{ NULL, ROM_RECORD_NONE }} }};")
     lines += ["", f"const size_t {prefix}_record_table_count = {len(records)};"]
+    return lines
+
+
+def variant_kind(kind, members, kind_name):
+    """record_kinds()'s C for a kind of records of several sizes (pointers.LINK_VARIANTS): the members every record
+    has, those of each case, and the cases, each with the numbers that pick it and what follows its records."""
+    records = pointers.LINK_VARIANTS[kind]
+    described = {offset: (what, detail, count) for _name, offset, what, detail, count in members}
+
+    def rows(found):
+        lines = []
+        for member in found:
+            what, detail, count = described[member.place]
+            width = 4 if what != "value" else detail[0] // 8
+            lines.append(f"\t{{ 0x{member.offset:02X}u, offsetof(struct {kind}, {member.name}), "
+                         f"ROM_MEMBER_{what.upper()}, {width}u, {count or 1}u, "
+                         f"{kind_name(detail) if what == 'link' else 'ROM_RECORD_NONE'} }},")
+        return lines
+    lines = [f"static const rom_record_member {kind}_members[] =", "{"] + rows(records.head) + ["};", ""]
+    cases = []
+    for case, variant in records.cases.items():
+        own = [member for member in records.members[case] if member.name != "next"]
+        if own:
+            lines += [f"static const rom_record_member {kind}_{case}_members[] =", "{"] + rows(own) + ["};", ""]
+        follows = "ROM_NEXT_NONE, 0u" if variant.end else \
+            f"ROM_NEXT_LINK, 0x{records.jumps[case]:02X}u" if case in records.jumps else \
+            f"ROM_NEXT_CASE, {list(records.cases).index(records.after[case])}u" if case in records.after else \
+            "ROM_NEXT_RECORD, 0u"
+        low, high = (variant.low, variant.high) if variant.after is None else (1, 0)    # (no number picks it)
+        cases.append(f"\t{{ {low}, {high}, 0x{variant.size:X}u, {follows}, "
+                     + (f"{kind}_{case}_members, {len(own)}u }},    /* {case} */" if own else f"NULL, 0u }},    /* {case} */"))
+    selector = records.selector
+    lines += [f"static const rom_record_case {kind}_cases[] =", "{"] + cases + ["};", "",
+              f"static const rom_record_variants {kind}_variants =", "{",
+              f"\t0x{selector.offset:02X}u, {selector.bits // 8}u, {int(selector.kind[0] == 's')}, "
+              f"offsetof(struct {kind}, next), {kind}_cases, {len(cases)}u", "};", ""]
     return lines
 
 

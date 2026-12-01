@@ -67,13 +67,15 @@ def _load():
     for _, (name, kind) in names.record_tables.items():
         _TYPES[name] = kind
     for structure, size in names.structs.items():
+        if structure in names.variants:
+            continue    # (records of several sizes: no layout of theirs holds where they lie)
         columns = _columns(names, structure, size)
         if columns is not None:
             _LAYOUTS[structure] = (size, columns)
         else:
             _UNLAID[structure] = "a field of a kind that has no size, or deeper than four structures"
     for (owner, offset), (pointed, bits) in names.targets.items():
-        if bits == 32:
+        if bits == 32 and pointed not in names.variants:
             _TARGETS[(owner, offset)] = pointed
     _ARRAYS.update(key for key in (names.target_arrays or ()) if key in _TARGETS)
     for (structure, offset), count in names.field_arrays.items():

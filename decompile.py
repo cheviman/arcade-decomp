@@ -61,6 +61,7 @@ from decompiler import ranges  # noqa: E402
 from decompiler import signatures  # noqa: E402
 from decompiler import structure  # noqa: E402
 from decompiler import stack  # noqa: E402
+from decompiler import variants  # noqa: E402
 from v60 import ir  # noqa: E402
 from v60 import lift  # noqa: E402
 
@@ -1007,6 +1008,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                            handed)
         expressions.simplify_function(function)
     known = disassemble.load_names(SYMBOLS)
+    # the native records of several sizes (memory.ROM_LINK_RECORDS with variant lines): each member of each case at a
+    # place of its own, which the rewriting below gives the reads
+    variants.lay_out(known, memory.ROM_LINK_RECORDS)
     # the variables, tables and registers are macros: a field by the same name would be taken for one of them
     macros = {name for name, _ in list(known.variables.values()) + list(known.tables.values())
               + list(known.hardware.values()) + list(known.record_tables.values())}
@@ -1059,9 +1063,18 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     # what symbols.txt says a parameter, or a local variable where an instruction writes it, points at
     entries_by_name = {program.names[entry]: entry for entry in built}
     hints = {}
+    variant_hints, variant_sites = {}, {}    # (those that point into records of several sizes: variants.hinted)
+    for (function, *_), struct in list(known.param_structs.items()) + list(known.local_structs.items()):
+        kind, dot, _case = struct.partition(".")
+        if dot and kind in known.variants and kind not in variants.RECORDS:
+            # (with its kind not native, its cases say nothing: variants.lay_out)
+            raise SystemExit(f"ROM_LINK_RECORDS: {function} has a {struct}, a case of a kind that is not in it")
     for (function, register), struct in known.param_structs.items():
         if function in entries_by_name:
             hints.setdefault(entries_by_name[function], {})[register] = pointers.link_kind(struct)
+            if variants.hinted(struct) is not None:
+                variant_hints.setdefault(entries_by_name[function], {})[register] = variants.hinted(struct)
+                hints[entries_by_name[function]][register] = (variants.hinted(struct)[0], 0)
     site_hints = {}
     variable_addresses = {name: address for address, (name, _) in known.variables.items()}
 
@@ -1075,8 +1088,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             continue    # (a temporary or a stack slot: the structure is for registers only)
         if spot == "entry" and function in entries_by_name:
             hints.setdefault(entries_by_name[function], {})[int(value[1:])] = hinted_kind(struct)
+            if variants.hinted(struct) is not None:
+                variant_hints.setdefault(entries_by_name[function], {})[int(value[1:])] = variants.hinted(struct)
+                hints[entries_by_name[function]][int(value[1:])] = (variants.hinted(struct)[0], 0)
         elif spot != "entry":
             site_hints[(spot, int(value[1:]))] = hinted_kind(struct)
+            if variants.hinted(struct) is not None:
+                variant_sites[(spot, int(value[1:]))] = variants.hinted(struct)
+                site_hints[(spot, int(value[1:]))] = (variants.hinted(struct)[0], 0)
     # the object a function of a family runs on is that family's: the longest family (scoped object lines)
     # whose name starts the function's (fire_front_chase is fire_front's), as emit.py reads its fields
     object_families = sorted({family for (struct, family) in known.scoped if struct == "object"}, key=len, reverse=True)
@@ -1102,6 +1121,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                               {entry: call_results(function, found, flow) for entry, function in built.items()},
                               signatures.CONTEXT, known.targets, hints, site_hints, scoped_targets, families,
                               global_families)
+    if variants.RECORDS:
+        variants.rewrite(built, flow, found, names, variant_hints, variant_sites, families, program.mem.r32)
     fields, accesses = typing.run()
     for entry, function in built.items():
         structure.keep_noted(function, (live_after[entry], fields[entry]))
@@ -1333,9 +1354,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"ROM_LINK_TABLES: {name}'s links lead to no record of the program ROM's")
         pointers.LINK_TABLES[name] = emitter.pointer_ctype(kind[0])
         emitter.link_tables[name] = kind[0]
+    # (the elements kinds that only tables of links have: a pointer that walks one of those tables)
+    emitter.link_elements = {
+        kind: emitter.link_tables[name] for name, kind in known.record_tables.values() if name in emitter.link_tables
+        and all(other in emitter.link_tables for other, its in known.record_tables.values() if its == kind)}
     # the record kinds whose records the loader makes as native structs (memory.ROM_LINK_RECORDS): each one's
     # members from symbols.txt's fields, a link's with the kind it leads to
     pointers.LINK_RECORDS = {}
+    pointers.LINK_VARIANTS = dict(variants.RECORDS)
     pointers.LINK_MIXED = {}
     emitter.link_records = {}
     emitter.link_mixed = {}
@@ -1366,6 +1392,13 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                for (outer, _offset), records in known.record_arrays.items()) \
                 or any(inner == kind for found in pointers.MEMBERS.values() for _name, inner, _count in found.values()):
             raise SystemExit(f"ROM_LINK_RECORDS: {kind} is held inside, or after, another structure: not native yet")
+        # (of records of several sizes the code reads only their members: variants.rewrite gives each its place)
+        if kind in variants.RECORDS:
+            laid = {member.place for member in variants.RECORDS[kind].fields()}
+            others = sorted(set(emitter.layouts.names[kind]) - laid)
+            if others:
+                raise SystemExit(f"ROM_LINK_RECORDS: {kind}, records of several sizes, read {others[0]:X} bytes from its "
+                                 "start where nothing follows the register")
         members = []
         for offset, name in sorted(emitter.layouts.names[kind].items()):
             bits = emitter.layouts.fields[kind][offset]

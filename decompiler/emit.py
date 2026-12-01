@@ -445,6 +445,9 @@ class Names:
                 self.writer.emitter.link_numbers_used.add(pair)
                 return f"address_of({found[0]})", False
             raise SystemExit(f"ROM_LINK_TABLES: {self.writer.function.name}: {found[0]} read as a number")
+        if found is not None and self.writer.emitter.link_elements and isinstance(load, ir.Load) \
+                and self.writer.link_walked(load) is not None:
+            raise SystemExit(f"ROM_LINK_TABLES: {self.writer.function.name}: {found[0]} read as a number")
         if found is not None and self.writer.emitter.link_records and isinstance(load, ir.Load) \
                 and self.writer.link_record_member(load) is not None:
             # (a link member of a record the loader makes native: the number's name where it holds a number at
@@ -1929,11 +1932,26 @@ class FunctionWriter:
             return member
         if not self.emitter.link_tables:
             return None
+        walked = self.link_walked(node)
+        if walked is not None:
+            return walked
         place = self.memory(node.address, node.bits, id(node))
         name = self.link_table_of(place[0]) if place is not None else None
         if name is None or not place[0].startswith(name):
             return None    # (a part of one, which nothing may read)
         return place[0], self.emitter.link_tables[name]
+
+    def link_walked(self, load):
+        """(C, structure) of the pointer the 32-bit 'load' reads through a pointer that walks a table of links
+        (Emitter.link_elements): (stage_course[0], course_entry); else None."""
+        field = self.fields.get(id(load)) if self.emitter.link_elements else None
+        if field is None or field[0] not in self.emitter.link_elements or load.bits != pointers.POINTER_BITS:
+            return None
+        held = self.kept_node(field[2])
+        if held is None or held[1] != field[0]:
+            return None
+        place = self.memory(load.address, load.bits, id(load))
+        return (place[0], self.emitter.link_elements[field[0]]) if place is not None else None
 
     def link_value_kind(self, node):
         """The kind of the program's data the value 'node' is a link to: a whole element of a table of links or a
@@ -5513,6 +5531,8 @@ class Emitter:
         self.link_records = {}      # kind -> [(member, offset, what, detail, count)]: the record kinds the loader
         #                             makes native records of (memory.ROM_LINK_RECORDS; pointers.LINK_RECORDS)
         self.link_mixed = {}        # (kind, link member) -> the number's name (memory.ROM_LINK_MIXED)
+        self.link_elements = {}     # an elements kind every table of which is one of link_tables -> what its links
+        #                             lead to: a pointer that walks such a table walks the loader's pointers
         self.global_place_names = {}    # each name the C gives a global_fields place -> its entry's name
         self.unsynced_stores = {}   # entry -> [(place, offset, size, own)]: stores over a slot of another family's
         #                             ROM field with no sync (object_store_sync), for write_c's check
@@ -5588,7 +5608,10 @@ class Emitter:
 
     def pointer_ctype(self, struct):
         """The C type of a pointer the C keeps to a 'struct': const for the program ROM's records; to one of
-        an array of plain values ("elements" lines), the values' type (pointers.element_ctype)."""
+        an array of plain values ("elements" lines), the values' type (pointers.element_ctype); to one of a
+        table of links' (link_elements), the pointers the loader makes of them."""
+        if struct in self.link_elements:
+            return f"{self.pointer_ctype(self.link_elements[struct])}const *"
         if struct in pointers.ELEMENTS:
             value = f"{pointers.element_ctype(struct, self.layouts.TYPES)} *"
             return f"const {value}" if struct in pointers.ROM_STRUCTS else value
