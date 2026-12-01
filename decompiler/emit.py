@@ -338,7 +338,10 @@ class Names:
         return self.writer.temp_name(temp), temp.bits
 
     def slot(self, node):
-        return self.writer.slot_name(node), (32 if node.offset == 0 else self.writer.slot_bits(node))
+        name = self.writer.slot_name(node)
+        if node.offset != 0 and self.writer.slot_kind(node.offset) is not None:
+            return f"address_of({name})", 32    # (a slot that holds a pointer, read as the address the original holds)
+        return name, (32 if node.offset == 0 else self.writer.slot_bits(node))
 
     def pointer(self, node):
         """True if 'node' reads a variable the function reads fields through (FunctionWriter.typed_bases), or
@@ -882,6 +885,7 @@ class FunctionWriter:
         self.temp_bits = {}
         self.slots = {}
         self.slot_widths = {}
+        self.slot_kinds = {}    # offset -> the kind of the program's data the slot holds a link to, or None (slot_kind)
         self.signed_pieces = {}    # C of the fields and variables tiling() found -> signed
         self.used = set()
         self.referenced = set()
@@ -1518,6 +1522,18 @@ class FunctionWriter:
                     if link is not None:
                         found.setdefault(self.vars.def_name(statement, statement.index), set()).add(link)
                         continue
+                    if isinstance(statement.value, ir.Stack):
+                        # (a variable a stack slot that holds a link is read back into: palette_fades = saved_fades)
+                        link = self.slot_kind(statement.value.offset)
+                        if link is not None:
+                            found.setdefault(self.vars.def_name(statement, statement.index), set()).add(link)
+                            continue
+                    # (a variable given the records that follow a native record: road_fades = road_palettes->fades)
+                    moves = getattr(self.fields, "moves", None)
+                    link = self.records_after_value(statement.value, moves.get(id(statement), ({},))[0] if moves else {})
+                    if link is not None:
+                        found.setdefault(self.vars.def_name(statement, statement.index), set()).add(link)
+                        continue
                 if isinstance(statement, ir.SetReg) and isinstance(statement.value, ir.Load):
                     kind = self.rom_field_kind(self.fields.get(id(statement.value)))
                     if kind is not None and self.emitter.rom_mixed:
@@ -1574,6 +1590,12 @@ class FunctionWriter:
         else None."""
         if isinstance(value, tuple) and value[0] == "handback":
             return value[1] if value[1] in pointers.ROM_STRUCTS else None    # (a call's typed hand-back)
+        if isinstance(value, ir.Stack):
+            kind = self.slot_kind(value.offset)    # (a stack slot every store of which is a link of one kind)
+            return kind if kind in pointers.ROM_STRUCTS else None
+        kind = self.records_after_value(value, state)    # (the records after a native record: its member's)
+        if kind is not None:
+            return kind
         if isinstance(value, ir.Reg) and kinds is not None and self.own_web(value):
             kind = kinds.get(self.vars.use_name(value))
             return kind if kind in pointers.ROM_STRUCTS else None
@@ -1875,6 +1897,25 @@ class FunctionWriter:
                 break
         return found.group(1)
 
+    def records_after_value(self, value, state):
+        """The kind of the records that follow the record a kept pointer points at (RECORD_ARRAYS: the member of a
+        kind the loader makes native, memory.ROM_LINK_RECORDS), where 'value' is that pointer plus its record's size
+        and 'state' pointers.py's note of where the registers point before (road_palettes + 4 is
+        road_palettes->fades, a palette_fade_list); None for any other value."""
+        node = value
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits") and node.bits >= 32:
+            node = node.args[0]
+        if not self.emitter.link_records or not state or not isinstance(node, ir.Op) or node.name != "add" \
+                or not isinstance(node.args[0], ir.Reg) or not isinstance(node.args[1], ir.Const):
+            return None
+        held = state.get(node.args[0].index)
+        if held is None or held[0] not in self.emitter.link_records or held[1] != 0:
+            return None
+        following = pointers.RECORD_ARRAYS.get((held[0], pointers.STRUCTS[held[0]]))
+        if following is None or node.args[1].value != pointers.STRUCTS[held[0]]:
+            return None
+        return following[1]
+
     def link_element(self, node):
         """(C, structure) of the pointer 'node' reads when it is a whole element of a table of links
         (memory.ROM_LINK_TABLES): (sprite_palettes[current_object->palette], sprite_palette_words); else None."""
@@ -1932,6 +1973,110 @@ class FunctionWriter:
             node = node.args[0]
         found = self.link_record_member(node) if isinstance(node, ir.Load) else None
         return found is not None and (found[0], found[1]) in self.emitter.link_mixed
+
+    def function_member(self, load):
+        """True when the 32-bit 'load' reads a function's number the loader made from the address the program's data
+        holds: a function member of a record of a kind memory.ROM_LINK_RECORDS names (a field with target code), or
+        an element of a list of functions (an elements kind with target code, in ROM_LINK_RECORDS too)."""
+        if not self.emitter.link_records or not isinstance(load, ir.Load) or load.bits != 32:
+            return False
+        field = self.fields.get(id(load))
+        if field is None or field[0] not in self.emitter.link_records:
+            return False
+        return any(what == "function" and (name is None or field[1] == offset)
+                   for name, offset, what, _detail, _count in self.emitter.link_records[field[0]])
+
+    def function_definitions(self, value):
+        """For 'value', what a switch or a computed call goes by: [whether each definition of it that reaches there
+        is a read of a function's number out of the program's data (function_member)]; [] where 'value' is no
+        register's read nor such a read itself."""
+        node = value
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc"):
+            node = node.args[0]
+        if isinstance(node, ir.Load):
+            return [self.function_member(node)]
+        if not isinstance(node, ir.Reg) or not hasattr(self, "vars"):
+            return []
+        found = []
+        for definition in self.vars.uses.get(id(node), ()):
+            statement = self.vars.statement_of(definition[1]) if definition[0] == "def" else None
+            inner = statement.value if isinstance(statement, ir.SetReg) else None
+            while isinstance(inner, ir.Op) and inner.name in ("zext", "fits", "trunc"):
+                inner = inner.args[0]
+            found.append(isinstance(inner, ir.Load) and self.function_member(inner))
+        return found
+
+    def index_switch_across(self, value, choices, holder=None):
+        """(the index, {case address: [index numbers]}) for a switch, or a computed call 'holder', on 'value' among the
+        code addresses 'choices', where 'value' is a register whose one definition that reaches here is a read of a
+        table of code by an index (emit.switch_index) in the block before (draw_object reads its draw mode's routine,
+        then tests the sprite list for room), and nothing between the read and the switch writes memory or a
+        register the index reads, so the index is still what it was: the switch goes on the index. None otherwise, and
+        without memory.INDEX_SWITCHES."""
+        if not memory.INDEX_SWITCHES:
+            return None
+        node = value
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc"):
+            node = node.args[0]
+        if not isinstance(node, ir.Reg) or not hasattr(self, "vars"):
+            return None
+        definitions = [definition for definition in self.vars.uses.get(id(node), ()) if definition[0] == "def"]
+        if len(definitions) != 1 or len(self.vars.uses.get(id(node), ())) != 1:
+            return None
+        setting = self.vars.statement_of(definitions[0][1])
+        if not isinstance(setting, ir.SetReg) or setting.index != node.index:
+            return None
+        found = switch_index(setting.value, choices, self.emitter.read32)
+        if found is None or not isinstance(setting.value, ir.Load):
+            return None
+        index = found[0]
+        registers = {inner.index for inner in ir.walk(index) if isinstance(inner, ir.Reg)}
+        # (the way from the read to the switch: the rest of the read's block, then the switch's block up to it, the
+        # read's block the switch's one way in; nothing on it writes memory or the index's registers)
+        blocks = list(self.function.blocks.values())
+        setting_block = next((block for block in blocks if setting in block.statements), None)
+        # (the switch's block: the call's, or the block a jump through the value ends)
+        using_block = next((block for block in blocks if holder is not None and holder in block.statements
+                            or holder is None and isinstance(block.end, ir.Switch) and block.end.address is value), None)
+        if setting_block is None or using_block is None:
+            return None
+        if setting_block is using_block:
+            between = using_block.statements[using_block.statements.index(setting) + 1:]
+        else:
+            label = next(label for label, block in self.function.blocks.items() if block is using_block)
+            ways_in = [block for block in blocks if label in block.successors()]
+            if ways_in != [setting_block] or not isinstance(setting_block.end, (ir.Branch, ir.Goto)):
+                return None
+            between = setting_block.statements[setting_block.statements.index(setting) + 1:] + using_block.statements
+        if holder in between:
+            between = between[:between.index(holder)]
+        for statement in between:
+            if not isinstance(statement, (ir.SetReg, ir.SetTemp, ir.SetFlag, ir.SetStack)):
+                return None    # (a store, a call, an effect: memory may change)
+            if isinstance(statement, ir.SetReg) and statement.index in registers:
+                return None
+        return found
+
+    def function_labels(self, value, choices):
+        """{code address: its case label} for a switch (or a computed call) on 'value' among the code addresses
+        'choices': the functions' names (FUNCTION_x, enum game_function) where 'value' is a function's number read
+        out of the program's data (function_definitions), which the loader made from the address with
+        function_number(); the addresses as numbers otherwise. A value that is a function's number by some of its
+        definitions and a number by others stops the decompile, as does a function number that reaches code that
+        is no function's start."""
+        kinds = self.function_definitions(value)
+        if not kinds or not any(kinds):
+            return {choice: f"0x{choice:06X}u" for choice in choices}
+        if not all(kinds):
+            raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: a switch on {self.expr(value)}, a function's "
+                             "number by some of its definitions and a number by others")
+        names = self.emitter.names
+        missing = [choice for choice in choices if choice not in names]
+        if missing:
+            raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: a switch on function numbers reaches code that "
+                             "is no function's start: " + ", ".join(f"{choice:06X}" for choice in missing))
+        self.emitter.function_switches.update(choices)
+        return {choice: f"FUNCTION_{names[choice]}" for choice in choices}
 
     def link_record_member(self, load):
         """(kind, member name, what, the kind it leads to, count) of the member of a record of a kind the loader
@@ -1993,6 +2138,11 @@ class FunctionWriter:
         if not links:
             return None
         link, (text, held) = links[0]
+        if held is None:
+            # (a link to data of any kind, const void *: the pointer itself where it stands whole, which the C converts)
+            if len(links) > 1 or offset or len(terms) != 1:
+                raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: {text}, a link to data of any kind, moved")
+            return text
         size = pointers.STRUCTS[struct]
         following = pointers.RECORD_ARRAYS.get((held, pointers.STRUCTS.get(held, 0)))
         if len(links) == 1 and held != struct and following is not None and following[1] == struct \
@@ -2149,7 +2299,9 @@ class FunctionWriter:
         program ROM's records (read in place), pointer_to for the rest. None for a kind the loader makes
         native records of (memory.ROM_LINK_RECORDS): no view is made from a number."""
         if struct in self.emitter.link_records:
-            raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: a pointer to {struct} made from a number")
+            origin = getattr(self.current, "origin", None)
+            where = f" (at {origin:06X})" if origin is not None else ""
+            raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: a pointer to {struct} made from a number{where}")
         return "rom_pointer" if struct in pointers.ROM_STRUCTS else "pointer_to"
 
     def converted(self, text, held, wanted):
@@ -2174,6 +2326,10 @@ class FunctionWriter:
         node = value
         while isinstance(node, ir.Op) and node.name in ("trunc", "fits", "zext") and node.bits >= 32:
             node = node.args[0]
+        if isinstance(node, ir.Const) and node.value == 0 and not shift and struct in self.emitter.link_records:
+            return "NULL"    # (no record: the loader makes the views, and 0 is no address of one)
+        if isinstance(node, ir.Stack) and not shift and self.slot_kind(node.offset) == struct:
+            return self.slot_name(node)    # (a stack slot that holds a pointer of that kind)
         base, offset = constant_parts(node)
         offset += shift
         kept = self.kept_node(base)
@@ -2534,6 +2690,20 @@ class FunctionWriter:
     def slot_stores(self, offset):
         return [statement for block in self.function.blocks.values() for statement in block.statements
                 if isinstance(statement, ir.SetStack) and statement.offset == offset]
+
+    def slot_kind(self, offset):
+        """The kind of the program's data the stack slot at 'offset' holds a link to, where every store to it is a
+        whole link of that one kind (link_value_kind: ranking_background_load's saved_fades, a table of links'
+        element kept for later): the C keeps the pointer in the slot, and where the code reads the slot as a number
+        the address the pointer stands for (address_of). None for any other slot."""
+        if offset in self.slot_kinds:
+            return self.slot_kinds[offset]
+        kinds = set()
+        for statement in self.slot_stores(offset):
+            kinds.add(self.link_value_kind(statement.value) if statement.bits == pointers.POINTER_BITS else None)
+        kind = kinds.pop() if len(kinds) == 1 else None
+        self.slot_kinds[offset] = kind if kind in pointers.ROM_STRUCTS else None
+        return self.slot_kinds[offset]
 
     def slot_chosen(self, offset):
         """The name symbols.txt's "local" lines give a stack slot by an instruction that stores to it, or
@@ -3956,6 +4126,9 @@ class FunctionWriter:
             if statement.offset >= 0:
                 raise EmitError(f"{self.function.name}: writes its caller's stack at {statement.offset:+d}")
             name = self.slot_name(ir.Stack(statement.offset, statement.bits))
+            kind = self.slot_kind(statement.offset)
+            if kind is not None:
+                return [f"{name} = {self.pointer_value(statement.value, kind)};"]    # (a slot that holds a pointer)
             return [f"{name} = {self.stored(statement.value, statement.bits)};"]
         if isinstance(statement, ir.Store) and isinstance(statement.value, ir.Op)                 and statement.value.name in ("f.bits32", "f.bits64"):
             # a float or a double written to memory (floats.py): rounded to a float for a float's bytes
@@ -3992,6 +4165,8 @@ class FunctionWriter:
                             return [f"{target[0]} = {text};"]    # (a list of code: it holds the functions' numbers)
                     if isinstance(constant, ir.Load) and self.code_field(id(constant), constant.address):
                         return [f"{target[0]} = {text};"]    # (a code field read: the number it holds)
+                    if isinstance(constant, ir.Load) and self.function_member(constant):
+                        return [f"{target[0]} = {text};"]    # (a function member of a native record: the loader's number)
                     return [f"{target[0]} = function_number({text});"]
                 if self.emitter.rom_fields or self.emitter.record_fields or self.emitter.global_fields:
                     field = self.rom_field(target[0])
@@ -4013,11 +4188,16 @@ class FunctionWriter:
                             if text is None or text.startswith(("pointer_to(", "rom_pointer(")):
                                 return [f"{host} = NULL;", self.assignment(number, statement)]
                             return [f"{host} = {text};"]
+                        # (a field whose place the code writes over later, memory.ROM_OVERWRITTEN: the pointer and
+                        # its address in the bytes, at once)
+                        overwritten = isinstance(family, str) and (family, member) in self.emitter.rom_overwritten
                         if isinstance(constant, ir.Const) and constant.value == 0:
-                            return [f"{host} = NULL;"]
+                            return [f"host_set_{family}_{member}({base_text}, NULL);" if overwritten else f"{host} = NULL;"]
                         text = self.pointer_value(constant, fstruct, -fbias)
                         if text.startswith("pointer_to("):
                             raise SystemExit(f"ROM_FIELDS: {self.function.name}: no typed pointer for {host} = {text}")
+                        if overwritten:
+                            return [f"host_set_{family}_{member}({base_text}, {text});"]
                         if text == f"{host} + 1":
                             return [f"{host}++;"]
                         if text == f"{host} - 1":
@@ -4027,6 +4207,20 @@ class FunctionWriter:
                         if text.startswith(f"{host} - "):
                             return [f"{host} -= {text[len(host) + 3:]};"]
                         return [f"{host} = {text};"]
+                if self.emitter.link_records:
+                    link = self.stored_link(statement)
+                    if link is not None:
+                        # (a link a native record holds, stored into a slot of an object the code picks the family of
+                        # with it: the object list pairs' data into list_data. The generated host_set_MEMBER puts the
+                        # address into the bytes and the pointer into the live family's slot)
+                        store_field = self.fields.get(id(statement))
+                        base_text, _arrow, member = target[0].rpartition("->")
+                        if store_field is None or store_field[0] != "object" or not base_text \
+                                or self.emitter.layouts.names["object"].get(store_field[1]) != member:
+                            raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: a link stored as a number into "
+                                             f"{target[0]}")
+                        self.emitter.host_setters.add(member)
+                        return [f"host_set_{member}({base_text}, {link});"]
                 if target[0].startswith(("AS", "AT")) or self.family_splits(statement):
                     split = self.split_store(statement)
                     if split is not None:
@@ -4060,6 +4254,15 @@ class FunctionWriter:
         if isinstance(statement, ir.Call):
             return self.call(statement)
         raise EmitError(f"{self.function.name}: cannot write {statement!r}")
+
+    def stored_link(self, statement):
+        """The C of the link the 32-bit store 'statement' writes, where its value is a whole link out of the
+        program's data (link_element: an element of a table of links or a native record's link member, the pointer
+        the C keeps); None for any other value."""
+        if statement.bits != 32:
+            return None
+        found = self.link_element(statement.value)
+        return found[0] if found is not None else None
 
     def stored(self, value, bits):
         """C for a value written to memory of 'bits' bits: a variable or a halfword that is wider than the
@@ -4851,6 +5054,17 @@ class FunctionWriter:
                           "\tbreak;"]
             lines += checked_default("", self.expr(statement.address)) + ["}"]
             return lines
+        across = self.index_switch_across(statement.address, statement.choices, statement)
+        if across is not None:
+            # (the table read in the block before, its index still what it was: on the index)
+            index, numbers = across
+            lines = [f"switch ({self.exact(index)})", "{"]
+            for choice in sorted(statement.choices, key=lambda choice: min(numbers[choice])):
+                lines += [f"case {number}:" for number in sorted(numbers[choice])]
+                lines += ["\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
+            lines += checked_default("", self.expr(statement.address)) + ["}"]
+            return lines
+        labels = self.function_labels(statement.address, statement.choices)
         target = self.expr(statement.address)
         lines = [f"switch ({target})", "{"]
         if not re.fullmatch(r"\w+", target):
@@ -4859,7 +5073,7 @@ class FunctionWriter:
             target = self.fresh("jump_target")
             lines = [f"{target} = {value};", f"switch ({target})", "{"]
         for choice in statement.choices:
-            lines += [f"case 0x{choice:06X}u:", "\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
+            lines += [f"case {labels[choice]}:", "\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
         lines += checked_default("", target) + ["}"]
         return lines
 
@@ -5095,6 +5309,17 @@ class FunctionWriter:
                     lines += self.nodes(body, depth + 1)
                 lines += checked_default(pad, self.expr(node.value)) + [pad + "}"]
                 return lines
+            across = self.index_switch_across(node.value, [value for values, _ in node.cases for value in values])
+            if across is not None:
+                index, numbers = across
+                lines = [pad + f"switch ({self.exact(index)})", pad + "{"]
+                for values, body in node.cases:
+                    for number in sorted(n for value in values for n in numbers[value]):
+                        lines.append(pad + f"case {number}:")
+                    lines += self.nodes(body, depth + 1)
+                lines += checked_default(pad, self.expr(node.value))
+                return lines + [pad + "}"]
+            labels = self.function_labels(node.value, [value for values, _ in node.cases for value in values])
             target = self.expr(node.value)
             lines = []
             if not re.fullmatch(r"\w+", target):
@@ -5104,7 +5329,7 @@ class FunctionWriter:
                 lines.append(pad + f"{target} = {value};")
             lines += [pad + f"switch ({target})", pad + "{"]
             for values, body in node.cases:
-                lines += [pad + f"case 0x{value:06X}u:" for value in values]
+                lines += [pad + f"case {labels[value]}:" for value in values]
                 lines += self.nodes(body, depth + 1)
             lines += checked_default(pad, target) + [pad + "}"]
             return lines
@@ -5234,9 +5459,17 @@ class FunctionWriter:
         for struct, names in sorted(kept.items()):
             kind = self.emitter.pointer_ctype(struct)[:-1]    # ("const struct sound_cue *": its declarators')
             lines.append(kind + ", ".join(f"*{name} = NULL" for name in sorted(names, key=variable_order)) + ";")
+        typed_slots = {}
+        for offset, name in sorted(self.slots.items(), reverse=True):
+            kind = self.slot_kind(offset)
+            if kind is not None and name in words:
+                typed_slots.setdefault(kind, []).append(name)    # (a slot that holds a pointer: of its kind)
+        for struct, names in sorted(typed_slots.items()):
+            kind = self.emitter.pointer_ctype(struct)[:-1]
+            lines.append(kind + ", ".join(f"*{name} = NULL" for name in names) + ";")
         for bits in (8, 16, 32):
             names = [name for offset, name in sorted(self.slots.items(), reverse=True)
-                     if self.slot_widths[offset] == bits and name in words]
+                     if self.slot_widths[offset] == bits and name in words and self.slot_kind(offset) is None]
             if names:
                 lines.append(f"{cprint.UNSIGNED[bits]} " + ", ".join(f"{name} = 0" for name in names) + ";")
         for bits in (8, 16, 32, 64):
@@ -5287,6 +5520,11 @@ class Emitter:
                                     # keeps them as arrays of the functions' numbers
         self.code_lists = {}        # the program ROM's lists of code (memory.CODE_LIST_ELEMENTS):
                                     # {address: (name, count, [FUNCTION_ names])}
+        self.function_switches = set()    # the code addresses the C switches on as function numbers (FunctionWriter.
+                                    # function_labels): they join the table of functions (decompile.py)
+        self.rom_overwritten = set()    # (family, member): the objects' fields of memory.ROM_OVERWRITTEN
+        self.host_setters = set()   # the members of struct object a link of a native record is stored into through a
+                                    # generated host_set_MEMBER (FunctionWriter.statement; decompile.py writes them)
         self.replaced = {}          # function name -> the macro its definition is written with (BOARD_ORIGINAL):
                                     # something else puts its own in its place (decompile.py, replaced_functions)
         self.trampolines = {}       # entry -> (function, way in) of a function that only jumps to another

@@ -624,6 +624,15 @@ def kind_of(node, state, zeros):
             return found[0], found[1]
     if CONSTANTS and name == "add":
         args = tuple(held_constant(arg, state) for arg in args)
+    if name == "add" and node.bits == POINTER_BITS and RECORD_ARRAY_READS and isinstance(args[1], ir.Const):
+        # a pointer to a record moved past its end where records of another kind follow it (RECORD_ARRAYS), with
+        # the native records on: into those, not the next record of its kind (road_palettes + 4 is
+        # road_palettes->fades, a palette_fade_list, not the next road_palette_record)
+        inner = kind_of(args[0], state, zeros)
+        if inner is not None and inner[0] in STRUCTS and (inner[0], STRUCTS[inner[0]]) in RECORD_ARRAYS \
+                and inner[1] + args[1].value >= STRUCTS[inner[0]]:
+            _name, records = RECORD_ARRAYS[(inner[0], STRUCTS[inner[0]])]
+            return records, (inner[1] + args[1].value - STRUCTS[inner[0]]) % STRUCTS[records]
     if name == "add" and node.bits == POINTER_BITS and not all(isinstance(arg, ir.Const) for arg in args):
         # a record of the program ROM picked by its number (a pointer, or a table of records, plus the number
         # times the size of a record), or past the one a pointer is in: another record of the same kind
@@ -1978,13 +1987,23 @@ class Layouts:
                       "   the chips' bytes stay in the pieces, and table.c's game_record_kinds say where each member comes",
                       "   from */"]
             for struct in order:
-                if struct not in LINK_RECORDS:
-                    continue
+                if struct not in LINK_RECORDS or struct in ELEMENTS:
+                    continue    # (a list of functions is no struct: an array of the functions' numbers)
                 lines += [f"struct {struct}", "{"]
                 for name, offset, what, detail, count in LINK_RECORDS[struct]:
-                    if what == "link":
+                    if what == "function":
+                        lines.append(f"\tuint32_t {name};")    # (a function's number, enum game_function)
+                        continue
+                    if what == "records":
+                        # (the records that follow the record: the loader's pointer to the view of the first, or to the
+                        # piece's bytes for a kind read in place)
                         pointed = f"const struct {detail} *" if detail not in ELEMENTS \
                             else f"const {element_ctype(detail, self.TYPES)} *"
+                        lines.append(f"\t{pointed}{name};")
+                        continue
+                    if what == "link":
+                        pointed = "const void *" if detail is None else f"const struct {detail} *" \
+                            if detail not in ELEMENTS else f"const {element_ctype(detail, self.TYPES)} *"
                         if count == 0:
                             # (the links after the record: the loader's array of pointers, and the words in place
                             # where they hold a number at other times, LINK_MIXED)

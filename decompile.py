@@ -1037,6 +1037,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if not any(s == records and count is None for (s, _o), count in known.field_arrays.items())
         and not any(s == records for (s, _o) in known.record_arrays)
         and key[0] not in held_whole}
+    # (a kind the loader makes native, memory.ROM_LINK_RECORDS, keeps the records that follow its records as a pointer
+    # member, which C allows anywhere: tables of fade lists, a list whose entries are lists themselves)
+    pointers.RECORD_ARRAYS.update({key: (known.record_array_names[key], records)
+                                   for key, records in known.record_arrays.items() if key[0] in memory.ROM_LINK_RECORDS})
     pointers.SCOPED_ARRAYS = {(struct, family, offset): (int(known.scoped[(struct, family)][offset][1][1:]), count)
                               for (struct, family, offset), count in known.scoped_arrays.items()}
     # (with native records, memory.ROM_LINK_RECORDS: a constant read past a record whose records follow it is a field
@@ -1291,6 +1295,13 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             else:
                 raise SystemExit(f"ROM_MIXED: {entry} is no ROM field of a structure with no families, nor a variable")
         emitter.rom_mixed = rom_mixed
+        # the objects' fields whose place the code also writes some other way (memory.ROM_OVERWRITTEN)
+        emitter.rom_overwritten = set()
+        for entry in sorted(memory.ROM_OVERWRITTEN):
+            parts = entry.split(".")
+            if entry not in memory.ROM_FIELDS or len(parts) != 3 or parts[0] != "object":
+                raise SystemExit(f"ROM_OVERWRITTEN: {entry} is no object's field of ROM_FIELDS")
+            emitter.rom_overwritten.add((parts[1], parts[2]))
     else:
         rom_fields = []
         rom_families = []
@@ -1331,11 +1342,28 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for kind in sorted(memory.ROM_LINK_RECORDS):
         if not memory.LOADED_TABLES:
             raise SystemExit("ROM_LINK_RECORDS: the game's loader makes them (memory.LOADED_TABLES)")
-        if kind not in pointers.ROM_STRUCTS or kind in pointers.ELEMENTS or kind not in emitter.layouts.names:
+        if kind in pointers.ELEMENTS:
+            # a list of functions (elements NAME u32 code): the loader makes an array of the functions' numbers, as
+            # far as the piece holds 32-bit values one after another; the C reads them as it read the words
+            target = pointers.TARGETS.get((kind, 0))
+            if kind not in pointers.ROM_STRUCTS or target is None or target[0] != "code" or target[1] != 32:
+                raise SystemExit(f"ROM_LINK_RECORDS: {kind} is no record of the program ROM's")
+            members = [(None, 0, "function", None, 1)]
+            emitter.link_records[kind] = members
+            pointers.LINK_RECORDS[kind] = members
+            continue
+        if kind not in pointers.ROM_STRUCTS or kind not in emitter.layouts.names:
             raise SystemExit(f"ROM_LINK_RECORDS: {kind} is no record of the program ROM's")
-        if emitter.layouts.nested.get(kind) or any(outer == kind for outer, _offset in pointers.RECORD_ARRAYS):
-            raise SystemExit(f"ROM_LINK_RECORDS: {kind} holds structures or is followed by records: not native yet")
-        if any(records == kind for _name, records in pointers.RECORD_ARRAYS.values()) \
+        if emitter.layouts.nested.get(kind):
+            raise SystemExit(f"ROM_LINK_RECORDS: {kind} holds structures: not native yet")
+        # (the records that follow a record of it, a member of its own: fades palette_fade_entry[]; a kind that is the
+        # records after another is native only with that one, whose member gives the view)
+        following = pointers.RECORD_ARRAYS.get((kind, pointers.STRUCTS[kind]))
+        if any(outer == kind and offset != pointers.STRUCTS[kind] for outer, offset in pointers.RECORD_ARRAYS):
+            raise SystemExit(f"ROM_LINK_RECORDS: {kind} is followed by records before its end: not native yet")
+        # (as symbols.txt declares them: RECORD_ARRAYS leaves out the ones that are no flexible member in C)
+        if any(records == kind and outer not in memory.ROM_LINK_RECORDS
+               for (outer, _offset), records in known.record_arrays.items()) \
                 or any(inner == kind for found in pointers.MEMBERS.values() for _name, inner, _count in found.values()):
             raise SystemExit(f"ROM_LINK_RECORDS: {kind} is held inside, or after, another structure: not native yet")
         members = []
@@ -1351,11 +1379,25 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 continue
             if bits != 32 or target[1] != 32:
                 raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {name} is no 32-bit link")
+            if target[0] == "code":
+                # (a function member: the loader puts the function's number there, enum game_function)
+                if count is not None:
+                    raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {name} is no single function")
+                members.append((name, offset, "function", None, count))
+                continue
+            if target[0] == "rom":
+                # (a link to data of any kind, const void *: object_list_pair's data, of its handler's family's kind)
+                members.append((name, offset, "link", None, count))
+                continue
             pointed = pointers.link_kind(target[0])
             if pointed[0] not in pointers.ROM_STRUCTS or pointed[1] or len(pointed) != 2:
                 raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {name} leads to no record of the program ROM's")
             members.append((name, offset, "link", pointed[0], count))
-        if not any(what == "link" for _n, _o, what, _d, _c in members):
+        if following is not None:
+            if following[1] not in pointers.ROM_STRUCTS:
+                raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {following[0]} are no records of the program ROM's")
+            members.append((following[0], pointers.STRUCTS[kind], "records", following[1], 0))
+        if not any(what in ("link", "function", "records") for _n, _o, what, _d, _c in members):
             raise SystemExit(f"ROM_LINK_RECORDS: {kind} has no link member: nothing of it is a pointer")
         emitter.link_records[kind] = members
         pointers.LINK_RECORDS[kind] = members
@@ -1482,6 +1524,29 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 emitter.param_structs[entry] = params
             if result is not None:
                 emitter.result_structs[entry] = result
+        # a parameter a `param FUNCTION RN NAME STRUCT` line gives a kind memory.ROM_PARAM_KINDS names, where the function
+        # neither reads through it nor passes it on (start_palette_fade stores its two palettes into ROM fields, which the
+        # closure below does not reach): that pointer
+        for entry, kinds in hints.items():
+            for index, kind in kinds.items():
+                if entry not in writers or kind[0] not in memory.ROM_PARAM_KINDS or kind[0] not in pointers.ROM_STRUCTS \
+                        or len(kind) != 2 or kind[1] or ("r", index) not in writers[entry].params \
+                        or index in emitter.param_structs.get(entry, {}):
+                    continue
+                writer = writers[entry]
+                name = writer.vars.entry_name(index)
+                if name is None:
+                    continue
+                # (one the function moves, or reads through, is for the function's own reads to type, or a number:
+                # print_text_layer walks its record into the characters after it)
+                if any(writer.vars.def_name(statement, index) == name
+                       for block in writer.function.blocks.values() for statement in block.statements
+                       if isinstance(statement, ir.SetReg) and statement.index == index) \
+                        or any(isinstance(field, tuple) and len(field) > 2 and isinstance(field[2], ir.Reg)
+                               and field[2].index == index and writer.vars.use_name(field[2]) == name
+                               for field in writer.fields.values()):
+                    continue
+                emitter.param_structs.setdefault(entry, {})[index] = kind[0]
 
         if memory.TYPED_POINTERS:
             def state_pointer(kind):
@@ -1665,6 +1730,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = writers[entry].write()
     for function, name in sorted(memory.ROM_LINK_NUMBERS - emitter.link_numbers_used):
         raise SystemExit(f"ROM_LINK_TABLES: ({function}, {name}) of ROM_LINK_NUMBERS is no read of the C")
+    # the routines the C switches on as function numbers (emit.FunctionWriter.function_labels: a switch, or a computed
+    # call, on a function's number read out of the program's data, which the loader made from the address it holds
+    # with function_number) join the table of functions: enum game_function names them, game_functions[] holds them,
+    # and function_number() finds them
+    if emitter.function_switches - set(table):
+        table = sorted(set(table) | emitter.function_switches)
     for function, name in sorted(memory.ROM_FIELD_SYNCS):
         # (a pair that syncs nothing: a name misspelt, or a clear the C writes another way)
         lines = next((texts[entry] for entry in texts if emitter.names.get(entry) == function), "").splitlines()
@@ -1873,6 +1944,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             "void object_sync(const struct object *object);",
             "void object_sync_field(const struct object *object, const void *place);",
         ]
+        for member in sorted(emitter.host_setters):
+            declarations.append(f"void host_set_{member}(struct object *object, const void *{member});")
+        for family, member, _offset, ctype, _bias in sorted(rom_fields):
+            if (family, member) in emitter.rom_overwritten:
+                declarations.append(f"void host_set_{family}_{member}(struct object *object, {ctype}{member});")
         generic.append("struct object *: object_host, const struct object *: object_host")
         for view in sorted(view_places):
             declarations.append(f"struct {view}_host *{view}_host(const struct {view} *{view});")
@@ -2225,6 +2301,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     proj_block.append(f"\tcase OBJECT_FAMILY_{family}:")
                     for member, offset, ctype, bias in sorted(
                             ((m, o, c, b) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1]):
+                        if (family, member) in emitter.rom_overwritten:
+                            continue    # (its bytes are what they should be already: host_set_FAMILY_MEMBER)
                         proj_block.append(f"\t\tobject->{family}.{member} = rom_address(host->{family}.{member}, {bias}u);")
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
@@ -2300,6 +2378,29 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("\t}")
                 proj_block.append("}")
                 proj_block.append("")
+                for member in sorted(emitter.host_setters):
+                    # (a link a native record of the program's data holds, stored into a slot of an object whose family
+                    # the code picks with it: the object list pairs' data into list_data)
+                    proj_block.append(f"/* a link a record of the program's data holds (the pointer the C keeps) into an object's {member}: the")
+                    proj_block.append("   address the original holds into the bytes, and the slot of the object's live family from them")
+                    proj_block.append("   (object_sync_field) */")
+                    proj_block.append(f"void host_set_{member}(struct object *object, const void *{member})")
+                    proj_block.append("{")
+                    proj_block.append(f"\tobject->{member} = rom_address({member}, 0u);")
+                    proj_block.append(f"\tobject_sync_field(object, &object->{member});")
+                    proj_block.append("}")
+                    proj_block.append("")
+                for family, member, _offset, ctype, bias in sorted(rom_fields):
+                    if (family, member) not in emitter.rom_overwritten:
+                        continue
+                    proj_block.append(f"/* a link into {family}.{member}, whose place the code writes over later (memory.ROM_OVERWRITTEN):")
+                    proj_block.append("   the pointer the C keeps, and its address into the object's bytes now, as the projection leaves them */")
+                    proj_block.append(f"void host_set_{family}_{member}(struct object *object, {ctype}{member})")
+                    proj_block.append("{")
+                    proj_block.append(f"\tobject->{family}.{member} = rom_address({member}, {bias}u);")
+                    proj_block.append(f"\tobject_host(object)->{family}.{member} = {member};")
+                    proj_block.append("}")
+                    proj_block.append("")
                 if view_places:
                     proj_block.append("/* the object of the state's whose bytes hold 'place' (a view's: memory.ROM_VIEWS) */")
                     proj_block.append("static const struct object *object_containing(const void *place)")

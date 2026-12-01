@@ -97,10 +97,12 @@ def configure():
     memory.HOST_SYNCED = frozenset()
     memory.ROM_FIELDS = frozenset()
     memory.ROM_FIELD_SYNCS = frozenset()
+    memory.ROM_OVERWRITTEN = frozenset()
     memory.ROM_LINK_TABLES = frozenset()
     memory.ROM_LINK_NUMBERS = frozenset()
     memory.ROM_LINK_RECORDS = frozenset()
     memory.ROM_LINK_MIXED = {}
+    memory.INDEX_SWITCHES = False
 
 
 def build_functions(program):

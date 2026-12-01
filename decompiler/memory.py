@@ -121,6 +121,13 @@ ROM_FIELDS = frozenset()
 # bytes'; a test for 0 tests both (pointer == NULL && number == 0). The projection writes the pointer's address only
 # when there is one, and takes the bytes back as a link when they hold an address of the program's data. Empty: off
 ROM_MIXED = {}
+# The objects' ROM fields ("object.FAMILY.MEMBER", of ROM_FIELDS) whose place the code also writes some other way,
+# through a pointer it walks over it, once the link there has been used (OutRunners' sunset_fade.fade_list: the
+# fades the code lists before it reach it with the ninth). A store of a link goes through a generated
+# host_set_FAMILY_MEMBER, which keeps the pointer and writes its address into the object's bytes at once, and the
+# projection leaves those bytes alone: they are always what the original holds, whatever the code writes there
+# after. Empty: none
+ROM_OVERWRITTEN = frozenset()
 # the tables of the program ROM's data that hold links (32-bit addresses of its data; symbols.txt types them: a
 # u32 table with a target, or a table of an elements kind with one) and that the C reads as arrays of pointers: the
 # game's loader makes each one's array from its piece of the assets (table.c's game_link_tables names them), and the
@@ -163,6 +170,11 @@ ROM_VIEWS = {}
 # of them by name, a pointer of that kind), is that pointer too (OutRunners' test mode texts: text =
 # test_mode_menu_text; test_mode_draw_texts(character, text)). Needs ROM_FIELDS. Empty: off
 ROM_PARAM_KINDS = frozenset()
+# a switch (or a call) on a code address read out of a jump table by an index goes on the index, not on the
+# addresses, in two more cases than without it: the call's table is read in its block (OutRunners' road object
+# stream's command), or the switch's or the call's table is read in the block before, with nothing between that
+# writes memory or the registers the index reads (draw_object's draw mode). Off: those are on the addresses
+INDEX_SWITCHES = False
 # the program ROM's tables that hold only code: a named table of 32-bit elements with a count, every word the
 # entry of a function the state's code fields may hold. The C keeps them as arrays of the functions'
 # numbers (enum game_function) in table.c, not as tables the assets supply. Needs CODE_FIELDS. False: off
@@ -1012,7 +1024,14 @@ def record_kinds(links, tables, prefix):
     for kind, members in sorted(pointers.LINK_RECORDS.items()):
         rows = []
         for name, offset, what, detail, count in members:
-            place = f"offsetof(struct {kind}, {name})"
+            # (a list of functions: one member, the function's number, at the start of a 4-byte element)
+            place = f"offsetof(struct {kind}, {name})" if kind not in pointers.ELEMENTS else "0u"
+            if what == "function":
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_FUNCTION, 4u, 1u, ROM_RECORD_NONE }},")
+                continue
+            if what == "records":
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_RECORDS_AFTER, 4u, 0u, {kind_name(detail)} }},")
+                continue
             if what == "link" and count == 0:
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINKS_AFTER, 4u, 0u, {kind_name(detail)} }},")
                 number = pointers.LINK_MIXED.get((kind, name))
@@ -1029,7 +1048,9 @@ def record_kinds(links, tables, prefix):
     for kind, members in sorted(pointers.LINK_RECORDS.items()):
         count = sum(2 if what == "link" and c == 0 and (kind, name) in pointers.LINK_MIXED else 1
                     for name, _offset, what, _detail, c in members)
-        lines.append(f"\t[ROM_RECORD_{kind}] = {{ \"{kind}\", 0x{pointers.STRUCTS[kind]:X}u, sizeof(struct {kind}), "
+        host_size = f"sizeof(struct {kind})" if kind not in pointers.ELEMENTS \
+            else f"sizeof({pointers.element_ctype(kind, pointers.Layouts.TYPES)})"
+        lines.append(f"\t[ROM_RECORD_{kind}] = {{ \"{kind}\", 0x{pointers.STRUCTS[kind]:X}u, {host_size}, "
                      f"{kind}_members, {count}u }},")
     lines += ["};", "", f"const size_t {prefix}_record_kind_count = ROM_RECORD_COUNT;"]
     records = [(name, struct) for _address, (name, struct) in sorted(pointers.RECORD_TABLES.items())

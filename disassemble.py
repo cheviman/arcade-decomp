@@ -570,8 +570,10 @@ def load_names(path, registers=None):
             raise SystemExit(f"{path.name}: the table {name} holds '{record}', which is no record of the program ROM "
                              "(struct NAME SIZE rom, or elements)")
     for (pointed, _) in list(names.targets.values()) + list(names.scoped_targets.values()):
-        if not structure(pointed) and pointed not in ("rom", "io"):
-            raise SystemExit(f"{path.name}: points at '{pointed}', which is no struct (nor 'rom' or 'io')")
+        # (a target 'code': the field, or the elements, hold the address of code, a function member of a record kind
+        # the loader makes native, or a list of functions: the C keeps the functions' numbers there)
+        if not structure(pointed) and pointed not in ("rom", "io", "code"):
+            raise SystemExit(f"{path.name}: points at '{pointed}', which is no struct (nor 'rom', 'io' or 'code')")
     for (function, register), (_name, pointed) in names.handbacks.items():
         if pointed is not None and pointed not in names.structs:
             raise SystemExit(f"{path.name}: {function}'s R{register} is handed back as a pointer to '{pointed}', which is "
