@@ -97,6 +97,15 @@ def configure():
     memory.HOST_SYNCED = frozenset()
     memory.ROM_FIELDS = frozenset()
     memory.ROM_FIELD_SYNCS = frozenset()
+    memory.ROM_OVERWRITTEN = frozenset()
+    memory.ROM_ALIASES = {}
+    memory.ROM_OBJECT_LINKS = {}
+    memory.ROM_BACK_LISTS = frozenset()
+    memory.ROM_LINK_TABLES = frozenset()
+    memory.ROM_LINK_NUMBERS = frozenset()
+    memory.ROM_LINK_RECORDS = frozenset()
+    memory.ROM_LINK_MIXED = {}
+    memory.INDEX_SWITCHES = False
 
 
 def build_functions(program):
@@ -313,6 +322,8 @@ def write_c(program, out_dir, variables_path=None):
                               {entry: call_results(function, found, flow) for entry, function in built.items()},
                               signatures.CONTEXT, known.targets, hints, site_hints)
     fields, accesses = typing.run()
+    for entry, function in built.items():
+        structure.keep_noted(function, (live_after[entry], fields[entry]))
     through = [(hit[1], hit[2]) for found_fields in fields.values() for hit in found_fields.values()
                if hit[0] == "global"]
     data_names = {address: symbol.name for address, symbol in program.symbols.items()

@@ -99,8 +99,15 @@ class Variables:
     def __init__(self, function, context, call_info, end_reads, entry_registers, after, live_in, hint=None,
                  entry_names=None, chosen=None, really_reads=None, fresh=None, split=False, passes_only=None,
                  reads_input=None, scratch_context=None, context_effects=None, context_names=None,
-                 returned_value=None):
+                 returned_value=None, new_kind=None, own_values=None):
         self.function = function
+        # statement -> True where an assignment gives its register a value of another kind than the one it works it
+        # out from (a record's address from its index, the records after a record from the record): a new value,
+        # not the same variable changed (emit.FunctionWriter.new_kind, with memory.ROM_LINK_RECORDS)
+        self.new_kind = new_kind or (lambda statement: False)
+        # call -> the registers it hands typed pointers back in (symbols.txt handback lines): a web of one is a
+        # variable of its own even when nothing reads it, never the shared 'ignored' (emit.FunctionWriter.typed_handbacks)
+        self.own_values = own_values or (lambda statement: set())
         self.context = set(context)
         # the context registers used as scratch (see the module's notes); statement -> (those it reads, or may
         # leave partly as they were, those it may write), for calls and effects; the global variables' names
@@ -186,7 +193,9 @@ class Variables:
             reads = set(self.end_reads(statement))
             scratch = self.end_scratch(statement)
             if isinstance(statement, ir.TailCall):
-                reads -= self.new_values(statement)    # the function it goes on in writes them, whatever they held
+                # the function it goes on in writes them, whatever they held: but what it takes by value it reads
+                # (a register taken as one value and handed back as another, handback lines)
+                reads -= self.new_values(statement) - set(self.call_info(statement)[0])
                 scratch |= self.context_effects(statement)[0]
             # (and the scratch context registers the code that runs next may read)
             return sorted({index for index in reads if self.scratch(index)} | scratch)
@@ -243,9 +252,10 @@ class Variables:
             if record:
                 self.defined[(id(statement), index)] = definition
                 self.webs.find(definition)
-                if isinstance(statement, ir.SetReg):
+                if isinstance(statement, ir.SetReg) and not self.new_kind(statement):
                     # worked out from the register itself: the same variable, changed (in a partial write,
-                    # the part it writes has to come from the register too)
+                    # the part it writes has to come from the register too); not where the value is of another
+                    # kind than the register's (new_kind: a record's address from its index)
                     _, written, keep = dataflow.partial_write(statement)
                     for node in outside_loads(written):
                         if isinstance(node, ir.Reg) and node.index == index:
@@ -264,8 +274,11 @@ class Variables:
                 elif not isinstance(statement, ir.SetReg):
                     self.through_pointer.add(definition)
                 if isinstance(statement, (ir.Call, ir.TailCall)) and index in self.call_info(statement)[1] \
+                        and index not in self.new_values(statement) \
                         or (isinstance(statement, ir.Effect) and statement.name in ("divx", "divux")):
-                    # the same variable goes in (copied in, or divided) and comes out
+                    # the same variable goes in (copied in, or divided) and comes out; not where what comes out is a
+                    # new value (a register taken as one value and handed back as another, handback lines: what
+                    # goes in is an argument of its own)
                     for previous in self.implicit.get((id(statement), index), ()):
                         self.webs.join(previous, definition)
 
@@ -456,6 +469,8 @@ class Variables:
             if isinstance(statement, ir.TailCall) and item[2] in set(self.end_reads(ir.Return())):
                 return False    # what the function it goes on in hands back is this one's result
             if isinstance(statement, (ir.Call, ir.TailCall)):
+                if item[2] in self.own_values(statement):
+                    return False    # (a typed pointer handed back: a variable of its kind, read or not)
                 if item[2] not in self.new_values(statement) and not self.passes_only(statement, item[2]):
                     return False
             elif not (isinstance(statement, ir.Effect) and statement.name in ("move_string", "move_bits_down",

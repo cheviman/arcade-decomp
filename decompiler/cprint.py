@@ -716,6 +716,18 @@ class Printer:
         name, (left_node, right_node) = node.name, node.args
         width = left_node.bits
         symbol = "<" if name == "lt" else "<="
+        link = getattr(self.names, "link_zero", None)
+        if link is not None and width == 32:
+            # (a link of the program's data compared with 0 as a signed number: an address is always positive, so
+            # 0 < link is link != NULL and link <= 0 is link == NULL; sprite_animation's frames, a link when positive)
+            if name == "lt" and isinstance(left_node, ir.Const) and left_node.value == 0:
+                found = link(right_node)
+                if found is not None:
+                    return Value(f"{found} != NULL", EQUALITY, True, "int")
+            if name == "le" and isinstance(right_node, ir.Const) and right_node.value == 0:
+                found = link(left_node)
+                if found is not None:
+                    return Value(f"{found} == NULL", EQUALITY, True, "int")
 
         def side(operand):
             if isinstance(operand, ir.Const):

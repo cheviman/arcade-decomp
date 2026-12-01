@@ -26,6 +26,7 @@ from . import cpu
 
 from . import cleanup
 from . import dataflow
+from . import memory
 
 # (instruction address, register) of the values symbols.txt says point at a structure ("local" lines with a
 # type): such a register stays a variable where its one use is the address of a memory access, so that the
@@ -793,7 +794,8 @@ def switch_values(function, flow):
                    if isinstance(statement, ir.Call) and statement.choices and statement.address is not None]
         for position, holder in places:
             address = holder.address
-            if isinstance(holder, ir.Switch) and table_read_index(statements, position, holder, flow):
+            if (isinstance(holder, ir.Switch) or memory.INDEX_SWITCHES) \
+                    and table_read_index(statements, position, holder, flow):
                 changed += 1
                 continue
             if not isinstance(address, ir.Op) or address.name != "add":
@@ -811,10 +813,12 @@ def switch_values(function, flow):
 
 
 def table_read_index(statements, position, switch, flow):
-    """"r0 = table[index]; ...; jump to r0" (a table of code addresses, 099C1C): the index is kept in a
-    temporary where the table is read, and the jump goes to table + index * 4 read with it, so that the
-    switch reads the index (emit.switch_index) even when what the index was worked out from changes before
-    the jump. True if it did that."""
+    """"r0 = table[index]; ...; jump to r0" (a table of code addresses, 099C1C), or a call through r0 so
+    (road_object_stream_read's command, with memory.INDEX_SWITCHES): the index is kept in a temporary where the table is read, and the jump
+    goes to table + index * 4 read with it, so that the switch reads the index (emit.switch_index) even when what
+    the index was worked out from changes before the jump. The read has to be in the jump's block (a temporary
+    lives in its block); one in the block before is emit.FunctionWriter.index_switch_across's. True if it did
+    that."""
     address = switch.address
     if not isinstance(address, ir.Reg):
         return False
