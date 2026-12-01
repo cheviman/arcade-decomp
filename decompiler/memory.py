@@ -688,7 +688,7 @@ class Memory:
         """The C for a read of 'bits' at a place in a label's data (place_within), and the text 'index' more bytes:
         by the bytes from the table's start (its elements may not start there, and nothing says how many it has)."""
         item, offset = self.place_within(address)
-        offset = f"0x{offset:X}u" + (f" + {index}" if index is not None else "")
+        offset = f"0x{offset:X}u" + (f" + {added(index)}" if index is not None else "")
         return f"TABLE{bits}({item.name}, {offset})" if LOADED_TABLES else f"{ROM_MACRO}{bits}({item.name}_ADDRESS + {offset})"
 
     def access(self, address, bits, index_text, indexed=False, signed_text=None):
@@ -743,7 +743,7 @@ class Memory:
         if base == VARIABLES and isinstance(loaded, ir.Load):
             # R25 plus an offset the code reads from a table (direction_to_player_offsets): the variable
             # that many bytes into the variables
-            return f"RAM{bits}(GAME_VARIABLES + {index_text(rest)})", False, True
+            return f"RAM{bits}(GAME_VARIABLES + {added(index_text(rest))})", False, True
         if centered and (base in items or self.element(items, base) is None):
             return None    # (a signed number only from an element past an array's first, below)
         if base not in items:
@@ -762,23 +762,23 @@ class Memory:
             array, number, byte = found
             if byte == 0 and index is not None and array.bits == bits:
                 text = (signed_text or index_text)(index) if centered else index_text(index)
-                return f"{array.c}[{number} + {text}]", array.signed, lvalue
+                return f"{array.c}[{number} + {added(text)}]", array.signed, lvalue
             if centered:
                 return None
             narrow = element_index(rest, array.bits) if byte == 0 and array.bits < bits and lvalue else None
             if narrow is not None:
                 # several elements at once, as the original's one wider access (AS32(video_registers[32 +
                 # index * 2u]): two halfword registers cleared together)
-                return (cprint.part(bits, f"{array.c}[{number} + {index_text(narrow)}]", 0, array.bits, array.signed),
+                return (cprint.part(bits, f"{array.c}[{number} + {added(index_text(narrow))}]", 0, array.bits, array.signed),
                         False, lvalue)
             if LOADED_TABLES and not lvalue:
-                return f"TABLE{bits}({array.name}, 0x{base - array.address:X}u + {index_text(rest)})", False, False
+                return f"TABLE{bits}({array.name}, 0x{base - array.address:X}u + {added(index_text(rest))})", False, False
             macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
-            return f"{macro}({array.name}_ADDRESS + 0x{base - array.address:X}u + {index_text(rest)})", False, lvalue
+            return f"{macro}({array.name}_ADDRESS + 0x{base - array.address:X}u + {added(index_text(rest))})", False, lvalue
         item = items[base]
         if base == VARIABLES:
             macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
-            return f"{macro}(GAME_VARIABLES + {index_text(rest)})", False, lvalue
+            return f"{macro}(GAME_VARIABLES + {added(index_text(rest))})", False, lvalue
         if index is not None and item.bits == bits:
             return f"{item.c}[{index_text(index)}]", item.signed, lvalue
         narrow = element_index(rest, item.bits) if item.bits < bits and lvalue else None
@@ -791,7 +791,7 @@ class Memory:
             return f"TABLE{bits}({item.name}, {index_text(rest)})", False, False
         macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
         start = "GAME_VARIABLES" if base == VARIABLES else f"{item.name}_ADDRESS"
-        return f"{macro}({start} + {index_text(rest)})", False, lvalue
+        return f"{macro}({start} + {added(index_text(rest))})", False, lvalue
 
     def register(self, value):
         """Name of a hardware register at 'value' (NAME_ADDRESS for a variable of the board's plain
@@ -1177,6 +1177,27 @@ def index_limit(rest):
 
 
 BYTE_INDEXES = False    # whether index_limit() looks at the index (the V60's program never needed it)
+# whether an index or an offset that is written after a + goes in parentheses when an operator of it binds less than
+# the + does: without them the C of 64 + (x & 3) is 64 + x & 3, which is (64 + x) & 3
+ADDED_IN_PARENTHESES = False
+# the operators that bind less than + (a & that starts the text takes an address, and -> is another operator)
+BINDS_LESS = {"<<", ">>", "<", "<=", ">", ">=", "==", "!=", "&", "^", "|", "&&", "||", "?", ":", ","}
+C_TOKEN = re.compile(r"\w+|->|<<|>>|<=|>=|==|!=|&&|\|\||\S")
+
+
+def added(text):
+    """The text of a value to write after a + (ADDED_IN_PARENTHESES)."""
+    if not ADDED_IN_PARENTHESES:
+        return text
+    depth = 0
+    for number, token in enumerate(C_TOKEN.findall(text)):
+        if token in ("(", "["):
+            depth += 1
+        elif token in (")", "]"):
+            depth -= 1
+        elif depth == 0 and number and token in BINDS_LESS:
+            return f"({text})"
+    return text
 
 
 def accesses_of(functions):
