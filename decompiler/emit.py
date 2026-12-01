@@ -221,6 +221,52 @@ def returned_directly(body, name):
     return lines
 
 
+# whether a function leaves out its copy of what a result pointer held when it started ("uint32_t x = *p_x;") where
+# nothing uses that copy: what the liveness has as read there, and no variable holds, has no name either. Off, it
+# is written, with None for a name where there is none
+DROP_UNREAD_COPIES = False
+# what is no name in C: its own words, and what Python writes where a value is missing
+C_WORDS = frozenset("""auto break case char const continue default do double else enum extern float for goto if inline
+int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while
+bool true false NULL None True False""".split())
+
+
+def name_faults(texts):
+    """[(the function's C name, what is wrong)] of the names in the functions' C: each parameter and each variable
+    declared has to be a name of C, once, and nothing in the C can be one of Python's values (None, True, False)."""
+    faults = []
+    for text in texts:
+        code = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+        head, _, body = code.partition("\n{\n")
+        head = head.strip().split("\n")[-1]
+        function = re.fullmatch(r"(?:static )?\w[\w ]*?\**\s*\b(\w*)\((.*)\)", head)
+        name = function.group(1) if function else ""
+        found = []
+        if not name or name in C_WORDS:
+            faults.append((name or head, "its own name"))
+        for one in (function.group(2) if function else "").split(","):
+            if one.strip() not in ("", "void"):
+                found.append(re.fullmatch(r"\s*(?:const )?(?:struct )?\w+\s+\**(.*?)\s*", one))
+        for line in body.split("\n"):
+            # (the declarations come first: a type, then the names with what they start at)
+            declared = re.fullmatch(r"\t(?:const )?(?:struct )?(?:u?int\d+_t|bool|float|double|(?<=struct )\w+) (.*);", line)
+            if declared is None:
+                break
+            for one in re.split(r", (?=\**\w* ?=|= )", declared.group(1)):
+                found.append(re.match(r"\**(.*?) ?=", one) or re.match(r"\**(.*)", one))
+        seen = set()
+        for one in found:
+            word = one.group(1) if one else ""
+            if not re.fullmatch(r"[A-Za-z_]\w*", word) or word in C_WORDS:
+                faults.append((name, f"'{word}' is declared"))
+            elif word in seen:
+                faults.append((name, f"{word} is declared twice"))
+            seen.add(word)
+        for word in sorted(set(re.findall(r"(?<![\w.>])(?:None|True|False)\b", body))):
+            faults.append((name, f"{word} is in its code"))
+    return faults
+
+
 def checked_default(pad, target):
     """The lines of a switch's default for a jump past its table: none, or the check (CHECKED_JUMPS)."""
     if not CHECKED_JUMPS:
@@ -589,7 +635,8 @@ def renumbered(head, body, local_name, given=frozenset()):
     """A local variable the C numbered (move_destination_63) because others had its name, which the function
     no longer has (a run rerolled into a loop keeps one group's): its name, in place (the declarations in
     'head', the lines of 'body'). A name symbols.txt gives as it is ('given': a label's, a local line's,
-    release_note_screen_1) is no number of the C's."""
+    release_note_screen_1) is no number of the C's. Returns {the name it had: the one it has now}."""
+    changed = {}
     words = re.compile(r"(?<![\w.>])[A-Za-z_]\w*")
     used = set(words.findall("\n".join(head + body)))
     declared = [name for line in head if line.startswith("\t") and not line.startswith("\t/*")
@@ -604,6 +651,8 @@ def renumbered(head, body, local_name, given=frozenset()):
             lines[:] = [pattern.sub(base, line) for line in lines]
         used.add(base)
         used.discard(name)
+        changed[name] = base
+    return changed
 
 
 def constant_parts(node):
@@ -4846,9 +4895,9 @@ class FunctionWriter:
         text += ["\t" + line for line in declarations]
         body = list(body)
         # (a control variable keeps the name of the code it leads to, a label's, as name_controls gave it)
-        renumbered(text, body, self.emitter.local_name,
-                   set(self.emitter.names.values()) | set(self.emitter.local_names.values())
-                   | {found for name, found in self.controls.items() if found == name})
+        self.renumbered = renumbered(text, body, self.emitter.local_name,
+                                     set(self.emitter.names.values()) | set(self.emitter.local_names.values())
+                                     | {found for name, found in self.controls.items() if found == name})
         if self.emitter.trace:
             text.append(f"\tgame_trace(0x{self.entry:06X}u);")
         if declarations:
@@ -4864,6 +4913,8 @@ class FunctionWriter:
         declared = {self.emitter.param_name(self.entry, value) for value in self.params}
         for value in self.results:
             if value[0] != "r":
+                if DROP_UNREAD_COPIES and value_name(value) not in words:
+                    continue
                 lines.append(f"uint32_t {value_name(value)} = *p_{value_name(value)};")
                 declared.add(value_name(value))
                 continue
@@ -4872,6 +4923,8 @@ class FunctionWriter:
             name = self.vars.entry_name(value[1])
             if name in self.forwarded:
                 continue    # (the caller's pointer goes straight on: forward_results)
+            if DROP_UNREAD_COPIES and name not in words:
+                continue    # (no variable holds it, or nothing uses the one that does)
             width = self.widths.get(name, 32)
             ctype = self.emitter.value_type(value, width)
             cast = "" if width == 32 or ctype == "double" else f"({ctype})"

@@ -4,7 +4,7 @@ Description: finds registers a function saves on the stack and puts back before 
              removes the saving and the putting back
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    20-10-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 A register is preserved when, on every path to every return, it holds again the value it had when the
@@ -21,6 +21,11 @@ from v60 import ir
 from . import cpu
 
 
+# called with (the function, the register, call_writes) for each register found, before its saves and restores are
+# taken out: it stops where they do not show it (needs.verify_saved). None by default, for no check
+VERIFY = None
+
+
 def analyse(function, call_writes, registers=None, context=()):
     """Registers the function preserves; their saves and restores are removed from 'function' and added
     to function.preserved. 'call_writes(call)' gives the variables a call may write, from the callees'
@@ -34,6 +39,8 @@ def analyse(function, call_writes, registers=None, context=()):
         traced = trace(function, register, call_writes, register in context)
         if traced is None:
             continue
+        if VERIFY is not None:
+            VERIFY(function, register, call_writes)
         found.append(register)
         if any(read_after(function, label, register, traced[1]) for label in function.blocks):
             # the function uses what it puts back: the copy stays in its C, its callers' value is safe

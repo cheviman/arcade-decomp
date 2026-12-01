@@ -548,6 +548,12 @@ def drop_repacks(function, flow):
 
 # ---- registers into their one use ----
 
+# whether a call (or an effect) that uses a register's value leaves it dead only where it always writes what is live
+# of it afterwards (always_written). Off, one that may write any of it is taken as writing all of it, and the value a
+# computed call's address needs may be lost where one of its functions leaves a part as it was
+CALLS_MUST_WRITE = False
+
+
 def register_reads(statement, index):
     """How many times a statement's expressions read register 'index'."""
     count = 0
@@ -572,6 +578,15 @@ def implicit_reads(statement, flow, index):
 def writes_register(statement, flow, index):
     written, _ = writes_of(statement, flow)
     return ("r", index) in written
+
+
+def always_written(statement, flow):
+    """The parts a call or an effect writes whatever happens in it, or None for another statement."""
+    if isinstance(statement, ir.Call):
+        return flow.call_effect(statement)[2]
+    if isinstance(statement, ir.Effect):
+        return flow.effect(statement)[2]
+    return None
 
 
 def value_bits(node, earlier, depth=0):
@@ -684,9 +699,11 @@ def inline_register_block(block, flow, after, context):
         if (getattr(statement, "origin", None), register) in KEEP_SITES and in_address(user, register):
             continue    # (a pointer symbols.txt types, which the access is made through)
         # dead after its use: the use writes it again, or nothing reads it later
-        if use < len(statements) and not writes_register(user, flow, register):
+        always = always_written(user, flow) if CALLS_MUST_WRITE and use < len(statements) else None
+        if use < len(statements) and (always is not None or not writes_register(user, flow, register)):
             live = after.get(id(user))
-            if live is None or any(variable[0] == "r" and variable[1] == register for variable in live):
+            if live is None or any(variable[0] == "r" and variable[1] == register and variable not in (always or ())
+                                   for variable in live):
                 continue
         if use == len(statements):
             # read by the block end: it must not be live in the blocks that follow
