@@ -91,6 +91,17 @@ STATE_BLOCKS = ()
 TYPED_MOVES = False    # write a copy of a constant count as typed C when its ends are each one exact thing
 TYPED_POINTERS = False # carry proven state pointers through local values
 ZERO_BLOCK = None      # (start, end) of a block of zeros in the ROM: a copy from inside it is a memset
+# write a string move out of the program's data from its table, never from its address (rom_copies.py): a fill (from
+# ZERO_BLOCK), a structure's assignment, or a copy of the table's values; what is none of them stops the decompiler
+ROM_COPIES = False
+# a data label of the program ROM -> the structure of STATE_BLOCKS it is one record of, which the string moves copy
+# over the state's whole (ROM_COPIES): const struct X NAME, a loaded table (OutRunners: game->eeprom =
+# default_settings). Its assets have to lay it out by the structure's fields. Empty: none
+ROM_STATE_RECORDS = {}
+# the program ROM's table of the interrupts' handlers (its name: symbols.txt's table NAME[320] u32), whose address the
+# program loads in the system base register: a table of functions' numbers (CODE_TABLES), which the C hands to the
+# runtime (set_interrupt_table(NAME)). None: the register gets the table's address
+INTERRUPT_TABLE = None
 # The game's variables the C keeps in a structure of their own in the host's memory, reached through a pointer of
 # this name (world->frame_count), instead of in STATE's: the ones HOST_VARIABLES names, which the code reaches only
 # by name. STATE's structure keeps their places, where the generated HOST_project puts them (the state's hash,
@@ -156,12 +167,22 @@ ROM_LINK_RECORDS = frozenset()
 # record's end and holds a number at other times (sprite_animation's frames: a frame's link when positive, else an
 # order): the C reads frames[i] where it wants the pointer (NULL where the entry is no link) and frame_orders[i],
 # the words in place, where it wants the number. Empty: none
+# A link member of a record may be one too: the loader puts the number beside the pointer (NULL where it is no link)
 ROM_LINK_MIXED = {}
 # (function, name): the clears of an object's bytes the C follows by making the object's host part again from
 # its bytes: after each call of the function or helper 'name' in 'function', the object at the call's first
 # argument (an address: object_sync_at), and after each store of struct object's own member 'name' there (the last
 # of a clear the code makes itself, start_object's slot), that object (object_sync)
 ROM_FIELD_SYNCS = frozenset()
+# "STRUCT.MEMBER", an object inside a structure of the state's: one that no function runs, whose ROM fields no function
+# reads, and that is started again and again without a clear (OutRunners' object_area.spare_object, what start_object
+# hands out when every slot is taken): its bytes may hold anything an earlier start left, which is no link of its
+# handler's family. Its host part is only what the code has stored there since its bytes were last taken: the projection
+# writes those links, by its handler's family, and leaves every other place as it is, and no slot is made of its bytes.
+# Where a slot has no pointer nothing was stored, so no function may store NULL in another object's ROM field: the
+# decompile stops at a 0. That none of the links a start stores is NULL, and that no number is stored over one before
+# its bytes are next taken, is the profile's word. Empty: none
+ROM_SPARES = frozenset()
 # the structures that are views of some of an object family's ROM fields (a structure the code points into the
 # object with, race_car_rider over race_car's driver_places): view -> {name: "object.family.member"}, the family's
 # ROM field where each place of the view starts, every field in it one of the view's "view.member" entries of
@@ -175,6 +196,78 @@ ROM_VIEWS = {}
 # of them by name, a pointer of that kind), is that pointer too (OutRunners' test mode texts: text =
 # test_mode_menu_text; test_mode_draw_texts(character, text)). Needs ROM_FIELDS. Empty: off
 ROM_PARAM_KINDS = frozenset()
+# "KIND.MEMBER" -> the elements kind of the values (or the structure of the records) KIND.MEMBER is an array of, a
+# record of the program ROM's read in place: a pointer to such a record that the code moves on to the array is from
+# there on one to its values, a variable of its own (OutRunners' upload_palette: colours = colour_block->colours;
+# print_text_layer: characters = text_record->characters), not the record's moved by bytes. Empty: none
+ROM_FOLLOWING = {}
+# an elements kind of the program ROM's, of ROM_PARAM_KINDS -> the elements kinds of the state's whose values are as
+# its: a parameter that points at the first takes a pointer to one of the others too, as C does (an object's own
+# list, or text, where another call gives the program ROM's). Empty: none
+ROM_KIN = {}
+# the functions whose pointer result is where the next record of any kind starts, past the end of the one they read:
+# const void * in the C, which the caller's record pointer takes (text_record = print_text_layer(text_record)).
+# Empty: none
+ROM_NEXT_RECORDS = frozenset()
+# (function, kind) -> "proved" or "data": where the function moves a pointer to records (or values) of the kind, the
+# program ROM's, by a count of bytes it works out that the decompiler does not see as a number times their size, but
+# which is always whole records: the C moves the pointer by the records it is (places += view_offset / 4u). "proved":
+# the decompiler shows it from what the function works the count out of, or stops; "data": the profile's word, for
+# counts that come from another function or from the program's data. Either way the profile says that none is below 0
+# (the C divides it as an unsigned number). A pair no such count is at stops it. Empty: none
+ROM_BYTE_COUNTS = {}
+# (function, kind): a stack slot of the function's, every store to which is a pointer the C keeps to a record of the
+# kind, the program ROM's, or to the same place of it, is that pointer (OutRunners' car_select_run: kept_setup = setup;
+# set_up_background(background); kept_setup->video_register_bits), not its address. Empty: none
+ROM_SLOTS = frozenset()
+# the structures of the state's records in arrays (a queue, a ring) with one ROM field each, "STRUCT.MEMBER" in
+# ROM_FIELDS: the host part is an array for each of the state's, and a record of one by its number is its address in
+# the C (&screen->unpack_queue[unpack_write_place]). The link may lead to the program ROM's data or to the state. Its
+# bytes are the original's at all times: the C stores it through a generated host_set_STRUCT(record, link), which
+# writes them too, so the projection leaves them alone, and only its way back makes the pointers (none where no
+# pointer stands for what they hold). A record outside the arrays (a number past their end) has no host part: its
+# link is made from its bytes when it is read. Empty: none, such an array is refused
+ROM_QUEUES = frozenset()
+# those of ROM_QUEUES whose code lets one record more in, past the array's end: there its bytes are those of the fields
+# after the array, each written and read by its own name. Empty: none
+ROM_QUEUES_PAST = frozenset()
+# "STRUCT.MEMBER", a ROM field of one of ROM_QUEUES -> (the number's name, its bits): the bits above the link that its
+# place holds too, a number beside the pointer in the host part (OutRunners' palette_uploads:
+# host_of(upload)->colour_record and host_of(upload)->list_flag, bit 31; host_set_palette_upload(record, link, bits)).
+# Empty: none
+ROM_FLAGS = {}
+# a structure of the program ROM's symbols.txt declares for a link that may lead to several kinds -> those kinds:
+# const void * in the C, which takes and gives a pointer to any of them. Empty: none
+ROM_ANY = {}
+# function -> (R, N): the function, which calls nothing, takes in R, a register the whole program shares, something
+# that is not what R holds everywhere else, which each caller puts there just before: in the C it is a parameter of its
+# own, register N's, which neither the function nor its callers use (OutRunners' network_check_blink_text(wait_text),
+# not current_object = pointer_to(wait_text_ADDRESS)). R keeps what it held, where the original leaves what the
+# function made of it, so this is only for an R the program sets again before it reads it, which is the profile's word.
+# Empty: none
+CONTEXT_PARAMETERS = {}
+# (function, kind): where a register of the function's that held a number, or a pointer to another kind, gets a pointer
+# to a record (or to values) of the kind, the program ROM's, the pointer is a variable of its own (OutRunners'
+# attract_lamps_update: the step's number, then &attract_lamp_steps[number]). Empty: none
+ROM_OWN_POINTERS = frozenset()
+# (function, kind): a temporary of the function's (a value an instruction works out once) that is a pointer the C keeps
+# to a record, or to values, of the kind, the program ROM's, is that pointer (goal_actor_run's exchange of its script's
+# two places). Empty: none
+ROM_TEMPS = frozenset()
+# (function, R): a temporary the function puts in R, a scratch register the whole program shares, and reads back from it
+# in the same block, with nothing that writes R between: the C reads the temporary (OutRunners' unpack_tile_pages:
+# page_list = next_entry). Empty: none
+SCRATCH_KEPT = frozenset()
+# function -> (R, N, ((first, after), ...)): the walks the function does in R, a scratch register the whole program shares
+# (SCRATCH_CONTEXT), from the instruction at 'first' up to the one at 'after', where a block starts that each way out of
+# the walk goes to: in the C the walk is in register N, which the function does not use, a variable of its own, and at
+# 'after' R gets what the original leaves in it. Nothing else may come into the walk, which calls nothing (OutRunners'
+# road_tiles_change_update, which goes through its data's bytes in R12). Empty: none
+SCRATCH_WALKS = {}
+# the functions whose halfwords read as two bytes are put together with no cast (text[0] | (text[1] << 8u)): a byte
+# moved up by 8 bits is an int that holds it, and the C's own rules make the rest of the expression unsigned where the
+# function has it in one. Empty: none
+BYTE_PAIRS = frozenset()
 # the objects' ROM fields ("object.FAMILY.MEMBER", of ROM_FIELDS) whose place holds a link to another kind at other
 # times, by another name (symbols.txt's alias line): "object.FAMILY.NAME" -> (the ROM field, what says the place holds
 # NAME's link: "state", the numbers of the object's state, or "handler", the names of the functions its handler is).
@@ -192,7 +285,14 @@ ROM_ALIASES = {}
 # and where the code stores the member into an object the C stores both, the number in its bytes and the pointer in
 # the slot of its host part (host_of(object)->parameter). One place of struct object in a game. Empty: none
 ROM_OBJECT_LINKS = {}
-# the elements kinds (signed values of the program ROM's) of which a negative value is how many bytes back, from right
+# the code stores the links of ROM_OBJECT_LINKS at several places of struct object, each member's at one (OutRunners'
+# parameter, and list_data for the lists of objects: host_of(object)->list_data = pair->data): its descriptor says
+# which, the last thing in it, and the loader gives it to object_link(function, place, address). A member whose
+# pointer is alone, with no number beside it, may go into an object whatever its family is: the profile's word that
+# each function beside one keeps a link there (a number would be lost). Off: one place, object_link(function, address)
+ROM_OBJECT_PLACES = False
+# the elements kinds (signed values of the program ROM's; or a record of one link, of ROM_LINK_MIXED, which is that
+# number where it is no link, and none of them 0) of which a negative value is how many bytes back, from right
 # after it, the walk of the list goes on, always whole values (OutRunners' flashing_scenery_palettes): where the code
 # adds such a value to the pointer it read it through, and the one test on the way says it is negative, the C moves the
 # pointer by values (palettes -= (0u - element) / 2u), not through its address. Empty: none
@@ -1008,6 +1108,7 @@ class Memory:
             return []
         found = [(address, item.name) for address, item in self.tables.items() if address not in self.code_tables]
         found += [(address, name) for address, (name, _) in pointers.RECORD_TABLES.items()]
+        found += [(address, name) for address, (name, _) in pointers.STATE_RECORDS.items()]
         return sorted(found)
 
 
@@ -1067,8 +1168,9 @@ def record_kinds(links, tables, prefix):
                 rows += [f"\t{{ 0x{at:02X}u, offsetof(struct {kind}, {path}), ROM_MEMBER_VALUE, {bits // 8}u, 1u, "
                          "ROM_RECORD_NONE }," for path, at, bits in detail[1]]
                 continue
-            if what in ("closed", "word", "top", "object"):
-                rows.append(f"\t{{ 0x{offset:02X}u, {place}, {special_member(members, what, detail, kind_name)} }},")
+            if what in ("closed", "word", "top", "object", "self"):
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, {special_member(members, what, detail, kind_name)}"
+                            f"{object_place(kind, offset) if what == 'object' else ''} }},")
                 continue
             if what == "link" and count == 0:
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINKS_AFTER, 4u, 0u, {kind_name(detail)} }},")
@@ -1079,6 +1181,9 @@ def record_kinds(links, tables, prefix):
                 continue
             if what == "link":
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINK, 4u, {count or 1}u, {kind_name(detail)} }},")
+                if count is None and (kind, name) in pointers.LINK_MIXED:
+                    rows.append(f"\t{{ 0x{offset:02X}u, offsetof(struct {kind}, {pointers.LINK_MIXED[(kind, name)]}), "
+                                "ROM_MEMBER_VALUE, 4u, 1u, ROM_RECORD_NONE },")
                 continue
             rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_VALUE, {detail[0] // 8}u, {count or 1}u, ROM_RECORD_NONE }},")
         lines += [f"static const rom_record_member {kind}_members[] =", "{"] + rows + ["};", ""]
@@ -1110,6 +1215,11 @@ def record_kinds(links, tables, prefix):
     return lines
 
 
+def object_place(kind, offset):
+    """What the descriptor of the link an object takes also says: its place in struct object (ROM_OBJECT_PLACES)."""
+    return f", offsetof(struct object, {pointers.OBJECT_LINK_PLACES[(kind, offset)]})" if ROM_OBJECT_PLACES else ""
+
+
 def special_member(members, what, detail, kind_name):
     """What record_kinds()'s C says of a member of one of the kinds of its own: what it is, its width, its count and
     its kind (of the link an object takes, where the record's function lies)."""
@@ -1118,6 +1228,8 @@ def special_member(members, what, detail, kind_name):
         return f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u"
     if what == "top":
         return "ROM_MEMBER_TOP_BYTE, 4u, 1u, ROM_RECORD_NONE"
+    if what == "self":
+        return f"ROM_MEMBER_LINK_SELF, 2u, 1u, {kind_name(detail)}"
     if what == "word":
         return f"ROM_MEMBER_LINK_24, 4u, 1u, {kind_name(detail)}"
     return f"ROM_MEMBER_LINKS_CLOSED, 4u, 0u, {kind_name(detail)}"
@@ -1137,7 +1249,7 @@ def variant_kind(kind, members, kind_name):
                 # (the link an object takes from the member, beside its number or in its place)
                 function = next(other.offset for other in found if described.get(other.place, ("",))[0] == "function")
                 lines.append(f"\t{{ 0x{member.offset:02X}u, offsetof(struct {kind}, {objects[member.place]}), "
-                             f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u }},")
+                             f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u{object_place(kind, member.place)} }},")
             if member.place not in described:
                 continue
             what, detail, count = described[member.place]

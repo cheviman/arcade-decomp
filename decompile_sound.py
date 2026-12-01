@@ -98,14 +98,34 @@ def configure():
     memory.ROM_FIELDS = frozenset()
     memory.ROM_FIELD_SYNCS = frozenset()
     memory.ROM_OVERWRITTEN = frozenset()
+    memory.ROM_SPARES = frozenset()
     memory.ROM_ALIASES = {}
     memory.ROM_OBJECT_LINKS = {}
+    memory.ROM_OBJECT_PLACES = False
     memory.ROM_BACK_LISTS = frozenset()
+    memory.ROM_FOLLOWING = {}
+    memory.BYTE_PAIRS = frozenset()
+    memory.SCRATCH_KEPT = frozenset()
+    memory.SCRATCH_WALKS = {}
+    memory.ROM_OWN_POINTERS = frozenset()
+    memory.ROM_TEMPS = frozenset()
+    memory.CONTEXT_PARAMETERS = {}
+    memory.ROM_QUEUES = frozenset()
+    memory.ROM_QUEUES_PAST = frozenset()
+    memory.ROM_FLAGS = {}
+    memory.ROM_ANY = {}
+    memory.ROM_SLOTS = frozenset()
+    memory.ROM_BYTE_COUNTS = {}
+    memory.ROM_KIN = {}
+    memory.ROM_NEXT_RECORDS = frozenset()
     memory.ROM_LINK_TABLES = frozenset()
     memory.ROM_LINK_NUMBERS = frozenset()
     memory.ROM_LINK_RECORDS = frozenset()
     memory.ROM_LINK_MIXED = {}
     memory.INDEX_SWITCHES = False
+    memory.ROM_COPIES = False
+    memory.ROM_STATE_RECORDS = {}
+    memory.INTERRUPT_TABLE = None
 
 
 def build_functions(program):

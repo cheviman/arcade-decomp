@@ -724,6 +724,15 @@ class Printer:
                 found = link(right_node)
                 if found is not None:
                     return Value(f"{found} != NULL", EQUALITY, True, "int")
+            # (one that may be how far back its walk goes, a number below 0: no link)
+            if name == "le" and isinstance(left_node, ir.Const) and left_node.value == 0:
+                found = self.names.link_not_negative(right_node)
+                if found is not None:
+                    return Value(f"{found} != NULL", EQUALITY, True, "int")
+            if name == "lt" and isinstance(right_node, ir.Const) and right_node.value == 0:
+                found = self.names.link_not_negative(left_node)
+                if found is not None:
+                    return Value(f"{found} == NULL", EQUALITY, True, "int")
             if name == "le" and isinstance(right_node, ir.Const) and right_node.value == 0:
                 found = link(left_node)
                 if found is not None:
