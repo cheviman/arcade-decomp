@@ -110,6 +110,27 @@ HOST = None
 HOST_VARIABLES = frozenset()
 # the generated functions whose body HOST_project and HOST_unproject bracket (they reach memory by its address)
 HOST_SYNCED = frozenset()
+# the walks over memory by its address that cross the places HOST's variables keep in STATE's structure, in a
+# function that reaches them by name elsewhere (so its whole body cannot be bracketed): function -> the statements
+# that start them, as the C sets the walk's pointer ("clear_address = &game->waiting_task_frame"). The loop that
+# follows each (do ... while, at the statement's depth) is bracketed by HOST_ram_begin and HOST_ram_end, so what it
+# writes reaches the host's variables too (OutRunners' clears of its variables, at the boot and after the test
+# mode). Empty: none
+HOST_SYNCED_WALKS = {}
+# the state's structures the program also moves by halfwords in the V70's order, through a pointer that walks them
+# (OutRunners' settings, to and from the EEPROM's 64 words): structure -> (the C for the one place it is at, {the
+# function that walks it: its pointer}). projection.c gets STRUCT_halfword(record, place) and
+# STRUCT_set_halfword(record, place, value), the halfword at that place as the V70 holds it, made of the fields
+# there (the same bytes as the host's on a little-endian processor), and STRUCT_byte(record, place); in those
+# functions a read or a store of POINTER[0] calls them, so the halfwords are the V70's on any processor. Empty: none
+V70_ORDER_WALKS = {}
+# a function that reads bytes through a parameter, which some of its callers point into a structure of
+# V70_ORDER_WALKS (crc16: the settings, and the program's data elsewhere): function -> (the structure, the
+# parameter that points to the bytes and the one that counts them, by their names in its C, the functions whose
+# calls point it there). It gets a second form, FUNCTION_STRUCT(record, ...), which makes those bytes as the V70
+# holds them (STRUCT_byte) and hands them to the function, and those functions call that form with the
+# structure's one place first. Empty: none
+V70_ORDER_FORMS = {}
 # the state's fields that hold the address of code: "struct.member" for a member of a record (struct object's
 # handler), or the name of a HOST variable; the C keeps a function's number there (enum game_function, an index
 # into game_functions[]) and the generated projection (src/projection.c) puts the address in its place for the

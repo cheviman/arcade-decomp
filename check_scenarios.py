@@ -78,7 +78,7 @@ def run_reference(script, out, video, sound=False, timing=True):
                                                                              "--sound-trace", str(out / "sound_executed.txt")]
     result = subprocess.run([str(executable(REFERENCE)), "--script", str(script),
                              "--trace", str(out / "executed.txt"), "--calls", str(out / "called.txt"),
-                             "--hashes", str(out / "hashes.txt")] + extra,
+                             "--hashes", str(out / "hashes.txt"), "--eeprom", str(out / "eeprom.bin")] + extra,
                             capture_output=True, text=True)
     stopped = [line for line in result.stderr.splitlines() if line.startswith(f"{game_profile.CPU} stopped")]
     if not stopped and result.returncode != 0:
@@ -97,11 +97,12 @@ def run_native(script, out, game, video, sound=False):
     if sound:
         extra += ["--sound-hashes", str(out / "game_sound_hashes.txt")]
     # a run that writes nothing must not leave an earlier run's hashes to be compared
-    for stale in (hashes, "game_video_hashes.txt", "game_sound_hashes.txt"):
+    for stale in (hashes, "game_video_hashes.txt", "game_sound_hashes.txt", "game_eeprom.bin"):
         (out / stale).unlink(missing_ok=True)
     try:
         result = subprocess.run([str(executable(name)), "--script", str(script),
-                                 "--hashes", str(out / hashes)] + extra, capture_output=True, text=True, timeout=900)
+                                 "--hashes", str(out / hashes), "--eeprom", str(out / "game_eeprom.bin")] + extra,
+                                capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
         return "did not finish in 15 minutes"
     problems = [line for line in result.stderr.splitlines()
@@ -232,6 +233,9 @@ def main():
         frames, differs = compare(out / "hashes.txt", out / GAMES[game][1])
         video_differs = compare(out / "video_hashes.txt", out / "game_video_hashes.txt")[1] if video else None
         sound_differs = compare(out / "sound_hashes.txt", out / "game_sound_hashes.txt")[1] if sound else None
+        # (the EEPROM's words at the run's end, where the reference wrote them: references older than --eeprom have none)
+        eeprom_differs = (out / "eeprom.bin").exists() and (out / "game_eeprom.bin").exists() \
+            and (out / "eeprom.bin").read_bytes() != (out / "game_eeprom.bin").read_bytes()
         if stopped:
             verdict = f"reference: {stopped}"
         elif differs is not None:
@@ -240,6 +244,8 @@ def main():
             verdict = f"the picture differs from frame {video_differs}"
         elif sound_differs is not None:
             verdict = f"the sound differs from frame {sound_differs}"
+        elif eeprom_differs:
+            verdict = "the EEPROM's words differ at the end"
         else:
             verdict = "identical"
         return frames, verdict

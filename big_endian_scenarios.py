@@ -23,7 +23,8 @@ build/bin-ppc), which the emulator runs (qemu-ppc, or the profile's BIG_ENDIAN_E
 WSL). For every script it writes OUT/NAME/game_video_hashes.txt and game_sound_hashes.txt, which are compared
 with the reference's results already in build/scenarios/NAME/ (video_hashes.txt and sound_hashes.txt, which
 tools/check_scenarios.py --video --sound writes): the picture of every frame, and the sound's samples of every
-frame. The state's hash and the sound board's memory's are of the memory as its processor holds it, in another
+frame, and the EEPROM's words when the run ends where the reference has them (eeprom.bin; not with --frames). The
+state's hash and the sound board's memory's are of the memory as its processor holds it, in another
 order than the V70's, unless the game is built to keep where each byte is in the V70's order (the game's
 BIG_ENDIAN_STATE_BIN: OutRunners' ORUNNERS_BYTE_ORDER_CHECK, runtime/include/s32/byte_order.h); with --state
 they are compared too, with hashes.txt and sound_hashes.txt's third column (tools/state_diff.py compares the
@@ -52,7 +53,7 @@ FRAMES = None              # --frames: how many frames of each script, else all 
 def run(name, game, out):
     """The script on the big-endian game: what stopped it, or None"""
     out.mkdir(parents=True, exist_ok=True)
-    for stale in ("game_hashes.txt", "game_video_hashes.txt", "game_sound_hashes.txt"):
+    for stale in ("game_hashes.txt", "game_video_hashes.txt", "game_sound_hashes.txt", "game_eeprom.bin"):
         (out / stale).unlink(missing_ok=True)
 
     def inside(path):
@@ -60,7 +61,7 @@ def run(name, game, out):
 
     command = [EMULATOR, inside(game), "--script", inside(CONTROLS / f"{name}.txt"),
                "--hashes", inside(out / "game_hashes.txt"), "--video-hashes", inside(out / "game_video_hashes.txt"),
-               "--sound-hashes", inside(out / "game_sound_hashes.txt")]
+               "--sound-hashes", inside(out / "game_sound_hashes.txt"), "--eeprom", inside(out / "game_eeprom.bin")]
     reference = REFERENCE / name / "video_hashes.txt"
     expected = sum(1 for _ in reference.open(encoding="ascii")) if reference.exists() else 0
     if FRAMES:
@@ -156,6 +157,10 @@ def main():
         if state:
             _, work = compare(REFERENCE / name / "hashes.txt", OUT / name / "game_hashes.txt", 2)
             _, sound_board = compare(REFERENCE / name / "sound_hashes.txt", OUT / name / "game_sound_hashes.txt", 3)
+        # (the EEPROM's words at the end, each low byte first, where the reference has them and the run went whole)
+        eeprom = REFERENCE / name / "eeprom.bin"
+        eeprom_differs = not FRAMES and eeprom.exists() and (not (OUT / name / "game_eeprom.bin").exists()
+                                                             or eeprom.read_bytes() != (OUT / name / "game_eeprom.bin").read_bytes())
         if frames is None or not (REFERENCE / name / "sound_hashes.txt").exists():
             verdict = "no reference to compare with (tools/check_scenarios.py --video --sound)"
         elif picture is not None:
@@ -166,6 +171,8 @@ def main():
             verdict = f"the state differs from frame {work}"
         elif sound_board is not None:
             verdict = f"the sound board's memory differs from frame {sound_board}"
+        elif eeprom_differs:
+            verdict = "the EEPROM's words differ at the end"
         else:
             verdict = "identical"
         if problem and verdict != "identical":

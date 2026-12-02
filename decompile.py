@@ -2555,6 +2555,23 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         for text in [*texts.values(), (out_dir / "game.h").read_text(encoding="ascii")]:
             words.update(re.findall(r"\w+", text))
         ram_h = "\n".join(line for line in lines if not (found := define.match(line)) or found.group(1) in words) + "\n"
+    order_lines = []
+    if memory.V70_ORDER_WALKS:
+        # (the structures the program moves by halfwords in the V70's order: their halfwords and bytes made of their
+        # fields, in projection.c, and the second forms of the functions that read them)
+        game_h = (out_dir / "game.h").read_text(encoding="ascii")
+        prototypes = []
+        for struct in memory.V70_ORDER_WALKS:
+            found_prototypes, found_lines = v70_order_accessors(emitter.layouts, struct)
+            prototypes += found_prototypes
+            order_lines += found_lines
+        for function, (struct, *_) in memory.V70_ORDER_FORMS.items():
+            found = re.search(rf"^(.+?)\b{function}\((.*)\);$", game_h, re.M)
+            if found is None:
+                raise SystemExit(f"V70_ORDER_FORMS: no prototype of {function} in game.h")
+            prototypes.append(f"{found.group(1)}{function}_{struct}(const struct {struct} *record, {found.group(2)});")
+        end = ram_h.rindex("\n#endif")
+        ram_h = ram_h[:end] + "\n" + "\n".join(prototypes) + "\n" + ram_h[end:]
     (out_dir / "ram.h").write_text(ram_h, encoding="ascii")
     if memory.HOST:
         # (a variable read or written with the next ones at once, AS16(world->x), would take another's bytes in
@@ -2563,9 +2580,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                        for found in re.findall(rf"\b(?:AS|AT)\d+S?\(\s*{memory.HOST}->(\w+)", text)})
         if wide:
             raise SystemExit("HOST_VARIABLES: reached with the next variables at once: " + ", ".join(wide))
+    missing = sorted(set(memory.HOST_SYNCED_WALKS) - {names.get(entry) for entry in texts})
+    if missing:
+        raise SystemExit("HOST_SYNCED_WALKS: no function " + ", ".join(missing))
     for entry, text in texts.items():
         if memory.HOST and names.get(entry) in memory.HOST_SYNCED:
             texts[entry] = host_synced(text, names[entry])
+        if memory.HOST and names.get(entry) in memory.HOST_SYNCED_WALKS:
+            texts[entry] = host_synced_walks(texts[entry], names[entry], memory.HOST_SYNCED_WALKS[names[entry]])
+    order_texts(texts, names)
     write_sources(out_dir, files, texts, "game.h", keep=("sound",))
 
     wrappers = []
@@ -3229,7 +3252,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     else:
                         proj[start + 1:start + 1] = conversions("address_function")
                     break
-        (out_dir / "projection.c").write_text("\n".join(proj) + "\n", encoding="ascii")
+        # (the accessors after the rest, which ends with an empty line as they do)
+        (out_dir / "projection.c").write_text("\n".join(proj + order_lines + [""] * bool(order_lines and order_lines[-1]))
+                                              + "\n", encoding="ascii")
     branches = sum(isinstance(block.end, ir.Branch) for function in built.values() for block in function.blocks.values())
     gotos = sum(text.count("goto ") for text in texts.values())
     with_gotos = sum(1 for text in texts.values() if "goto " in text)
@@ -3296,6 +3321,235 @@ def host_synced(text, name):
     if not re.match(r"\treturn\b", before):
         out.insert(last, f"\t{memory.HOST}_ram_end();")
     return "\n".join(out)
+
+
+def host_synced_walks(text, name, starts):
+    """The loops of a function that walk memory by its address over the places of the variables the C keeps in the
+    host's memory (memory.HOST_SYNCED_WALKS: the statements that start them), each bracketed by HOST_ram_begin and
+    HOST_ram_end: the do ... while that follows the statement at its depth, with only assignments between."""
+    lines = text.split("\n")
+    for start in starts:
+        places = [number for number, line in enumerate(lines) if line.strip() == start + ";"]
+        if not places:
+            raise SystemExit(f"{name}: HOST_SYNCED_WALKS: no statement '{start};' in its C")
+        for place in reversed(places):
+            indent = lines[place][:len(lines[place]) - len(lines[place].lstrip())]
+            loop = place + 1
+            while loop < len(lines) and lines[loop] != indent + "do":
+                if not re.match(rf"{indent}\w+ = [^;]+;$", lines[loop]):
+                    raise SystemExit(f"{name}: HOST_SYNCED_WALKS: '{start};' is not followed by its loop")
+                loop += 1
+            end = next((number for number in range(loop + 1, len(lines))
+                        if lines[number].startswith(indent + "} while (")), None)
+            if loop == len(lines) or end is None:
+                raise SystemExit(f"{name}: HOST_SYNCED_WALKS: '{start};' is not followed by its loop")
+            lines.insert(end + 1, f"{indent}{memory.HOST}_ram_end();")
+            lines.insert(loop, f"{indent}{memory.HOST}_ram_begin();")
+    return "\n".join(lines)
+
+
+def v70_order_walk(text, name, struct, place, pointer):
+    """A function that walks a structure of memory.V70_ORDER_WALKS by halfwords: its reads and stores of POINTER[0]
+    as the halfwords the V70 holds there (STRUCT_halfword, STRUCT_set_halfword)."""
+    p = re.escape(pointer)
+    stores = re.compile(rf"^(\t+){p}\[0\] = (.+);$", re.M)
+    text, stored = stores.subn(lambda found: f"{found.group(1)}{struct}_set_halfword(&{place}, {pointer}, "
+                               f"{found.group(2)});", text)
+    text, read = re.subn(rf"\b{p}\[0\]", f"{struct}_halfword(&{place}, {pointer})", text)
+    if not stored + read or re.search(rf"\b{p}\[[^0]", text):
+        raise SystemExit(f"{name}: V70_ORDER_WALKS: {pointer} is not read or stored as {pointer}[0] alone")
+    return text.replace(f"\tuint16_t *{pointer} = NULL;", f"\tconst uint16_t *{pointer} = NULL;") \
+        if not stored else text
+
+
+def v70_order_form(text, name, struct, pointer, count):
+    """The second form of a function of memory.V70_ORDER_FORMS: FUNCTION_STRUCT(record, ...) makes the bytes POINTER
+    points to in the structure, COUNT of them, as the V70 holds them (STRUCT_byte), and hands them to the function."""
+    head = re.search(rf"^(\w[\w ]*?\**) ?\b{name}\((.*)\)$", text, re.M)
+    if head is None:
+        raise SystemExit(f"{name}: V70_ORDER_FORMS: no definition in its C")
+    parameters = [each.strip() for each in head.group(2).split(",")]
+    if not any(re.fullmatch(rf"const (?:void|uint8_t) \*{re.escape(pointer)}", each) for each in parameters):
+        raise SystemExit(f"{name}: V70_ORDER_FORMS: no parameter {pointer} that points to bytes it only reads")
+    if not any(re.fullmatch(rf"uint\d+_t {re.escape(count)}", each) for each in parameters):
+        raise SystemExit(f"{name}: V70_ORDER_FORMS: no parameter {count} that counts")
+    arguments = ", ".join("image" if each.endswith(f"*{pointer}") else each.split()[-1].lstrip("*")
+                          for each in parameters)
+    return "\n".join([
+        f"/* {name} over a struct {struct} (the state's 'record'): its bytes as the V70 holds them",
+        f"   ({struct}_byte), the same as the host's on a little-endian processor */",
+        f"{head.group(1)} {name}_{struct}(const struct {struct} *record, {head.group(2)})", "{",
+        "\tuint8_t image[sizeof *record];",
+        f"\tconst uint8_t *place = {pointer};", "",
+        f"\tfor (uint32_t index = 0u; index < {count}; index++)",
+        f"\t\timage[index] = {struct}_byte(record, place + index);",
+        f"\treturn {name}({arguments});", "}", ""])
+
+
+def order_texts(texts, names):
+    """memory.V70_ORDER_WALKS and V70_ORDER_FORMS over the functions' C: the walks' halfwords, the second forms
+    (after the function they are a form of), and the calls to them."""
+    by_name = {names.get(entry): entry for entry in texts}
+    for struct, (place, walks) in memory.V70_ORDER_WALKS.items():
+        for function, pointer in walks.items():
+            if function not in by_name:
+                raise SystemExit(f"V70_ORDER_WALKS: no function {function}")
+            entry = by_name[function]
+            texts[entry] = v70_order_walk(texts[entry], function, struct, place, pointer)
+    for function, (struct, pointer, count, callers) in memory.V70_ORDER_FORMS.items():
+        if struct not in memory.V70_ORDER_WALKS:
+            raise SystemExit(f"V70_ORDER_FORMS: {function}: struct {struct} is not one of V70_ORDER_WALKS")
+        place = memory.V70_ORDER_WALKS[struct][0]
+        entry = by_name.get(function)
+        if entry is None:
+            raise SystemExit(f"V70_ORDER_FORMS: no function {function}")
+        texts[entry] = texts[entry].rstrip("\n") + "\n\n" + v70_order_form(texts[entry], function, struct, pointer, count)
+        for caller in callers:
+            if caller not in by_name:
+                raise SystemExit(f"V70_ORDER_FORMS: {function}: no function {caller}")
+            text, calls = re.subn(rf"\b{function}\(", f"{function}_{struct}(&{place}, ", texts[by_name[caller]])
+            if not calls:
+                raise SystemExit(f"V70_ORDER_FORMS: {caller} has no call to {function}")
+            texts[by_name[caller]] = text
+
+
+def v70_order_accessors(layouts, struct):
+    """projection.c's C for a structure of memory.V70_ORDER_WALKS and the structures inside it: the halfword at
+    an even offset as the V70 holds it, made of the fields there, and its store, by offset (static), and the
+    entries by place for the C (STRUCT_halfword, STRUCT_set_halfword, STRUCT_byte). Their prototypes, and the
+    lines. A field of more than two bytes is reached by its halves only when it starts at an even offset."""
+    if struct not in pointers.STRUCTS:
+        raise SystemExit(f"V70_ORDER_WALKS: no struct {struct}")
+    lines, done = [], set()
+
+    def pieces(kind):
+        """(offset, extent, C member, element bytes, signed) of each field and element, and the pads."""
+        size = pointers.STRUCTS[kind]
+        found = []
+        for start, bits in sorted(layouts.fields.get(kind, {}).items()):
+            count = layouts.array_count(kind, start) or 1
+            name = layouts.names[kind][start]
+            width = bits // 8
+            for element in range(count):
+                member = name + (f"[{element}]" if layouts.array_count(kind, start) else "")
+                found.append((start + element * width, width, member, layouts.signed.get(kind, {}).get(start, False)))
+        taken = [False] * size
+        for start, width, _, _ in found:
+            for offset in range(start, start + width):
+                taken[offset] = True
+        for start, (_, inner, count) in layouts.nested.get(kind, {}).items():
+            for offset in range(start, start + pointers.STRUCTS[inner] * count):
+                taken[offset] = True
+        offset = 0
+        while offset < size:
+            if taken[offset]:
+                offset += 1
+                continue
+            gap = offset
+            while offset < size and not taken[offset]:
+                found.append((offset, 1, f"pad_{gap:02X}[{offset - gap}]", False))
+                offset += 1
+        return {start: (width, member, signed) for start, width, member, signed in found}
+
+    def emit(kind):
+        if kind in done:
+            return
+        done.add(kind)
+        size = pointers.STRUCTS[kind]
+        nested = layouts.nested.get(kind, {})
+        for _, (_, inner, _) in nested.items():
+            emit(inner)
+        fields = pieces(kind)
+        reads, stores = [], []
+
+        def byte(offset):
+            for start, (width, member, signed) in fields.items():
+                if start <= offset < start + width:
+                    shift = (offset - start) * 8
+                    value = f"record->{member}"
+                    if width == 1:
+                        return f"({value} & 0xFFu)" if signed else value, f"record->{member} = "
+                    return value, None
+            raise SystemExit(f"V70_ORDER_WALKS: struct {kind} has no field or pad at {offset:X}")
+
+        offset = 0
+        while offset < size:
+            inside = next(((start, name, inner, count) for start, (name, inner, count) in nested.items()
+                           if start <= offset < start + pointers.STRUCTS[inner] * count), None)
+            if inside is not None:
+                start, name, inner, count = inside
+                inner_size = pointers.STRUCTS[inner]
+                if start % 2 or inner_size % 2:
+                    raise SystemExit(f"V70_ORDER_WALKS: struct {kind}'s {name} is not on a halfword")
+                for element in range(count):
+                    member = name + (f"[{element}]" if count > 1 else "")
+                    low, high = start + element * inner_size, start + (element + 1) * inner_size
+                    reads.append(f"\tif (offset >= 0x{low:X}u && offset < 0x{high:X}u)\n"
+                                 f"\t\treturn {inner}_halfword_at(&record->{member}, offset - 0x{low:X}u);")
+                    stores.append(f"\tif (offset >= 0x{low:X}u && offset < 0x{high:X}u)\n\t{{\n"
+                                  f"\t\t{inner}_set_halfword_at(&record->{member}, offset - 0x{low:X}u, value);\n"
+                                  f"\t\treturn;\n\t}}")
+                offset = start + inner_size * count
+                continue
+            whole = fields.get(offset)
+            if whole is not None and whole[0] >= 2:
+                width, member, signed = whole
+                if width == 2:
+                    reads.append(f"\tcase 0x{offset:X}:\n\t\treturn record->{member};")
+                    stores.append(f"\tcase 0x{offset:X}:\n\t\trecord->{member} = value;\n\t\treturn;")
+                    offset += 2
+                    continue
+                if width == 4:
+                    reads.append(f"\tcase 0x{offset:X}:\n\t\treturn record->{member} & 0xFFFFu;\n"
+                                 f"\tcase 0x{offset + 2:X}:\n\t\treturn record->{member} >> 16u;")
+                    stores.append(f"\tcase 0x{offset:X}:\n\t\trecord->{member} = (record->{member} & 0xFFFF0000u) | value;"
+                                  f"\n\t\treturn;\n\tcase 0x{offset + 2:X}:\n\t\trecord->{member} = "
+                                  f"(record->{member} & 0xFFFFu) | value * 0x10000u;\n\t\treturn;")
+                    offset += 4
+                    continue
+            (low, low_store), (high, high_store) = byte(offset), byte(offset + 1)
+            if low_store is None or high_store is None:
+                raise SystemExit(f"V70_ORDER_WALKS: struct {kind}'s halfword at {offset:X} runs across a wider field")
+            reads.append(f"\tcase 0x{offset:X}:\n\t\treturn {low} | {high} << 8u;")
+            stores.append(f"\tcase 0x{offset:X}:\n\t\t{low_store}value & 0xFFu;\n\t\t{high_store}value >> 8u;\n\t\treturn;")
+            offset += 2
+        switch_reads = [line for line in reads if line.startswith("\tcase")]
+        switch_stores = [line for line in stores if line.startswith("\tcase")]
+        lines.extend([
+            f"/* the halfword at 'offset' (even) of a struct {kind} as the V70 holds it, made of the fields there */",
+            f"static uint16_t {kind}_halfword_at(const struct {kind} *record, size_t offset)", "{"]
+            + [line for line in reads if line.startswith("\tif")]
+            + ["\tswitch (offset)", "\t{"] + switch_reads + ["\t}",
+               "\thost_outside((const uint8_t *)record + offset);", "}", "",
+               f"/* the store of a halfword at 'offset' (even) of a struct {kind}, as the V70 holds it, into the fields there */",
+               f"static void {kind}_set_halfword_at(struct {kind} *record, size_t offset, uint16_t value)", "{"]
+            + [line for line in stores if line.startswith("\tif")]
+            + ["\tswitch (offset)", "\t{"] + switch_stores + ["\t}",
+               "\thost_outside((const uint8_t *)record + offset);", "}", ""])
+
+    emit(struct)
+    lines.extend([
+        f"/* the halfword at 'place' in a struct {struct} as the V70 holds it (the program moves the structure by",
+        "   halfwords by its address: memory.V70_ORDER_WALKS), made of the fields there: on a little-endian processor",
+        "   the host's own halfword there */",
+        f"uint16_t {struct}_halfword(const struct {struct} *record, const void *place)", "{",
+        "	const size_t offset = (size_t)((const uint8_t *)place - (const uint8_t *)record);", "",
+        f"	if (offset >= sizeof *record || offset % 2u != 0u)", "		host_outside(place);",
+        f"	return {struct}_halfword_at(record, offset);", "}", "",
+        f"/* the store of a halfword at 'place' in a struct {struct}, as the V70 holds it, into the fields there */",
+        f"void {struct}_set_halfword(struct {struct} *record, const void *place, uint16_t value)", "{",
+        "	const size_t offset = (size_t)((const uint8_t *)place - (const uint8_t *)record);", "",
+        f"	if (offset >= sizeof *record || offset % 2u != 0u)", "		host_outside(place);",
+        f"	{struct}_set_halfword_at(record, offset, value);", "}", "",
+        f"/* the byte at 'place' in a struct {struct} as the V70 holds it */",
+        f"uint8_t {struct}_byte(const struct {struct} *record, const void *place)", "{",
+        "	const size_t offset = (size_t)((const uint8_t *)place - (const uint8_t *)record);", "",
+        f"	if (offset >= sizeof *record)", "		host_outside(place);",
+        f"	return {struct}_halfword_at(record, offset - offset % 2u) >> offset % 2u * 8u;", "}", ""])
+    prototypes = [f"uint16_t {struct}_halfword(const struct {struct} *record, const void *place);",
+                  f"void {struct}_set_halfword(struct {struct} *record, const void *place, uint16_t value);",
+                  f"uint8_t {struct}_byte(const struct {struct} *record, const void *place);"]
+    return prototypes, lines
 
 
 def main():

@@ -4,12 +4,12 @@
  *                 runtime's Multi 32 model, to find code, log hardware use and record state per frame
  *    Version:     0.1.0
  *    Created:     11-10-2026
- *    Modified:    06-11-2026
+ *    Modified:    02-12-2026
  *    Author:      Sebastian Toyos
  *
  *    Not part of the game. Usage:
  *      s32ref [--timing frames|cycles] [--frames N] [--script controls.txt]
- *                           [--hashes hashes.txt] [--trace executed.txt] [--calls called.txt]
+ *                           [--hashes hashes.txt] [--eeprom eeprom.bin] [--trace executed.txt] [--calls called.txt]
  *                           [--transfers transfers.txt] [--watch ADDRESS ...] [--profile profile.txt]
  *                           [--dump-frame N ... --dump-dir DIR] [--video-hashes hashes.txt]
  *                           [--video-dump N ... --video-dir DIR] [--sound-hashes hashes.txt]
@@ -27,6 +27,11 @@
  *    instruction, and a frame ends 50 us after VBLANK, when the sprite list goes out. While it waits, the
  *    program may unpack data a piece at a time (000908 and 0008F0-000906); with frame timing that work
  *    takes no time either, so what it unpacks is ready within the frame that asked for it.
+ *
+ *    A script's 'reset' (runtime/include/s32/script.h) is the board's reset button: when that frame ends
+ *    the V70 starts again from its reset vector and the board's interrupts, timers and I/O chips from
+ *    their reset, and the memories and the EEPROM keep what they hold. --eeprom writes the EEPROM's 64
+ *    words when the run ends, each low byte first, for the scenarios that save the settings and load them.
  *
  *    --video-hashes and --video-dump draw every frame of both screens with MAME's Multi 32 video
  *    (video/s32video.cpp): the hash of each frame, and frames as BMP, the left screen beside the right.
@@ -477,6 +482,18 @@ bool write_file(const std::string &path, const void *data, size_t size)
 	return bool(out);
 }
 
+// The EEPROM's 64 words, each low byte first on any processor (--eeprom: what the run left in it)
+bool write_eeprom(const std::string &path)
+{
+	uint8_t bytes[S32_EEPROM_WORDS * 2];
+	for (int word = 0; word < S32_EEPROM_WORDS; word++)
+	{
+		bytes[word * 2] = uint8_t(s32_board.eeprom.data[word]);
+		bytes[word * 2 + 1] = uint8_t(s32_board.eeprom.data[word] >> 8);
+	}
+	return write_file(path, bytes, sizeof(bytes));
+}
+
 void dump_state(const std::string &dir)
 {
 	write_file(dir + "/work_ram.bin", s32_board.work_ram, S32_WORK_RAM_SIZE);
@@ -621,6 +638,14 @@ void end_of_frame()
 	g_instructions_at_frame = g_instructions;
 	if (g_frames_done >= g_frames_wanted)
 		g_stop = true;
+	else if (s32_board.reset_wanted)
+	{
+		// a script's reset: the V70 from its reset vector (the core takes the new PC before its next
+		// instruction, so this works from the instruction hook too) and the board from its reset
+		s32_board.reset_wanted = false;
+		g_cpu->reset();
+		s32_reset();
+	}
 }
 
 void on_irq_changed(bool asserted)
@@ -785,10 +810,11 @@ int main(int argc, char **argv)
 	std::string accesses_path;
 	std::string script_path;
 	std::string transfers_path;
+	std::string eeprom_path;
 	bool frames_given = false;
 	bool frame_timing = true;
 	const char *usage = "Usage: s32ref [--timing frames|cycles] [--frames N] [--script FILE]"
-		" [--hashes FILE] [--trace FILE] [--calls FILE] [--transfers FILE] [--watch ADDRESS ...] [--profile FILE]"
+		" [--hashes FILE] [--eeprom FILE] [--trace FILE] [--calls FILE] [--transfers FILE] [--watch ADDRESS ...] [--profile FILE]"
 		" [--dump-frame N ... --dump-dir DIR] [--video-hashes FILE] [--video-dump N ... --video-dir DIR]"
 		" [--sound-hashes FILE] [--sound-log FILE] [--sound-wav FILE] [--sound-trace FILE] [--sound-timing FILE]"
 		" [--rom-reads FILE] [--access-widths FILE] [--rom FOLDER] [--verbose]\n";
@@ -833,6 +859,8 @@ int main(int argc, char **argv)
 			accesses_path = argv[++index];
 		else if (argument == "--hashes" && has_value)
 			hashes_path = argv[++index];
+		else if (argument == "--eeprom" && has_value)
+			eeprom_path = argv[++index];
 		else if (argument == "--dump-frame" && has_value)
 			g_dump_frames.insert(std::stoull(argv[++index]));
 		else if (argument == "--dump-dir" && has_value)
@@ -1009,6 +1037,8 @@ int main(int argc, char **argv)
 		write_rom_reads(rom_reads_path);
 	if (!accesses_path.empty())
 		write_accesses(accesses_path);
+	if (!eeprom_path.empty())
+		write_eeprom(eeprom_path);
 	if (!transfers_path.empty())
 		write_transfers(transfers_path);
 	s32_script_free(g_script);
