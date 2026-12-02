@@ -107,6 +107,11 @@ def configure():
     memory.BYTE_PAIRS = frozenset()
     memory.SCRATCH_KEPT = frozenset()
     memory.SCRATCH_WALKS = {}
+    memory.STATE_PLACES = False
+    memory.BOARD_KIN = {}
+    memory.ANY_PARAMETERS = {}
+    memory.JUMP_INDEXES = {}
+    memory.TABLE_PLACES = {}
     memory.ROM_OWN_POINTERS = frozenset()
     memory.ROM_TEMPS = frozenset()
     memory.CONTEXT_PARAMETERS = {}

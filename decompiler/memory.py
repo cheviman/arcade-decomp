@@ -264,6 +264,35 @@ SCRATCH_KEPT = frozenset()
 # 'after' R gets what the original leaves in it. Nothing else may come into the walk, which calls nothing (OutRunners'
 # road_tiles_change_update, which goes through its data's bytes in R12). Empty: none
 SCRATCH_WALKS = {}
+# (function, R) -> NAME: the function's parameter in R, a pointer to bytes (an elements kind of one byte, its param line's)
+# it reads one at a time whatever they are, is const void *NAME in the signature, which any pointer goes into as it is
+# (OutRunners' crc16: crc16(signature_text, 48), crc16(settings, length)); the function's own variable is the pointer to
+# the bytes. A call that gives it anything but a pointer of its own (a number) stops the decompile. Where they
+# are the state's, they are the host's bytes, as a byte read by its address gives them. Empty: none
+ANY_PARAMETERS = {}
+# function -> (address, N): the instruction there reads out of a table, by an index in a register, the code address
+# that the function jumps to (or calls), in that block or a later one. In the C register N, which the function does not use, holds
+# the index, the table is read by it where the jump is, and the first register keeps what it held before, where the
+# original leaves the address (jump_indexes.py; OutRunners' draw_object, init_screen). That no caller reads the address in it after
+# a way out between the two is the profile's word. Empty: none
+JUMP_INDEXES = {}
+# function -> (address, read, R, N, KIND): the instruction at 'address' sets R to a table of the program's data that
+# starts a page (its low half is 0), where R walks halfwords that are KIND's of the board's on the function's other
+# way; nothing but R's low half moves in the table. In the C R is the bytes into the table there, from 0, and N, a
+# number above the processor's registers, is the pointer that the instruction at 'read' and the ones after it read
+# through, made there of the table by its name or of the other place (table_places.py; OutRunners' road rows, where
+# each item's sprite was the frame before, or the blank places). That the walk stays in the table, and that no
+# other place R holds there is below 10000, is the profile's word. Empty: none
+TABLE_PLACES = {}
+# an elements kind of the program ROM's -> one of the board's memories', with values as its: a parameter that points at
+# the first is also given places of those memories, constant ones, with the second's macro (OutRunners' bookkeeping_copy:
+# bookkeeping_defaults, or BOOKKEEPING_HALFWORDS(source)), and a string move from it takes its values (copy_table:
+# rom_copies.py, with ROM_COPIES). That they are not changed by the move itself is the profile's word. Empty: none
+BOARD_KIN = {}
+# a pointer a call takes to a record of the program's data that can only be a place of the game's state (a record
+# that a register the program shares points at, and a constant: state_places.py) is made with pointer_to(), not
+# with rom_pointer(), which looks for the program's data first (OutRunners' texts in the objects). Off: rom_pointer()
+STATE_PLACES = False
 # the functions whose halfwords read as two bytes are put together with no cast (text[0] | (text[1] << 8u)): a byte
 # moved up by 8 bits is an int that holds it, and the C's own rules make the rest of the expression unsigned where the
 # function has it in one. Empty: none

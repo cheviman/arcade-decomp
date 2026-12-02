@@ -52,6 +52,7 @@ from decompiler import constants  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
+from decompiler import jump_indexes  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import pointers  # noqa: E402
@@ -63,6 +64,7 @@ from decompiler import rom_copies  # noqa: E402
 from decompiler import signatures  # noqa: E402
 from decompiler import structure  # noqa: E402
 from decompiler import stack  # noqa: E402
+from decompiler import table_places  # noqa: E402
 from decompiler import variants  # noqa: E402
 from v60 import ir  # noqa: E402
 from v60 import lift  # noqa: E402
@@ -556,6 +558,10 @@ def analyse_after_stack(program, built):
         own_parameters(program, built)
     if memory.SCRATCH_WALKS:
         own_walks(program, built)
+    if memory.JUMP_INDEXES:
+        jump_indexes.rewrite(built, program.names)
+    if memory.TABLE_PLACES:
+        table_places.rewrite(built, program.names)
     stack.link_caller_exits(built)
     for function in built.values():
         constants.substitute(function)
@@ -2174,6 +2180,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
 
         for writer in writers.values():
             writer.retype()
+    emitter.check_any_parameters()
     for entry, writer in writers.items():
         try:
             texts[entry] = writer.write()

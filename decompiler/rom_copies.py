@@ -23,7 +23,8 @@ address, and takes its values from there (nothing turns the table back into an a
   halfwords, the low one first, as the move's. So a table whose values are wider than the move's units goes
   anywhere (upwards), and one whose values are narrower only into the work RAM: the board's devices would see
   bytes where the original writes halfwords;
-- from a link that the C reads out of a table of links, the same: the elements it leads to are the values.
+- from a link that the C reads out of a table of links, the same: the elements it leads to are the values;
+- from a pointer that the function takes to values of the program's data or of the board's (memory.BOARD_KIN), too.
 copy_table's result is the address past the last value (R27), where the code reads it. What fits none of
 these stops the decompiler, and so does a copy past its table's end, or of a count nothing bounds.
 
@@ -130,7 +131,7 @@ def copy(writer, statement):
     if isinstance(source, ir.Const) and memory.program_rom(source.value & 0xFFFFFF):
         address = memory.own_copy(source.value & 0xFFFFFF)
     else:
-        link = writer.link_element(source)
+        link = writer.link_element(source) or pointed(writer, source)
         if link is None:
             return None
         address = None
@@ -151,6 +152,16 @@ def copy(writer, statement):
     if memory.ZERO_BLOCK is not None and memory.ZERO_BLOCK[0] <= address < memory.ZERO_BLOCK[1]:
         return from_zeros(writer, address, dest, count, largest, unit, downward.value, ends)
     return from_table(writer, address, dest, count, largest, unit, downward.value, ends)
+
+
+def pointed(writer, source):
+    """(its name, its kind) where 'source' is a pointer of the function's own to values of a kind of memory.BOARD_KIN
+    (a parameter that is also given places of the board's); None for anything else."""
+    if not memory.BOARD_KIN or not isinstance(source, ir.Reg):
+        return None
+    name = writer.vars.use_name(source)
+    kind = writer.local_pointers.get(name)
+    return (name, kind) if kind in memory.BOARD_KIN else None
 
 
 def from_zeros(writer, address, dest, count, largest, unit, downward, ends):

@@ -42,7 +42,9 @@ from . import memory
 from . import pointers
 from . import rom_copies
 from . import signatures
+from . import state_places
 from . import structure
+from . import table_places
 from . import tested_calls
 from . import variables
 
@@ -1041,6 +1043,8 @@ class FunctionWriter:
                                   if isinstance(node, ir.Load) and id(node) in self.fields]
                     others += [node.address for node in ir.walk(expression)
                                if isinstance(node, ir.Load) and id(node) not in self.fields]
+                    others += [node.args[0] for node in ir.walk(expression)
+                               if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE]
                 for address in addresses:
                     for node in ir.walk(address):
                         if isinstance(node, ir.Reg):
@@ -2914,6 +2918,8 @@ class FunctionWriter:
             node = node.args[0]
         if isinstance(node, ir.Const) and node.value == 0 and not shift and struct in self.emitter.link_records:
             return "NULL"    # (no record: the loader makes the views, and 0 is no address of one)
+        if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE and not shift:
+            return table_places.pointer(self, node, struct)
         if isinstance(node, ir.Stack) and self.slot_kind(node.offset) == struct \
                 and not shift + (self.slot_record(node.offset)[1] if memory.ROM_SLOTS else 0):
             return self.slot_name(node)    # (a stack slot that holds a pointer of that kind)
@@ -5919,8 +5925,16 @@ class FunctionWriter:
                 continue
             name = self.implicit_value(value[1])
             wanted = self.emitter.param_structs.get(target, {}).get(value[1])
+            if (self.emitter.names[target], value[1]) in memory.ANY_PARAMETERS:
+                if name not in self.local_pointers:
+                    raise SystemExit(f"ANY_PARAMETERS: {self.function.name} gives {self.emitter.names[target]} {name}, "
+                                     "which is no pointer of its own")
+                # (any pointer, as it is; one that walks its record, the place it is at)
+                values.append(self.walk_place(name, value[1])[len("address_of("):-1] if name in self.walks else name)
+                continue
             if wanted is not None:
-                values.append(self.pointer_argument(name, wanted))    # (the callee takes a pointer)
+                # (the callee takes a pointer)
+                values.append(state_places.argument(self, self.pointer_argument(name, wanted), value[1], wanted))
                 continue
             if name in self.walks:
                 name = self.walk_place(name, value[1])    # (the place in its record it points at)
@@ -6412,6 +6426,11 @@ class FunctionWriter:
         lines = []
         params = set(self.params)
         declared = {self.emitter.param_name(self.entry, value) for value in self.params}
+        for value in ordered(params):
+            given = memory.ANY_PARAMETERS.get((self.function.name, value[1]))
+            if given is not None:
+                struct = self.emitter.param_structs[self.entry][value[1]]
+                lines.append(f"{self.emitter.pointer_ctype(struct)}{self.emitter.param_name(self.entry, value)} = {given};")
         for value in self.results:
             if value[0] != "r":
                 if DROP_UNREAD_COPIES and value_name(value) not in words:
@@ -6971,6 +6990,16 @@ class Emitter:
         """The results a function hands back through pointers: all but the one it returns."""
         return ordered(self.signatures[entry].results - {self.returned(entry)})
 
+    def check_any_parameters(self):
+        """Stops the decompile at a pair of memory.ANY_PARAMETERS that is no parameter by value that points at bytes."""
+        entries = {name: entry for entry, name in self.names.items()}
+        for function, register in sorted(memory.ANY_PARAMETERS):
+            entry = entries.get(function)
+            struct = self.param_structs.get(entry, {}).get(register)
+            if entry is None or ("r", register) not in self.by_value(entry) or struct not in pointers.ROM_STRUCTS \
+                    or pointers.ELEMENTS.get(struct) != "u8":
+                raise SystemExit(f"ANY_PARAMETERS: {function} takes no pointer to bytes in R{register}")
+
     def prototype(self, entry):
         params = []
         if self.second_entries.get(entry):
@@ -6981,6 +7010,9 @@ class Emitter:
         for value in self.by_value(entry):
             width = widths.get(value[1], register_bits(value[1])) if value[0] == "r" else 32
             struct = self.param_structs.get(entry, {}).get(value[1]) if value[0] == "r" else None
+            if (self.names[entry], value[1]) in memory.ANY_PARAMETERS:
+                params.append(f"const void *{memory.ANY_PARAMETERS[(self.names[entry], value[1])]}")
+                continue
             if struct is not None:
                 params.append(f"{self.pointer_ctype(struct)}{self.param_name(entry, value)}")    # (a pointer the C keeps)
                 continue
