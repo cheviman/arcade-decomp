@@ -1527,6 +1527,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             for _offset, (name, inner, inner_count) in sorted(nested.get(struct, {}).items()):
                 found += places(inner, target, f"{text}.{name}", inner_count, loops)
             return found
+    if memory.RAM_FIELDS and not memory.ROM_FIELDS:
+        raise SystemExit("RAM_FIELDS: they are kept by ROM_FIELDS' machinery, which has none here")
+    emitter.ram_fields = set()
+
+    def state_target(kind):
+        # (a link into the state: to the start of one of its structures, or of an object of a family, whose
+        # fields the pointer reads by the family's names, as symbols.txt's object.FAMILY says)
+        return kind[0] in pointers.STRUCTS and kind[0] not in pointers.ROM_STRUCTS \
+            and kind[0] not in pointers.BOARD_STRUCTS and kind[0] not in pointers.ELEMENTS and not kind[1]
     if memory.ROM_FIELDS:
         if memory.HOST is None:
             raise SystemExit("ROM_FIELDS: the projection that puts the addresses back is HOST's (memory.HOST)")
@@ -1536,8 +1545,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         record_fields = []
         view_fields = []
         global_fields = []
-        for entry in sorted(memory.ROM_FIELDS):
+        for entry in sorted(memory.ROM_FIELDS | memory.RAM_FIELDS):
             parts = entry.split(".")
+            state_link = entry in memory.RAM_FIELDS
+            if entry in memory.ROM_FIELDS and state_link:
+                raise SystemExit(f"RAM_FIELDS: {entry} is in ROM_FIELDS too")
+            if state_link and (parts[0] == "global" or len(parts) != (3 if parts[0] == "object" else 2)):
+                raise SystemExit(f"RAM_FIELDS: {entry} is no struct.member of a structure with no families, nor an "
+                                 "object.family.member")
             if len(parts) == 2 and parts[0] == "global":
                 # (a variable of the state, by its name or a scoped global's name for it: HOST->NAME)
                 name = parts[1]
@@ -1572,6 +1587,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 struct, member = parts
                 if struct == "object" or struct not in emitter.layouts.names:
                     raise SystemExit(f"ROM_FIELDS: {entry} is no struct.member of a structure with no families")
+                if state_link and (struct in pointers.ROM_STRUCTS or struct in pointers.BOARD_STRUCTS):
+                    # (a record of the program's data or of the board's memories has no host part to keep it)
+                    raise SystemExit(f"RAM_FIELDS: {entry} is no field of a structure of the state")
                 offset = next((off for off, name in emitter.layouts.names[struct].items() if name == member), None)
                 if offset is None or offset % 4:
                     raise SystemExit(f"ROM_FIELDS: {entry} is no field of struct {struct}")
@@ -1587,7 +1605,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 if target is None or target[1] != 32:
                     raise SystemExit(f"ROM_FIELDS: {entry} holds no 32-bit link")
                 kind = pointers.link_kind(target[0])
-                if kind[0] not in pointers.ROM_STRUCTS:
+                if state_link:
+                    if not state_target(kind) or struct in memory.ROM_VIEWS:
+                        raise SystemExit(f"RAM_FIELDS: {entry} points at no structure of the state, at its start")
+                    emitter.ram_fields.add((struct, member))
+                elif kind[0] not in pointers.ROM_STRUCTS:
                     raise SystemExit(f"ROM_FIELDS: {entry} points at no ROM structure")
                 (view_fields if struct in memory.ROM_VIEWS else record_fields).append(
                     (struct, member, offset, emitter.pointer_ctype(kind[0]), kind[1]))
@@ -1612,7 +1634,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 raise SystemExit(f"ROM_FIELDS: {entry} holds no 32-bit link")
             link = target[0]
             kind = pointers.link_kind(link)
-            if kind[0] not in pointers.ROM_STRUCTS:
+            if state_link:
+                if not state_target(kind):
+                    raise SystemExit(f"RAM_FIELDS: {entry} points at no structure of the state, at its start")
+                emitter.ram_fields.add((f"object.{family}", member))
+            elif kind[0] not in pointers.ROM_STRUCTS:
                 raise SystemExit(f"ROM_FIELDS: {entry} points at no ROM structure")
             bias = kind[1]
             ctype = emitter.pointer_ctype(kind[0])
@@ -2745,10 +2771,33 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     return f"rom_view_link(ROM_RECORD_{kind}, {expression}, {bias}u)"
                 return f"{function}({expression}, {bias}u)"
 
+            ram_link_lines = [
+                "/* a record's or an object's link into the state (memory.RAM_FIELDS): the pointer for an exact address",
+                "   of the work RAM's state; none for 0 or for any other value */",
+                "static void *ram_link(uint32_t address)",
+                "{",
+                "\tvoid *pointer = NULL;",
+                "",
+                "\tif ((address >> 20 & 0xFu) != 2u)    /* (the work RAM's, as place_if_any tells it) */",
+                "\t\treturn NULL;",
+                "\tpointer = ram(address);",
+                "\treturn address_of(pointer) == address ? pointer : NULL;",
+                "}",
+                "",
+                "/* the address for such a link: the pointer's; for none, what the bytes hold */",
+                "static uint32_t ram_link_address(const void *pointer, uint32_t held)",
+                "{",
+                "\treturn pointer != NULL || ram_link(held) != NULL ? address_of(pointer) : held;",
+                "}",
+                "",
+            ] if emitter.ram_fields else []
+
             def unprojected(family, member, offset, bias, indent):
                 # the C that makes a ROM field's slot from the object's bytes: for one that holds a link to another kind
                 # at other times (memory.ROM_ALIASES), by its name of the moment, as the object's bytes say
                 bytes_text = f"object->{family}.{member}"
+                if (f"object.{family}", member) in emitter.ram_fields:
+                    return [f"{indent}host->{family}.{member} = ram_link({bytes_text});"]
                 placed = linked_text("rom_place", object_field_kind(family, offset), bytes_text, bias)
                 if (family, member) not in emitter.rom_aliases:
                     return [f"{indent}host->{family}.{member} = {placed};"]
@@ -2763,6 +2812,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
 
             def record_field_kind(struct, offset):
                 return pointers.link_kind(pointers.TARGETS[(struct, offset)][0])[0]
+
+            # a state link (memory.RAM_FIELDS) the C reaches by its bytes, not its host part's pointer (its place
+            # taken, an array of links walked from it): the projection would write the pointer's address over them
+            for owner, member in sorted(emitter.ram_fields):
+                place = f"{owner[len('object.'):]}.{member}" if owner.startswith("object.") else member
+                byte_place = re.compile(rf"\b\w+(?:->|\.){re.escape(place)}\b")
+                for entry in sorted(texts):
+                    found = byte_place.search(texts[entry])
+                    if found is not None:
+                        raise SystemExit(f"RAM_FIELDS: {owner}.{member}: {names.get(entry, hex(entry))} reaches "
+                                         f"{found.group(0)} by its bytes")
 
             if rom_fields:
                 proj_block = [
@@ -2860,6 +2920,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("}")
                 proj_block.append("")
                 proj_block += rom_view_link_lines
+                proj_block += ram_link_lines
                 if emitter.rom_aliases:
                     proj_block += [
                         "/* the link of a slot that holds links to two kinds (memory.ROM_ALIASES), by the kind of the moment:",
@@ -2896,6 +2957,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             ((m, o, c, b) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1]):
                         if (family, member) in emitter.rom_overwritten:
                             continue    # (its bytes are what they should be already: host_set_FAMILY_MEMBER)
+                        if (f"object.{family}", member) in emitter.ram_fields:
+                            proj_block.append(f"\t\tobject->{family}.{member} = "
+                                              f"ram_link_address(host->{family}.{member}, object->{family}.{member});")
+                            continue
                         if (family, member) in emitter.rom_aliases:
                             # (either pointer's address; with none, the bytes are no link: what the code wrote)
                             proj_block.append(f"\t\tif (host->{family}.{member} != NULL)")
@@ -3087,6 +3152,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         "}",
                         "",
                     ]
+                if emitter.ram_fields and not rom_fields:
+                    proj_block += ram_link_lines
                 proj_block += [
                     "/* a record's link: the pointer for an address of the program's data, 'bias' bytes into the record it",
                     "   points at; none for 0 or for a value that is no such address (with no family to tell when a record's",
@@ -3129,6 +3196,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     proj_block.append(f"static void {struct}_project(struct {struct} *record, const struct {struct}_host *host)")
                     proj_block.append("{")
                     for _struct, member, _offset, _ctype, bias in fields_of:
+                        if (struct, member) in emitter.ram_fields:
+                            proj_block.append(f"\trecord->{member} = ram_link_address(host->{member}, record->{member});")
+                            continue
                         if (struct, member) in emitter.rom_mixed:
                             # (a link or a number: the number is in the bytes already when there is no link)
                             proj_block.append(f"\tif (host->{member} != NULL)")
@@ -3141,7 +3211,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     proj_block.append(f"static void {struct}_unproject(const struct {struct} *record, struct {struct}_host *host)")
                     proj_block.append("{")
                     for _struct, member, offset, _ctype, bias in fields_of:
-                        linked = linked_text("rom_link", record_field_kind(struct, offset), f"record->{member}", bias)
+                        linked = linked_text("rom_link", record_field_kind(struct, offset), f"record->{member}", bias) \
+                            if (struct, member) not in emitter.ram_fields else f"ram_link(record->{member})"
                         proj_block.append(f"\thost->{member} = {linked};")
                     proj_block.append("}")
                     proj_block.append("")

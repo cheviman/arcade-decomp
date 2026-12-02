@@ -142,6 +142,13 @@ CODE_FIELDS = frozenset()
 # puts the address the original holds into the object's bytes by the family of its handler. Needs HOST and
 # CODE_FIELDS. Empty: off
 ROM_FIELDS = frozenset()
+# the fields of the state's structures with no families that hold the address of another structure of the state
+# ("struct.member": OutRunners' screen.race_copy, the race record a screen shows): the C keeps a typed pointer in
+# the structure's host part, as for ROM_FIELDS' (host_of(screen)->race_copy->state.speed, not
+# RACE(screen->race_copy)->state.speed), and the projection puts the address the original holds into its bytes;
+# from them, a link is an exact address of the work RAM's state (anything else stays a number in the bytes, no
+# pointer). Needs ROM_FIELDS' machinery: HOST, CODE_FIELDS and at least one ROM field. Empty: off
+RAM_FIELDS = frozenset()
 # An entry "global.NAME" of ROM_FIELDS is a variable of the state (a var, or a scoped global's name for it) whose
 # target is a ROM structure or elements kind: the C keeps it as a typed pointer in struct HOST (HOST->NAME), and the
 # projection puts the address into the variable's bytes.

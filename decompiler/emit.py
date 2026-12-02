@@ -507,6 +507,10 @@ class Names:
             number = self.writer.mixed_number(found[0])
             if number is not None:
                 return number, False    # (a field that holds a number at times, read as one: the bytes')
+            base_text, family, member = self.writer.rom_field(found[0])[:3]
+            if self.writer.emitter.state_link(family, member):
+                # (a state link read as the address the original holds: the pointer's)
+                return f"address_of({self.writer.rom_host(base_text, family, member)})", False
             raise SystemExit(f"ROM_FIELDS: {self.writer.function.name}: {found[0]} read as a number")
         table = self.writer.link_table_of(found[0]) if found is not None else None
         if table is not None:
@@ -2964,6 +2968,13 @@ class FunctionWriter:
                             count = moved // size
                             return host if not count else f"{host} + {count}" if count > 0 else f"{host} - {-count}"
                         raise SystemExit(f"ROM_FIELDS: {self.function.name}: {host} read as a pointer to {struct} {moved} bytes on")
+                    if self.emitter.state_link(family, member) \
+                            and offset + fbias >= 0:
+                        # (a state link's record: a structure inside it, &host_of(screen)->race_copy->link_inputs)
+                        inside = self.place_in(self.rom_host(base_text, family, member), fstruct, base, offset + fbias,
+                                               struct)
+                        if inside is not None:
+                            return inside
                     other = self.emitter.rom_aliases.get((family, member))
                     if other is not None:
                         if other[1] != struct or offset:
@@ -4469,14 +4480,16 @@ class FunctionWriter:
                 and isinstance(base, ir.Load):
             place = self.memory(base.address, base.bits, id(base))
             if place is not None:
-                field = self.rom_field(place[0])
-                if field is not None:
-                    base_text, family, member, fstruct, fbias = field
+                rom = self.rom_field(place[0])
+                if rom is not None:
+                    # (the field's own family is not the one of the record it points at, 'family')
+                    base_text, rom_family, member, fstruct, _fbias = rom
                     if fstruct == struct:
-                        held = (self.rom_host(base_text, family, member), struct)
+                        held = (self.rom_host(base_text, rom_family, member), struct)
                         kept = True
-                    elif self.emitter.rom_aliases.get((family, member), (None, None))[1] == struct:
-                        held = (self.rom_host(base_text, family, self.emitter.rom_aliases[(family, member)][0]), struct)
+                    elif self.emitter.rom_aliases.get((rom_family, member), (None, None))[1] == struct:
+                        held = (self.rom_host(base_text, rom_family, self.emitter.rom_aliases[(rom_family, member)][0]),
+                                struct)
                         kept = True
         if not kept and table is None and block is None and not base_offset:
             # through a pointer a table of links holds (sprite_animations[animation]->frame_time)
@@ -5043,7 +5056,9 @@ class FunctionWriter:
                                                  "would be no store")
                             return [f"host_set_{family}_{member}({base_text}, NULL);" if overwritten else f"{host} = NULL;"]
                         text = self.pointer_value(constant, fstruct, -fbias)
-                        if text.startswith("pointer_to("):
+                        if text.startswith("pointer_to(") and not (
+                                self.emitter.state_link(family, member)):
+                            # (a state link may take the place an address the code works out stands for)
                             raise SystemExit(f"ROM_FIELDS: {self.function.name}: no typed pointer for {host} = {text}")
                         if overwritten:
                             return [f"host_set_{family}_{member}({base_text}, {text});"]
@@ -6537,6 +6552,8 @@ class Emitter:
                                     # memory.CODE_FIELDS: FUNCTION_name, its number in the state)
         self.rom_fields = []        # (family, member, offset, ctype, bias) of memory.ROM_FIELDS (decompile.py)
         self.record_fields = []     # (struct, member, offset, ctype, bias) of its struct.member entries
+        self.ram_fields = set()     # (struct, member) of the record fields that are links into the state, and
+        #                             ("object.FAMILY", member) of the objects' (memory.RAM_FIELDS)
         self.record_structs = set()  # the structures of record_fields with a host part in the state (not views)
         self.global_fields = []     # (name, address, ctype, bias, struct) of its global.NAME entries
         self.rom_flags = {}         # (struct, link member) -> (the number's name, its bits): memory.ROM_FLAGS
@@ -6629,6 +6646,13 @@ class Emitter:
                 or kind[0] in pointers.ROM_STRUCTS or kind[0] in pointers.BOARD_STRUCTS:
             return None
         return kind[0]
+
+    def state_link(self, family, member):
+        """True if a ROM field's machinery keeps 'member' (of the objects' 'family', or of a record's for None) as a
+        link into the state (memory.RAM_FIELDS): a record's member names no other structure's, ROM_FIELDS checks."""
+        if family is None:
+            return any(each == member for owner, each in self.ram_fields if not owner.startswith("object."))
+        return (f"object.{family}", member) in self.ram_fields
 
     def pointer_ctype(self, struct):
         """The C type of a pointer the C keeps to a 'struct': const for the program ROM's records; to one of
