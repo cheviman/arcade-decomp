@@ -132,7 +132,7 @@ def parse_layout(attributes, where):
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
               "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "exit", "member",
-              "variant", "handback", "alias", "top")    # names for the decompiled C (load_names; file lines:
+              "variant", "handback", "alias", "top", "self")    # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
 
@@ -257,6 +257,8 @@ class Names(NamedTuple):
                             # a link to another kind than the field's own name's, which it holds at other times ('alias'
                             # lines)
     tops: dict = None       # (struct, offset) -> the name of the byte on top of the 24-bit link there ('top' lines)
+    selfs: dict = None      # (struct, offset) -> (name, structure): the halfword there is how many bytes from its own
+                            # place a record of the structure is, the pointer to which is 'name' ('self' lines)
     closed_lists: set = None    # the arrays of links that end with a 0, right after which one more record of the kind
                                 # they lead to lies ('elements ... closed')
 
@@ -360,7 +362,7 @@ def load_names(path, registers=None):
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
                   set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {}, handbacks={}, variants={},
-                  variant_fields={}, aliases={}, tops={}, closed_lists=set())
+                  variant_fields={}, aliases={}, tops={}, selfs={}, closed_lists=set())
     registers = registers or {}
 
     def register_number(text):
@@ -507,6 +509,11 @@ def load_names(path, registers=None):
             if len(parts) != 4 or not re.fullmatch(r"[0-9A-Fa-f]+", parts[2]) or not parts[3].isidentifier():
                 raise SystemExit(f"{where}: expected 'top STRUCT OFFSET NAME'")
             names.tops[(parts[1], int(parts[2], 16))] = parts[3]
+            continue
+        if parts[0] == "self":
+            if len(parts) != 5 or not re.fullmatch(r"[0-9A-Fa-f]+", parts[2]) or not parts[3].isidentifier():
+                raise SystemExit(f"{where}: expected 'self STRUCT OFFSET NAME STRUCT'")
+            names.selfs[(parts[1], int(parts[2], 16))] = parts[3], parts[4]
             continue
         if parts[0] in ("param", "result"):
             if len(parts) not in (4, 5) or register_number(parts[2]) is None or not parts[3].isidentifier():
@@ -657,6 +664,12 @@ def load_names(path, registers=None):
             raise SystemExit(f"{path.name}: {name} is on top of no link of {struct}, a record of the program ROM's")
         if any(name == other for (owner, _offset), (other, _kind) in names.fields.items() if owner == struct):
             raise SystemExit(f"{path.name}: {struct} has a field {name} already")
+    for (struct, offset), (name, kind) in names.selfs.items():
+        if struct not in names.rom_structs or kind not in names.rom_structs \
+                or names.fields.get((struct, offset), ("", ""))[1] != "u16" or (struct, offset) in names.field_arrays \
+                or any(name == other for (owner, _offset), (other, _kind) in names.fields.items() if owner == struct):
+            raise SystemExit(f"{path.name}: {name} is no new name for what a halfword of {struct}, a record of the "
+                             f"program ROM's, leads to, or {kind} is none of its kinds")
     for struct in names.closed_lists:
         if names.targets[(struct, 0)][0] not in names.rom_structs:
             raise SystemExit(f"{path.name}: the closed links of {struct} lead to no record of the program ROM's")

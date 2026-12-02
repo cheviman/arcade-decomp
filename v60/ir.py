@@ -362,6 +362,10 @@ def map_statement(statement, change):
         statement.frame = apply(statement.frame)
 
 
+# an Op: the pointer to a place, or to a table of the program's data some bytes on (decompiler/table_places.py)
+TABLE_PLACE = "table_place"
+
+
 # ---- building helpers ----
 
 def const(value, bits=32):

@@ -104,7 +104,7 @@ KINDS = {
     "table_addresses": ("tables reached through an address (casts over data_at(), a table's NAME_ADDRESS)", None),
     "page_links": ("places worked out within a page of the board's memory (LINKED, PAGE_ADD, IN_PAGE)", None),
     "ram_blocks": ("memory moved, filled or searched through its address, as the V60's string instructions do "
-                   "(move_halfwords, move_string, set_bytes, search_bytes)", None),
+                   "(move_halfwords, move_string, set_bytes, search_bytes, copy_table)", None),
     "pointer_conversions": ("pointers the C keeps turned back into the address the original holds where the C "
                             "still needs it, or made from one (address_of(current_object), pointer_to(address), "
                             "rom_pointer(address); a record of a table a number of bytes into it that is not whole "
@@ -301,7 +301,7 @@ def memory_model(source):
         "page_links": re.compile(r"\b(?:LINKED|PAGE_ADD|IN_PAGE)\("),
         "pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at)\("),
         "ram_blocks": re.compile(r"\b(?:move_(?:string|bytes|halfwords|bytes_backward|halfwords_backward|bits_down|bits_up)"
-                                 r"|set_(?:bytes|halfwords)|search_(?:bytes|bits_up))\("),
+                                 r"|set_(?:bytes|halfwords)|search_(?:bytes|bits_up)|copy_table(?:_backward)?)\("),
     }
     patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
     numbers = re.compile(r"\b0x([0-9A-F]+)u\b")
