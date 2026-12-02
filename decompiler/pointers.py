@@ -4,7 +4,7 @@ Description: works out which registers point at which of the game's structures, 
              through them reads as a field: OBJECT(r20)->unk_30 instead of mem_read32(r20 + 0x30u)
 Version:     0.1.0
 Created:     12-10-2026
-Modified:    13-11-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 The structures (STRUCTS) are OutRunners': the game objects (0x100 bytes, 124 of them below each screen's
@@ -83,6 +83,16 @@ TARGETS = {}
 SCOPED_TARGETS = {}
 GLOBAL_FAMILY = None          # the family whose own names of the work RAM the function being analysed uses
 CONTEXT_KINDS = {}
+CONTEXT_STARTS = None      # the functions whose context registers start as CONTEXT_KINDS says: None, all of them
+                           # (unless their callers disagree); a set of entries, those, the only ones a call through a
+                           # slot goes to, and in the others what their callers have there and no more (the BIOS's
+                           # code, whose context register is its own)
+OBJECT = "object"          # the structure the game's objects are: the one the families' scoped fields are of
+NO_CALLER_OBJECTS = ()     # (first, end) of the entries that take no OBJECT from their callers: code with records
+                           # of its own (a console's BIOS), for which what a caller hands it, its object or a
+                           # buffer in one, is no object (the BIOS's clock writes into the one InitializeRNG gives)
+KEPT_REGISTERS = ()        # registers whose kind stays after a call to functions that put them back (keeps) and
+                           # after an effect (the interrupts' handlers it lets in push and pop what they use)
 OBJECT_REGISTERS = ()      # what the game keeps here it reads as objects, wherever it put them
 OWN_REGISTERS = ()         # what points at the object a function runs on when it starts (the object loop's)
 HANDLER_FIELD = None  # where an object keeps the code the object loop runs for it: set to a function of a
@@ -97,11 +107,19 @@ DEVICE_AREAS = ()
 OFFSET = ("offset", 0)        # not a pointer: a value below 0x10000 (a halfword read, a mask...), an offset
 CONFLICT = ("conflict", 0)    # callers that know different things: nothing is known
 UNKNOWN = ("unknown", 0)      # a caller that does not know
+NO_KIND = ("none", 0)         # a site hint (Program's site_hints): the register points at nothing known there, whatever
+                              # its value's kind would be
 ROUNDS = 40
 WORK_RAM = (0, 0)
 ADDRESS_MASK = 0xFFFFFF
 POINTER_BITS = 32              # a value read at this width holds a whole address
 PAGE_LINKS = True              # structures linked by the low halves of their addresses, in the work RAM page
+TYPED_LINKS = False            # with PAGE_LINKS, where all the RAM is in page 0 with the registers of the hardware: a
+                               # page and a low half are a pointer only where symbols.txt says what the low half
+                               # links, or it is another pointer's (LD IY,IX), and a link read alone (zero
+                               # extended: the page's 0) is one too
+SPAWNERS = {}                  # a function that makes an object -> (the register it takes the object's first handler
+                               # in, the register it hands the object back in): the object is the handler's family's
 ROM_DATA = (0x1000, 0x200000)  # where the program ROM's data can be (the vectors and first code are below)
 ARRAYS = {}                    # struct -> (first, count): structures one after another, so that a pointer
                                # moved by the size of one points at the next (PLAYERS has its own rules)
@@ -624,6 +642,14 @@ def kind_of(node, state, zeros):
         found = kind_of(args[0], state, zeros)
         if found is not None and found[0] in ("to", "rel"):
             return found
+    if TYPED_LINKS and name in ("zext", "fits") and node.bits == POINTER_BITS and args[0].bits == 16:
+        link = args[0]
+        while isinstance(link, ir.Op) and link.name in ("zext", "fits"):
+            link = link.args[0]
+        if isinstance(link, ir.Load) and link.bits == 16:
+            target = target_of(link.address, state, 16)
+            return link_kind(target) if target is not None else None
+        return pointer_half(link, state, zeros)
     if name in ("zext", "fits"):
         found = kind_of(args[0], state, zeros)
         if records_kind(found):
@@ -736,7 +762,9 @@ def kind_of(node, state, zeros):
                 target = target_of(link.address, state, 16)
                 if target is not None:
                     return link_kind(target)
-        if masked and isinstance(kept.args[0], ir.Reg):
+            if TYPED_LINKS:
+                return pointer_half(link, state, zeros)
+        if masked and isinstance(kept.args[0], ir.Reg) and not TYPED_LINKS:
             inner = state.get(kept.args[0].index)
             if inner is not None and inner[0] in PAGE_LINK_KINDS:
                 return PAGE_LINK_KINDS[inner[0]]
@@ -745,6 +773,15 @@ def kind_of(node, state, zeros):
             if inner == ("rom", 0):
                 return inner    # a pointer into the ROM moved within its page
     return None
+
+
+def pointer_half(low, state, zeros):
+    """The kind of the pointer 'low' is the low half of ((uint16_t)xix of one in the registers' own page), or None
+    (TYPED_LINKS): a structure's only, as a variable's address has to be certain."""
+    if not (isinstance(low, ir.Op) and low.name == "trunc" and low.bits == 16):
+        return None
+    found = kind_of(low.args[0], state, zeros) if low.args[0].bits == POINTER_BITS else None
+    return found if found is not None and found[0] in STRUCTS and not records_kind(found) else None
 
 
 def offset_sized(node, state=None):
@@ -1259,10 +1296,11 @@ def fold(node):
     if isinstance(node, ir.Op) and node.name == "add":
         left, right = node.args
         if isinstance(left, ir.Const) and isinstance(right, ir.Const):
-            return ir.Const((left.value + right.value) & 0xFFFFFFFF, node.bits)
+            return ir.folded((left.value + right.value) & 0xFFFFFFFF, node.bits, "add", (left, right))
         if isinstance(left, ir.Op) and left.name == "add" and isinstance(right, ir.Const) \
                 and isinstance(left.args[0], ir.Const):
-            return ir.op("add", (ir.Const((left.args[0].value + right.value) & 0xFFFFFFFF), left.args[1]), node.bits)
+            return ir.op("add", (ir.folded((left.args[0].value + right.value) & 0xFFFFFFFF, 32, "add",
+                                           (left.args[0], right)), left.args[1]), node.bits)
     return None
 
 
@@ -1275,6 +1313,8 @@ class Hits(dict):
     def __init__(self):
         super().__init__()
         self.moves = {}
+        self.touched = []    # (struct, offset, bits, family or None) of every access to a field (own_fields)
+        self.told = []       # with CONTEXT_STARTS: (function, the kinds of its registers) of every call, as it ends
 
 
 def pointing(state):
@@ -1325,6 +1365,9 @@ class Program:
 
     def tell_callee(self, target, state):
         state = {index: outward(kind) for index, kind in state.items()}
+        if any(first <= target < end for first, end in NO_CALLER_OBJECTS):
+            # (an object, or a place in one, is not news to code whose records are its own: it does not know it)
+            state = {index: UNKNOWN if kind[0] == OBJECT else kind for index, kind in state.items()}
         merged = gather(self.entry_kinds.get(target, {}), state)
         if merged != self.entry_kinds.get(target):
             self.entry_kinds[target] = merged
@@ -1353,6 +1396,13 @@ class Program:
                         found.setdefault(block.end.target, set()).add(entry)
             self._callers = found
         return self._callers
+
+    def targets_of(self, statement):
+        """The functions a call may go to (one through a slot, of CONTEXT_STARTS' only where that says them)."""
+        targets = self.flow.call_targets(statement)
+        if statement.slot is not None and CONTEXT_STARTS is not None:
+            targets = [target for target in targets if target in CONTEXT_STARTS]
+        return targets
 
     # ---- one function ----
 
@@ -1414,8 +1464,8 @@ class Program:
                     same = isinstance(value, ir.Stack) and saved.get(value.offset, False)
                 elif isinstance(statement, (ir.Call, ir.Effect)):
                     written = {variable[1] for variable in self.flow.statement_writes(statement) if variable[0] == "r"}
-                    if index in written:
-                        targets = self.flow.call_targets(statement) if isinstance(statement, ir.Call) else []
+                    if index in written and not (isinstance(statement, ir.Effect) and index in KEPT_REGISTERS):
+                        targets = self.targets_of(statement) if isinstance(statement, ir.Call) else []
                         same = same and bool(targets) and all(self.keeps(target, index) for target in targets)
             if isinstance(block.end, (ir.Return, ir.InterruptReturn)):
                 kept = kept and same
@@ -1440,7 +1490,7 @@ class Program:
             affected |= self.handed_back(target)
         if context_only:
             affected &= self.context
-        affected -= {index for index in affected & set(OBJECT_REGISTERS)
+        affected -= {index for index in affected & (set(OBJECT_REGISTERS) | set(KEPT_REGISTERS))
                      if index in state and targets and all(self.keeps(target, index) for target in targets)}
         for index in affected:
             said = {}
@@ -1452,7 +1502,7 @@ class Program:
                 said = gather(said, {index: kind})
             kind = known(said).get(index)
             if kind is None and index in OBJECT_REGISTERS:
-                kind = ("object", 0)    # the object registers hold objects after a call, whatever the callee did
+                kind = (OBJECT, 0)    # the object registers hold objects after a call, whatever the callee did
             if kind is None:
                 state.pop(index, None)
             else:
@@ -1474,14 +1524,22 @@ class Program:
                 kind = OFFSET
             hinted = self.site_hints.get((getattr(statement, "origin", None), statement.index))
             if hinted is not None:
-                kind = hinted
+                kind = None if hinted == NO_KIND else hinted
+            if SPAWNERS:
+                # (a handler on its way to a function that makes an object: the family of its code)
+                family = self.families.get(statement.value.value & ADDRESS_MASK) \
+                    if isinstance(statement.value, ir.Const) else None
+                if family is None:
+                    state.pop(("handler", statement.index), None)
+                else:
+                    state[("handler", statement.index)] = ("family", family)
             if statement.index in OBJECT_REGISTERS and (kind is None or kind[0] == "global") \
                     and not (kind is None and isinstance(statement.value, ir.Const)) \
                     and not in_variable_block(kind) and not walks_variable_block(statement.value, state):
                 # whatever the object registers are set to is used as an object, except an address outside
                 # the work RAM (test_bookkeeping walks the bookkeeping block at 701F02 with R20) and the
                 # blocks of variables they walk (VARIABLE_BLOCKS)
-                kind = ("object", 0)
+                kind = (OBJECT, 0)
             zeros[statement.index] = low_zeros(statement.value, zeros)
             if kind is None:
                 state.pop(statement.index, None)
@@ -1495,33 +1553,47 @@ class Program:
             else:
                 state[("stack", statement.offset)] = kind
         elif isinstance(statement, ir.Call):
-            targets = self.flow.call_targets(statement)
-            if record is None:
+            targets = self.targets_of(statement)
+            if record is None or CONTEXT_STARTS is not None:
                 for target in targets:
                     # a call through a slot passes nothing but the context registers
                     told = {index: state.get(index, UNKNOWN) for index in self.context} if statement.slot is not None \
                         else self.told(target, state)
-                    self.tell_callee(target, told)
+                    if record is None:
+                        self.tell_callee(target, told)
+                    else:
+                        record[0].told.append((target, {index: outward(kind) for index, kind in told.items()}))
+            spawner = SPAWNERS.get(statement.target & ADDRESS_MASK) if SPAWNERS and statement.target is not None else None
+            spawned = state.get(("handler", spawner[0])) if spawner is not None else None
+            if SPAWNERS:
+                for variable in self.flow.statement_writes(statement):
+                    if variable[0] == "r":
+                        state.pop(("handler", variable[1]), None)
             self.after_call(targets, state, context_only=statement.slot is not None)
+            if spawned is not None:
+                state[spawner[1]] = (OBJECT, 0, spawned[1])
             # what symbols.txt says a call hands back points at ("local" lines name it by the call)
             origin = getattr(statement, "origin", None)
             if origin is not None and statement.slot is None:
                 for target in targets:
                     for index in self.handed_back(target):
                         hinted = self.site_hints.get((origin, index))
-                        if hinted is not None:
+                        if hinted == NO_KIND:
+                            state.pop(index, None)
+                        elif hinted is not None:
                             state[index] = hinted
             for index in list(zeros):
                 if index not in state:
                     zeros.pop(index, None)
         elif isinstance(statement, ir.Effect):
             written = {variable[1] for variable in self.flow.statement_writes(statement) if variable[0] == "r"}
-            for index in written:
+            for index in written - set(KEPT_REGISTERS):
                 state.pop(index, None)
+                state.pop(("handler", index), None)
                 zeros.pop(index, None)
                 # what symbols.txt says a register the instruction leaves points at (the byte a search found)
                 hinted = self.site_hints.get((getattr(statement, "origin", None), index))
-                if hinted is not None:
+                if hinted is not None and hinted != NO_KIND:
                     state[index] = hinted
         elif isinstance(statement, ir.Store) and isinstance(statement.value, ir.Const) and HANDLER_FIELD is not None:
             # an object whose handler is set to a function of a family is that family's: what start_object
@@ -1548,6 +1620,7 @@ class Program:
                     hit = hit + (statement.bits,)
                 else:
                     accesses.append((hit[0], hit[1], statement.bits))
+                    found.touched.append((hit[0], hit[1], statement.bits, hit[4]))
                 found[id(statement)] = hit
         for expression in ir.statement_expressions(statement):
             for node in ir.walk(expression):
@@ -1562,6 +1635,7 @@ class Program:
                             hit = hit + (node.bits,)
                         else:
                             accesses.append((hit[0], hit[1], node.bits))
+                            found.touched.append((hit[0], hit[1], node.bits, hit[4]))
                         found[id(node)] = hit
 
     def analyse(self, entry, record):
@@ -1571,8 +1645,9 @@ class Program:
         blocks = function.blocks
         told = self.entry_kinds.get(entry, {})
         # the object registers stay objects when callers disagree (one passes a block a sprite lives in)
+        starts = CONTEXT_STARTS is None or entry in CONTEXT_STARTS
         state = {index: kind for index, kind in CONTEXT_KINDS.items()
-                 if told.get(index) != CONFLICT or index in OBJECT_REGISTERS}
+                 if (starts and told.get(index) != CONFLICT) or index in OBJECT_REGISTERS}
         state.update(known(told))
         state.update(self.hints.get(entry, {}))
         own = self.families.get(entry)
@@ -1580,8 +1655,8 @@ class Program:
             # the object the function runs on is its family's, whatever its callers say
             for index in OWN_REGISTERS:
                 kind = state.get(index)
-                if kind is not None and kind[:2] == ("object", 0):
-                    state[index] = ("object", 0, own)
+                if kind is not None and kind[:2] == (OBJECT, 0):
+                    state[index] = (OBJECT, 0, own)
         start = {entry: state}
         pending = [entry]
         while pending:
@@ -1620,12 +1695,44 @@ class Program:
             if isinstance(end, ir.TailCall):
                 if record is None:
                     self.tell_callee(end.target, self.told(end.target, state))
+                elif CONTEXT_STARTS is not None:
+                    told = self.told(end.target, state)
+                    record[0].told.append((end.target, {index: outward(kind) for index, kind in told.items()}))
                 self.after_call([end.target], state)
             if isinstance(end, (ir.Return, ir.TailCall, ir.InterruptReturn)):
                 kinds = {index: state.get(index, UNKNOWN) for index in self.handed_back(entry)}
                 exits = kinds if exits is None else gather(exits, kinds)
         if record is None and exits is not None:
             self.tell_callers(entry, exits)
+
+
+def own_fields(fields, names, places):
+    """Gives each family of the objects (OBJECT) a scoped field with a made-up name (unk_3A) for every one of
+    'places' (offsets) its code reaches in its objects ('fields': Program.run's) and 'names' (disassemble.Names)
+    does not name, with the width it uses most: the objects' own variables, which each kind of object uses its own
+    way, so that one's width is not another's. Returns how many there are."""
+    counts = {}
+    for found in fields.values():
+        for struct, offset, bits, family in found.touched:
+            if struct == OBJECT and family is not None and offset in places:
+                widths = counts.setdefault(family, {}).setdefault(offset, {})
+                widths[bits] = widths.get(bits, 0) + 1
+    made = 0
+    for family, offsets in sorted(counts.items()):
+        declared = names.scoped.setdefault((OBJECT, family), {})
+        covered = {offset + byte for offset, (_, kind) in declared.items()
+                   for byte in range(int(kind[1:]) // 8 * names.scoped_arrays.get((OBJECT, family, offset), 1))}
+        for offset, widths in sorted(offsets.items()):
+            if offset in covered:
+                continue    # (named, or inside a wider one before it)
+            bits = max(widths, key=lambda width: (widths[width], width))
+            while bits > 8 and (offset + bits // 8 > STRUCTS[OBJECT]
+                                or any(offset + byte in covered for byte in range(bits // 8))):
+                bits //= 2
+            declared[offset] = (f"unk_{offset:02X}", f"u{bits}")
+            covered |= {offset + byte for byte in range(bits // 8)}
+            made += 1
+    return made
 
 
 class Layouts:

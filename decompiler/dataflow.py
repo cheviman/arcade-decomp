@@ -33,6 +33,11 @@ results only when they did; their callers test R0 right away ("tb R0", or "test.
 zero). A summary also keeps what a function always writes on its exits where the low byte, the low
 halfword or the whole of R0 ends up zero, and where it does not, so the caller's side of such a test
 takes only the matching results as written.
+
+Summary.passes are by register: a caller that reads one part of a register after a call also keeps what the
+other parts it may write are made of. Once everything is solved, narrow_passes (PASSES_BY_PART) works that
+out for each part by itself, for the cleaning (cleanup.py): a byte write of a register whose other parts
+nothing reads needs none of what it held.
 """
 import collections
 
@@ -49,6 +54,9 @@ HANDLER_SLOTS = ()
 # (extend_through). Off, a function takes it only from its own callers (and through tail calls), and a part of a
 # scratch context register that its caller only lets through may be lost in it
 THROUGH_CALLS = False
+# what narrow_passes does, off by default (it does nothing). It needs THROUGH_CALLS: with a register's passes by part,
+# more writes of a part are made writes of the whole register
+PASSES_BY_PART = False
 ZERO_MASKS = (0xFF, 0xFFFF, FULL)                 # what a test of R0 looks at: byte, halfword, word
 
 
@@ -372,6 +380,8 @@ class Watched(dict):
 
 class Program:
     """Data flow over the decompiler's functions."""
+    # (function, a part it hands back) -> what it reads for that part (narrow_passes)
+    part_passes = {}
 
     def __init__(self, functions, analysis, interrupt_handlers, context=()):
         self.functions = functions
@@ -476,7 +486,9 @@ class Program:
                 continue
             reads |= summary.base
             for variable in live_after & summary.writes:
-                found = summary.passes.get((variable[0], variable[1]))
+                found = self.part_passes.get((target, variable))
+                if found is None:
+                    found = summary.passes.get((variable[0], variable[1]))
                 # a value not handed back yet (the outputs still grow): everything it may read
                 reads |= summary.reads if found is None else found
         return reads
@@ -982,6 +994,54 @@ class Program:
                     if summary.passes.get(key) != reads:
                         summary.passes[key] = reads
                         changed = True
+
+    def narrow_passes(self):
+        """Works out part_passes from the solved summaries, before the functions are cleaned: what each reads
+        for each part of a register some caller reads after it. It starts from the passes, which are right
+        for each part, and works out each again with the others as they are, so every step is right too,
+        until none changes. Nothing else is worked out again (signatures, what each function hands back),
+        and a solve after it needs it done again. Returns (parts, parts with less to read, rounds)."""
+        self.part_passes = {}
+        if not PASSES_BY_PART:
+            return 0, 0, 0
+        if not THROUGH_CALLS:
+            raise RuntimeError("PASSES_BY_PART needs THROUGH_CALLS")
+        wanted = {}
+        for entry, summary in self.summaries.items():
+            ends = self.exit_live.get(entry, frozenset()) | self.through.get(entry, set())
+            wanted[entry] = sorted(variable for variable in summary.writes & ends if variable[0] == "r"
+                                   and not summary.passes.get((variable[0], variable[1]), set()) <= summary.base)
+        callers = {}
+        for entry, function in self.functions.items():
+            for block in function.blocks.values():
+                for statement in block.statements + [block.end]:
+                    if isinstance(statement, ir.Call):
+                        targets = self.call_targets(statement) if statement.slot is None else ()
+                    else:
+                        targets = (statement.target,) if isinstance(statement, ir.TailCall) else ()
+                    for target in targets:
+                        callers.setdefault(target, set()).add(entry)
+        pending, rounds = {entry for entry in wanted if wanted[entry]}, 0
+        while pending:
+            rounds += 1
+            changed = set()
+            for entry in [entry for entry in wanted if entry in pending]:
+                zeroed = self.zeroed.get(entry, ())
+                for variable in wanted[entry]:
+                    found, _ = self.liveness(entry, exit_live=frozenset((variable,)))
+                    reads = {read for read in found[self.functions[entry].entry] if read[0] in ("r", "f")
+                             and (read[0], read[1]) not in zeroed}
+                    before = self.part_passes.get((entry, variable))
+                    if before is None:
+                        before = self.summaries[entry].passes[variable[0], variable[1]]
+                    # (what it reads with nothing handed back is read anyway)
+                    if not reads <= before | self.summaries[entry].base:
+                        raise RuntimeError(f"{entry:06X}: what it reads for {variable} grew: {sorted(reads - before)}")
+                    if before - reads:
+                        self.part_passes[entry, variable] = frozenset(reads)
+                        changed.add(entry)
+            pending = {caller for entry in changed for caller in callers.get(entry, ()) if wanted.get(caller)}
+        return sum(len(parts) for parts in wanted.values()), len(self.part_passes), rounds
 
     def live_after_calls(self, entry):
         return self.liveness(entry, record_calls=True)[1]

@@ -11,7 +11,9 @@ Author:      Sebastian Toyos
 instruction (a compare or subtraction, or one that leaves OV clear: test, move, logic), and nothing in
 between changed what that instruction read, the branch tests the comparison itself. The flags are then
 dead, and cleanup.py takes them away. A branch on flags a call sets, or that come from another block,
-keeps its flags.
+keeps its flags. With FLAG_READS, the other reads of flags are treated the same: a condition kept as a value (the
+TLCS-900/H's SCC) is the comparison, and a flag read by itself (an ADC's carry) is what it was set to, where that
+only reads temporaries and constants of its block.
 """
 from v60 import ir
 
@@ -21,6 +23,8 @@ ZERO_1 = ir.Const(0, 1)
 # a branch whose flags none of the comparisons explains reads them as they were set, when what set them
 # reads only temporaries and constants (the Z80's bit shifted out into the carry); the V60's keep them
 DIRECT_FLAGS = False
+# whether the flags that statements read (not only branches) are treated the same way
+FLAG_READS = False
 
 FLAGS_READ = {"v": {"ov"}, "nv": {"ov"}, "l": {"cy"}, "nl": {"cy"}, "e": {"z"}, "ne": {"z"},
               "nh": {"cy", "z"}, "h": {"cy", "z"}, "n": {"s"}, "p": {"s"},
@@ -397,6 +401,49 @@ def recover_setf(block, flow):
     return changed
 
 
+def rewrite_reads(node, defs, temps):
+    """'node' with each condition on flags in it, the largest first, as rewrite_condition gives it."""
+    if isinstance(node, ir.Load):
+        address = rewrite_reads(node.address, defs, temps)
+        return node if address is node.address else ir.Load(address, node.bits)
+    if node.bits == 1 and condition_name(node) is not None:
+        new = rewrite_condition(node, defs, temps)
+        if new is not node:
+            return new
+    if not isinstance(node, ir.Op):
+        return node
+    args = tuple(rewrite_reads(arg, defs, temps) for arg in node.args)
+    return node if all(new is old for new, old in zip(args, node.args)) else ir.Op(node.name, args, node.bits)
+
+
+def recover_reads(block, flow):
+    """Rewrites what the statements of 'block' read of the flags set before them in it. Returns how many changed.
+    An expression the rewriting leaves as it was is the same object."""
+    changed = 0
+    for index, statement in enumerate(block.statements):
+        if not any(isinstance(node, ir.Flag) for value in ir.statement_expressions(statement)
+                   for node in ir.walk(value)):
+            continue
+        defs, temps = definitions(block, flow, index)
+        if not defs:
+            continue
+        found = []
+
+        def rewrite(value, defs=defs, temps=temps, found=found):
+            new = rewrite_reads(value, defs, temps)
+            if new is not value:
+                found.append(new)
+            return new
+        if isinstance(statement, (ir.SetTemp, ir.SetReg, ir.SetFlag, ir.SetStack)):
+            statement.value = rewrite(statement.value)
+        elif isinstance(statement, ir.Store):
+            statement.address, statement.value = rewrite(statement.address), rewrite(statement.value)
+        elif isinstance(statement, ir.Effect):
+            statement.args = tuple(rewrite(arg) for arg in statement.args)
+        changed += bool(found)
+    return changed
+
+
 def recover(function, flow):
     """Rewrites the branch conditions of 'function' in place; returns how many changed. A branch on
     flags its own block set reads the comparison from there; one on flags the block before it set
@@ -408,6 +455,8 @@ def recover(function, flow):
         for successor in block.successors():
             predecessors.setdefault(successor, []).append(label)
     for label, block in function.blocks.items():
+        if FLAG_READS:
+            changed += recover_reads(block, flow)
         changed += recover_setf(block, flow)
         end = block.end
         if not isinstance(end, ir.Branch):

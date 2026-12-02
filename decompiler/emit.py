@@ -62,6 +62,19 @@ PSW_INTERRUPTS = 1 << 18    # the processor status bit that lets interrupts in
 # the "family" FunctionWriter.rom_field gives a variable's link (memory.ROM_FIELDS' global.NAME): HOST->NAME
 GLOBAL_FIELD = type("GlobalField", (), {"__repr__": lambda self: "GLOBAL_FIELD"})()
 # words of C and of the runtime (game/support.h) a local variable must not be called
+LOCAL_CASE = None    # how a structure's or a field's name is written as a local variable's that points at one or holds
+                     # a value read from one (local_hint, temp_hint): None, as it is (object, wait_timer); snake_case
+                     # for a game whose structures and fields are CamelCase (Object, PosX: object, pos_x)
+
+
+def snake_case(name):
+    """A CamelCase name in a local's case: Object -> object, PosX -> pos_x, LvlData -> lvl_data, BObjHead ->
+    b_obj_head, PosXfct8 -> pos_xfct8; one already in it stays (unk_3C, wait_timer)."""
+    if re.fullmatch(r"[a-z_][a-z0-9_]*?(?:_[0-9A-F]+)?", name):
+        return name
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
+
+
 GLOBAL_WORDS = set("""auto break case char const continue default do double else enum extern float for goto if
 inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void
 volatile while bool true false main psw ram rom entry_point return_address carry zero negative overflow
@@ -81,6 +94,7 @@ REGIONS = [(0x300000, 0x320000, "VIDEO_RAM"), (0x400000, 0x420000, "SPRITE_RAM")
            (0x500000, 0x500010, "SPRITE_CONTROL"), (0x600000, 0x610000, "PALETTE_RAM"),
            (0x610000, 0x620000, "MIXER_REGISTERS"), (0x700000, 0x702000, "SOUND_RAM"), (0xC00000, 0xC00080, "IO_PORTS"),
            (0xD00000, 0xD00010, "INTERRUPT_CONTROL"), (0xD80000, 0xD80010, "RANDOM_GENERATOR")]
+OWN_OBJECT = (20, 23)    # what points at the object a function's code runs on when it starts (own_object)
 BOARD_MEMORIES = {0x200000} | {start for start, _, _ in REGIONS}    # where the board's memories start
 
 
@@ -225,6 +239,26 @@ def returned_directly(body, name):
 # nothing uses that copy: what the liveness has as read there, and no variable holds, has no name either. Off, it
 # is written, with None for a name where there is none
 DROP_UNREAD_COPIES = False
+# the data's addresses by name: a constant with a mark (ir.Mark, made by the lift where the listing names a data label
+# in the operand, and kept by the folds) is printed by its label, NAME_ADDRESS, the offset added and its part taken, as
+# an unsigned expression of the same value as the number it stands for (mark_text). Off, it is the number
+MARK_NAMES = False
+
+
+def mark_text(node):
+    """C for a constant with a mark, with MARK_NAMES: 'NAME_ADDRESS' or '(NAME_ADDRESS + 0xKu)' for the whole
+    address, '(... & 0xFFFFu)' for its low word, '(... >> 16)' for its top half, '(... & 0xFFFF0000u)' for its
+    page; None for a plain one, or with MARK_NAMES off."""
+    mark = getattr(node, "mark", None)
+    if not MARK_NAMES or mark is None:
+        return None
+    text = f"{mark.label}_ADDRESS"
+    if mark.offset:
+        text = f"({text} {'+' if mark.offset > 0 else '-'} 0x{abs(mark.offset):X}u)"
+    return {"whole": text, "low": f"({text} & 0xFFFFu)", "high": f"({text} >> 16)",
+            "page": f"({text} & 0xFFFF0000u)"}[mark.part]
+
+
 # what is no name in C: its own words, and what Python writes where a value is missing
 C_WORDS = frozenset("""auto break case char const continue default do double else enum extern float for goto if inline
 int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while
@@ -577,6 +611,9 @@ class Printer(cprint.Printer):
 
     def emit(self, node):
         if isinstance(node, ir.Const):
+            marked = self.writer.marked_name(node)
+            if marked is not None:
+                return cprint.Value(marked, cprint.PRIMARY, True, "u64" if node.bits == 64 else "u32")
             named = self.number_name(node)
             if named is not None:
                 # a number the function uses, by its name (symbols.txt constant lines); a macro of the runtime's,
@@ -965,7 +1002,7 @@ class FunctionWriter:
         entry_registers = {value[1] for value in self.params + self.results if value[0] == "r"}
         # the object family this function belongs to (symbols.txt scoped fields), and where the registers
         # still point at the object its code runs on
-        self.family = emitter.family_of(function.entry, "object")
+        self.family = emitter.family_of(function.entry, pointers.OBJECT)
         self.global_family = emitter.global_family_of(function.entry)
         self.own = self.own_object()
         entry_names = {value[1]: emitter.param_name(function.entry, value)
@@ -1047,11 +1084,11 @@ class FunctionWriter:
         for block in self.function.blocks.values():
             for statement in block.statements:
                 hit = self.fields.get(id(statement))
-                if not isinstance(statement, ir.Store) or hit is None or hit[:2] != ("object", dataflow.HANDLER_SLOTS[0]) \
+                if not isinstance(statement, ir.Store) or hit is None or hit[:2] != (pointers.OBJECT, dataflow.HANDLER_SLOTS[0]) \
                         or not isinstance(hit[2], ir.Reg) or hit[3] or not isinstance(statement.value, ir.Const):
                     continue
                 target = self.emitter.names.get(statement.value.value & 0xFFFFFF)
-                family = self.emitter.family_of(statement.value.value & 0xFFFFFF, "object") if target else None
+                family = self.emitter.family_of(statement.value.value & 0xFFFFFF, pointers.OBJECT) if target else None
                 if family is None:
                     continue
                 for definition in self.reaching(hit[2]):
@@ -1115,7 +1152,7 @@ class FunctionWriter:
         (family_through), else the family symbols.txt says the pointer leads to (object.eggman_scene); None
         if none."""
         struct, _, base, base_offset, family = field[:5]
-        found = self.family_through(base, statement) if not base_offset and struct == "object" else None
+        found = self.family_through(base, statement) if not base_offset and struct == pointers.OBJECT else None
         return found if found is not None else family
 
     def family_through(self, base, statement=None):
@@ -1567,10 +1604,10 @@ class FunctionWriter:
         for an access to no ROM field."""
         if field is None or field[0] not in pointers.STRUCTS:
             return None
-        if field[0] == "object":
+        if field[0] == pointers.OBJECT:
             family = self.field_family(field)
             found = next((f for f in self.emitter.rom_fields if (f[0], f[2]) == (family, field[1])), None)
-            target = pointers.SCOPED_TARGETS.get(("object", family, field[1])) if found is not None else None
+            target = pointers.SCOPED_TARGETS.get((pointers.OBJECT, family, field[1])) if found is not None else None
         else:
             found = next((f for f in self.emitter.record_fields if (f[0], f[2]) == (field[0], field[1])), None)
             target = pointers.TARGETS.get((field[0], field[1])) if found is not None else None
@@ -2356,7 +2393,7 @@ class FunctionWriter:
             suffix = f"->{family}.{member}"
             if text.endswith(suffix) and len(text) > len(suffix):
                 base = text[:-len(suffix)]
-                kind = pointers.link_kind(pointers.SCOPED_TARGETS[("object", family, offset)][0])
+                kind = pointers.link_kind(pointers.SCOPED_TARGETS[(pointers.OBJECT, family, offset)][0])
                 return base, family, member, kind[0], kind[1]
         for struct, member, offset, ctype, bias in self.emitter.record_fields:
             number = self.emitter.rom_mixed.get((struct, member))
@@ -2438,8 +2475,8 @@ class FunctionWriter:
         size = statement.bits // 8
         if "[" in place[len(base_text):]:
             # (an element of an array by an index: anywhere in the array, up to the next field)
-            later = [start for start in self.emitter.layouts.names["object"] if start > offset]
-            for scoped in self.emitter.layouts.scoped.get("object", {}).values():
+            later = [start for start in self.emitter.layouts.names[pointers.OBJECT] if start > offset]
+            for scoped in self.emitter.layouts.scoped.get(pointers.OBJECT, {}).values():
                 later += [start for start in scoped if start > offset]
             size = max(size, (min(later) if later else 0x100) - offset)
         covered = [rom for rom in self.emitter.rom_fields if offset < rom[2] + 4 and offset + size > rom[2]]
@@ -2728,7 +2765,7 @@ class FunctionWriter:
             return None
         bits, signed = layouts.TYPES[pointers.ELEMENTS[struct]]
         found = None
-        family = self.family_through(base, self.current) if own == "object" else None
+        family = self.family_through(base, self.current) if own == pointers.OBJECT else None
         scoped = layouts.scoped_field(own, family, offset) if family is not None else None
         if scoped is not None and scoped[2] == offset and scoped[3] == bits:
             found = f"{scoped[0]}.{scoped[1]}" + (self.scoped_element(own, family, offset, None) or ""), scoped[4]
@@ -2954,6 +2991,11 @@ class FunctionWriter:
         name = layouts.names[hit[0]][found[0]]
         return None if name.startswith(("unk_", "var_")) else name
 
+    @staticmethod
+    def member_local(name):
+        """A structure's or a field's name as a local variable's (LOCAL_CASE)."""
+        return LOCAL_CASE(name) if LOCAL_CASE is not None and name is not None else name
+
     def temp_hint(self, temp):
         """A name for a temporary that holds a field it was read from (the value before the code changes
         it: "wait_timer = OBJECT(...)->wait_timer; OBJECT(...)->wait_timer = wait_timer - 1u")."""
@@ -2964,7 +3006,7 @@ class FunctionWriter:
         value, statement = self._temp_values.get(temp.name, (None, None))
         while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc", "sext"):
             value = value.args[0]
-        name = self.read_field_name(value, statement) if isinstance(value, ir.Load) else None
+        name = self.member_local(self.read_field_name(value, statement)) if isinstance(value, ir.Load) else None
         if name is None or self.emitter.local_name(name) is None:
             return None
         return self.vars.unused(name)
@@ -3650,7 +3692,7 @@ class FunctionWriter:
             return self.emitter.local_name(f"player_{blocks.pop()}")
         structs = self._through.get(root, set())
         if len(structs) == 1:
-            return self.emitter.local_name(next(iter(structs)))
+            return self.emitter.local_name(self.member_local(next(iter(structs))))
         if self.emitter.handbacks:
             # (a web of what calls hand back in a register their callee takes as another value, handback lines: the
             # result's name, palette_words for race_car_put_frame's R13)
@@ -3676,7 +3718,7 @@ class FunctionWriter:
                 break
             sources.add(name)
         if sources is not None and len(sources) == 1:
-            return self.emitter.local_name(sources.pop())
+            return self.emitter.local_name(self.member_local(sources.pop()))
         return self.passed_name(variables, root, items)
 
     def passed_name(self, variables, root, items):
@@ -3751,9 +3793,9 @@ class FunctionWriter:
 
     def own_object(self):
         """{id(statement): registers that point at the object the function's code runs on, before it}: the
-        object loop's R20 and R23 when the function starts, and copies of them."""
+        object loop's (OWN_OBJECT: R20 and R23) when the function starts, and copies of them."""
         blocks = self.function.blocks
-        start = {self.function.entry: frozenset((20, 23))}
+        start = {self.function.entry: frozenset(OWN_OBJECT)}
         pending = [self.function.entry]
         before = {}
         while pending:
@@ -4094,7 +4136,7 @@ class FunctionWriter:
         no family names: through the function's own object, under its family (or the function's name
         when it has none) (decompile.py --fields)."""
         region = self.emitter.layouts.region(struct)
-        if struct != "object" or base_offset or region is None or offset < region or not isinstance(base, ir.Reg):
+        if struct != pointers.OBJECT or base_offset or region is None or offset < region or not isinstance(base, ir.Reg):
             return
         if not re.split(r"->|\.", generic[0])[-1].startswith(("var_", "unk_")) and generic[2]:
             return    # a generic field with a name and the access's width
@@ -4436,8 +4478,8 @@ class FunctionWriter:
                         # address into the bytes and the pointer into the live family's slot)
                         store_field = self.fields.get(id(statement))
                         base_text, _arrow, member = target[0].rpartition("->")
-                        if store_field is None or store_field[0] != "object" or not base_text \
-                                or self.emitter.layouts.names["object"].get(store_field[1]) != member:
+                        if store_field is None or store_field[0] != pointers.OBJECT or not base_text \
+                                or self.emitter.layouts.names[pointers.OBJECT].get(store_field[1]) != member:
                             raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: a link stored as a number into "
                                              f"{target[0]}")
                         self.emitter.host_setters.add(member)
@@ -4457,13 +4499,13 @@ class FunctionWriter:
                     parts = target[0].rpartition("->")
                     taken = self.object_link(statement.value)
                     if taken is not None and taken[1] is not None and parts[0] \
-                            and store_field is not None and store_field[0] == "object" \
-                            and parts[2] == self.emitter.layouts.names["object"].get(store_field[1]):
+                            and store_field is not None and store_field[0] == pointers.OBJECT \
+                            and parts[2] == self.emitter.layouts.names[pointers.OBJECT].get(store_field[1]):
                         # (the number and the link an object takes: its bytes, and the slot of its host part)
                         return [assigned, self.object_link_store(statement, parts[0], taken[0])]
-                    if store_field is not None and store_field[0] == "object" and parts[0]:
+                    if store_field is not None and store_field[0] == pointers.OBJECT and parts[0]:
                         # (a store memory.ROM_FIELD_SYNCS names: the end of a clear of the object's bytes)
-                        if parts[2] in self.emitter.layouts.names["object"].values() \
+                        if parts[2] in self.emitter.layouts.names[pointers.OBJECT].values() \
                                 and (self.function.name, parts[2]) in memory.ROM_FIELD_SYNCS:
                             return [assigned, f"object_sync({parts[0]});"]
                         synced = self.object_store_sync(statement, store_field, parts[0], target[0])
@@ -4506,10 +4548,10 @@ class FunctionWriter:
     def object_link_store(self, statement, base_text, text):
         """The store of 'text', the link an object takes, into its place (memory.ROM_OBJECT_LINKS)."""
         field = self.fields.get(id(statement))
-        if field is None or field[0] != "object" or statement.bits != 32:
+        if field is None or field[0] != pointers.OBJECT or statement.bits != 32:
             raise SystemExit(f"ROM_OBJECT_LINKS: {self.function.name}: {text} stored into no object")
         self.emitter.object_link_places.add(field[1])
-        return f"host_of({base_text})->{self.emitter.layouts.names['object'].get(field[1])} = {text};"
+        return f"host_of({base_text})->{self.emitter.layouts.names[pointers.OBJECT].get(field[1])} = {text};"
 
     def value_kind(self, value):
         """The kind of the program's data the pointer the C has for 'value' leads to: a link's, a kept pointer's
@@ -4791,12 +4833,28 @@ class FunctionWriter:
                 return name, value - start, width
         return None
 
+    def marked_name(self, node):
+        """mark_text's C for a constant with a mark (MARK_NAMES), kept in the emitter's printed_marks with its function
+        and its width: what tools/check_marks.py checks; None otherwise."""
+        text = mark_text(node)
+        if text is not None:
+            self.emitter.printed_marks[self.function.name, id(node)] = (node.mark, node.bits, node.value)
+        return text
+
     def rom_address_name(self, node):
         """NAME_ADDRESS for a constant that is the address of a table, data or code of the program ROM with
         a name, where it can only be that: not a whole 16.16 number (0x80000 is 8.0) nor one below 0x10000,
         nor what the code masks, shifts or multiplies. A field that holds a number (z, speed_x) can hold
         such an address too ("z = ending_dust_cloud_frames_ADDRESS"), as can a base an offset is added to
         ("palette_list += sign_palette_lists_ADDRESS"). None otherwise."""
+        found = self.rom_address_name_of(node)
+        # (with a mark, its name in place of the one found, and only where one was found: what the callers do with
+        # it does not change)
+        marked = self.marked_name(node) if found is not None else None
+        return marked if marked is not None else found
+
+    def rom_address_name_of(self, node):
+        """rom_address_name's name, by the value."""
         if not isinstance(node, ir.Const) or node.bits != cpu.current.address_bits or id(node) in self.numbers():
             return None
         value = node.value
@@ -4814,6 +4872,11 @@ class FunctionWriter:
     def compound(self, lvalue, operation, right):
         """'lvalue op= right;', or ++ and --; adding 0xFFFFFFFA takes 6 away, as the expressions say it."""
         named = self.rom_address_name(right) if operation in ("add", "sub") else None
+        if (named is None and operation in ("add", "sub") and isinstance(right, ir.Const) and right.value != 1
+                and not (right.value >> (right.bits - 1) and (1 << right.bits) - right.value < 0x10000)):
+            # (a marked constant by its label's name, with MARK_NAMES, where the number below would be written as it
+            # is: not turned into its negative, nor into ++ or --)
+            named = self.marked_name(right)
         if named is not None:
             return f"{lvalue} {'+=' if operation == 'add' else '-='} {named};"
         if operation in ("add", "sub") and isinstance(right, ir.Const):
@@ -4855,7 +4918,7 @@ class FunctionWriter:
                         elif isinstance(node, ir.Const) and not node.value & 0xFFFF:
                             hit = self.fields.get(id(statement))
                             if isinstance(statement, ir.Store) and statement.value is node \
-                                    and hit is not None and hit[:2] == ("object", dataflow.HANDLER_SLOTS[0]):
+                                    and hit is not None and hit[:2] == (pointers.OBJECT, dataflow.HANDLER_SLOTS[0]):
                                 continue
                             if isinstance(statement, ir.SetReg) and statement.value is node \
                                     and node.value in BOARD_MEMORIES \
@@ -5012,6 +5075,9 @@ class FunctionWriter:
         """C for what a helper takes as an address: a constant one by its name, or as a place in the work
         RAM or one of the board's memories (WORK_RAM + 0x8000u), even with low bits all zero."""
         if isinstance(node, ir.Const):
+            marked = self.marked_name(node)
+            if marked is not None:
+                return marked
             named = self.emitter.address_text(node.value)
             if named is not None:
                 return named[0]
@@ -5837,6 +5903,8 @@ class Emitter:
     def __init__(self, functions, signatures, names, context, needs_return_address, memory_, always, read32,
                  trace=False):
         self.memory = memory_
+        # {(function, id of the constant): (its mark, bits, value)} of the marks printed by name (MARK_NAMES)
+        self.printed_marks = {}
         self.read32 = read32    # reads the program ROM (switch tables)
         # (function, key of the read) -> (the function's name, the table's, the read by its name, None where it is
         # known to end inside the table, else why not): what CHECKED_TABLES found, read by its name or not

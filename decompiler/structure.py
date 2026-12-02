@@ -3,7 +3,7 @@ Name:        structure.py
 Description: turns a function's blocks and jumps into if / else, loops, switch, break and continue
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    29-10-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 The control flow graph is read with dominators. A block a back edge jumps to heads a loop: its body is
@@ -961,6 +961,9 @@ def join_exits(function, notes, tail_calls=False):
     exits = [label for label, block in function.blocks.items() if isinstance(block.end, ir.Return)
              or tail_calls and isinstance(block.end, ir.TailCall) and block.end.entry is None]
     function.single_exit = bool(exits)
+    # {id of a jump on into another function: the call it is made} (what the checks of the C ask the writer for, by
+    # the original's statements: decompile.ways_out_joined)
+    function.joined_calls = {}
     if len(exits) < 2:
         return
     joined = copy.copy(function.blocks[exits[0]])
@@ -977,6 +980,7 @@ def join_exits(function, notes, tail_calls=False):
             if hasattr(block.end, "origin"):
                 call.origin = block.end.origin    # (symbols.txt's local lines name what it hands back by the jump)
             block.statements = block.statements + [call]
+            function.joined_calls[id(block.end)] = call
             for note in notes:
                 if ("end", id(block)) in note:
                     note[id(call)] = note[("end", id(block))]

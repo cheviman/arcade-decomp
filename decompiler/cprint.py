@@ -3,7 +3,7 @@ Name:        cprint.py
 Description: prints IR expressions as plain C, with casts and parentheses only where the value needs them
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    06-11-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 An IR value has a width; C has its integer types and promotions. Every printed value says whether it
@@ -23,6 +23,11 @@ from . import floats
 UNSIGNED = {8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}
 SIGNED = {8: "int8_t", 16: "int16_t", 32: "int32_t", 64: "int64_t"}
 PORT_NAMES = {}    # I/O port -> its name, for a processor with ports (tools/decompile_sound.py)
+# a constant compared as a signed number whose name is no single operand (a column of a table of records,
+# "NAME_ADDRESS + 0x10u": emit.py's rom_address_name keeps the text of address_text and not its precedence) is cast
+# in parentheses, "(int32_t)(NAME_ADDRESS + 0x10u)": the cast of the name alone, "(int32_t)NAME_ADDRESS + 0x10u", adds
+# an unsigned number to it, and the comparison is then unsigned. Off by default, for the C as it was
+SIGNED_NAME_WHOLE = False
 
 # C precedence: higher binds tighter
 PRIMARY, UNARY, MULTIPLY, ADD, SHIFT, RELATION, EQUALITY = 16, 15, 13, 12, 11, 10, 9
@@ -254,6 +259,21 @@ def signed_literal(value, bits):
     if value == -(1 << 31):
         return "INT32_MIN"
     return str(value) if -10 < value < 10 else (f"0x{value:X}" if value >= 0 else f"-0x{-value:X}")
+
+
+def one_operand(text):
+    """True when a cast in front of 'text' takes all of it: a name, a call or a macro (NAME(...)), or text in one pair
+    of parentheses."""
+    if re.fullmatch(r"[A-Za-z_]\w*", text):
+        return True
+    if not text.endswith(")"):
+        return False
+    depth = 0
+    for at in range(len(text) - 1, -1, -1):
+        depth += {")": 1, "(": -1}.get(text[at], 0)
+        if depth == 0:
+            return at == 0 or re.fullmatch(r"[A-Za-z_]\w*", text[:at]) is not None
+    return False
 
 
 class Printer:
@@ -736,6 +756,8 @@ class Printer:
                     return number    # a number of the function by its name (a screen's edge)
                 named = self.constant_name(operand)
                 if named is not None:
+                    if SIGNED_NAME_WHOLE and not one_operand(named):
+                        named = f"({named})"    # (the cast takes all of it: SIGNED_NAME_WHOLE)
                     return f"({SIGNED[width]}){named}"    # (an address compared as a signed number)
                 return signed_literal(operand.value, width)
             value = self.any(operand)

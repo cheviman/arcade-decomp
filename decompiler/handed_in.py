@@ -4,7 +4,7 @@ Description: checks that the C gives each call what the function it calls needs:
              and flag, worked out from the code before any cleaning, against the cleaned code and the text of the C
 Version:     0.1.0
 Created:     30-11-2026
-Modified:    30-11-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 handed_back.py checks what a call gives back. This is the other half, and shares nothing with it but the reading of
@@ -37,8 +37,14 @@ that a callee only hands on to one that replaces it).
    write() changed afterwards, followed: forward_results, handed_on, renumbered). Where there are as many as the
    function has, each one as many times. Where blocks were joined or copied, the same arguments, however many
    times: there, a call that has another call's arguments is not seen, and they are counted ('by kinds alone').
+   A function written another way (decompile.ways_out_joined) is asked for by the way's own statements (handed_back's
+   own_node): the call of a jump on into a function that the way makes a call is that call's line.
 5. From outside: what the runtime calls (the code table, the interrupts' handlers, the entry) needs nothing but what
    it is given there (outside()).
+6. The ways out (WAY_OUT): at each return of a function, what is live there of a scratch context register that is a
+   global variable in it (needs.py's ends: what the next object's routine may read after an object's routine, what a
+   caller needs after it) has to be in the global variable: each definition that reaches the return, as the C names
+   it. variables.py makes locals of the webs that cross nothing; one taken for such a web there is lost.
 A need that the code alone cannot show not to matter, and reading it does, is 'settled' in the program's settings
 (needs.py), where it starts, with its reason: the report says how many there are, and one out of date is a fault.
 
@@ -59,8 +65,12 @@ from . import dataflow
 from . import needs
 from . import sameblocks
 from . import signatures
-from .handed_back import calls_in
+from .handed_back import calls_in, own_node
 from .needs import FULL, Space, register_bits, width
+
+# the ways out: what is live where a function ends, of the scratch context registers that are global variables in it,
+# has to be in the global variable in its C (way_out). Off by default, for no check
+WAY_OUT = False
 
 TYPE = r"(?:(?:const )?(?:u?int(?:8|16|32|64)_t|bool|struct \w+ \*))"
 WORD = re.compile(r"[A-Za-z_]\w*")
@@ -108,11 +118,13 @@ class Check:
         self.compare = sameblocks.Compare(original.needs, original.ends)
         self.entry_needs, self.sites, self.reaching, self.after = {}, {}, {}, {}
         self.only_back = {}    # entry -> the pointers' values it needs only to hand the same value back
+        self.exits = {}        # entry -> what is live where it ends, of what its C hands on (bits)
         self.from_outside = set()
         self.left_out = set()    # the functions nothing gets to whose C does not take something they need
         for entry, function in functions.items():
             self.entry_needs[entry] = self.compare.run(entry, function, self.taken(entry), self.handed(entry))
             exit_live = original.ends[entry] & self.handed(entry) & ~self.needs.code[entry].preserved
+            self.exits[entry] = exit_live
             self.sites[entry] = self.sites_of(entry, function, exit_live)
             self.reaching[entry] = self.definitions(entry, function)
             self.only_back[entry] = self.handed_as_it_was(entry, function, exit_live)
@@ -225,7 +237,7 @@ class Check:
             block = blocks[label]
             state = dict(into[label])
             for statement in block.statements + [block.end]:
-                if isinstance(statement, (ir.Call, ir.TailCall, ir.Effect)):
+                if isinstance(statement, (ir.Call, ir.TailCall, ir.Effect, ir.Return, ir.InterruptReturn)):
                     found[id(statement)] = dict(state)
                 for register in self.defined(entry, statement):
                     state[register] = frozenset([Definition(statement)])
@@ -257,8 +269,28 @@ class Check:
             try:
                 self.way_in(entry, text, writer)
                 self.calls(entry, text, writer)
+                if WAY_OUT:
+                    self.way_out(entry, writer)
             finally:
                 writer.current, writer.used, writer.temps, writer.not_copied = kept
+
+    def way_out(self, entry, writer):
+        """What is live where the function ends, of the scratch context registers that are global variables in it (what
+        the next object's routine may read after an object's routine, or what a caller needs after it): the definitions
+        that reach each way out have to be in the global variable, as the C names them. A local there is lost."""
+        for block in self.functions[entry].blocks.values():
+            end = block.end
+            if not isinstance(end, (ir.Return, ir.InterruptReturn)) or id(end) not in self.reaching[entry]:
+                continue
+            self.counts["ways out"] += 1
+            for register in sorted(signatures.SCRATCH_CONTEXT):
+                if not self.is_global(entry, register) or not self.exits[entry] & register_bits(register):
+                    continue
+                self.counts["global variables live at a way out"] += 1
+                name = self.emitter.context_name(register)
+                found, _ = self.names_reaching(entry, end, register, writer)
+                if found - {name}:
+                    self.fault(entry, f"{name}, which is live where it ends, is in", ", ".join(sorted(map(str, found))))
 
     def reached(self):
         """The functions that something from outside gets to, by calls and tail calls."""
@@ -332,7 +364,7 @@ class Check:
         for definition in definitions:
             if definition != "entry" and (isinstance(definition.statement, ir.SetReg)
                                           or not self.is_global(entry, register)):
-                found.add(writer.vars.def_name(definition.statement, register))
+                found.add(writer.vars.def_name(own_node(writer, definition.statement), register))
             elif self.is_global(entry, register):
                 # (what was there at the start, or what a call or an interrupt leaves)
                 found.add(self.emitter.context_name(register))
@@ -355,8 +387,10 @@ class Check:
                     if value[0] == "r" and value[1] in signatures.SCRATCH_CONTEXT:
                         self.global_there(entry, statement, value, writer, "an interrupt or a slot's code")
                 continue
-            writer.current = statement
-            lines = writer.ending(statement) if isinstance(statement, ir.TailCall) else writer.call(statement)
+            # (the writer's own statement, in the way it writes the function: a jump on into a function may be a call)
+            written = own_node(writer, statement)
+            writer.current = written
+            lines = writer.ending(written) if isinstance(written, ir.TailCall) else writer.call(written)
             for target, _ in self.callees(statement):
                 self.counts["calls"] += 1
                 name = self.emitter.names[target]
@@ -433,7 +467,7 @@ class Check:
                 return
         if value[0] == "f":
             name = value_variable(writer, value)
-            if variables_in(argument) != [name]:
+            if variables_in(argument, name) != [name]:
                 self.fault(entry, what, f"{argument}, not {name}")
             return
         found, from_entry = self.names_reaching(entry, statement, value[1], writer)
@@ -443,7 +477,7 @@ class Check:
             self.fault(entry, what, f"{argument}: its value is in", ", ".join(sorted(map(str, found))) or "no variable")
             return
         name = next(iter(found))
-        if variables_in(argument) != [name]:
+        if variables_in(argument, name) != [name]:
             self.fault(entry, what, f"{argument}, not {name}")
             return
         if from_entry and not mask & (self.entry_needs[entry] >> 32 * value[1] & FULL) \
@@ -513,8 +547,13 @@ def value_variable(writer, value):
     return writer.vars.entry_name(value[1]) if value[0] == "r" else value_name(value)
 
 
-def variables_in(argument):
-    return [word for word in WORD.findall(argument) if not NO_VARIABLE.fullmatch(word) and not re.match(r"u\b", word)]
+def variables_in(argument, name=None):
+    """The variables an argument's text names. A word with a capital letter first is a macro or a global (RAM8,
+    PlayerFlags), but for the variable looked for: the types name variables after their type or field (Object, SprKey).
+    A field (->SprKey, .SprKey) is kept as it is written, so it is never the variable and an argument with one is not
+    the variable alone."""
+    return [word for word in re.findall(r"(?:->|\.)\s*[A-Za-z_]\w*|[A-Za-z_]\w*", argument)
+            if word == name or word[0] in "-." or not NO_VARIABLE.fullmatch(word) and not re.match(r"u\b", word)]
 
 
 def used(writer, name, text):

@@ -4,7 +4,7 @@ Description: checks that the C keeps what each call hands back and something rea
              every call and tail call against the text of the C
 Version:     0.1.0
 Created:     29-11-2026
-Modified:    29-11-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 A result the C drops is a fault no structure test sees, and that only a run that reads it shows (a tail call's
@@ -38,6 +38,10 @@ register the function never writes; and they have to return a value where the fu
 own line that returns the callee's value copies nothing back: right only where the function has no other result.
 The text has to name each result pointer whose value may have changed at some way out (none, where the function
 never comes back). What the passes over the text do with the copies (emit.py's forward_results, handed_on) is not followed beyond that.
+A function written another way (decompile.ways_out_joined: all its ways back going on to one end) is checked as it is
+written: its writer is asked for its calls by the way's own statements (the writer's 'twins'), and its ways out are
+the way's own ends, with what may be written before each worked out on the way. The original's ends would ask the
+writer for nodes it does not have, and see a copy back that the way's one end leaves out as one that is there.
 """
 import re
 from collections import Counter, defaultdict
@@ -137,6 +141,13 @@ def calls_in(text, name):
     return found
 
 
+def own_node(writer, node):
+    """'node' of a function as the checks have it, in the way 'writer' writes it: the same, but for a writer of
+    another way of writing the function (decompile.ways_out_joined: its 'twins')."""
+    twins = getattr(writer, "twins", None)
+    return twins.get(id(node), node) if twins else node
+
+
 def written_before_ends(flow, function, found, resolve):
     """{id of a block end: the values something on a way to it may have written}: forwards over the blocks."""
     blocks = function.blocks
@@ -196,9 +207,22 @@ class Check:
         self.texts, self.writers = texts, writers or {}
         for entry in self.built:
             if entry in self.texts:
+                self.own_way(entry)
                 self.function(entry)
                 self.own_results(entry)
         return self
+
+    def own_way(self, entry):
+        """Where the writer writes another way of writing the function than the one the check was given
+        (decompile.ways_out_joined: all its ways back going on to one end), the ways out are that way's own ends, and
+        what may be written before each is worked out on it: the original's ends are no ends of what is written."""
+        writer = self.writers.get(entry)
+        if writer is None or not getattr(writer, "twins", None) or writer.function is self.built[entry]:
+            return
+        self.counts["functions written another way"] += 1
+        self.before_ends[entry] = written_before_ends(self.flow, writer.function, self.found, self.emitter.resolve)
+        self.ends[entry] = [block.end for block in writer.function.blocks.values()
+                            if isinstance(block.end, (ir.Return, ir.TailCall)) and id(block.end) in self.before_ends[entry]]
 
     def own_results(self, entry):
         """What the function hands back itself, at each of its ways out."""
@@ -310,6 +334,7 @@ class Check:
     def writer_keeps(self, entry, target, value, call, returned, pointers):
         """The same of the line the function's writer gives for one call."""
         writer = self.writers[entry]
+        call = own_node(writer, call)    # (in the way the writer writes: a jump on into a function may be a call there)
         writer.current = call
         lines = writer.ending(call) if isinstance(call, ir.TailCall) else writer.call(call)
         found = calls_in("\n{\n" + "\n".join(lines), self.emitter.names[target])
@@ -339,6 +364,8 @@ class Check:
             "calls", "calls with no text", "results", "results nothing reads", "results kept",
             "of those by each call's own line", "by lines alone", "results undecided", "ways out",
             "results copied back or never written", "results as they came in", "faults"))]
+        if self.counts["functions written another way"]:
+            lines[0] += f", {self.counts['functions written another way']} functions written another way"
         lines += [f"  fault: {self.describe(entry, target, value)}: {why}"
                   for entry, target, value, why in self.faults[:most]]
         lines += [f"  undecided: {self.describe(entry, target, value)}: read after {live} of {sites} calls, kept by "

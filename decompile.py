@@ -3,7 +3,7 @@ Name:        decompile.py
 Description: decompiles the game's V70 program into readable C, one C function per original function
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    13-11-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--trace] [--checks] [--out DIR] [--symbols FILE]
@@ -778,10 +778,11 @@ def family_accesses(built, names, known):
     return shared, own
 
 
-def twin(function, notes):
+def twin(function, notes, made=None):
     """A copy of 'function' that 'notes' (dicts keyed by the id of a statement, or ("end", id of a block))
-    know as they know the original: its nodes are its own, the notes about them the original's."""
-    made = {}
+    know as they know the original: its nodes are its own, the notes about them the original's. 'made', when
+    given, is filled with {id of a node of the original: its copy}."""
+    made = {} if made is None else made
     copied = copy.deepcopy(function, made)
     structure.KEPT.append((made, copied))    # (the notes know the copy's nodes by their id)
     for note in notes:
@@ -830,7 +831,70 @@ def fewer_write_backs(text, other):
     return mine[1] <= theirs[1] and (mine[0] < theirs[0] or mine[0] == theirs[0] and mine[2] < theirs[2])
 
 
-SPLIT_COPY = 64      # statements, at most, of the piece of a loop entered at two places that fewer_controls copies
+def ways_out_joined(function, notes):
+    """The ways of writing 'function' with all its ways back going on to one end (structure.join_exits), as
+    write_c makes them for a function that hands results back through pointers, for a program that writes its
+    functions itself (Sonic Pocket Adventure's decompile_program.py). Each is (the way, its twins): {id of a
+    statement or block end of 'function': the one the way has for it}, and for a jump on into another function
+    that the way makes a call, that call. The checks of the C (handed_back.py, handed_in.py) ask the writer by
+    the original's statements: a writer of a way has them in 'twins'. A jump on into another way into a
+    function (ir.TailCall's 'entry') is no call the C can make: such a function is joined without its jumps.
+    Make them before the function is written (the writer's passes change its blocks)."""
+    found = []
+    jumps_in = any(isinstance(block.end, ir.TailCall) and block.end.entry is not None
+                   for block in function.blocks.values())
+    for tail_calls, meet in ((False, False), (True, False), (False, True), (True, True)):
+        if tail_calls and jumps_in:
+            continue
+        made = {}
+        way = twin(function, notes, made)
+        structure.join_exits(way, notes, tail_calls)
+        way.meet_at_exit = meet    # (the short ways to the one way back meet the others there)
+        structure.split_loop_entries(way, notes)
+        calls = getattr(way, "joined_calls", {})
+        twins = {}
+        for block in function.blocks.values():
+            for node in block.statements + [block.end]:
+                copied = made.get(id(node))
+                if copied is not None:
+                    twins[id(node)] = calls.get(id(copied), copied)
+        found.append((way, twins))
+    return found
+
+
+def keep_joined_ways(ways, texts, writers, write_way):
+    """Each function of 'ways' ({entry: ways_out_joined's}) written each way, in order (write_way(entry, way)
+    gives its writer): a way that writes its results back before fewer returns than the text kept so far
+    (fewer_write_backs), with no more gotos, takes its place in 'texts' and 'writers' (its writer's 'twins'
+    set). Returns the entries kept another way. The emitter's table_reads (CHECKED_TABLES: keyed by the function
+    and its read's node, which each way has its own of) keep only the reads of the text kept, as the C has them."""
+    changed = set()
+    for entry, found in ways.items():
+        if entry not in texts:
+            continue
+        reads = writers[entry].emitter.table_reads
+        kept = {key: value for key, value in reads.items() if key[0] == entry}    # (those of the text kept so far)
+        for way, twins in found:
+            for key in [key for key in reads if key[0] == entry]:
+                del reads[key]
+            other = write_way(entry, way)
+            try:
+                text = other_way(other)
+            except (emit.EmitError, GotoError, OtherWayRefused):
+                continue    # (a way of writing it the structure cannot take: the other one stays)
+            if fewer_write_backs(text, texts[entry]) \
+                    and len(re.findall(r"\bgoto\b", text)) <= len(re.findall(r"\bgoto\b", texts[entry])):
+                other.twins = twins
+                writers[entry], texts[entry] = other, text
+                changed.add(entry)
+                kept = {key: value for key, value in reads.items() if key[0] == entry}
+        for key in [key for key in reads if key[0] == entry]:
+            del reads[key]
+        reads.update(kept)
+    return changed
+
+
+SPLIT_COPY = 64     # statements, at most, of the piece of a loop entered at two places that fewer_controls copies
 SPLIT_GROWTH = 40    # lines a function's C may grow by for that
 
 
