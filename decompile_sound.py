@@ -121,6 +121,7 @@ def configure():
     memory.ROM_ANY = {}
     memory.ROM_SLOTS = frozenset()
     memory.ROM_BYTE_COUNTS = {}
+    memory.STATE_BYTE_COUNTS = {}
     memory.ROM_KIN = {}
     memory.ROM_NEXT_RECORDS = frozenset()
     memory.ROM_LINK_TABLES = frozenset()

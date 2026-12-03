@@ -155,6 +155,7 @@ RECORD_ARRAYS = {}             # (struct, offset) -> (name, records): the record
                                # record of the program ROM's at its end, its member records[] (crash_physics's
                                # crash_entries): a pointer to its end is name's
                                # of 'bits' (None: it goes on past the record's end), read STRUCT(p)->field[i]
+BYTE_COUNTS = {}               # memory.ROM_BYTE_COUNTS and STATE_BYTE_COUNTS together
 ANY_KINDS = {}                 # struct -> the structures its links lead to (memory.ROM_ANY): const void * in the C
 RECORD_VALUES = {}             # (struct, offset) -> (name, kind): an array of values, or of records, inside or after a
                                # record of the program ROM's that the code moves a pointer on to (memory.ROM_FOLLOWING)

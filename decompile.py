@@ -1372,6 +1372,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if kind not in known.rom_structs or how not in ("proved", "data"):
             raise SystemExit(f"ROM_BYTE_COUNTS: ({function}, {kind}): {kind} is no kind of the program ROM's, or {how} is "
                              "neither \"proved\" nor \"data\"")
+    for (function, kind), how in sorted(memory.STATE_BYTE_COUNTS.items()):
+        if kind not in known.structs or kind in known.rom_structs or kind in known.board_structs or how != "proved" \
+                or (function, kind) in memory.ROM_BYTE_COUNTS:
+            raise SystemExit(f"STATE_BYTE_COUNTS: ({function}, {kind}): {kind} is no structure of the state's, or {how} is "
+                             "not \"proved\"")
+    pointers.BYTE_COUNTS = {**memory.ROM_BYTE_COUNTS, **memory.STATE_BYTE_COUNTS}
     for kind, others in sorted(memory.ROM_KIN.items()):
         for other in others:
             if kind not in memory.ROM_PARAM_KINDS or kind not in known.rom_structs or other in known.rom_structs \
@@ -2267,8 +2273,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"{option}: {function} has no such pointer to {kind}")
     for function, kind in sorted(memory.ROM_SLOTS - emitter.slots_used):
         raise SystemExit(f"ROM_SLOTS: {function} keeps no pointer to {kind} on its stack")
-    for function, kind in sorted(set(memory.ROM_BYTE_COUNTS) - emitter.byte_counts_used):
-        raise SystemExit(f"ROM_BYTE_COUNTS: {function} moves no pointer to {kind} by such a count")
+    for function, kind in sorted(set(pointers.BYTE_COUNTS) - emitter.byte_counts_used):
+        option = "ROM_BYTE_COUNTS" if (function, kind) in memory.ROM_BYTE_COUNTS else "STATE_BYTE_COUNTS"
+        raise SystemExit(f"{option}: {function} moves no pointer to {kind} by such a count")
     for function, name in sorted(memory.ROM_LINK_NUMBERS - emitter.link_numbers_used):
         raise SystemExit(f"ROM_LINK_TABLES: ({function}, {name}) of ROM_LINK_NUMBERS is no read of the C")
     # the routines the C switches on as function numbers (emit.FunctionWriter.function_labels: a switch, or a computed

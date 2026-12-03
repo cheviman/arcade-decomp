@@ -1837,7 +1837,7 @@ class FunctionWriter:
                 and (self.function.name, table[1]) not in memory.ROM_OWN_POINTERS:
             return None
         size = pointers.STRUCTS[table[1]]
-        if (self.function.name, table[1]) not in memory.ROM_BYTE_COUNTS \
+        if (self.function.name, table[1]) not in pointers.BYTE_COUNTS \
                 and any(pointers.scaled_count(term, size) is None
                         and not (pointers.RECORD_OFFSETS and pointers.outer_scaled_count(term, size) is not None)
                         for term in terms):
@@ -2070,7 +2070,7 @@ class FunctionWriter:
                 return f"{name}++;"
             if text.startswith(f"{name} - "):
                 return f"{name} -= {text[len(name) + 3:]};"
-        if (self.function.name, struct) in memory.ROM_BYTE_COUNTS and text.startswith(f"{name} + "):
+        if (self.function.name, struct) in pointers.BYTE_COUNTS and text.startswith(f"{name} + "):
             return f"{name} += {text[len(name) + 3:]};"
         return f"{name} = {text};"
 
@@ -3063,7 +3063,7 @@ class FunctionWriter:
         (memory.ROM_BYTE_COUNTS): 'node' the sum of a pointer the C keeps, a ROM field's among them, and the count,
         'shift' bytes more; or of a pointer to the structure that holds an array of them, the array's place in it and
         the count (&chute_entry->variants[chute_entry_offset / 20u]). None for any other value."""
-        if (self.function.name, struct) not in memory.ROM_BYTE_COUNTS:
+        if (self.function.name, struct) not in pointers.BYTE_COUNTS:
             return None
         terms, offset = [], shift
 
@@ -3107,7 +3107,7 @@ class FunctionWriter:
         pair of memory.ROM_BYTE_COUNTS; None for any other. "proved" ones stop the decompile where 'multiple' does not
         show that they are whole records."""
         pair = (self.function.name, struct)
-        if pair not in memory.ROM_BYTE_COUNTS:
+        if pair not in pointers.BYTE_COUNTS:
             return None
         size = pointers.STRUCTS[struct]
         count = None
@@ -3123,8 +3123,9 @@ class FunctionWriter:
                 break
             factor, count = factor * step, count.args[0]
         divisor = size // factor
-        if memory.ROM_BYTE_COUNTS[pair] == "proved" and not self.multiple(count, divisor):
-            raise SystemExit(f"ROM_BYTE_COUNTS: {self.function.name}: {self.expr(count)} is not shown to be a multiple "
+        if pointers.BYTE_COUNTS[pair] == "proved" and not self.multiple(count, divisor):
+            option = "ROM_BYTE_COUNTS" if pair in memory.ROM_BYTE_COUNTS else "STATE_BYTE_COUNTS"
+            raise SystemExit(f"{option}: {self.function.name}: {self.expr(count)} is not shown to be a multiple "
                              f"of {divisor}, for whole records of {struct}")
         self.emitter.byte_counts_used.add(pair)
         text = self.printer.wrap(self.printer.any(count), cprint.MULTIPLY)

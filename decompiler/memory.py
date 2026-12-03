@@ -250,6 +250,11 @@ ROM_NEXT_RECORDS = frozenset()
 # counts that come from another function or from the program's data. Either way the profile says that none is below 0
 # (the C divides it as an unsigned number). A pair no such count is at stops it. Empty: none
 ROM_BYTE_COUNTS = {}
+# (function, kind) -> "proved": ROM_BYTE_COUNTS' rule for the structures of the game's state (a pointer the C keeps
+# moved by a count of bytes to an array of those records inside the structure it points at:
+# &screen->projected_segments[projected_offset / 16u]). Only "proved": the decompiler shows from what the function works
+# the count out of that it is whole records, or stops. Empty: none
+STATE_BYTE_COUNTS = {}
 # (function, kind): a stack slot of the function's, every store to which is a pointer the C keeps to a record of the
 # kind, the program ROM's, or to the same place of it, is that pointer (OutRunners' car_select_run: kept_setup = setup;
 # set_up_background(background); kept_setup->video_register_bits), not its address. Empty: none
