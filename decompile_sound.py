@@ -131,6 +131,8 @@ def configure():
     memory.STATE_OFFSET_TABLES = {}
     memory.STATE_SHIFTED_NUMBERS = {}
     memory.SCRATCH_HANDED = False
+    memory.SCRATCH_MASKS_PROVED = False
+    memory.SCRATCH_LOW_PARTS = False
     memory.ROM_BYTE_COUNTS = {}
     memory.STATE_BYTE_COUNTS = {}
     memory.ROM_KIN = {}

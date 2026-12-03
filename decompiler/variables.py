@@ -44,7 +44,10 @@ function started, the ones a call (or an interrupt) leaves in it, and the ones t
 it: a call, or the function's end (the code that runs next may read it). The rest, which the function
 works out and uses up itself, are locals. With memory.SCRATCH_HANDED, a call that takes the value as a C
 argument, or hands it back as a C result, to or from a function where the register is no global variable,
-carries it in C, not in the global. A web the caller can say more about
+carries it in C, not in the global. With memory.SCRATCH_LOW_PARTS, a write of only the parts no boundary function's
+end keeps (R12's low half: x = (x & ~0xFFFFu) | y) is a local of its own when nothing outside the function reads
+what it writes and the function reads nothing else of it; the global keeps the rest as it was (find_low_parts).
+A web the caller can say more about
 (hint: what its values are, an object the code reads fields through, a field it was read from, the
 parameter it is passed as) is named for it, with a number when the name repeats: object, object_2,
 kind; webs with the same name and width share a variable. symbols.txt can name any of them ("local" lines): by the address of an instruction that writes it,
@@ -101,8 +104,21 @@ class Variables:
     def __init__(self, function, context, call_info, end_reads, entry_registers, after, live_in, hint=None,
                  entry_names=None, chosen=None, really_reads=None, fresh=None, split=False, passes_only=None,
                  reads_input=None, scratch_context=None, context_effects=None, context_names=None,
-                 returned_value=None, new_kind=None, own_values=None, scratch_handed=None):
+                 returned_value=None, new_kind=None, own_values=None, scratch_handed=None, low_part=None,
+                 parts_read=None):
         self.function = function
+        # statement -> (the parts it writes, what it writes them with, the register read it keeps the rest from) for a
+        # partial write of a scratch context register that writes only parts no boundary function's end keeps
+        # (emit.FunctionWriter.low_part, with memory.SCRATCH_LOW_PARTS; None without it); (statement, register, what
+        # is live after it, only what a low part writes) -> the parts of the register the statement itself reads.
+        # The low parts that are locals (see the module's notes): {id(statement): low_part's}
+        self.low_part = low_part
+        self.parts_read = parts_read
+        self.low_parts = {}
+        self.low_kept = set()     # ids of their kept register reads
+        # (the reads with no low part made: id(register read) -> the definitions reaching it, and its statement and
+        # node; (id(statement), register) -> the definitions reaching what a call, an effect or an end reads)
+        self.first_uses, self.first_use_statement, self.first_implicit = {}, {}, {}
         # call -> the scratch context registers it takes or hands back as C values only, not through the global
         # (emit.FunctionWriter.scratch_handed, with memory.SCRATCH_HANDED; None without it); the roots of the webs that
         # are locals for it
@@ -244,13 +260,18 @@ class Variables:
             for expression in ir.statement_expressions(statement):
                 for node in ir.walk(expression):
                     if isinstance(node, ir.Reg) and self.scratch(node.index):
+                        if id(node) in self.low_kept:
+                            continue    # (what a low part keeps: what the register held, as it was)
                         reaching = state.get(node.index, frozenset())
                         self.uses[id(node)] = reaching
+                        self.use_statement[id(node)] = (statement, node)
                         self.link(reaching)
                         if id(node) in addresses:
                             self.addressed |= reaching
             for index in self.implicit_uses(statement):
                 reaching = state.get(index, frozenset())
+                if not self.handed(statement, index, True):
+                    reaching = self.through_low_parts(reaching)    # (a C argument reads the local)
                 self.implicit[(id(statement), index)] = reaching
                 self.link(reaching)
         for index in self.statement_defs(statement):
@@ -268,7 +289,7 @@ class Variables:
                         if isinstance(node, ir.Reg) and node.index == index:
                             for previous in self.uses.get(id(node), ()):
                                 self.webs.join(previous, definition)
-                    if keep and self.after is not None and any(
+                    if keep and self.after is not None and id(statement) not in self.low_parts and any(
                             ("r", index, part) in self.after.get(id(statement), ())
                             for part, bits in dataflow.PARTS if keep & bits):
                         # (the part it keeps is read afterwards: the same value, a part of it changed; joined
@@ -326,7 +347,24 @@ class Variables:
                     start[successor] = merged
                     pending.append(successor)
         self.block_start = start
-        for label, state in start.items():
+        self.record()
+        if self.low_part is not None:
+            self.find_low_parts()
+        if self.scratch_handed is not None:
+            handed = self.scratch_handed
+            self.scratch_handed = None
+            everything = self.crossing_webs()
+            self.scratch_handed = handed
+            self.handed_locals = (everything - self.global_roots) & {self.webs.find(item) for item in self.read}
+        self.name_webs()
+
+    def record(self):
+        """The webs, from the definitions that reach each block's start (and the low parts)."""
+        self.webs = Union()
+        self.uses, self.use_statement, self.implicit, self.defined = {}, {}, {}, {}
+        self.through_pointer, self.addressed, self.kept_joins, self.returned_bits = set(), set(), [], {}
+        blocks = self.function.blocks
+        for label, state in self.block_start.items():
             state = dict(state)
             block = blocks[label]
             for statement in block.statements:
@@ -337,17 +375,130 @@ class Variables:
             if not {self.webs.find(item) for item in previous} & pointers and self.webs.find(definition) not in pointers:
                 for item in previous:
                     self.webs.join(item, definition)
-        for index in registers:
+        for index in self.registers:
             self.webs.find(("entry", index))
         self.read = self.read_definitions()
         self.global_roots = self.crossing_webs()
-        if self.scratch_handed is not None:
-            handed = self.scratch_handed
-            self.scratch_handed = None
-            everything = self.crossing_webs()
-            self.scratch_handed = handed
-            self.handed_locals = (everything - self.global_roots) & {self.webs.find(item) for item in self.read}
-        self.name_webs()
+
+    # ---- the low parts of the scratch context registers (memory.SCRATCH_LOW_PARTS) ----
+
+    def find_low_parts(self):
+        """A partial write of a scratch context register that writes only parts no boundary function's end keeps
+        (low_part) is a local of its own, and the global variable keeps the rest as it was, when nothing outside the
+        function reads what it writes and the function reads nothing else of it: every call, effect and end that
+        it reaches reads none of the parts it writes, and every register read it reaches reads only those parts
+        and is reached by such writes only. The global variable then holds, wherever the code that runs next or a
+        call reads it, what it would hold with the write: the parts the write keeps, which are the global
+        variable's. A web of one that still reaches another function is the global variable again, and the write
+        is not a low part."""
+        candidates = {}
+        for block in self.function.blocks.values():
+            for statement in block.statements:
+                found = self.low_part(statement) if isinstance(statement, ir.SetReg) else None
+                if found is not None:
+                    candidates[id(statement)] = found
+        if not candidates:
+            return
+        self.first_uses, self.first_implicit = dict(self.uses), dict(self.implicit)
+        self.first_use_statement = dict(self.use_statement)
+        accepted = self.accepted_low_parts(candidates, set(candidates))
+        while accepted:
+            self.low_parts = {statement_id: candidates[statement_id] for statement_id in accepted}
+            self.low_kept = {id(found[2]) for found in self.low_parts.values()}
+            self.record()
+            crossing = {statement_id for statement_id in accepted
+                        if self.webs.find(("def", statement_id, self.statement_of(statement_id).index))
+                        in self.global_roots}
+            if not crossing:
+                return
+            accepted = self.accepted_low_parts(candidates, accepted - crossing)
+        if self.low_parts:
+            self.low_parts, self.low_kept = {}, set()
+            self.record()
+
+    def accepted_low_parts(self, candidates, accepted):
+        """Of 'accepted', the candidates that hold (from the reads as the code has them, with no low part made)."""
+        accepted = set(accepted)
+        kept_of = {id(found[2]): statement_id for statement_id, found in candidates.items()}
+        reads = {}
+
+        def read(statement, index, rest_only=False):
+            key = id(statement), index, rest_only
+            if key not in reads:
+                reads[key] = frozenset(self.parts_read(statement, index, self.live_after(statement), rest_only))
+            return reads[key]
+
+        while True:
+            rejected = set()
+            reads_of = []    # (what reaches a read, its statement, the register, whether it reads only the local)
+            for (statement_id, index), reaching in self.first_implicit.items():
+                statement = self.statement_of(statement_id)
+                reads_of.append((reaching, statement, index, self.handed(statement, index, True)))
+            for node_id, reaching in self.first_uses.items():
+                if kept_of.get(node_id) not in accepted:    # (what a low part keeps: the global variable's)
+                    statement, node = self.first_use_statement[node_id]
+                    reads_of.append((reaching, statement, node.index, True))
+            for reaching, statement, index, local in reads_of:
+                if not local:
+                    # (a call, an effect or an end: what it reads of the global variable is not what a low part
+                    # writes)
+                    rejected |= self.reached_low_parts(reaching, read(statement, index), accepted, candidates)
+                    continue
+                # (an expression of the function, or a C argument: the local, and nothing else)
+                ours = {item[1] for item in reaching if item[0] == "def" and item[1] in accepted}
+                if not ours:
+                    continue
+                if any(not (item[0] == "def" and item[1] in accepted) for item in reaching):
+                    rejected |= ours    # (with a value of another kind)
+                    continue
+                parts = read(statement, index, id(statement) in accepted)
+                rejected |= {statement_id for statement_id in ours if parts - candidates[statement_id][0]}
+            if not rejected & accepted:
+                return accepted
+            accepted -= rejected
+
+    def reached_low_parts(self, reaching, parts, accepted, candidates):
+        """The low parts in 'accepted' whose written parts a read of 'parts' from 'reaching' gets."""
+        found, seen = set(), set()
+        pending = [(item, frozenset(parts)) for item in reaching]
+        while pending:
+            item, wanted = pending.pop()
+            if not wanted or (item, wanted) in seen:
+                continue
+            seen.add((item, wanted))
+            if item[0] == "def" and item[1] in accepted:
+                written, _, kept = candidates[item[1]]
+                if wanted & written:
+                    found.add(item[1])
+                pending += [(other, wanted - written) for other in self.first_uses.get(id(kept), ())]
+        return found
+
+    def through_low_parts(self, reaching):
+        """'reaching' with each low part in it replaced by what reaches the register read it keeps the rest from
+        (what a call or an end reads of the register there is that)."""
+        if not self.low_parts:
+            return reaching
+        found, seen = set(), set()
+        pending = list(reaching)
+        while pending:
+            item = pending.pop()
+            if item in seen:
+                continue
+            seen.add(item)
+            if item[0] == "def" and item[1] in self.low_parts:
+                pending += self.first_uses.get(id(self.low_parts[item[1]][2]), ())
+            else:
+                found.add(item)
+        return frozenset(found)
+
+    def live_after(self, statement):
+        """cleanup.py's variables live after a statement or a block end, or None."""
+        if self.after is None:
+            return None
+        if not hasattr(self, "_ends"):
+            self._ends = {id(block.end): block for block in self.function.blocks.values()}
+        block = self._ends.get(id(statement))
+        return self.after.get(("end", id(block)) if block is not None else id(statement))
 
     def crossing_webs(self):
         """The roots of the scratch context registers' webs that carry a value between functions: the global
@@ -587,7 +738,10 @@ class Variables:
                 live = self.after.get(item[1])
                 if live is None:
                     return whole
-            parts |= {variable[2] for variable in live if variable[0] == "r" and variable[1] == register}
+            found = {variable[2] for variable in live if variable[0] == "r" and variable[1] == register}
+            if item[0] == "def" and item[1] in self.low_parts:
+                found &= self.low_parts[item[1]][0]    # (the rest is the global variable's)
+            parts |= found
         if 2 in parts:
             return min(32, whole)
         if 1 in parts:

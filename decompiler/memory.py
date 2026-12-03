@@ -317,6 +317,17 @@ STATE_SHIFTED_NUMBERS = {}
 # (OutRunners' player_car_move: the segment player_car_drive hands back and player_car_place_view takes). Off: such a
 # web is the global variable
 SCRATCH_HANDED = False
+# True: the scratch context registers' masks (signatures.SCRATCH_CONTEXT: what is live where a boundary function
+# ends) are proved, not taken: from nothing live there, what the boundary functions and the interrupt handlers need
+# where they start, and what is read after a call through a slot, grows until it stays the same (context_masks.py),
+# and that must be the masks, bit for bit, or the decompile stops. Off: the masks are the profile's word
+SCRATCH_MASKS_PROVED = False
+# True: in a function where a scratch context register is the global variable, a write of only the parts of it no
+# boundary function's end keeps (outside signatures.SCRATCH_CONTEXT's mask, the low half of OutRunners' R12: needs
+# SCRATCH_MASKS_PROVED), "R = (R & keep) | value" or "R &= keep", is a local of its own, and the global variable keeps
+# the rest as it was, when nothing outside the function reads what it writes and the function reads nothing else of
+# it (variables.py: sunset_fade_start's palette offset). Off: the global variable, the rest kept in C
+SCRATCH_LOW_PARTS = False
 # the structures of the state's records in arrays (a queue, a ring) with one ROM field each, "STRUCT.MEMBER" in
 # ROM_FIELDS: the host part is an array for each of the state's, and a record of one by its number is its address in
 # the C (&screen->unpack_queue[unpack_write_place]). The link may lead to the program ROM's data or to the state. Its

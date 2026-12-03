@@ -147,7 +147,7 @@ class Reader:
 
     def demand(self, node, mask):
         mask &= width(node.bits)
-        if not mask or isinstance(node, ir.Const):
+        if not mask or isinstance(node, (ir.Const, ir.EntryPoint)):
             return 0
         if isinstance(node, ir.Reg):
             return mask << 32 * node.index
@@ -474,6 +474,9 @@ class Needs:
         self.context = 0
         for variable in flow.context:
             self.context |= register_bits(variable[1])
+        # what a call through a slot and an interrupt need: every context register's bits, unless the caller
+        # sets them (context_masks.py) before anything is asked
+        self.slot_need = self.interrupt_need = self.context
         self.handlers = [entry for entry in flow.interrupt_handlers if entry in functions]
         self.boundary_ends = self.scratch = 0
         for register, mask in flow.scratch.items():
@@ -827,9 +830,9 @@ class Needs:
         """What a call, a tail call or an effect needs, given what is live after it: its functions' needs (not the
         address it goes to, nor an effect's arguments)."""
         if isinstance(statement, ir.Effect):
-            return self.context if statement.name in self.interrupts else 0
+            return self.interrupt_need if statement.name in self.interrupts else 0
         if isinstance(statement, ir.Call) and statement.slot is not None:
-            return self.context
+            return self.slot_need
         return self.targets_need(self.targets_of(statement), after & SHARED, look or self.need)
 
     def back(self, code, statement, live, look):

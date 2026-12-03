@@ -1049,9 +1049,12 @@ class FunctionWriter:
                                         self.context_effects,
                                         {index: emitter.context_name(index) for index in self.scratch_context},
                                         self.returned_value, self.new_kind, self.typed_handbacks,
-                                        self.scratch_handed if memory.SCRATCH_HANDED else None)
+                                        self.scratch_handed if memory.SCRATCH_HANDED else None,
+                                        self.low_part if memory.SCRATCH_LOW_PARTS else None, self.parts_read)
         if self.vars.handed_locals:
             emitter.scratch_handed_used.add(self.entry)
+        if self.vars.low_parts:
+            emitter.low_parts_used.add(self.entry)
         self.widths = self.vars.declarations()
         self.local_pointers = self.pointer_locals()
         self.pointer_names = self.typed_bases()
@@ -1271,6 +1274,61 @@ class FunctionWriter:
             if returned is not None and returned[0] == "r":
                 handed.add(returned[1])
         return arguments, handed
+
+    def low_part(self, statement):
+        """For a partial write of a scratch context register in a function where it is the global variable that
+        writes only parts no boundary function's end keeps (the parts outside signatures.SCRATCH_CONTEXT's mask,
+        proved with memory.SCRATCH_MASKS_PROVED): (the parts it writes, what it writes them with, the register read
+        it keeps the rest from); else None. "R &= keep" writes zeros."""
+        index, value = statement.index, statement.value
+        if index not in self.scratch_context or not isinstance(value, ir.Op):
+            return None
+        if value.name == "and" and isinstance(value.args[0], ir.Reg) and value.args[0].index == index \
+                and isinstance(value.args[1], ir.Const):
+            keep, rest, kept = value.args[1].value, ir.Const(0, 32), value.args[0]
+            if not all((keep & bits) in (0, bits) for _, bits in dataflow.PARTS):
+                return None
+            parts = {part for part, bits in dataflow.PARTS if not keep & bits}
+        else:
+            parts, rest, keep = dataflow.partial_write(statement)
+            if not keep:
+                return None
+            kept = value.args[0].args[0]
+        written = sum(bits for part, bits in dataflow.PARTS if part in parts)
+        if not parts or written & signatures.SCRATCH_CONTEXT.get(index, 0xFFFFFFFF):
+            return None
+        return frozenset(parts), rest, kept
+
+    def parts_read(self, statement, index, after, rest_only=False):
+        """The parts of register 'index' that 'statement' (a statement or a block end) itself reads, with 'after'
+        live after it (cleanup.py's; None: unknown, all of them). 'rest_only': of a low part, what it writes the
+        parts it writes with."""
+        every = {part for part, _ in dataflow.PARTS}
+        if after is None:
+            return every
+        flow = self.emitter.flow
+        reach = flow.reaches.get(id(statement))
+        others = {variable for variable in after if not (variable[0] == "r" and variable[1] == index)}
+        live = set()
+        if rest_only:
+            parts, rest, _ = self.low_part(statement)
+            wanted = dataflow.parts_mask({variable for variable in after if variable[0] == "r"
+                                          and variable[1] == index and variable[2] in parts}, index)
+            dataflow.demanded(rest, wanted, live, {}, reach)
+        elif isinstance(statement, ir.SetTemp):
+            dataflow.demanded(statement.value, dataflow.width(statement.temp.bits), live, {}, reach)
+        elif isinstance(statement, (ir.Return, ir.InterruptReturn)):
+            live = set(after)    # (what the code after it reads)
+        elif isinstance(statement, ir.TailCall):
+            live = set(after)
+            flow.transfer(statement, live, {}, end=True)
+        elif isinstance(statement, (ir.Goto, ir.Branch, ir.Switch, ir.ComputedJump)):
+            live = set(others)
+            flow.transfer(statement, live, {}, end=True)
+        else:
+            live = set(after) if isinstance(statement, ir.SetReg) and statement.index == index else set(others)
+            flow.transfer(statement, live, {})
+        return {variable[2] for variable in live if variable[0] == "r" and variable[1] == index}
 
     def scratch_handed(self, statement):
         """The scratch context registers that are the global variable here and that call 'statement' takes or hands
@@ -5361,6 +5419,10 @@ class FunctionWriter:
             if statement.index not in cpu.current.registers:
                 raise EmitError(f"{self.function.name}: writes register {statement.index}")
             name = self.register_set(statement.index)
+            low = self.vars.low_parts.get(id(statement))
+            if low is not None:
+                # (a low part: what it writes, into a local; the global variable keeps the rest as it was)
+                return [f"{name} = {self.narrowed(low[1], self.widths.get(name, 32))};"]
             struct = self.kept_pointer(statement.index) or self.local_pointers.get(name)
             walk = self.walks.get(name, {}).get(id(statement)) if struct is not None else None
             if walk is not None:
@@ -7038,6 +7100,7 @@ class Emitter:
         self.below_used = set()           # the structures below others reached through UNDER_of (memory.STATE_BELOW)
         self.walk_records_used = set()    # the functions that read a field behind a walking pointer (memory.STATE_WALK_RECORDS)
         self.walk_handbacks_used = set()    # (entry, name): a walking pointer a call sets (memory.STATE_WALK_HANDBACKS)
+        self.low_parts_used = set()       # the functions with a low part made local (memory.SCRATCH_LOW_PARTS)
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used

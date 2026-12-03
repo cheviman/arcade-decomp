@@ -48,6 +48,7 @@ import recompile  # noqa: E402
 from decompiler import cleanup  # noqa: E402
 from decompiler import closed_lists  # noqa: E402
 from decompiler import conditions  # noqa: E402
+from decompiler import context_masks  # noqa: E402
 from decompiler import constants  # noqa: E402
 from decompiler import counted_places  # noqa: E402
 from decompiler import dataflow  # noqa: E402
@@ -1253,6 +1254,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
     flow = analyse(program, built)
+    if memory.SCRATCH_MASKS_PROVED:
+        context_masks.check(built, flow)
+    elif memory.SCRATCH_LOW_PARTS:
+        raise SystemExit("SCRATCH_LOW_PARTS: the scratch context registers' masks are not proved "
+                         "(SCRATCH_MASKS_PROVED)")
     found = signatures.compute(flow)
     names = c_names(program, built)
 
@@ -2308,6 +2314,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("STATE_BELOW: no place below a structure of the state's is reached from a pointer the C keeps")
     if memory.STATE_ENTRY_OFFSETS and not emitter.param_offsets:
         raise SystemExit("STATE_ENTRY_OFFSETS: no parameter comes in past the start of its record")
+    if memory.SCRATCH_LOW_PARTS and not emitter.low_parts_used:
+        raise SystemExit("SCRATCH_LOW_PARTS: no partial write of a scratch context register is a local of its own")
     if memory.SCRATCH_HANDED and not emitter.scratch_handed_used:
         raise SystemExit("SCRATCH_HANDED: no web of a scratch context register is a local for a call that takes or "
                          "hands it back in C")
