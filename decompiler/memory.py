@@ -287,6 +287,36 @@ STATE_WALK_RECORDS = False
 # car_hit_box + 2): the C passes the record, and every caller's pointer has to be as far into a record of its kind.
 # Empty: such a parameter is no pointer
 STATE_ENTRY_OFFSETS = False
+# "STRUCT.MEMBER": a count of the state's that the records after it follow (screen.hit_box_count, then car_hit_boxes),
+# which the code reaches with a register it sets at the count, goes through it with a post-increment and walks the
+# records with: the count by its name (screen->hit_box_count) and the register only the records' pointer, from their
+# start (counted_places.py). Empty: none
+STATE_COUNTS = frozenset()
+# True: a call that returns a pointer to the start of a record of the state's (its result a C
+# pointer to the structure) may set a pointer that walks those records: the C takes the callee's pointer
+# (hit_box = player_car_write_hit_box(...), which writes a box and hands back the next one). False: such a pointer is
+# no walk
+STATE_WALK_HANDBACKS = False
+# the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
+# entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
+# race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",
+# the decompiler shows it, or stops; "data", the profile's word. The entries are checked against the ROM's bytes; a
+# table no read reaches a record through stops the decompile. Empty: none, the sum is printed as the original has it
+# (and the same sum read as a number: address_of(&game->race_copies[player].racer_count))
+STATE_OFFSET_TABLES = {}
+# (function, member) -> "proved" or "data": where the function reaches a record of the state's array 'member' as the
+# array's address plus the record's number shifted by the record's size and cut to 16 bits (a 16-bit shift:
+# RACE_COPY_1 + (uint16_t)(player << 7)), the record by its number (&game->race_copies[player]), the cut doing nothing:
+# "proved", the decompiler shows that the number shifted fits 16 bits, or stops; "data", the profile's word. A pair no
+# such value is at stops it. Empty: none
+STATE_SHIFTED_NUMBERS = {}
+# True: in a function where a scratch context register (signatures.SCRATCH_CONTEXT) is the global variable
+# (signatures.GLOBAL_USERS), a value of it that a call hands back as a C result, or that a call takes as a C argument,
+# goes from function to function in C and not in the global, when every function the call may reach has the register
+# as a register like the rest: variables.py makes a local of its web when nothing else in it reaches another function
+# (OutRunners' player_car_move: the segment player_car_drive hands back and player_car_place_view takes). Off: such a
+# web is the global variable
+SCRATCH_HANDED = False
 # the structures of the state's records in arrays (a queue, a ring) with one ROM field each, "STRUCT.MEMBER" in
 # ROM_FIELDS: the host part is an array for each of the state's, and a record of one by its number is its address in
 # the C (&screen->unpack_queue[unpack_write_place]). The link may lead to the program ROM's data or to the state. Its

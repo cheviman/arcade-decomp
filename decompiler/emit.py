@@ -43,6 +43,7 @@ from . import pointers
 from . import rom_copies
 from . import signatures
 from . import state_places
+from . import state_tables
 from . import structure
 from . import table_places
 from . import tested_calls
@@ -415,7 +416,7 @@ class Names:
         (address_of(&group->item_list_offset)); None for any other node, or past the record."""
         writer = self.writer
         if not isinstance(node, ir.Reg):
-            return None
+            return state_tables.place(writer, node, distance)    # (memory.STATE_OFFSET_TABLES)
         if (memory.STATE_KEPT_PLACES or memory.STATE_BELOW) and (not writer.walks or (writer.kept_node(node) or
                                                                                     (None,))[0] not in writer.walks):
             return writer.kept_place(node, distance)
@@ -1047,7 +1048,10 @@ class FunctionWriter:
                                         self.passes_only, self.reads_input, self.scratch_context,
                                         self.context_effects,
                                         {index: emitter.context_name(index) for index in self.scratch_context},
-                                        self.returned_value, self.new_kind, self.typed_handbacks)
+                                        self.returned_value, self.new_kind, self.typed_handbacks,
+                                        self.scratch_handed if memory.SCRATCH_HANDED else None)
+        if self.vars.handed_locals:
+            emitter.scratch_handed_used.add(self.entry)
         self.widths = self.vars.declarations()
         self.local_pointers = self.pointer_locals()
         self.pointer_names = self.typed_bases()
@@ -1268,6 +1272,21 @@ class FunctionWriter:
                 handed.add(returned[1])
         return arguments, handed
 
+    def scratch_handed(self, statement):
+        """The scratch context registers that are the global variable here and that call 'statement' takes or hands
+        back as C values only: every function it may call has them as registers like the rest (memory.SCRATCH_HANDED).
+        Empty for a tail call, a call through a slot, and one to a function with no signature."""
+        if not isinstance(statement, ir.Call) or statement.slot is not None:
+            return set()
+        targets = [statement.target & 0xFFFFFF] if statement.target is not None else list(statement.choices)
+        found = set(self.scratch_context)
+        for target in targets:
+            target = self.emitter.resolve(target)[0]
+            if target not in self.emitter.signatures:
+                return set()
+            found &= signatures.own_scratch(target)
+        return found if targets else set()
+
     def handed_struct(self, statement, index):
         """The structure the call 'statement' hands back a pointer to in register 'index' by its callee's handback
         line (Emitter.handbacks), or None: for a call to one function."""
@@ -1298,6 +1317,8 @@ class FunctionWriter:
         record of a kind the loader makes native from a number (its index: &stage_roadside_surface_lists[stage]),
         or the records that follow a record from the record (RECORD_ARRAYS: frame + 2 is frame->pieces). The
         value is a variable of its own, not the one the register held changed (variables.Variables)."""
+        if state_tables.new_record(self, statement):
+            return True    # (a number, then the state's record it picks: memory.STATE_SHIFTED_NUMBERS)
         if not (self.emitter.link_records or pointers.RECORD_VALUES or memory.ROM_QUEUES
                 or memory.ROM_OWN_POINTERS) or not isinstance(statement, ir.SetReg):
             return False
@@ -2031,7 +2052,8 @@ class FunctionWriter:
                                 return None    # (the start of a record, where the callee takes a place inside one)
                     if not defined:
                         if any(self.vars.def_name(statement, index) == name
-                               for index in self.vars.statement_defs(statement)):
+                               for index in self.vars.statement_defs(statement)) \
+                                and not self.walk_handed_back(statement, name, struct):
                             return None    # (a call or an instruction that sets it)
                         continue
                     if after is None or after[0] != struct:
@@ -2059,6 +2081,24 @@ class FunctionWriter:
         finally:
             self.current = writing
         return steps
+
+    def walk_handed_back(self, statement, name, struct):
+        """True where 'statement' is a call that sets 'name', a pointer that walks its 'struct' records, only by the
+        result it returns, a pointer to the start of one of them (Emitter.result_structs): the C takes the callee's
+        pointer (hit_box = player_car_write_hit_box(...)), or, a tail call, hands it on. memory.STATE_WALK_HANDBACKS;
+        False without it."""
+        if not memory.STATE_WALK_HANDBACKS or not isinstance(statement, (ir.Call, ir.TailCall)) \
+                or statement.target is None:
+            return False
+        target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+        returned = self.emitter.returned(target)
+        if returned is None or returned[0] != "r" or self.emitter.result_structs.get(target) != struct:
+            return False
+        if any(self.vars.def_name(statement, index) == name and index != returned[1]
+               for index in self.vars.statement_defs(statement)):
+            return False
+        self.emitter.walk_handbacks_used.add((self.entry, name))
+        return True
 
     def entry_offset_here(self, name, struct, offset):
         """True when 'name' is a parameter of the function that comes in 'offset' bytes into a 'struct', less than
@@ -3279,6 +3319,9 @@ class FunctionWriter:
         counted = self.counted_move(node, shift, struct) or self.queue_record(node, struct, shift)
         if counted is not None:
             return counted
+        native = state_tables.record(self, node, struct) if not shift else None
+        if native is not None:
+            return native    # (by its number: memory.STATE_OFFSET_TABLES, STATE_SHIFTED_NUMBERS)
         if shift:
             if isinstance(base, ir.Const):
                 value = ir.Const((base.value + offset) & 0xFFFFFFFF, 32)
@@ -4848,6 +4891,9 @@ class FunctionWriter:
             link = self.link_element(base)
             if link is not None and link[1] == struct:
                 held, kept = link, True
+        if not kept and table is None and block is None and not base_offset and index is None:
+            native = state_tables.record(self, base, struct)    # (by its number: memory.STATE_OFFSET_TABLES)
+            block = (native[1:], None) if native is not None else None
         if table is not None:
             # a table of records by its name: hud_gauge_positions_3p[player].y
             pointer = table[0]
@@ -6991,6 +7037,8 @@ class Emitter:
         self.rings_used = set()           # the rings of pointers.RINGS a pointer is masked in (ring_value)
         self.below_used = set()           # the structures below others reached through UNDER_of (memory.STATE_BELOW)
         self.walk_records_used = set()    # the functions that read a field behind a walking pointer (memory.STATE_WALK_RECORDS)
+        self.walk_handbacks_used = set()    # (entry, name): a walking pointer a call sets (memory.STATE_WALK_HANDBACKS)
+        self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_records = {}      # kind -> [(member, offset, what, detail, count)]: the record kinds the loader

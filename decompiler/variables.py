@@ -42,7 +42,9 @@ The context registers are global variables and stay as they are, but for the one
 carry a value between functions are the global variable: the one with what the register held when the
 function started, the ones a call (or an interrupt) leaves in it, and the ones that reach code that reads
 it: a call, or the function's end (the code that runs next may read it). The rest, which the function
-works out and uses up itself, are locals. A web the caller can say more about
+works out and uses up itself, are locals. With memory.SCRATCH_HANDED, a call that takes the value as a C
+argument, or hands it back as a C result, to or from a function where the register is no global variable,
+carries it in C, not in the global. A web the caller can say more about
 (hint: what its values are, an object the code reads fields through, a field it was read from, the
 parameter it is passed as) is named for it, with a number when the name repeats: object, object_2,
 kind; webs with the same name and width share a variable. symbols.txt can name any of them ("local" lines): by the address of an instruction that writes it,
@@ -99,8 +101,13 @@ class Variables:
     def __init__(self, function, context, call_info, end_reads, entry_registers, after, live_in, hint=None,
                  entry_names=None, chosen=None, really_reads=None, fresh=None, split=False, passes_only=None,
                  reads_input=None, scratch_context=None, context_effects=None, context_names=None,
-                 returned_value=None, new_kind=None, own_values=None):
+                 returned_value=None, new_kind=None, own_values=None, scratch_handed=None):
         self.function = function
+        # call -> the scratch context registers it takes or hands back as C values only, not through the global
+        # (emit.FunctionWriter.scratch_handed, with memory.SCRATCH_HANDED; None without it); the roots of the webs that
+        # are locals for it
+        self.scratch_handed = scratch_handed
+        self.handed_locals = set()
         # statement -> True where an assignment gives its register a value of another kind than the one it works it
         # out from (a record's address from its index, the records after a record from the record): a new value,
         # not the same variable changed (emit.FunctionWriter.new_kind, with memory.ROM_LINK_RECORDS)
@@ -334,6 +341,12 @@ class Variables:
             self.webs.find(("entry", index))
         self.read = self.read_definitions()
         self.global_roots = self.crossing_webs()
+        if self.scratch_handed is not None:
+            handed = self.scratch_handed
+            self.scratch_handed = None
+            everything = self.crossing_webs()
+            self.scratch_handed = handed
+            self.handed_locals = (everything - self.global_roots) & {self.webs.find(item) for item in self.read}
         self.name_webs()
 
     def crossing_webs(self):
@@ -343,12 +356,22 @@ class Variables:
         for index in self.scratch_context & self.registers:
             found.add(self.webs.find(("entry", index)))
         for (statement_id, index), definition in self.defined.items():
-            if index in self.scratch_context and not isinstance(self.statement_of(statement_id), ir.SetReg):
+            if index in self.scratch_context and not isinstance(self.statement_of(statement_id), ir.SetReg) \
+                    and not self.handed(self.statement_of(statement_id), index, False):
                 found.add(self.webs.find(definition))
         for (statement_id, index), definitions in self.implicit.items():
-            if index in self.scratch_context:
+            if index in self.scratch_context and not self.handed(self.statement_of(statement_id), index, True):
                 found |= {self.webs.find(definition) for definition in definitions}
         return found
+
+    def handed(self, statement, index, read):
+        """True when call 'statement' takes scratch context register 'index' as a C argument or hands it back through
+        a pointer ('read'), or hands it back as a C result (not 'read'), with no function it may call having it as the
+        global variable (memory.SCRATCH_HANDED)."""
+        if self.scratch_handed is None or index not in self.scratch_handed(statement):
+            return False
+        arguments, handed_back = self.call_info(statement)
+        return index in (set(arguments) | set(handed_back) if read else set(handed_back))
 
     def read_definitions(self):
         """The definitions something reads: an expression of the function, a call that takes the register

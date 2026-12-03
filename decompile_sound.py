@@ -126,6 +126,11 @@ def configure():
     memory.STATE_KEPT_PLACES = False
     memory.STATE_WALK_RECORDS = False
     memory.STATE_ENTRY_OFFSETS = False
+    memory.STATE_COUNTS = frozenset()
+    memory.STATE_WALK_HANDBACKS = False
+    memory.STATE_OFFSET_TABLES = {}
+    memory.STATE_SHIFTED_NUMBERS = {}
+    memory.SCRATCH_HANDED = False
     memory.ROM_BYTE_COUNTS = {}
     memory.STATE_BYTE_COUNTS = {}
     memory.ROM_KIN = {}

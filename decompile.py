@@ -49,6 +49,7 @@ from decompiler import cleanup  # noqa: E402
 from decompiler import closed_lists  # noqa: E402
 from decompiler import conditions  # noqa: E402
 from decompiler import constants  # noqa: E402
+from decompiler import counted_places  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
@@ -62,6 +63,7 @@ from decompiler import preserved  # noqa: E402
 from decompiler import ranges  # noqa: E402
 from decompiler import rom_copies  # noqa: E402
 from decompiler import signatures  # noqa: E402
+from decompiler import state_tables  # noqa: E402
 from decompiler import structure  # noqa: E402
 from decompiler import stack  # noqa: E402
 from decompiler import table_places  # noqa: E402
@@ -1274,10 +1276,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     live_at_start = {}
     expressions.KEEP_SITES = {(spot, int(value[1:])) for (_, spot, value) in disassemble.load_names(SYMBOLS).local_structs
                               if spot != "entry" and value.startswith("r")}
+    counts = counted_places.places(disassemble.load_names(SYMBOLS).fields) if memory.STATE_COUNTS else {}
     for entry, function in built.items():
         expressions.drop_repacks(function, flow)
         after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
         expressions.tidy(function, flow, after, whole)
+        if counted_places.fold(function, counts):
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
         results_of_calls = call_results(function, found, flow)
         if expressions.propagate_constants(function, results_of_calls, signatures.CONTEXT) \
                 | expressions.fold_kept_constants(function, results_of_calls, signatures.CONTEXT):
@@ -1290,6 +1296,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             expressions.tidy(function, flow, after, whole)
         live_after[entry] = after
         live_at_start[entry] = start
+    counted_places.check(counts)
     # the bits known zero, with what every call passes and every way back hands back (knownbits.across):
     # of the functions the C has every call of
     results_of_calls = {entry: call_results(function, found, flow) for entry, function in built.items()}
@@ -2301,8 +2308,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("STATE_BELOW: no place below a structure of the state's is reached from a pointer the C keeps")
     if memory.STATE_ENTRY_OFFSETS and not emitter.param_offsets:
         raise SystemExit("STATE_ENTRY_OFFSETS: no parameter comes in past the start of its record")
+    if memory.SCRATCH_HANDED and not emitter.scratch_handed_used:
+        raise SystemExit("SCRATCH_HANDED: no web of a scratch context register is a local for a call that takes or "
+                         "hands it back in C")
     if memory.STATE_WALK_RECORDS and not emitter.walk_records_used:
         raise SystemExit("STATE_WALK_RECORDS: no field is read behind a pointer that walks its records")
+    if memory.STATE_WALK_HANDBACKS and not any(name in writers[entry].walks
+                                               for entry, name in emitter.walk_handbacks_used if entry in writers):
+        raise SystemExit("STATE_WALK_HANDBACKS: no call sets a pointer that walks its records")
+    state_tables.check_used(emitter)
     for struct, offset, _count in sorted(set(pointers.RINGS.values()) - emitter.rings_used):
         raise SystemExit(f"STATE_RINGS: no pointer into {struct}'s member at {offset:X} is masked as a ring's")
     for function, kind in sorted(pointers.SLOTS - emitter.slots_used):
@@ -2421,6 +2435,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     if found is None or found.group(1).strip().rpartition("->")[2].rpartition(".")[2] not in fields:
                         raise SystemExit(f"CODE_TABLES: {name} holds functions' numbers, read other than into a "
                                          f"code field: {line.strip()}")
+    state_tables.drop_unread(named, texts.values())
     named.drop_unread(texts.values())
     emitter.layouts.drop_unread(texts.values())
     object_places = []
