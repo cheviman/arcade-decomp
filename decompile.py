@@ -1372,6 +1372,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if kind not in known.rom_structs or how not in ("proved", "data"):
             raise SystemExit(f"ROM_BYTE_COUNTS: ({function}, {kind}): {kind} is no kind of the program ROM's, or {how} is "
                              "neither \"proved\" nor \"data\"")
+    if memory.STATE_ENTRY_OFFSETS and not memory.STATE_WALK_RECORDS:
+        raise SystemExit("STATE_ENTRY_OFFSETS: without STATE_WALK_RECORDS")
     if memory.STATE_BELOW and (not pointers.BELOW or any(
             memory.below_pairs(above, size, under) is None for above, (size, under) in pointers.BELOW.items())):
         raise SystemExit("STATE_BELOW: a structure pointers.BELOW names has a block of memory.STATE_BLOCKS with no "
@@ -2074,7 +2076,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STATE is not None:
         # the parameters and results that are C pointers, from each function's own code, before any call to
         # it is written; then each function's pointers again, its parameters among them
-        emitter.param_structs, emitter.result_structs = {}, {}
+        emitter.param_structs, emitter.result_structs, emitter.param_offsets = {}, {}, {}
         for entry, writer in writers.items():
             params, result = writer.signature_pointers()
             if params:
@@ -2297,6 +2299,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"{option}: {function} has no such pointer to {kind}")
     if memory.STATE_BELOW and not emitter.below_used:
         raise SystemExit("STATE_BELOW: no place below a structure of the state's is reached from a pointer the C keeps")
+    if memory.STATE_ENTRY_OFFSETS and not emitter.param_offsets:
+        raise SystemExit("STATE_ENTRY_OFFSETS: no parameter comes in past the start of its record")
     if memory.STATE_WALK_RECORDS and not emitter.walk_records_used:
         raise SystemExit("STATE_WALK_RECORDS: no field is read behind a pointer that walks its records")
     for struct, offset, _count in sorted(set(pointers.RINGS.values()) - emitter.rings_used):

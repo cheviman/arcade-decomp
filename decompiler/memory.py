@@ -283,6 +283,10 @@ STATE_KEPT_PLACES = False
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
 STATE_WALK_RECORDS = False
+# True (with STATE_WALK_RECORDS): a parameter that walks its records may come in past its record's start (screen + 40,
+# car_hit_box + 2): the C passes the record, and every caller's pointer has to be as far into a record of its kind.
+# Empty: such a parameter is no pointer
+STATE_ENTRY_OFFSETS = False
 # the structures of the state's records in arrays (a queue, a ring) with one ROM field each, "STRUCT.MEMBER" in
 # ROM_FIELDS: the host part is an array for each of the state's, and a record of one by its number is its address in
 # the C (&screen->unpack_queue[unpack_write_place]). The link may lead to the program ROM's data or to the state. Its

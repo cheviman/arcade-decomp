@@ -1592,6 +1592,19 @@ class FunctionWriter:
                                 for place in map(self.state_place, places)):
                     walked.add(name)
                     interior.add(name)
+            if memory.STATE_ENTRY_OFFSETS and memory.STATE_WALK_RECORDS and not with_params:
+                handed = self.entry_offset_arguments()
+                for name, places in pointed.items():
+                    # (one a call hands to a parameter that comes in past a record's start, which every definition
+                    # leaves inside a record of that structure: a pointer to it, walking its record)
+                    if name in kinds or name in walked or name in mixed or name in excluded \
+                            or name in other_definitions or name not in handed:
+                        continue
+                    places = [self.state_place(place) for place in places]
+                    if all(place is not None and place[0] == handed[name] for place in places):
+                        kinds[name] = handed[name]
+                        walked.add(name)
+                        interior.add(name)
             while True:
                 added = False
                 known = dict(kinds)
@@ -1658,6 +1671,8 @@ class FunctionWriter:
                     del kinds[name]
             else:
                 walks[name] = steps
+        if with_params:
+            self.signature_walks = set(walks)
         if not with_params:
             self.walks = walks
             # (a parameter the signature makes a pointer is one, whatever this way of writing it says)
@@ -1979,7 +1994,8 @@ class FunctionWriter:
                         kind = before.get(hit[2].index)
                         if hit[0] != struct or kind is None or kind[0] != struct or kind[1] != hit[3]:
                             return None
-                        if typed_parameter and not has_moved and hit[3] != 0:
+                        if typed_parameter and not has_moved and hit[3] != 0 \
+                                and not self.entry_offset_here(name, struct, hit[3]):
                             return None
                         bases += 1
                     defined = isinstance(statement, ir.SetReg) and self.vars.def_name(statement, statement.index) == name
@@ -2011,6 +2027,8 @@ class FunctionWriter:
                             here = kind[1] % size if memory.STATE_WALK_RECORDS else kind[1]
                             if here and not self.walk_read_here(statement, index, struct, here):
                                 return None
+                            if not here and self.entry_offset_of(statement, index):
+                                return None    # (the start of a record, where the callee takes a place inside one)
                     if not defined:
                         if any(self.vars.def_name(statement, index) == name
                                for index in self.vars.statement_defs(statement)):
@@ -2024,7 +2042,8 @@ class FunctionWriter:
                     kind = before.get(step.index)
                     if kind is None or kind[0] != struct:
                         return None
-                    if typed_parameter and not has_moved and kind[1] != 0:
+                    if typed_parameter and not has_moved and kind[1] != 0 \
+                            and not self.entry_offset_here(name, struct, kind[1]):
                         return None
                     moved = kind[1] + distance - after[1]
                     if memory.STATE_WALK_RECORDS:
@@ -2041,6 +2060,59 @@ class FunctionWriter:
             self.current = writing
         return steps
 
+    def entry_offset_here(self, name, struct, offset):
+        """True when 'name' is a parameter of the function that comes in 'offset' bytes into a 'struct', less than
+        one record, as pointers.py's notes say at its first statement (memory.STATE_ENTRY_OFFSETS)."""
+        if not (memory.STATE_ENTRY_OFFSETS and memory.STATE_WALK_RECORDS) or not 0 < offset < pointers.STRUCTS[struct]:
+            return False
+        return self.entry_offsets().get(name) == (struct, offset)
+
+    def entry_offsets(self):
+        """{name: (structure, offset)} of the parameters that pointers.py's notes put past the start of a record of
+        the state's at the function's first statement."""
+        moves = getattr(self.fields, "moves", None)
+        block = self.function.blocks[self.function.entry]
+        first = (block.statements + ([block.end] if block.end is not None else []))[:1]
+        if not moves or not first:
+            return {}
+        before = moves.get(id(first[0]), ({}, None))[0]
+        found = {}
+        for value in self.params:
+            if value[0] != "r":
+                continue
+            kind = self.state_place(before.get(value[1]))
+            name = self.vars.entry_name(value[1])
+            if name is not None and kind is not None and kind[0] in pointers.STRUCTS and kind[1]:
+                found[name] = (kind[0], kind[1])
+        return found
+
+    def entry_offset_arguments(self):
+        """{name: structure} of the function's variables that a call hands to a parameter which comes in past the
+        start of a record of that structure (Emitter.param_offsets); a name handed to two structures is left out."""
+        found, writing = {}, self.current
+        try:
+            for block in self.function.blocks.values():
+                for statement in block.statements + ([block.end] if block.end is not None else []):
+                    if not isinstance(statement, (ir.Call, ir.TailCall)) or statement.target is None:
+                        continue
+                    target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+                    for index in self.emitter.param_offsets.get(target, {}):
+                        self.current = statement
+                        name = self.vars.implicit_name(statement, index)
+                        if name is not None:
+                            found.setdefault(name, set()).add(self.emitter.param_structs[target][index])
+        finally:
+            self.current = writing
+        return {name: structs.pop() for name, structs in found.items() if len(structs) == 1}
+
+    def entry_offset_of(self, statement, index):
+        """How far into its record the callee of the call 'statement' takes the pointer in register 'index'
+        (memory.STATE_ENTRY_OFFSETS, Emitter.param_offsets); 0 for any other."""
+        if not isinstance(statement, (ir.Call, ir.TailCall)) or statement.target is None:
+            return 0
+        target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+        return self.emitter.param_offsets.get(target, {}).get(index, 0)
+
     def walk_read_here(self, statement, index, struct, offset):
         """True when 'statement', a call or a block end that reads register 'index' where a pointer that
         walks a 'struct' points 'offset' bytes past its start, can take the address of the field there
@@ -2052,6 +2124,10 @@ class FunctionWriter:
             if statement.target is None:
                 return False
             target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+            if self.emitter.param_offsets.get(target, {}).get(index):
+                # (a callee that takes it as far into a record of its kind: the C pointer, at the record)
+                return self.emitter.param_structs.get(target, {}).get(index) == struct \
+                    and self.emitter.param_offsets[target][index] == offset
             if self.emitter.param_structs.get(target, {}).get(index) is not None \
                     and (self.emitter.names[target], index) not in memory.ANY_PARAMETERS:
                 return False    # (but one that takes any pointer: the place's, as it is)
@@ -2233,6 +2309,10 @@ class FunctionWriter:
             name = self.vars.entry_name(value[1])
             if name is not None and name == self.emitter.param_name(self.entry, value) and name in kinds:
                 params[value[1]] = kinds[name]
+                entering = self.entry_offsets().get(name)
+                if memory.STATE_ENTRY_OFFSETS and memory.STATE_WALK_RECORDS and entering is not None \
+                        and entering[0] == kinds[name] and name in getattr(self, "signature_walks", ()):
+                    self.emitter.param_offsets.setdefault(self.entry, {})[value[1]] = entering[1]
         result = None
         if self.returned is not None and self.returned[0] == "r":
             found = set()
@@ -2241,6 +2321,8 @@ class FunctionWriter:
                 if isinstance(block.end, ir.Return):
                     self.current = block.end
                     found.add(kinds.get(self.register_value(self.returned[1])))
+                    if memory.STATE_ENTRY_OFFSETS and memory.STATE_WALK_RECORDS and self.walk_offset(self.returned[1]):
+                        found.add(None)    # (a place inside a record: no pointer to one)
                 elif isinstance(block.end, ir.TailCall):
                     found.add(None)    # (what another function hands back: its own type)
             self.current = writing
@@ -6281,6 +6363,17 @@ class FunctionWriter:
                 continue
             if wanted is not None:
                 # (the callee takes a pointer)
+                entering = self.emitter.param_offsets.get(target, {}).get(value[1], 0)
+                if entering:
+                    # (one that comes in that far into a record of its kind: the record)
+                    if name in self.walks and self.local_pointers.get(name) == wanted \
+                            and self.walk_offset(value[1]) == entering:
+                        values.append(name)
+                    else:
+                        place = self.walk_place(name, value[1]) if name in self.walks else \
+                            f"address_of({name})" if name in self.local_pointers else name
+                        values.append(f"{self.pointer_from(wanted)}({place} - 0x{entering:X}u)")
+                    continue
                 values.append(state_places.argument(self, self.pointer_argument(name, wanted), value[1], wanted))
                 continue
             if name in self.walks:
@@ -6968,6 +7061,7 @@ class Emitter:
         return self.register_names.get(index, register_name(index))
 
     param_structs = {}     # entry -> {register: structure}: the parameters that are C pointers
+    param_offsets = {}     # entry -> {register: offset}: of those, the ones the V70 passes that far into the record
     result_structs = {}    # entry -> structure: the result that is a C pointer
 
     def pointer_struct(self, index):
