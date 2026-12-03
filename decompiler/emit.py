@@ -414,7 +414,12 @@ class Names:
         its record (FunctionWriter.walk_steps), where a place of the record starts there
         (address_of(&group->item_list_offset)); None for any other node, or past the record."""
         writer = self.writer
-        if not isinstance(node, ir.Reg) or not writer.walks:
+        if not isinstance(node, ir.Reg):
+            return None
+        if (memory.STATE_KEPT_PLACES or memory.STATE_BELOW) and (not writer.walks or (writer.kept_node(node) or
+                                                                                    (None,))[0] not in writer.walks):
+            return writer.kept_place(node, distance)
+        if not writer.walks:
             return None
         found = writer.kept_node(node)
         if found is None or found[0] not in writer.walks:
@@ -2082,6 +2087,77 @@ class FunctionWriter:
                 return f"{layouts.names[struct][start]}[{(offset - start) // width}]"
         return None
 
+    def member_path(self, struct, offset):
+        """walk_member() through the structures inside 'struct' too (object_lists[0].objects[0]); None where
+        nothing starts there."""
+        direct = self.walk_member(struct, offset)
+        if direct is not None:
+            return direct
+        for start, (name, inner, count) in self.emitter.layouts.nested.get(struct, {}).items():
+            size = pointers.STRUCTS.get(inner, 0)
+            if size and start <= offset < start + size * count:
+                inside = self.member_path(inner, (offset - start) % size)
+                if inside is None:
+                    return None
+                return name + (f"[{(offset - start) // size}]" if count > 1 else "") + "." + inside
+        return None
+
+    def record_place(self, owner, offset, wanted):
+        """C for the 'wanted' structure that starts 'offset' bytes into an 'owner', a member of it or one
+        inside those ("object_lists[1]"); None where none starts there."""
+        for start, (name, inner, count) in self.emitter.layouts.nested.get(owner, {}).items():
+            size = pointers.STRUCTS.get(inner, 0)
+            if size and start <= offset < start + size * count:
+                here = name + (f"[{(offset - start) // size}]" if count > 1 else "")
+                rest = (offset - start) % size
+                if not rest and inner == wanted:
+                    return here
+                deeper = self.record_place(inner, rest, wanted)
+                return f"{here}.{deeper}" if deeper is not None else None
+        return None
+
+    def below_record(self, name, own, offset, wanted):
+        """C for a pointer to the 'wanted' structure 'offset' (below 0) bytes from where 'name', a pointer the C
+        keeps to an 'own', points, in the structure pointers.BELOW says is below it (memory.STATE_BELOW):
+        object_area_of(screen), &object_area_of(screen)->object_lists[0]; None elsewhere."""
+        if not memory.STATE_BELOW or own not in pointers.BELOW or offset >= 0:
+            return None
+        size, under = pointers.BELOW[own]
+        if -offset > size:
+            return None
+        if size + offset == 0 and under == wanted:
+            self.emitter.below_used.add(under)
+            return f"{under}_of({name})"
+        path = self.record_place(under, size + offset, wanted)
+        if path is None:
+            return None
+        self.emitter.below_used.add(under)
+        return f"&{under}_of({name})->{path}"
+
+    def kept_place(self, node, distance):
+        """C for the address 'distance' bytes on from where 'node', a pointer the C keeps to a structure of the
+        state's that does not walk it, points (memory.STATE_KEPT_PLACES): the place's by its name; below it
+        (pointers.BELOW, memory.STATE_BELOW), the place's in the structure below through UNDER_of(). None
+        elsewhere."""
+        found = self.kept_node(node)
+        if found is None or found[1] in pointers.ROM_STRUCTS or found[1] in pointers.BOARD_STRUCTS \
+                or found[1] in pointers.ELEMENTS or found[1] not in pointers.STRUCTS:
+            return None
+        name, struct = found
+        if distance < 0 and memory.STATE_BELOW and struct in pointers.BELOW:
+            size, under = pointers.BELOW[struct]
+            if -distance > size:
+                return None
+            self.emitter.below_used.add(under)
+            path = self.member_path(under, size + distance) if size + distance else None
+            if size + distance and path is None:
+                return None
+            return f"address_of(&{under}_of({name})->{path})" if path else f"address_of({under}_of({name}))"
+        if memory.STATE_KEPT_PLACES and 0 < distance < pointers.STRUCTS[struct]:
+            path = self.member_path(struct, distance)
+            return f"address_of(&{name}->{path})" if path is not None else None
+        return None
+
     def walk_place(self, name, index):
         """C for the address the original holds in 'name', a pointer that walks its record (walk_steps), read
         from register 'index' at the statement being written: its record's where it points at the start
@@ -3008,7 +3084,8 @@ class FunctionWriter:
             if own == struct and offset % size == 0:
                 count = offset // size
                 return name if not count else f"{name} + {count}" if count > 0 else f"{name} - {-count}"
-            inside = self.place_in(name, own, base, offset, struct) if offset >= 0 else None
+            inside = self.place_in(name, own, base, offset, struct) if offset >= 0 \
+                else self.below_record(name, own, offset, struct)
             if inside is not None:
                 return inside
         if pointers.RINGS and struct in pointers.RINGS:
@@ -3231,6 +3308,15 @@ class FunctionWriter:
             if inside is not None and inside.endswith("[0]"):
                 counted = self.byte_counts(others, struct)
                 return f"&{name}->{inside[:-3]}[{counted}]" if counted is not None else None
+            if moved < 0 and memory.STATE_BELOW and own in pointers.BELOW and -moved <= pointers.BELOW[own][0]:
+                # (an array of the structure below the one the pointer points at: object_area_of(screen)->objects)
+                below, under = pointers.BELOW[own]
+                inside = self.emitter.layouts.member_at(under, below + moved, struct)
+                if inside is not None and inside.endswith("[0]"):
+                    counted = self.byte_counts(others, struct)
+                    if counted is not None:
+                        self.emitter.below_used.add(under)
+                        return f"&{under}_of({name})->{inside[:-3]}[{counted}]"
         return None
 
     def byte_counts(self, terms, struct):
@@ -4608,6 +4694,7 @@ class FunctionWriter:
         after = field[7] if len(field) > 7 else None    # ((struct, member): the records that follow a record of it)
         family = self.field_family(field)
         layouts = self.emitter.layouts
+        below_member = False    # (a record inside the structure below a kept pointer's: by its path, then '.')
         if base_offset and isinstance(base, ir.Op) and base.name == "add" and isinstance(base.args[0], ir.Const):
             # a constant place in the structure plus the rest: the structure's own address plus the rest
             base = ir.op("add", (ir.Const((base.args[0].value - base_offset) & 0xFFFFFFFF), base.args[1]), 32)
@@ -4678,7 +4765,22 @@ class FunctionWriter:
                 count = index.value & 0xFFFFFFFF
                 distance += (count - (1 << 32) if count & 0x80000000 else count) * pointers.STRUCTS[struct]
                 index = None
-            if distance:
+            moved_base, moved_by = base, 0
+            if memory.STATE_BELOW and isinstance(base, ir.Op) and base.name in ("add", "sub") \
+                    and isinstance(base.args[1], ir.Const) and isinstance(base.args[0], ir.Reg):
+                moved_base = base.args[0]
+                moved_by = base.args[1].value & 0xFFFFFFFF
+                moved_by -= (1 << 32) if moved_by & 0x80000000 else 0
+                moved_by = -moved_by if base.name == "sub" else moved_by
+            above = self.kept_node(moved_base) if memory.STATE_BELOW and distance + moved_by < 0 else None
+            below = self.below_record(above[0], above[1], distance + moved_by, struct) if above is not None else None
+            if below is not None and below.startswith("&") and index is None:
+                # (a record inside the structure below: object_area_of(screen)->object_lists[1].count)
+                pointer, below_member = below[1:], True
+            elif below is not None and not below.startswith("&"):
+                # (the structure below the one a pointer the C keeps points at: object_area_of(screen))
+                pointer = below
+            elif distance:
                 start = self.printer.wrap(self.printer.any(base), cprint.ADD)
                 pointer = f"{struct.upper()}({start} {'+' if distance > 0 else '-'} 0x{abs(distance):X}u)"
             else:
@@ -4707,7 +4809,9 @@ class FunctionWriter:
                 raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: struct {struct}'s member at {offset:X} read "
                                  f"as {bits} bits")
         element = struct in pointers.ELEMENTS
-        if kept:
+        if below_member:
+            member = "."
+        elif kept:
             if index is not None:
                 pointer = f"{pointer}[{self.record_number(index)}]"
                 member = "."
@@ -5492,6 +5596,10 @@ class FunctionWriter:
                                              0xFF if value.name == "and" else 0)
                     if better is not None:
                         text, constant, bits = better
+                        if self.emitter.ram_fields:
+                            linked = self.state_link_bits(better[0], value.name, better[1])
+                            if linked is not None:
+                                return linked
                         symbol = {"and": "&=", "or": "|=", "xor": "^="}[value.name]
                         return f"{text} {symbol} {cprint.literal(constant, bits)};"
                 return self.compound(lvalue, value.name, right)
@@ -5549,6 +5657,40 @@ class FunctionWriter:
             return None
         text, constant, bits = better
         return f"{text} & {cprint.literal(constant, bits)}"
+
+    def state_link_bits(self, text, operation, constant):
+        """C for a link into the state (memory.RAM_FIELDS) that 'text' names, changed by 'operation' with
+        'constant' on its bits: the pointer moved to the record of the array of its records in the structure
+        that holds the link that the bits give, worked out at every record of it in every block of the state
+        (&area->object_lists[(host_of(area)->frame_list - area->object_lists) ^ 1]); None for a place that is no
+        such link. The decompile stops where the bits give no record of the array."""
+        field = self.rom_field(text)
+        if field is None or field[1] is not None or not self.emitter.state_link(None, field[2]):
+            return None
+        base, _family, member, kind, bias = field
+        owner = next(each[0] for each in self.emitter.record_fields if each[1] == member)
+        host = self.rom_host(base, None, member)
+        size = pointers.STRUCTS.get(kind, 0)
+        arrays = [(start, name, count) for start, (name, inner, count)
+                  in self.emitter.layouts.nested.get(owner, {}).items() if inner == kind and count > 1]
+        stop = SystemExit(f"RAM_FIELDS: {self.function.name}: {text} {operation} 0x{constant:X}: the bits of a link "
+                          f"into the state give no record of an array of {kind} in {owner}")
+        if operation != "xor" or bias or not size or len(arrays) != 1 or constant % size:
+            raise stop
+        start, name, count = arrays[0]
+        step = constant // size
+        blocks = [address + record * pointers.STRUCTS[owner]
+                  for address, _member, struct, records in memory.STATE_BLOCKS if struct == owner
+                  for record in range(records or 0)]
+        if not blocks:
+            raise stop
+        for block in blocks:
+            for number in range(count):
+                place = ((block + start + number * size) ^ constant) - block - start
+                if place % size or place // size != number ^ step or not 0 <= place // size < count:
+                    raise stop
+        array = f"{base}->{name}"
+        return f"{host} = &{array}[({host} - {array}) ^ {step}];"
 
     def whole_bits(self, address, bits, key, constant, fill):
         """For an operation with 'constant' on the access of 'bits' at 'address': the named field or
@@ -6727,6 +6869,7 @@ class Emitter:
         self.temps_used = set()
         self.slots_used = set()           # the pairs of memory.ROM_SLOTS a stack slot is of
         self.rings_used = set()           # the rings of pointers.RINGS a pointer is masked in (ring_value)
+        self.below_used = set()           # the structures below others reached through UNDER_of (memory.STATE_BELOW)
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_records = {}      # kind -> [(member, offset, what, detail, count)]: the record kinds the loader

@@ -1372,6 +1372,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if kind not in known.rom_structs or how not in ("proved", "data"):
             raise SystemExit(f"ROM_BYTE_COUNTS: ({function}, {kind}): {kind} is no kind of the program ROM's, or {how} is "
                              "neither \"proved\" nor \"data\"")
+    if memory.STATE_BELOW and (not pointers.BELOW or any(
+            memory.below_pairs(above, size, under) is None for above, (size, under) in pointers.BELOW.items())):
+        raise SystemExit("STATE_BELOW: a structure pointers.BELOW names has a block of memory.STATE_BLOCKS with no "
+                         "block of one record of the structure below it at that distance, or BELOW is empty")
     pointers.RINGS = {}
     for (struct, member), how in sorted(memory.STATE_RINGS.items()):
         ring_members = [(offset, inner, count) for (owner, offset), (name, inner, count) in known.members.items()
@@ -2291,6 +2295,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for option, used in (("ROM_OWN_POINTERS", emitter.own_pointers_used), ("ROM_TEMPS", emitter.temps_used)):
         for function, kind in sorted(getattr(memory, option) - used):
             raise SystemExit(f"{option}: {function} has no such pointer to {kind}")
+    if memory.STATE_BELOW and not emitter.below_used:
+        raise SystemExit("STATE_BELOW: no place below a structure of the state's is reached from a pointer the C keeps")
     for struct, offset, _count in sorted(set(pointers.RINGS.values()) - emitter.rings_used):
         raise SystemExit(f"STATE_RINGS: no pointer into {struct}'s member at {offset:X} is masked as a ring's")
     for function, kind in sorted(pointers.SLOTS - emitter.slots_used):

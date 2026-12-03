@@ -271,6 +271,14 @@ STATE_INTERIOR_SETS = False
 # arrays the code walks as rings, within their 64 KB page, back to the start by masks of the address (the screen's
 # sprite places, & EFFF). The member's count a power of two. Empty: none
 STATE_RINGS = {}
+# True: a place of the structure pointers.BELOW says is below a structure of the state's, reached from a pointer the
+# C keeps to that structure, is through UNDER_of(pointer) (object_area_of(screen)->next_list), a function ram.h has,
+# made of STATE_BLOCKS (each block of the structure above has one of the structure below at BELOW's distance)
+STATE_BELOW = False
+# True: the address of a place of a structure of the state's that the code makes as a pointer the C keeps to it plus a
+# constant, where something starts there, is the address of that place by its name (address_of(&screen->road_segments[0]),
+# not address_of(screen) + 0x2000u)
+STATE_KEPT_PLACES = False
 # the structures of the state's records in arrays (a queue, a ring) with one ROM field each, "STRUCT.MEMBER" in
 # ROM_FIELDS: the host part is an array for each of the state's, and a record of one by its number is its address in
 # the C (&screen->unpack_queue[unpack_write_place]). The link may lead to the program ROM's data or to the state. Its
@@ -547,6 +555,37 @@ def small(index):
         return True
     return False
 
+
+
+def below_pairs(above, size, under):
+    """[(block above, block below)] of STATE_BLOCKS' members for a structure 'above' with 'under' 'size' bytes below
+    it (pointers.BELOW); None where a block of it has no block of one record of 'under' there."""
+    blocks = {address: (member, struct, count) for address, member, struct, count in STATE_BLOCKS}
+    pairs = []
+    for address, member, struct, count in STATE_BLOCKS:
+        if struct != above:
+            continue
+        found = blocks.get(address - size)
+        if count != 1 or found is None or found[1] != under or found[2] != 1:
+            return None
+        pairs.append((member, found[0]))
+    return pairs or None
+
+
+def below_functions():
+    """ram.h's UNDER_of(above) for each pair of pointers.BELOW (STATE_BELOW): the block below the block the pointer
+    points at; board_outside for any other place."""
+    if not STATE_BELOW:
+        return []
+    lines = []
+    for above, (size, under) in sorted(pointers.BELOW.items()):
+        pairs = below_pairs(above, size, under)
+        lines += ["", f"/* the struct {under} below a struct {above} of the state's, 0x{size:X} bytes below it */",
+                  f"static inline struct {under} *{under}_of(const struct {above} *{above})", "{"]
+        for member, below in pairs:
+            lines += [f"\tif ({above} == &{STATE}->{member})", f"\t\treturn &{STATE}->{below};"]
+        lines += [f"\tboard_outside(address_of({above}));", "}"]
+    return lines
 
 class Item:
     def __init__(self, address, name, bits, signed=False):
@@ -1134,7 +1173,7 @@ class Memory:
                   f"_Static_assert(sizeof(struct {STATE}) == 0x{end - start:X}, \"struct {STATE} is the work RAM\");"]
         lines += [f"_Static_assert(offsetof(struct {STATE}, {member}) == 0x{address - start:X}, "
                   f"\"{member} at its place in the work RAM\");" for address, _, _, member in blocks]
-        return lines + [f"extern struct {STATE} *{STATE};"]
+        return lines + [f"extern struct {STATE} *{STATE};"] + below_functions()
 
     def host_items(self):
         return sorted((item for item in self.state_items() if item.host), key=lambda item: item.address)
