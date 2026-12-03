@@ -2297,6 +2297,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"{option}: {function} has no such pointer to {kind}")
     if memory.STATE_BELOW and not emitter.below_used:
         raise SystemExit("STATE_BELOW: no place below a structure of the state's is reached from a pointer the C keeps")
+    if memory.STATE_WALK_RECORDS and not emitter.walk_records_used:
+        raise SystemExit("STATE_WALK_RECORDS: no field is read behind a pointer that walks its records")
     for struct, offset, _count in sorted(set(pointers.RINGS.values()) - emitter.rings_used):
         raise SystemExit(f"STATE_RINGS: no pointer into {struct}'s member at {offset:X} is masked as a ring's")
     for function, kind in sorted(pointers.SLOTS - emitter.slots_used):

@@ -1997,6 +1997,8 @@ class FunctionWriter:
                         return None
                     if len(reads) > bases + (step is not None):
                         kind = before.get(reads[0].index)
+                        if kind is not None and memory.STATE_WALK_RECORDS:
+                            kind = (kind[0], kind[1] % size)    # (from the start of the record it is in)
                         if kind is None or kind[0] != struct or (kind[1] and self.walk_member(struct, kind[1]) is None):
                             return None
                     for index in self._implicit_reads.get(id(statement), ()):
@@ -2006,7 +2008,8 @@ class FunctionWriter:
                             kind = before.get(index)
                             if kind is None or kind[0] != struct:
                                 return None    # (a call, or the end of the function, that reads it)
-                            if kind[1] and not self.walk_read_here(statement, index, struct, kind[1]):
+                            here = kind[1] % size if memory.STATE_WALK_RECORDS else kind[1]
+                            if here and not self.walk_read_here(statement, index, struct, here):
                                 return None
                     if not defined:
                         if any(self.vars.def_name(statement, index) == name
@@ -2016,7 +2019,7 @@ class FunctionWriter:
                     if after is None or after[0] != struct:
                         return None
                     if step is None:
-                        steps[id(statement)] = ("set", after[1])
+                        steps[id(statement)] = ("set", after[1] % size if memory.STATE_WALK_RECORDS else after[1])
                         continue
                     kind = before.get(step.index)
                     if kind is None or kind[0] != struct:
@@ -2024,6 +2027,8 @@ class FunctionWriter:
                     if typed_parameter and not has_moved and kind[1] != 0:
                         return None
                     moved = kind[1] + distance - after[1]
+                    if memory.STATE_WALK_RECORDS:
+                        moved = kind[1] % size + distance - after[1] % size    # (the records the C pointer moves)
                     if moved % size and (not typed_parameter or not memory.TYPED_POINTERS
                                          or self.walk_member(struct, moved % size) is None):
                         return None
@@ -2060,7 +2065,21 @@ class FunctionWriter:
         being written (pointers.py's notes); 0 where they say nothing."""
         moves = getattr(self.fields, "moves", None)
         kind = self.state_place(moves.get(id(self.current), ({}, None))[0].get(index) if moves else None)
+        if kind is not None and memory.STATE_WALK_RECORDS and pointers.STRUCTS.get(kind[0]):
+            return kind[1] % pointers.STRUCTS[kind[0]]    # (from the start of the record the C pointer is at)
         return kind[1] if kind is not None else 0
+
+    def walk_record(self, index):
+        """How many records past the one the notes count from the V70's pointer in register 'index' is, at the
+        statement being written (memory.STATE_WALK_RECORDS): the C pointer is that many on, so a field the notes
+        place in the first is name[-k]. 0 without the option."""
+        if not memory.STATE_WALK_RECORDS:
+            return 0
+        moves = getattr(self.fields, "moves", None)
+        kind = self.state_place(moves.get(id(self.current), ({}, None))[0].get(index) if moves else None)
+        if kind is None or not pointers.STRUCTS.get(kind[0]):
+            return 0
+        return kind[1] // pointers.STRUCTS[kind[0]]
 
     def walk_member(self, struct, offset):
         """C for the place 'offset' bytes into a 'struct' (past its start) where something starts: a
@@ -4695,6 +4714,7 @@ class FunctionWriter:
         family = self.field_family(field)
         layouts = self.emitter.layouts
         below_member = False    # (a record inside the structure below a kept pointer's: by its path, then '.')
+        behind_record = False    # (a record behind a walking pointer's: name[-k], then '.')
         if base_offset and isinstance(base, ir.Op) and base.name == "add" and isinstance(base.args[0], ir.Const):
             # a constant place in the structure plus the rest: the structure's own address plus the rest
             base = ir.op("add", (ir.Const((base.args[0].value - base_offset) & 0xFFFFFFFF), base.args[1]), 32)
@@ -4752,6 +4772,13 @@ class FunctionWriter:
         elif kept:
             # through a pointer the C keeps (current_object->handler, object->state)
             pointer = held[0]
+            behind = self.walk_record(base.index) if walking else 0
+            if behind:
+                # (a record behind the one the C pointer, which follows the V70's, is at: digit_record[-1].width)
+                if index is not None:
+                    raise SystemExit(f"STATE_WALK_RECORDS: {self.function.name}: a record by its number behind {pointer}")
+                pointer, behind_record = f"{pointer}[{-behind}]", True
+                self.emitter.walk_records_used.add(self.function.name)
         elif block is not None:
             # a block of the game's state (game->screen_1.unpack_state), a record of one by its number
             # (game->race_copies[player].model)
@@ -4809,7 +4836,7 @@ class FunctionWriter:
                 raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: struct {struct}'s member at {offset:X} read "
                                  f"as {bits} bits")
         element = struct in pointers.ELEMENTS
-        if below_member:
+        if below_member or behind_record:
             member = "."
         elif kept:
             if index is not None:
@@ -6870,6 +6897,7 @@ class Emitter:
         self.slots_used = set()           # the pairs of memory.ROM_SLOTS a stack slot is of
         self.rings_used = set()           # the rings of pointers.RINGS a pointer is masked in (ring_value)
         self.below_used = set()           # the structures below others reached through UNDER_of (memory.STATE_BELOW)
+        self.walk_records_used = set()    # the functions that read a field behind a walking pointer (memory.STATE_WALK_RECORDS)
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_records = {}      # kind -> [(member, offset, what, detail, count)]: the record kinds the loader

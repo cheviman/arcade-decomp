@@ -279,6 +279,10 @@ STATE_BELOW = False
 # constant, where something starts there, is the address of that place by its name (address_of(&screen->road_segments[0]),
 # not address_of(screen) + 0x2000u)
 STATE_KEPT_PLACES = False
+# True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
+# is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
+# name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
+STATE_WALK_RECORDS = False
 # the structures of the state's records in arrays (a queue, a ring) with one ROM field each, "STRUCT.MEMBER" in
 # ROM_FIELDS: the host part is an array for each of the state's, and a record of one by its number is its address in
 # the C (&screen->unpack_queue[unpack_write_place]). The link may lead to the program ROM's data or to the state. Its

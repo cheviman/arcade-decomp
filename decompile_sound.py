@@ -124,6 +124,7 @@ def configure():
     memory.STATE_RINGS = {}
     memory.STATE_BELOW = False
     memory.STATE_KEPT_PLACES = False
+    memory.STATE_WALK_RECORDS = False
     memory.ROM_BYTE_COUNTS = {}
     memory.STATE_BYTE_COUNTS = {}
     memory.ROM_KIN = {}
