@@ -396,7 +396,7 @@ class Names:
     def slot(self, node):
         name = self.writer.slot_name(node)
         if node.offset != 0 and self.writer.slot_kind(node.offset) is not None:
-            if memory.ROM_SLOTS and self.writer.slot_record(node.offset)[1]:
+            if pointers.SLOTS and self.writer.slot_record(node.offset)[1]:
                 raise SystemExit(f"ROM_SLOTS: {self.writer.function.name}: {name}, a pointer into its record, read as "
                                  "a number")
             return f"address_of({name})", 32    # (a slot that holds a pointer, read as the address the original holds)
@@ -958,6 +958,30 @@ CONTROL_PATTERN = "\x01([^\x01]*)\x01"
 TESTED_CALL = "\x02call"    # the leaf that stands for the call an if tests, in its condition (condition_text)
 
 
+def ring_evaluate(node, index, address, constants):
+    """The number 'node' works out with register 'index' at 'address' and the other registers at their
+    'constants'; None for an operation this does not know."""
+    if isinstance(node, ir.Reg):
+        return address if node.index == index else constants.get(node.index)
+    if isinstance(node, ir.Const):
+        return node.value
+    if not isinstance(node, ir.Op):
+        return None
+    values = [ring_evaluate(arg, index, address, constants) for arg in node.args]
+    if any(value is None for value in values):
+        return None
+    mask = (1 << node.bits) - 1
+    name = node.name
+    if name in ("zext", "trunc", "fits"):
+        return values[0] & ((1 << node.args[0].bits) - 1) & mask
+    operations = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "and": lambda a, b: a & b,
+                  "or": lambda a, b: a | b, "xor": lambda a, b: a ^ b, "shl": lambda a, b: a << b,
+                  "shr": lambda a, b: a >> b}
+    if name not in operations or len(values) != 2:
+        return None
+    return operations[name](values[0], values[1]) & mask
+
+
 class FunctionWriter:
     def __init__(self, emitter, function, after, fields=None, live_in=frozenset()):
         self.emitter = emitter
@@ -1476,6 +1500,7 @@ class FunctionWriter:
         if memory.STATE is None:
             return {}
         found, mixed, walked = {}, set(), set()
+        interior = set()    # (the ones only a definition past their record's start makes walk: they may stay pointers)
         excluded = {self.vars.entry_name(value[1]) for value in self.params + self.results if value[0] == "r"}
         excluded |= {self.emitter.param_name(self.entry, value) for value in self.params + self.results}
         # (the parameters the function's signature makes pointers: Emitter.param_structs; all of them where
@@ -1554,6 +1579,14 @@ class FunctionWriter:
                             definitions.setdefault(name, []).append((("handback", result), {}))
                         elif not self.rom_result_gone(statement, index):
                             other_definitions.add(name)
+            for name, places in pointed.items():
+                # (a definition that leaves it pointing past its record's start, at a field: it walks the record)
+                if name in kinds and name not in walked and memory.STATE_INTERIOR_SETS \
+                        and kinds[name] not in pointers.ROM_STRUCTS and kinds[name] not in pointers.BOARD_STRUCTS \
+                        and any(place is not None and place[0] == kinds[name] and place[1]
+                                for place in map(self.state_place, places)):
+                    walked.add(name)
+                    interior.add(name)
             while True:
                 added = False
                 known = dict(kinds)
@@ -1616,7 +1649,8 @@ class FunctionWriter:
             else:
                 steps = self.walk_steps(name, kinds[name], memory.TYPED_POINTERS and name in walk_parameters)
             if steps is None:
-                del kinds[name]
+                if name not in interior:
+                    del kinds[name]
             else:
                 walks[name] = steps
         if not with_params:
@@ -1884,6 +1918,14 @@ class FunctionWriter:
                 return inner
         return None
 
+    def state_place(self, place):
+        """(structure, offset) for 'place', where pointers.py notes an address of the state ('global', address)
+        that lies in a record of memory.STATE_BLOCKS (the innermost structure there holding it); 'place'
+        itself otherwise, and without STATE_INTERIOR_SETS."""
+        if not memory.STATE_INTERIOR_SETS or place is None or place[0] != "global":
+            return place
+        return pointers.state_place(self.emitter.layouts, memory.STATE_BLOCKS, place[1]) or place
+
     def walk_steps(self, name, struct, typed_parameter=False):
         """How the C keeps 'name', a variable of the function's own that points into a 'struct' past its
         start (a pointer that walks its record: it reads a field and moves on to the next), as a pointer to
@@ -1913,6 +1955,9 @@ class FunctionWriter:
                 for statement in block.statements + ([block.end] if block.end is not None else []):
                     self.current = statement
                     before, after = moves.get(id(statement), ({}, None))
+                    if memory.STATE_INTERIOR_SETS:
+                        before = {index: self.state_place(place) for index, place in before.items()}
+                        after = self.state_place(after)
                     # the fields the statement reaches through the variable: as far into its record as the
                     # variable points there
                     bases = 0
@@ -1997,8 +2042,9 @@ class FunctionWriter:
             if statement.target is None:
                 return False
             target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
-            if self.emitter.param_structs.get(target, {}).get(index) is not None:
-                return False
+            if self.emitter.param_structs.get(target, {}).get(index) is not None \
+                    and (self.emitter.names[target], index) not in memory.ANY_PARAMETERS:
+                return False    # (but one that takes any pointer: the place's, as it is)
             return not isinstance(statement, ir.TailCall) or self.emitter.result_structs.get(self.entry) is None
         if isinstance(statement, ir.Return):
             return self.returned != ("r", index) or self.emitter.result_structs.get(self.entry) is None
@@ -2008,7 +2054,7 @@ class FunctionWriter:
         """How far past the start of its record the pointer register 'index' holds points, at the statement
         being written (pointers.py's notes); 0 where they say nothing."""
         moves = getattr(self.fields, "moves", None)
-        kind = moves.get(id(self.current), ({}, None))[0].get(index) if moves else None
+        kind = self.state_place(moves.get(id(self.current), ({}, None))[0].get(index) if moves else None)
         return kind[1] if kind is not None else 0
 
     def walk_member(self, struct, offset):
@@ -2053,6 +2099,8 @@ class FunctionWriter:
         how, amount = walk
         if how == "set":
             text = self.pointer_value(statement.value, struct, -amount)
+            if text == name:
+                return []    # (a move within its record: a ring's pointer masked where it does not wrap)
             if struct in memory.ROM_BACK_LISTS and text.startswith(f"{name} - "):
                 return [f"{name} -= {text[len(name) + 3:]};"]
             return [self.pointer_moved(name, struct, text)]
@@ -2939,7 +2987,7 @@ class FunctionWriter:
         if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE and not shift:
             return table_places.pointer(self, node, struct)
         if isinstance(node, ir.Stack) and self.slot_kind(node.offset) == struct \
-                and not shift + (self.slot_record(node.offset)[1] if memory.ROM_SLOTS else 0):
+                and not shift + (self.slot_record(node.offset)[1] if pointers.SLOTS else 0):
             return self.slot_name(node)    # (a stack slot that holds a pointer of that kind)
         if isinstance(node, ir.Temp) and not shift and memory.ROM_TEMPS and self.temp_kind(node) == struct:
             return self.temp_name(node)    # (a temporary that is a pointer of that kind)
@@ -2963,6 +3011,10 @@ class FunctionWriter:
             inside = self.place_in(name, own, base, offset, struct) if offset >= 0 else None
             if inside is not None:
                 return inside
+        if pointers.RINGS and struct in pointers.RINGS:
+            ring = self.ring_value(node, struct, shift)
+            if ring is not None:
+                return ring
         if (self.emitter.rom_fields or self.emitter.record_fields) and isinstance(base, ir.Op) and base.name == "add":
             moved = self.rom_local_moved(base, offset, struct)
             if moved is not None:
@@ -3057,6 +3109,85 @@ class FunctionWriter:
             else:
                 value = base
         return f"{self.pointer_from(struct)}({self.stored(value, 32)})"
+
+    def ring_value(self, node, struct, shift):
+        """C for a pointer to a 'struct' of a ring of the state's (memory.STATE_RINGS) where 'node' is what the code
+        makes of a pointer the C keeps into it ('shift' bytes on: the start of the record it lands in): the same
+        pointer moved by records (sprite_place + 1), or, where the masks bring it back to the start, the record by
+        its number (&screen->sprite_places[(sprite_place - screen->sprite_places + 1) & 0xFFu]). Worked out at every
+        record of the ring of every record of the state that holds it, and the one past its last; None where any
+        does not land on the start of the record it says, or the value takes another register than constants."""
+        owner, start, count = pointers.RINGS[struct]
+        size = pointers.STRUCTS[struct]
+        before = getattr(self.fields, "moves", {}).get(id(self.current), ({}, None))[0]
+        registers = {}
+        for each in ir.walk(node):
+            if isinstance(each, ir.Reg):
+                registers.setdefault(each.index, each)
+        pointer = [index for index in registers if (before.get(index) or (None,))[0] == struct]
+        if len(pointer) != 1:
+            return None
+        index = pointer[0]
+        kept = self.kept_node(registers[index])
+        if kept is None or kept[1] != struct:
+            return None
+        inside = before[index][1]
+        constants = {}
+        for other, register in registers.items():
+            if other != index:
+                constants[other] = self.single_constant(register)
+                if constants[other] is None:
+                    return None
+        bases = [block + record * pointers.STRUCTS[owner] + start
+                 for block, _member, block_struct, records in memory.STATE_BLOCKS if block_struct == owner
+                 for record in range(records or 0)]
+        moved, wraps = None, False
+        for base in bases:
+            # (a record's start moved by whole records may be past the last, by less than the ring: the profile's
+            # evidence; anywhere in a record, a record of the ring)
+            for number in range(2 * count if not inside and not shift else count):
+                result = ring_evaluate(node, index, base + number * size + inside, constants)
+                if result is None:
+                    return None
+                place = (result + shift - base) & 0xFFFFFFFF
+                if place % size or place // size > 3 * count:
+                    return None
+                if moved is None:
+                    moved = place // size - number
+                if place // size == number + moved:
+                    continue
+                if place // size != (number + moved) % count:
+                    return None
+                wraps = True
+        context = [self.emitter.context_name(each) for each, kind in pointers.CONTEXT_KINDS.items()
+                   if kind[:2] == (owner, 0) and self.emitter.pointer_struct(each) == owner]
+        if moved is None or not bases or len(context) != 1:
+            return None
+        self.emitter.rings_used.add(pointers.RINGS[struct])
+        name = kept[0]
+        if not wraps:
+            return name if not moved else f"{name} + {moved}" if moved > 0 else f"{name} - {-moved}"
+        ring = f"{context[0]}->{self.emitter.layouts.nested[owner][start][0]}"
+        step = f" + {moved}" if moved > 0 else f" - {-moved}" if moved < 0 else ""
+        return f"&{ring}[({name} - {ring}{step}) & 0x{count - 1:X}u]"
+
+    def single_constant(self, register):
+        """The constant every definition of the variable 'register' is read from gives it, where it has one and
+        that is its only definition in the function; None otherwise."""
+        name = self.vars.use_name(register)
+        if name is None or name in {self.vars.entry_name(each) for each in self.vars.entry_registers}:
+            return None
+        values = set()
+        for block in self.function.blocks.values():
+            for statement in block.statements + ([block.end] if block.end is not None else []):
+                for index in self.vars.statement_defs(statement):
+                    if self.vars.def_name(statement, index) != name:
+                        continue
+                    if not isinstance(statement, ir.SetReg) or statement.index != index \
+                            or not isinstance(statement.value, ir.Const):
+                        return None
+                    values.add(statement.value.value)
+        return values.pop() if len(values) == 1 else None
 
     def counted_move(self, node, shift, struct):
         """C for a pointer to a 'struct' the code moves by a count of bytes that is whole records
@@ -3304,6 +3435,9 @@ class FunctionWriter:
         if pointers.RECORD_VALUES.get((own, offset), (None, None))[1] == struct:
             return f"{name}->{pointers.RECORD_VALUES[(own, offset)][0]}"    # (an array of its values)
         inside = layouts.member_at(own, offset, struct)
+        if inside is None and own == "object" and layouts.scoped_nested.get(own):
+            family = self.family_through(base, self.current)
+            inside = layouts.scoped_member_at(own, family, offset, struct) if family is not None else None
         if inside is not None and struct in memory.ROM_QUEUES and inside.endswith("[0]"):
             return f"{name}->{inside[:-3]}"    # (the first of the array's)
         if inside is not None:
@@ -3489,9 +3623,10 @@ class FunctionWriter:
         for statement in self.slot_stores(offset):
             kinds.add(self.link_value_kind(statement.value) if statement.bits == pointers.POINTER_BITS else None)
         kind = kinds.pop() if len(kinds) == 1 else None
-        if kind is None and memory.ROM_SLOTS:
+        if kind is None and pointers.SLOTS:
             kind = self.slot_record(offset)[0]
-        self.slot_kinds[offset] = kind if kind in pointers.ROM_STRUCTS else None
+        self.slot_kinds[offset] = kind if kind in pointers.ROM_STRUCTS \
+            or (self.function.name, kind) in memory.STATE_SLOTS else None
         return self.slot_kinds[offset]
 
     def temp_kind(self, temp):
@@ -3533,7 +3668,7 @@ class FunctionWriter:
             base, distance = constant_parts(statement.value)
             held = moves.get(id(statement), ({}, None))[0].get(base.index) if isinstance(base, ir.Reg) else None
             if held is None or len(held) != 2 or statement.bits != pointers.POINTER_BITS \
-                    or (self.function.name, held[0]) not in memory.ROM_SLOTS:
+                    or (self.function.name, held[0]) not in pointers.SLOTS:
                 return None, 0
             found.add((held[0], (held[1] + distance) % pointers.STRUCTS[held[0]]))
         if len(found) != 1:
@@ -4492,7 +4627,7 @@ class FunctionWriter:
         walking = isinstance(base, ir.Reg) and self.own_web(base) and self.vars.use_name(base) in self.walks
         held = self.kept_node(base) if (not base_offset or walking) and table is None and block is None else None
         kept = held is not None and held[1] == struct
-        if not kept and isinstance(base, ir.Stack) and memory.ROM_SLOTS and table is None and block is None \
+        if not kept and isinstance(base, ir.Stack) and pointers.SLOTS and table is None and block is None \
                 and self.slot_kind(base.offset) == struct and self.slot_record(base.offset) == (struct, base_offset):
             held, kept = (self.slot_name(base), struct), True    # (through a pointer kept on the stack)
         if not kept and isinstance(base, ir.Temp) and not base_offset and table is None and block is None \
@@ -4990,7 +5125,7 @@ class FunctionWriter:
             name = self.slot_name(ir.Stack(statement.offset, statement.bits))
             kind = self.slot_kind(statement.offset)
             if kind is not None:    # (a slot that holds a pointer)
-                inside = self.slot_record(statement.offset)[1] if memory.ROM_SLOTS else 0
+                inside = self.slot_record(statement.offset)[1] if pointers.SLOTS else 0
                 return [f"{name} = {self.pointer_value(statement.value, kind, -inside)};"]
             return [f"{name} = {self.stored(statement.value, statement.bits)};"]
         if isinstance(statement, ir.Store) and isinstance(statement.value, ir.Op)                 and statement.value.name in ("f.bits32", "f.bits64"):
@@ -6591,6 +6726,7 @@ class Emitter:
         self.own_pointers_used = set()    # the pairs of memory.ROM_OWN_POINTERS, and of ROM_TEMPS, the C has
         self.temps_used = set()
         self.slots_used = set()           # the pairs of memory.ROM_SLOTS a stack slot is of
+        self.rings_used = set()           # the rings of pointers.RINGS a pointer is masked in (ring_value)
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_records = {}      # kind -> [(member, offset, what, detail, count)]: the record kinds the loader

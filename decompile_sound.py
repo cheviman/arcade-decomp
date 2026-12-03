@@ -120,6 +120,8 @@ def configure():
     memory.ROM_FLAGS = {}
     memory.ROM_ANY = {}
     memory.ROM_SLOTS = frozenset()
+    memory.STATE_SLOTS = frozenset()
+    memory.STATE_RINGS = {}
     memory.ROM_BYTE_COUNTS = {}
     memory.STATE_BYTE_COUNTS = {}
     memory.ROM_KIN = {}

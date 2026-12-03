@@ -259,6 +259,18 @@ STATE_BYTE_COUNTS = {}
 # kind, the program ROM's, or to the same place of it, is that pointer (OutRunners' car_select_run: kept_setup = setup;
 # set_up_background(background); kept_setup->video_register_bits), not its address. Empty: none
 ROM_SLOTS = frozenset()
+# (function, kind): ROM_SLOTS' rule for the structures of the game's state (time_digits_draw keeps the next digit's
+# record on its stack across draw_object: saved_digit_record = digit_record + 1). Empty: none
+STATE_SLOTS = frozenset()
+# True: a pointer to a structure of the state's that a definition leaves pointing past its record's start, at a field
+# (load_settings' settings = &game->eeprom.settings.eeprom_write_count, the bytes the crc goes over), walks its
+# record: the C keeps the record's pointer, and the field's address where the code reads it (emit.walk_steps)
+STATE_INTERIOR_SETS = False
+# (structure, member): "proved", the evidence that every pointer to the member's records the code keeps points into
+# the member of the record of 'structure' a register the whole program shares points at (the current screen's):
+# arrays the code walks as rings, within their 64 KB page, back to the start by masks of the address (the screen's
+# sprite places, & EFFF). The member's count a power of two. Empty: none
+STATE_RINGS = {}
 # the structures of the state's records in arrays (a queue, a ring) with one ROM field each, "STRUCT.MEMBER" in
 # ROM_FIELDS: the host part is an array for each of the state's, and a record of one by its number is its address in
 # the C (&screen->unpack_queue[unpack_write_place]). The link may lead to the program ROM's data or to the state. Its

@@ -261,6 +261,9 @@ class Names(NamedTuple):
                             # place a record of the structure is, the pointer to which is 'name' ('self' lines)
     closed_lists: set = None    # the arrays of links that end with a 0, right after which one more record of the kind
                                 # they lead to lies ('elements ... closed')
+    scoped_members: dict = None  # (struct, family, offset) -> (name, structure, count): structures inside a family's
+                                 # view ('scoped STRUCT FAMILY OFFSET NAME INNER[N]'), whose fields are the family's
+                                 # (scoped) as NAME[i].FIELD
 
 
 def load_names(path, registers=None):
@@ -362,7 +365,7 @@ def load_names(path, registers=None):
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
                   set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {}, handbacks={}, variants={},
-                  variant_fields={}, aliases={}, tops={}, selfs={}, closed_lists=set())
+                  variant_fields={}, aliases={}, tops={}, selfs={}, closed_lists=set(), scoped_members={})
     registers = registers or {}
 
     def register_number(text):
@@ -477,6 +480,13 @@ def load_names(path, registers=None):
             if array is not None and array.group(1) in VALUE_TYPES:
                 parts[5] = array.group(1)
                 names.scoped_arrays[(parts[1], parts[2], int(parts[3], 16))] = int(array.group(2), 16)
+            inner = re.fullmatch(r"(\w+)(?:\[([0-9A-Fa-f]+)\])?", parts[5]) if len(parts) == 6 else None
+            if inner is not None and inner.group(1) not in VALUE_TYPES and parts[4].isidentifier() \
+                    and re.fullmatch(r"[0-9A-Fa-f]+", parts[3]):
+                # (structures inside the family's view: their fields are laid out once every line is read)
+                names.scoped_members[(parts[1], parts[2], int(parts[3], 16))] = (
+                    parts[4], inner.group(1), int(inner.group(2) or "1", 16))
+                continue
             if len(parts) not in (6, 7) or parts[5] not in VALUE_TYPES:
                 raise SystemExit(f"{where}: expected 'scoped STRUCT FAMILY OFFSET NAME TYPE [STRUCT]' with TYPE in "
                                  f"{VALUE_TYPES}")
@@ -690,6 +700,25 @@ def load_names(path, registers=None):
                 or offset + names.structs[inner] * count > names.structs[struct]:
             raise SystemExit(f"{path.name}: the member {name} of {struct} at {offset:X} is no structure, or runs "
                              "past its end")
+    for (struct, family, offset), (name, inner, count) in sorted(names.scoped_members.items()):
+        # (a structure of the state's with fields of values only, each a field of the family's: NAME[i].FIELD)
+        size = names.structs.get(inner)
+        if not size or inner in names.rom_structs or inner in names.board_structs or inner in names.arrays \
+                or any(key[0] == inner for key in names.members) or not count:
+            raise SystemExit(f"{path.name}: the member {name} of {struct}'s {family} is no structure of the state's "
+                             "with fields of values only")
+        own = names.scoped.setdefault((struct, family), {})
+        inside = sorted((field_offset, found) for (field_struct, field_offset), found in names.fields.items()
+                        if field_struct == inner)
+        for number in range(count):
+            for field_offset, (field_name, kind) in inside:
+                place = offset + number * size + field_offset
+                if place in own:
+                    raise SystemExit(f"{path.name}: {struct}'s {family} names {place:X} '{own[place][0]}', inside its "
+                                     f"member {name}")
+                own[place] = (f"{name}[{number}].{field_name}" if count > 1 else f"{name}.{field_name}", kind)
+                if names.field_arrays.get((inner, field_offset)) is not None:
+                    names.scoped_arrays[(struct, family, place)] = names.field_arrays[(inner, field_offset)]
     for (struct, offset), count in names.field_arrays.items():
         if count is None and (struct not in names.rom_structs or offset != names.structs.get(struct)):
             raise SystemExit(f"{path.name}: {struct}'s array at {offset:X} goes on past the record: it has to be a "

@@ -1372,6 +1372,22 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if kind not in known.rom_structs or how not in ("proved", "data"):
             raise SystemExit(f"ROM_BYTE_COUNTS: ({function}, {kind}): {kind} is no kind of the program ROM's, or {how} is "
                              "neither \"proved\" nor \"data\"")
+    pointers.RINGS = {}
+    for (struct, member), how in sorted(memory.STATE_RINGS.items()):
+        ring_members = [(offset, inner, count) for (owner, offset), (name, inner, count) in known.members.items()
+                 if owner == struct and name == member]
+        if how != "proved" or len(ring_members) != 1 or ring_members[0][2] < 2 or ring_members[0][2] & (ring_members[0][2] - 1) \
+                or ring_members[0][1] in known.rom_structs or ring_members[0][1] in known.board_structs \
+                or not any(kind[:2] == (struct, 0) for kind in pointers.CONTEXT_KINDS.values()):
+            raise SystemExit(f"STATE_RINGS: ({struct}, {member}): no member of {struct}'s with a power of two records "
+                             f"of the state's, that a register the whole program shares points at, or {how} is not "
+                             "\"proved\"")
+        pointers.RINGS[ring_members[0][1]] = (struct, ring_members[0][0], ring_members[0][2])
+    for function, kind in sorted(memory.STATE_SLOTS):
+        if kind not in known.structs or kind in known.rom_structs or kind in known.board_structs \
+                or (function, kind) in memory.ROM_SLOTS:
+            raise SystemExit(f"STATE_SLOTS: ({function}, {kind}): {kind} is no structure of the state's")
+    pointers.SLOTS = memory.ROM_SLOTS | memory.STATE_SLOTS
     for (function, kind), how in sorted(memory.STATE_BYTE_COUNTS.items()):
         if kind not in known.structs or kind in known.rom_structs or kind in known.board_structs or how != "proved" \
                 or (function, kind) in memory.ROM_BYTE_COUNTS:
@@ -1486,7 +1502,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if not kept_temporaries(next((each for entry, each in built.items() if names[entry] == name), None), register,
                                 flow):
             raise SystemExit(f"SCRATCH_KEPT: {name} reads no temporary back from R{register}")
+    if memory.STATE_INTERIOR_SETS:
+        # (where a register holds a fixed address inside a structure of a record of the state's: that structure)
+        pointers.STATE_PLACES = (pointers.Layouts((), known), memory.STATE_BLOCKS)
     fields, accesses = typing.run()
+    pointers.STATE_PLACES = None
     for entry, function in built.items():
         structure.keep_noted(function, (live_after[entry], fields[entry]))
     through = [(hit[1], hit[2]) for found_fields in fields.values() for hit in found_fields.values()
@@ -2271,8 +2291,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for option, used in (("ROM_OWN_POINTERS", emitter.own_pointers_used), ("ROM_TEMPS", emitter.temps_used)):
         for function, kind in sorted(getattr(memory, option) - used):
             raise SystemExit(f"{option}: {function} has no such pointer to {kind}")
-    for function, kind in sorted(memory.ROM_SLOTS - emitter.slots_used):
-        raise SystemExit(f"ROM_SLOTS: {function} keeps no pointer to {kind} on its stack")
+    for struct, offset, _count in sorted(set(pointers.RINGS.values()) - emitter.rings_used):
+        raise SystemExit(f"STATE_RINGS: no pointer into {struct}'s member at {offset:X} is masked as a ring's")
+    for function, kind in sorted(pointers.SLOTS - emitter.slots_used):
+        option = "ROM_SLOTS" if (function, kind) in memory.ROM_SLOTS else "STATE_SLOTS"
+        raise SystemExit(f"{option}: {function} keeps no pointer to {kind} on its stack")
     for function, kind in sorted(set(pointers.BYTE_COUNTS) - emitter.byte_counts_used):
         option = "ROM_BYTE_COUNTS" if (function, kind) in memory.ROM_BYTE_COUNTS else "STATE_BYTE_COUNTS"
         raise SystemExit(f"{option}: {function} moves no pointer to {kind} by such a count")

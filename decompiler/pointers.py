@@ -132,6 +132,7 @@ INSTANCES = {}
 # records at a fixed address the code reaches only by a number (a constant there is a name of its own, not their
 # field): start -> struct
 NUMBERED_RECORDS = {}
+RINGS = {}                     # element structure -> (structure, member's offset, count): memory.STATE_RINGS
 RUNS = set()                   # structures laid one after another wherever a pointer starts (no fixed base,
                                # unlike ARRAYS): a pointer moved past one points into the next
 ELEMENTS = {}                  # structure -> element type: an array of one value per element (symbols.txt
@@ -155,6 +156,7 @@ RECORD_ARRAYS = {}             # (struct, offset) -> (name, records): the record
                                # record of the program ROM's at its end, its member records[] (crash_physics's
                                # crash_entries): a pointer to its end is name's
                                # of 'bits' (None: it goes on past the record's end), read STRUCT(p)->field[i]
+SLOTS = frozenset()            # memory.ROM_SLOTS and STATE_SLOTS together
 BYTE_COUNTS = {}               # memory.ROM_BYTE_COUNTS and STATE_BYTE_COUNTS together
 ANY_KINDS = {}                 # struct -> the structures its links lead to (memory.ROM_ANY): const void * in the C
 RECORD_VALUES = {}             # (struct, offset) -> (name, kind): an array of values, or of records, inside or after a
@@ -642,6 +644,15 @@ def kind_of(node, state, zeros):
         found = page_parts(node, state, zeros)
         if found is not None:
             return found[0], found[1]
+    if RINGS and name == "and" and node.bits == POINTER_BITS:
+        # (a pointer into a ring masked with its high half kept: still into the ring, as far into its record;
+        # emit.ring_value checks what the mask does)
+        for pointer, mask in (args, tuple(reversed(args))):
+            kept = mask.args if isinstance(mask, ir.Op) and mask.name == "or" else (mask,)
+            if any(isinstance(part, ir.Const) and part.value & 0xFFFF0000 == 0xFFFF0000 for part in kept):
+                inner = kind_of(pointer, state, zeros)
+                if inner is not None and inner[0] in RINGS:
+                    return inner[:2]
     if CONSTANTS and name == "add":
         args = tuple(held_constant(arg, state) for arg in args)
     if name == "add" and node.bits == POINTER_BITS and RECORD_ARRAY_READS and isinstance(args[1], ir.Const):
@@ -746,6 +757,15 @@ def kind_of(node, state, zeros):
                 target = target_of(link.address, state, 16)
                 if target is not None:
                     return link_kind(target)
+        high = kept.args[0] if masked else None
+        if isinstance(high, ir.Op) and high.name == "add" and isinstance(high.args[1], ir.Const):
+            high = high.args[0]    # (the high half of the pointer moved on: ring_value checks it does not carry)
+        if masked and isinstance(high, ir.Reg) and RINGS:
+            inner = state.get(high.index)
+            if inner is not None and inner[0] in RINGS:
+                moved = ring_low(low, high.index)
+                if moved is not None:
+                    return inner[0], (inner[1] + moved) % STRUCTS[inner[0]]
         if masked and isinstance(kept.args[0], ir.Reg):
             inner = state.get(kept.args[0].index)
             if inner is not None and inner[0] in PAGE_LINK_KINDS:
@@ -754,6 +774,25 @@ def kind_of(node, state, zeros):
                 return inner[0], 0
             if inner == ("rom", 0):
                 return inner    # a pointer into the ROM moved within its page
+    return None
+
+
+def ring_low(node, index):
+    """The bytes a ring's pointer in register 'index' moves by where 'node' is the low half the code puts in its
+    place: the register's own, masked (0), or plus a constant (that constant); None for any other."""
+    while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc"):
+        node = node.args[0]
+    if isinstance(node, ir.Reg):
+        return 0 if node.index == index else None
+    if not isinstance(node, ir.Op) or len(node.args) != 2:
+        return None
+    if node.name == "and":
+        found = [ring_low(arg, index) for arg in node.args]
+        own = [moved for moved in found if moved is not None]
+        return own[0] if len(own) == 1 else None
+    if node.name == "add" and isinstance(node.args[1], ir.Const):
+        moved = ring_low(node.args[0], index)
+        return moved + node.args[1].value if moved is not None else None
     return None
 
 
@@ -1298,9 +1337,32 @@ class Hits(dict):
         self.moves = {}
 
 
+STATE_PLACES = None    # (Layouts, memory.STATE_BLOCKS) with memory.STATE_INTERIOR_SETS: state_place's
+
+
+def state_place(layouts, blocks, address):
+    """(structure, offset) of the innermost structure holding 'address', a fixed address of the state in one of the
+    records of 'blocks' (memory.STATE_BLOCKS) that is in a structure inside the record; None for any other."""
+    for start, _member, struct, count in blocks:
+        size = STRUCTS.get(struct, 0) if struct is not None else 0
+        if not size or count is None or not start <= address < start + size * count:
+            continue
+        path, inner, offset = layouts.member_target(struct, (address - start) % size)
+        return (inner, offset) if path else None
+    return None
+
+
 def pointing(state):
-    """The kinds of the registers in 'state' that point into a structure."""
-    return {index: kind for index, kind in state.items() if isinstance(index, int) and kind[0] in STRUCTS}
+    """The kinds of the registers in 'state' that point into a structure (with STATE_PLACES, a fixed address of
+    the state's inside a structure of one of its records too: state_place)."""
+    found = {index: kind for index, kind in state.items() if isinstance(index, int) and kind[0] in STRUCTS}
+    if STATE_PLACES is not None:
+        for index, kind in state.items():
+            if isinstance(index, int) and kind[0] == "global":
+                place = state_place(*STATE_PLACES, kind[1])
+                if place is not None:
+                    found[index] = place
+    return found
 
 
 class Program:
@@ -1676,6 +1738,9 @@ class Layouts:
         self.overlays = {}  # struct -> {(offset, bits): (name, signed)}: a narrower name for a field's first bytes
         self.scoped_overlays = {}    # struct -> family -> {(offset, bits): (name, signed)}: the same in a family's view
         self.nested = {}    # struct -> {offset: (name, structure, count)}: structures inside it, its members
+        self.scoped_nested = {}    # struct -> family -> {offset: (name, structure, count)}: structures inside a view
+        for (struct, family, offset), member in (getattr(names, "scoped_members", None) or {}).items():
+            self.scoped_nested.setdefault(struct, {}).setdefault(family, {})[offset] = member
         for (struct, offset), member in (getattr(names, "members", None) or {}).items():
             self.nested.setdefault(struct, {})[offset] = member
         rebased = {}
@@ -1858,7 +1923,18 @@ class Layouts:
             holding.append(member)
         return outer
 
-    def member_lines(self, struct, members, start, end, pad, names=None, signed=None, overlays=None, arrays=None):
+    def scoped_member_at(self, struct, family, offset, inner):
+        """C (from the view) for the 'inner' structure at 'offset' of the family's view of 'struct' when one of its
+        members holds one there ("time_digits.digits[1]"); None otherwise."""
+        for start, (name, member_struct, count) in self.scoped_nested.get(struct, {}).get(family, {}).items():
+            size = STRUCTS.get(member_struct, 0)
+            if member_struct == inner and size and start <= offset < start + size * count \
+                    and not (offset - start) % size:
+                return f"{self.views[struct][family]}.{name}" + (f"[{(offset - start) // size}]" if count > 1 else "")
+        return None
+
+    def member_lines(self, struct, members, start, end, pad, names=None, signed=None, overlays=None, arrays=None,
+                     nested=None):
         """C members for the fields 'members' (see members()), from offset 'start' to 'end'; 'names',
         'signed' ({offset: ...}) and 'overlays' ({(offset, bits): (name, signed)}) are the structure's by
         default."""
@@ -1915,6 +1991,19 @@ class Layouts:
             if position < end:
                 lines.append(f"{pad}uint8_t pad_{position:02X}[0x{end - position:X}];")
             return lines
+        if nested:
+            # (a family's view: its structures, whose fields are the family's own names of their bytes)
+            merged, inside_any = [], set()
+            for offset, (name, inner, count) in sorted(nested.items()):
+                size = STRUCTS[inner] * count
+                inside = [member for member in members if offset <= member[0] < offset + size]
+                if any(member[0] + member[1] // 8 > offset + size for member in inside) \
+                        or any(member[0] < offset < member[0] + member[1] // 8 for member in members):
+                    raise ValueError(f"{struct}: a field runs across the edge of its member {name}")
+                inside_any |= {id(member) for member in inside}
+                merged.append((offset, size * 8, [], (name, inner, count, size)))
+            members = sorted(merged + [member for member in members if id(member) not in inside_any],
+                             key=lambda member: member[0])
         if generic and self.nested.get(struct):
             # the structures inside this one, each holding the fields named in its bytes
             merged, inside_any = [], set()
@@ -1960,6 +2049,9 @@ class Layouts:
             if struct not in order:
                 for _, inner, _ in self.nested.get(struct, {}).values():
                     after_its_members(inner)
+                for family in self.scoped_nested.get(struct, {}).values():
+                    for _, inner, _ in family.values():
+                        after_its_members(inner)    # (a structure inside a family's view)
                 for (outer, _offset), (_name, records) in RECORD_ARRAYS.items():
                     if outer == struct:
                         after_its_members(records)    # (its member records[] needs them whole)
@@ -2005,7 +2097,8 @@ class Layouts:
                     lines += self.member_lines(struct, view, region, region, "\t\t\t",
                                                {offset: found[0] for offset, found in fields.items()},
                                                {offset: found[2] for offset, found in fields.items()},
-                                               self.scoped_overlays.get(struct, {}).get(family, {}), arrays)
+                                               self.scoped_overlays.get(struct, {}).get(family, {}), arrays,
+                                               self.scoped_nested.get(struct, {}).get(family))
                     lines.append(f"\t\t}} {self.views[struct][family]};")
                 lines.append("\t};")
             lines.append("};")
