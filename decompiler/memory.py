@@ -142,12 +142,15 @@ CODE_FIELDS = frozenset()
 # puts the address the original holds into the object's bytes by the family of its handler. Needs HOST and
 # CODE_FIELDS. Empty: off
 ROM_FIELDS = frozenset()
-# the fields of the state's structures with no families that hold the address of another structure of the state
-# ("struct.member": OutRunners' screen.race_copy, the race record a screen shows): the C keeps a typed pointer in
-# the structure's host part, as for ROM_FIELDS' (host_of(screen)->race_copy->state.speed, not
-# RACE(screen->race_copy)->state.speed), and the projection puts the address the original holds into its bytes;
-# from them, a link is an exact address of the work RAM's state (anything else stays a number in the bytes, no
-# pointer). Needs ROM_FIELDS' machinery: HOST, CODE_FIELDS and at least one ROM field. Empty: off
+# the fields of the state that hold the address of a place of the state: the start of one of its structures, an
+# object, or a value of an array of them ("struct.member" for a structure with no families, OutRunners'
+# screen.race_copy, the race record a screen shows; "object.FAMILY.member" for an object's, route_map.scroll_x_address,
+# a copy of a video register): the C keeps a typed pointer in the host part, as for ROM_FIELDS'
+# (host_of(screen)->race_copy->state.speed, not RACE(screen->race_copy)->state.speed), and the projection puts the
+# address the original holds into its bytes; from them, a link is an exact address of the work RAM's state
+# (anything else stays a number in the bytes, no pointer). A link some function reaches by its bytes stops the
+# decompile. A temporary that reads one whole (the V70's double indirect addressing) is a pointer of its kind too.
+# Needs ROM_FIELDS' machinery: HOST, CODE_FIELDS and at least one ROM field. Empty: off
 RAM_FIELDS = frozenset()
 # An entry "global.NAME" of ROM_FIELDS is a variable of the state (a var, or a scoped global's name for it) whose
 # target is a ROM structure or elements kind: the C keeps it as a typed pointer in struct HOST (HOST->NAME), and the
@@ -186,7 +189,10 @@ ROM_LINK_NUMBERS = frozenset()
 # number (rom_pointer, a data_at cast, record_at) stops the decompile: nothing is half native. Needs LOADED_TABLES.
 # A 24-bit link with a byte on top (symbols.txt's top lines: OutRunners' radio_songs) is two members of its native
 # record, and a list of links closed by 0 with one more record after it (elements ... closed) after a native record is
-# an array of pointers closed by NULL, then the pointer to that record (closed_lists.py).
+# an array of pointers closed by NULL, then the pointer to that record (closed_lists.py). A member whose target is a
+# place of the state (a structure or an array of values of the work RAM: a tilemap set-up's copies of the video
+# registers) is a pointer into the state, which the loader makes with ram() (ROM_MEMBER_STATE_LINK), none where the
+# value is no address of the work RAM: route_map_registers->scroll_x_address[0].
 # A kind with cases (symbols.txt's variant lines: records of several sizes in a stream, the road's courses) is native
 # the same way, a struct with the members of all its cases and 'next' (variants.py), its loader's descriptor the
 # cases; without its kind here its variant lines, and the members of its cases, say nothing. Empty: off
@@ -1235,6 +1241,9 @@ def record_kinds(links, tables, prefix):
                 if number is not None:
                     rows.append(f"\t{{ 0x{offset:02X}u, offsetof(struct {kind}, {number}), ROM_MEMBER_WORDS_AFTER, 4u, 0u, "
                                 "ROM_RECORD_NONE },")
+                continue
+            if what == "link" and (kind, name) in pointers.LINK_STATE:
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_STATE_LINK, 4u, 1u, ROM_RECORD_NONE }},")
                 continue
             if what == "link":
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINK, 4u, {count or 1}u, {kind_name(detail)} }},")

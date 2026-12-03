@@ -1667,6 +1667,18 @@ class FunctionWriter:
             target = pointers.TARGETS.get((field[0], field[1])) if found is not None else None
         return pointers.link_kind(target[0])[0] if target is not None else None
 
+    def state_link_field(self, field):
+        """True if pointers.py's note of an access 'field' is one of a ROM field's machinery that holds a link into the
+        state (memory.RAM_FIELDS)."""
+        if field is None or field[0] not in pointers.STRUCTS:
+            return False
+        if field[0] == "object":
+            family = self.field_family(field)
+            found = next((f for f in self.emitter.rom_fields if (f[0], f[2]) == (family, field[1])), None)
+            return found is not None and self.emitter.state_link(found[0], found[1])
+        found = next((f for f in self.emitter.record_fields if (f[0], f[2]) == (field[0], field[1])), None)
+        return found is not None and self.emitter.state_link(None, found[1])
+
     def rom_field_variables(self):
         """{name: the structures of the ROM fields}: the variables a ROM field's value is read into (name =
         record->field) or a ROM field is given from (record->field = name, name plus a constant)."""
@@ -1782,6 +1794,8 @@ class FunctionWriter:
         if not isinstance(value, ir.Load) or value.bits != pointers.POINTER_BITS:
             return None
         kind = self.rom_field_kind(self.fields.get(id(value)))
+        if kind is not None and self.emitter.ram_fields and self.state_link_field(self.fields.get(id(value))):
+            return kind    # (a link into the state, memory.RAM_FIELDS: a pointer of its kind too)
         if kind is None:
             target = pointers.target_of(value.address, state, value.bits)
             kind = pointers.link_kind(target)[0] if target is not None else None
@@ -3501,6 +3515,12 @@ class FunctionWriter:
                     if (self.function.name, kind) in memory.ROM_TEMPS:
                         self._temp_kinds[statement.temp.name] = kind
                         self.emitter.temps_used.add((self.function.name, kind))
+                    elif self.emitter.ram_fields and isinstance(statement.value, ir.Load) \
+                            and statement.value.bits == pointers.POINTER_BITS:
+                        # (a state link read whole: the pointer its host part keeps)
+                        field = self.fields.get(id(statement.value))
+                        if self.state_link_field(field):
+                            self._temp_kinds[statement.temp.name] = self.rom_field_kind(field)
         return self._temp_kinds.get(temp.name)
 
     def slot_record(self, offset):
@@ -4165,6 +4185,10 @@ class FunctionWriter:
                 # (the value once, before its bytes go to their fields: named after the first of them and
                 # the access, bounce_direction_halfword)
                 first = re.split(r"->|\.", pieces[0][2])[-1]
+                element = re.fullmatch(r"(\w+)\[\w+\]", first)
+                if element is not None and self.emitter.state_pointer(element[1]):
+                    # (an element through a link into the state, by the link's name: page_register[0], page_register)
+                    first = element[1]
                 # (an array's element by its array's name and number: time_difficulty[2], time_difficulty_2)
                 first = re.sub(r"\[(\w+)\]", r"_\1", first)
                 if not re.fullmatch(r"\w+", first):
@@ -4470,6 +4494,9 @@ class FunctionWriter:
         if not kept and isinstance(base, ir.Stack) and memory.ROM_SLOTS and table is None and block is None \
                 and self.slot_kind(base.offset) == struct and self.slot_record(base.offset) == (struct, base_offset):
             held, kept = (self.slot_name(base), struct), True    # (through a pointer kept on the stack)
+        if not kept and isinstance(base, ir.Temp) and not base_offset and table is None and block is None \
+                and memory.ROM_TEMPS and self.emitter.ram_fields and self.temp_kind(base) == struct:
+            held, kept = (self.temp_name(base), struct), True    # (a state link's pointer the temporary holds)
         if after is not None and held is not None and held[1] == after[0]:
             # (a record of the ones that follow the record a pointer the C keeps points at, by its number:
             # frames->pieces[0].sprite)
@@ -6646,6 +6673,12 @@ class Emitter:
                 or kind[0] in pointers.ROM_STRUCTS or kind[0] in pointers.BOARD_STRUCTS:
             return None
         return kind[0]
+
+    def state_pointer(self, member):
+        """True if 'member' names a link into the state the C keeps as a pointer: of memory.RAM_FIELDS, or of a
+        record the loader makes native (pointers.LINK_STATE)."""
+        return any(each == member for _owner, each in self.ram_fields) \
+            or any(each == member for _kind, each in pointers.LINK_STATE)
 
     def state_link(self, family, member):
         """True if a ROM field's machinery keeps 'member' (of the objects' 'family', or of a record's for None) as a

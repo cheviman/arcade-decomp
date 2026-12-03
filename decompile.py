@@ -1533,9 +1533,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
 
     def state_target(kind):
         # (a link into the state: to the start of one of its structures, or of an object of a family, whose
-        # fields the pointer reads by the family's names, as symbols.txt's object.FAMILY says)
+        # fields the pointer reads by the family's names, as symbols.txt's object.FAMILY says, or to a value of one of
+        # its arrays of values)
         return kind[0] in pointers.STRUCTS and kind[0] not in pointers.ROM_STRUCTS \
-            and kind[0] not in pointers.BOARD_STRUCTS and kind[0] not in pointers.ELEMENTS and not kind[1]
+            and kind[0] not in pointers.BOARD_STRUCTS and not kind[1]
     if memory.ROM_FIELDS:
         if memory.HOST is None:
             raise SystemExit("ROM_FIELDS: the projection that puts the addresses back is HOST's (memory.HOST)")
@@ -1793,6 +1794,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     # the record kinds whose records the loader makes as native structs (memory.ROM_LINK_RECORDS): each one's
     # members from symbols.txt's fields, a link's with the kind it leads to
     pointers.LINK_RECORDS = {}
+    pointers.LINK_STATE = set()
     pointers.LINK_VARIANTS = dict(variants.RECORDS)
     pointers.LINK_MIXED = {}
     emitter.link_records = {}
@@ -1882,6 +1884,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 members.append((name, offset, "link", None, count))
                 continue
             pointed = pointers.link_kind(target[0])
+            if pointed[0] in pointers.STRUCTS and pointed[0] not in pointers.ROM_STRUCTS \
+                    and pointed[0] not in pointers.BOARD_STRUCTS and not pointed[1] and len(pointed) == 2:
+                # (a link into the state: to the start of one of its structures, or into an array of its values; the
+                # loader makes it with ram(), none where the value is no address of the work RAM)
+                if count is not None or kind in variants.RECORDS or (kind, offset) in known.tops:
+                    raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {name}, a link into the state, is no single link of "
+                                     "a record of one size")
+                members.append((name, offset, "link", pointed[0], count))
+                pointers.LINK_STATE.add((kind, name))
+                continue
             if pointed[0] not in pointers.ROM_STRUCTS or pointed[1] or len(pointed) != 2:
                 raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {name} leads to no record of the program ROM's")
             if (kind, offset) in known.tops:

@@ -173,6 +173,8 @@ LINK_RECORDS = {}              # struct -> [(name, offset, what, detail, count)]
                                # one value, n for an array of n, 0 for an array past the record's end
 OBJECT_LINK_PLACES = {}        # (struct, offset) of an "object" member of those -> the member of struct object the
                                # code stores its link in (memory.ROM_OBJECT_PLACES; decompile.py)
+LINK_STATE = set()             # (struct, member): those of LINK_RECORDS' links that lead into the state (a
+                               # structure or an array of values of the work RAM's), which the loader makes with ram()
 LINK_VARIANTS = {}             # struct -> variants.Records: those of them of several sizes, each place in LINK_RECORDS
                                # one of the structure variants.py lays out
 LINK_MIXED = {}                # (struct, member) -> the number's name: a link member of those that holds a number at
@@ -2046,6 +2048,9 @@ class Layouts:
                     if what in ("link", "word", "self"):
                         pointed = "const void *" if detail is None else f"const struct {detail} *" \
                             if detail not in ELEMENTS else f"const {element_ctype(detail, self.TYPES)} *"
+                        if (struct, name) in LINK_STATE:
+                            # (a link into the state: what it points at changes)
+                            pointed = pointed[len("const "):]
                         if count == 0:
                             # (the links after the record: the loader's array of pointers, and the words in place
                             # where they hold a number at other times, LINK_MIXED)
