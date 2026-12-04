@@ -16,7 +16,9 @@ from .state_tables import sum_parts
 def _blocks():
     """{record size: [(start, member, struct, count)]} of BOARD_BLOCKS' arrays (more than one record)."""
     found = {}
-    for start, member, struct, count in memory.BOARD_BLOCKS:
+    for start, member, struct, count in memory.all_blocks():
+        if (start, member, struct, count) not in memory.BOARD_BLOCKS:
+            continue
         size = pointers.STRUCTS.get(struct, 0) if struct is not None else 0
         if size and count > 1 and size & (size - 1) == 0:
             found.setdefault(size, []).append((start, member, struct, count))

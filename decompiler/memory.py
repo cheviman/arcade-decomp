@@ -107,17 +107,67 @@ DEVICE_NUMBERS = False
 DEVICE_ENUM, DEVICE_NONE, DEVICE_TABLE, DEVICE_ADDRESS = "board_register", "NO_REGISTER", "board_register_addresses", \
     "device_address"
 DEVICE_READ, DEVICE_WRITE = "device_read", "device_write"
-# the names the game's support header gives the board's plain memories' places (VIDEO_RAM, TEXT_CELL(...)): what
+# the names the game's support header gives the board's plain memories' places (VIDEO_RAM, TEXT_LAYER): what
 # noise_report.py's board_places counts besides ram.h's
 BOARD_PLACE_NAMES = ()
 # (address, member, structure, count) of the blocks inside the areas of BOARD_AREAS, as STATE_BLOCKS' in the state:
-# the C reaches them through their area's pointer (shared->screen_sound_pages[1].command)
+# the C reaches them through their area's pointer (shared->screen_sound_pages[1].command). A block whose structure is
+# an "elements" kind of symbols.txt is an array of those values (board_arrays: video->text_layer[...])
 BOARD_BLOCKS = ()
+# the C keeps a pointer to a value of an array of BOARD_BLOCKS as a pointer of the host's (array_kinds)
+BOARD_POINTERS = False
+# an array of BOARD_BLOCKS (its member) -> how the C writes the number of one of its values: a function of the number
+# that gives its C (OutRunners' text layer: TEXT_CELL(column, row)); a number in hexadecimal for the others
+ARRAY_INDEXES = {}
+
+
+def board_arrays():
+    """The blocks of BOARD_BLOCKS that are arrays of plain values (their structure an "elements" kind)."""
+    return tuple(block for block in BOARD_BLOCKS if block[2] in pointers.ELEMENTS)
+
+
+def element_bytes(kind):
+    """The bytes of a value of the "elements" kind 'kind' (pointers.ELEMENTS: u16, s32...)."""
+    return int(re.search(r"[0-9]+", pointers.ELEMENTS[kind]).group()) // 8
+
+
+def array_access(address, bits):
+    """(text, signed, True) for the value of 'bits' at the constant 'address' of an array of board_arrays(), as
+    emit.py's places of memory; None for none."""
+    found = array_value(address, bits)
+    return (array_place(address, bits), pointers.ELEMENTS[found[2]].startswith("s"), True) if found else None
+
+
+def array_kinds():
+    """The "elements" kinds of the arrays of board_arrays() when BOARD_POINTERS: the C keeps a pointer to one of
+    their values as a pointer of the host's (uint16_t *cell = &video->text_layer[...])."""
+    return frozenset(block[2] for block in board_arrays()) if BOARD_POINTERS else frozenset()
 
 
 def all_blocks():
-    """The blocks of the state (STATE_BLOCKS) and of the board's areas (BOARD_BLOCKS)."""
-    return tuple(STATE_BLOCKS) + tuple(BOARD_BLOCKS)
+    """The blocks of the state (STATE_BLOCKS) and of the board's areas (BOARD_BLOCKS) that are records."""
+    return tuple(STATE_BLOCKS) + tuple(block for block in BOARD_BLOCKS if block[2] not in pointers.ELEMENTS)
+
+
+def array_value(address, bits=None):
+    """(start, member, kind, count, number) of the value at 'address' of an array of board_arrays(), of 'bits' bits
+    when given; None where no value of one starts there."""
+    for start, member, kind, count in board_arrays():
+        size = element_bytes(kind)
+        if start <= address < start + size * count and not (address - start) % size \
+                and (bits is None or bits == size * 8):
+            return start, member, kind, count, (address - start) // size
+    return None
+
+
+def array_place(address, bits=None):
+    """C for the value at 'address' of an array of board_arrays() (video->text_layer[TEXT_CELL(24, 12)]), or None."""
+    found = array_value(address, bits)
+    if found is None:
+        return None
+    start, member, _kind, _count, number = found
+    index = ARRAY_INDEXES[member](number) if member in ARRAY_INDEXES else f"0x{number:X}" if number > 9 else str(number)
+    return f"{block_owner(start)}->{member}[{index}]"
 
 
 def block_owner(address):
@@ -868,6 +918,8 @@ class Memory:
                 continue
             if where in ("variables", "hardware") and self.layouts is not None and self._in_block_field(value, bits):
                 continue
+            if where == "hardware" and array_value(value) is not None:
+                continue    # (a value of an array of the board's areas: the array's)
             widths[where].setdefault(value, Counter())[bits] += 1
             if parts is not None:
                 indexed.add(value)
@@ -1334,6 +1386,16 @@ class Memory:
             blocks = []
             for address, member, block_struct, count in BOARD_BLOCKS:
                 if hardware_area(address) != area:
+                    continue
+                if block_struct in pointers.ELEMENTS:
+                    # (an array of plain values: of 16 bits in a memory of lanes, which decompile.py checks)
+                    size = element_bytes(block_struct)
+                    inside = sorted(item.name for item in items if address <= item.address < address + size * count)
+                    if inside:
+                        raise SystemExit(f"BOARD_BLOCKS: the array {member} has names of symbols.txt inside it: " +
+                                         ", ".join(inside))
+                    ctype = pointers.element_ctype(block_struct, self.layouts.TYPES)
+                    blocks.append((address, size * count, f"{ctype} {member}[0x{count:X}];", member))
                     continue
                 if area in LANE_AREAS:
                     # (a structure's bytes there would each sit at its lane: none yet)

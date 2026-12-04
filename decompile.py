@@ -1509,6 +1509,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if struct == "global":
             for address, (_, kind) in found_names.items():
                 scoped_targets.setdefault(("global", family, address), (None, int(kind[1:])))
+    # (the values of an array of the board's areas the C keeps typed pointers into: an address of one is one)
+    pointers.BOARD_ARRAY_PLACES = tuple(
+        (start, start + memory.element_bytes(kind) * count, kind, memory.element_bytes(kind))
+        for start, _member, kind, count in memory.board_arrays()) if memory.BOARD_POINTERS else ()
     typing = pointers.Program(built, flow, found,
                               {entry: call_results(function, found, flow) for entry, function in built.items()},
                               signatures.CONTEXT, known.targets, hints, site_hints, scoped_targets, families,
@@ -1586,10 +1590,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         area = memory.hardware_area(address)
         if area not in memory.BOARD_AREAS:
             raise SystemExit(f"BOARD_BLOCKS: {member} is in no area of BOARD_AREAS")
-        if struct not in pointers.STRUCTS:
+        if struct not in pointers.STRUCTS and struct not in pointers.ELEMENTS:
             raise SystemExit(f"BOARD_BLOCKS: {member}'s {struct} is no structure of symbols.txt")
-        if address + pointers.STRUCTS[struct] * count > next(end for start, end, name in memory.HARDWARE if name == area):
+        size = memory.element_bytes(struct) if struct in pointers.ELEMENTS else pointers.STRUCTS[struct]
+        if struct in pointers.ELEMENTS and area in memory.LANE_AREAS and size != 2:
+            # (an array of plain values in a memory of lanes: each its word, so of 16 bits)
+            raise SystemExit(f"BOARD_BLOCKS: {member} is an array of values of {size * 8} bits in a memory of 16-bit "
+                             "words in the host's order (LANE_AREAS)")
+        if address + size * count > next(end for start, end, name in memory.HARDWARE if name == area):
             raise SystemExit(f"BOARD_BLOCKS: {member} runs past the end of {area}")
+    for member in sorted(set(memory.ARRAY_INDEXES) - {block[1] for block in memory.board_arrays()}):
+        raise SystemExit(f"ARRAY_INDEXES: {member} is no array of BOARD_BLOCKS")
     if memory.DEVICE_NUMBERS and not memory.CODE_FIELDS:
         raise SystemExit("DEVICE_NUMBERS: projection.c keeps the registers' addresses, and only CODE_FIELDS writes it")
     emitter.ram_fields = set()
@@ -1763,6 +1774,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             else:
                 raise SystemExit(f"ROM_MIXED: {entry} is no ROM field of a structure with no families, nor a variable")
         emitter.rom_mixed = rom_mixed
+        # (a variable's number that symbols.txt types as a pointer to the values of an array of the board's areas,
+        # memory.array_kinds: a pointer of its own in struct HOST, beside the link's; the bytes hold the one set)
+        emitter.mixed_links = {}
+        emitter.mixed_link_addresses = {}    # (the same, by the variable's address)
+        for (holder, name), number in sorted(rom_mixed.items()):
+            address = next((f[1] for f in global_fields if f[0] == name), None) if holder == "global" else None
+            target = known.targets.get(("global", address)) if address is not None else None
+            linked = pointers.link_kind(target[0])[0] if target is not None and target[1] == 32 else None
+            if linked in memory.array_kinds():
+                emitter.mixed_links[("global", name)] = (number, linked)
+                emitter.mixed_link_addresses[address] = (number, linked)
         # the bits a queue's record keeps beside its link (memory.ROM_FLAGS)
         emitter.rom_flags = {}
         for entry, (number, bits) in sorted(memory.ROM_FLAGS.items()):
@@ -2150,7 +2172,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
 
             def rom_param(kind):
                 # (a link of the program's data of a kind memory.ROM_PARAM_KINDS names: the ROM parameters)
-                return kind in memory.ROM_PARAM_KINDS and kind in pointers.ROM_STRUCTS
+                return kind in memory.ROM_PARAM_KINDS and kind in pointers.ROM_STRUCTS or kind in memory.array_kinds()
 
             def rom_held(caller, statement, index):
                 # what the caller gives the parameter 'index' at 'statement', with its own variables typed again
@@ -2281,6 +2303,19 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
 
         for writer in writers.values():
             writer.retype()
+        # (a call a handback line types hands its pointer back into a variable of the caller's that has to be one
+        # of that kind: a variable the caller keeps as a number would get the pointer's bytes)
+        for writer in writers.values():
+            for block in writer.function.blocks.values():
+                for statement in block.statements + ([block.end] if block.end is not None else []):
+                    for index in sorted(writer.typed_handbacks(statement)):
+                        writer.current = statement
+                        name = writer.vars.def_name(statement, index)
+                        struct = writer.handed_struct(statement, index)
+                        if name is not None and writer.local_pointers.get(name) != struct:
+                            target = emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+                            raise SystemExit(f"handback {emitter.names.get(target)} R{index}: "
+                                             f"{writer.function.name} keeps {name} as no pointer to {struct}")
     emitter.check_any_parameters()
     for entry, writer in writers.items():
         try:
@@ -2635,6 +2670,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                              "it (the projection's rom_link)")
         # (the state's variables that hold an address in the program ROM: a pointer each in struct HOST)
         world_members += [f"\t{ctype}{name};" for name, _address, ctype, _bias, _kind in global_fields]
+        # (and the number of one that holds a pointer into an array of the board's areas at other times)
+        world_members += [f"\t{emitter.pointer_ctype(kind)}{number};"
+                          for number, kind in (emitter.mixed_links[key] for key in sorted(emitter.mixed_links))]
     if (rom_fields or record_fields) and memory.HOST:
         declarations += [
             "#define host_of(record) _Generic((record), " + ", ".join(generic) + ")(record)",
@@ -2893,6 +2931,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 "}",
                 "",
             ] if emitter.ram_fields else []
+            ram_link_lines += [
+                "/* a variable's pointer into an array of the board's areas (a number of memory.ROM_MIXED's): the value",
+                "   at an address inside the array; none for any other */",
+                "static void *board_array_link(uint32_t address, void *array, size_t bytes)",
+                "{",
+                "\tconst uint32_t offset = address - address_of(array);",
+                "",
+                "\treturn address != 0u && offset < bytes ? (uint8_t *)array + offset : NULL;",
+                "}",
+                "",
+            ] if emitter.mixed_links else []
 
             def unprojected(family, member, offset, bias, indent):
                 # the C that makes a ROM field's slot from the object's bytes: for one that holds a link to another kind
@@ -3396,7 +3445,18 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             for name, _address, _ctype, bias, kind in global_fields:
                 # (a variable's link: into its bytes, and back; one that holds a number at times keeps it)
                 host = f"{memory.HOST}->{name}"
-                if ("global", name) in emitter.rom_mixed:
+                if ("global", name) in emitter.mixed_links:
+                    # (the link's or the board's pointer, the one set; the bytes say which, back)
+                    number, linked = emitter.mixed_links[("global", name)]
+                    start, member, _kind, _count = next(block for block in memory.board_arrays() if block[2] == linked)
+                    array = f"{memory.block_owner(start)}->{member}"
+                    object_project_lines += [f"\tif ({host} != NULL)",
+                                             f"\t\t{memory.STATE}->{name} = rom_address({host}, {bias}u);",
+                                             f"\telse if ({memory.HOST}->{number} != NULL)",
+                                             f"\t\t{memory.STATE}->{name} = address_of({memory.HOST}->{number});"]
+                    object_unproject_lines.append(f"\t{memory.HOST}->{number} = board_array_link("
+                                                  f"{memory.STATE}->{name}, {array}, sizeof {array});")
+                elif ("global", name) in emitter.rom_mixed:
                     object_project_lines.append(f"\tif ({host} != NULL)")
                     object_project_lines.append(f"\t\t{memory.STATE}->{name} = rom_address({host}, {bias}u);")
                 else:

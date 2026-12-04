@@ -512,6 +512,9 @@ class Names:
         if found is not None and (self.writer.emitter.rom_fields or self.writer.emitter.record_fields
                                   or self.writer.emitter.global_fields) \
                 and self.writer.rom_field(found[0]) is not None:
+            linked = self.writer.mixed_board_link(found[0])
+            if linked is not None:
+                return f"address_of({linked[0]})", False    # (a number that is a pointer into the board's areas)
             number = self.writer.mixed_number(found[0])
             if number is not None:
                 return number, False    # (a field that holds a number at times, read as one: the bytes')
@@ -1595,6 +1598,13 @@ class FunctionWriter:
         interior = set()    # (the ones only a definition past their record's start makes walk: they may stay pointers)
         excluded = {self.vars.entry_name(value[1]) for value in self.params + self.results if value[0] == "r"}
         excluded |= {self.emitter.param_name(self.entry, value) for value in self.params + self.results}
+        # (a result only, through its pointer, that the callers keep as a number, R12's: a pointer inside the function
+        # to a value of an array of the board's areas may hold it, the address given back where it ends, copy_out)
+        out_only = {self.emitter.param_name(self.entry, value) for value in self.results
+                    if value[0] == "r" and value not in self.params and value != self.returned} \
+            if memory.BOARD_POINTERS and not with_params else set()
+        out_only -= {self.vars.entry_name(value[1]) for value in self.params if value[0] == "r"}
+        excluded -= out_only
         # (the parameters the function's signature makes pointers: Emitter.param_structs; all of them where
         # signature_pointers asks which ones could be)
         typed = self.emitter.param_structs.get(self.entry, {}) if not with_params else \
@@ -1632,11 +1642,13 @@ class FunctionWriter:
                     if name is None:
                         continue
                     # (a parameter walked along values is a number, but one along the program's data's values
-                    # of a kind memory.ROM_PARAM_KINDS names)
-                    if field[0] in pointers.BOARD_STRUCTS or (with_params and field[0] in pointers.ELEMENTS
-                                                             and field[0] != memory.CODE_LIST_ELEMENTS
-                                                             and not (field[0] in memory.ROM_PARAM_KINDS
-                                                                      and field[0] in pointers.ROM_STRUCTS)):
+                    # of a kind memory.ROM_PARAM_KINDS names, or along the values of an array of the board's areas:
+                    # memory.array_kinds)
+                    board_array = field[0] in memory.array_kinds()
+                    if (field[0] in pointers.BOARD_STRUCTS and not board_array) \
+                            or (with_params and field[0] in pointers.ELEMENTS and not board_array
+                                and field[0] != memory.CODE_LIST_ELEMENTS
+                                and not (field[0] in memory.ROM_PARAM_KINDS and field[0] in pointers.ROM_STRUCTS)):
                         mixed.add(name)
                         continue
                     if field[3] or field[0] in pointers.ELEMENTS:
@@ -1671,6 +1683,55 @@ class FunctionWriter:
                             definitions.setdefault(name, []).append((("handback", result), {}))
                         elif not self.rom_result_gone(statement, index):
                             other_definitions.add(name)
+            for name, places in pointed.items():
+                # (one every definition of which leaves it pointing at a value of an array of the board's areas,
+                # pointers.py's notes, whatever reads it: a pointer to those values, which walks them)
+                handed = [value[1] for value, _ in definitions.get(name, ())
+                          if isinstance(value, tuple) and value[0] == "handback"]
+                if name in kinds or name in mixed or name in excluded or name in other_definitions \
+                        or not memory.array_kinds() or len(places) + len(handed) != len(definitions.get(name, ())):
+                    continue
+                # (a constant address of one of those values: pointers.py notes no place there)
+                values = [value for value, _ in definitions[name] if not isinstance(value, tuple)]
+                places = [place if place is not None or not isinstance(value, ir.Const)
+                          or memory.array_value(value.value & 0xFFFFFF) is None
+                          else (memory.array_value(value.value & 0xFFFFFF)[2], 0)
+                          for value, place in zip(values, places)]
+                # (a step of its own by a constant number of bytes, row_cell += 0x80: where the rest leave it, moved)
+                steps = [place is None and isinstance(value, ir.Op) and value.name in ("add", "sub")
+                         and isinstance(value.args[0], ir.Reg) and isinstance(value.args[1], ir.Const)
+                         and self.own_web(value.args[0]) and self.vars.use_name(value.args[0]) == name
+                         for value, place in zip(values, places)]
+                held = {place[0] for place in places if place is not None} | set(handed)
+                if any(place is None and not step for place, step in zip(places, steps)) or len(held) != 1 \
+                        or not held <= memory.array_kinds() or all(steps):
+                    continue
+                kind = held.pop()
+                size = memory.element_bytes(kind)
+                if all(value.args[1].value % size == 0 if step else place[1] % size == 0
+                       for value, place, step in zip(values, places, steps)):
+                    kinds[name] = kind
+            if with_params and memory.array_kinds():
+                # (a parameter pointers.py notes as pointing at a value of such an array where the function starts, a
+                # param line's kind, every definition of which leaves it pointing at one too: a pointer to them)
+                entry = self.function.blocks[self.function.entry]
+                first = (entry.statements + ([entry.end] if entry.end is not None else []))[:1]
+                entering = moves.get(id(first[0]), ({}, None))[0] if first else {}
+                for value in self.params:
+                    name = self.vars.entry_name(value[1]) if value[0] == "r" else None
+                    place = entering.get(value[1]) if name is not None else None
+                    if place is None or place[0] not in memory.array_kinds() \
+                            or place[1] % memory.element_bytes(place[0]) or name != self.emitter.param_name(
+                                self.entry, value) or name in kinds or name in mixed or name in excluded \
+                            or name in other_definitions:
+                        continue
+                    places = pointed.get(name, [])
+                    handed = [value[1] for value, _ in definitions.get(name, ())
+                              if isinstance(value, tuple) and value[0] == "handback"]
+                    if len(places) + len(handed) == len(definitions.get(name, ())) \
+                            and all(each is not None and each[0] == place[0] for each in places) \
+                            and all(each == place[0] for each in handed):
+                        kinds[name] = place[0]
             for name, places in pointed.items():
                 # (a definition that leaves it pointing past its record's start, at a field: it walks the record)
                 if name in kinds and name not in walked and memory.STATE_INTERIOR_SETS \
@@ -1710,7 +1771,7 @@ class FunctionWriter:
                 if not added:
                     break
             if self.emitter.rom_fields or self.emitter.record_fields or self.emitter.link_tables \
-                    or self.emitter.link_records:
+                    or self.emitter.link_records or self.emitter.mixed_links:
                 # (the ROM fields' closure: a variable a ROM field's pointer is read into or stored from, or an
                 # element of a table of links or a native record's link member is read into, every definition of
                 # which is a link of one kind of the program's data, is a pointer of that kind)
@@ -1739,6 +1800,9 @@ class FunctionWriter:
                     if not added:
                         break
                 rom_closure |= {name for name in linked if kinds.get(name) in pointers.ROM_STRUCTS}
+        for name in out_only:
+            if kinds.get(name) not in memory.array_kinds():
+                kinds.pop(name, None)    # (any other result through its pointer: the number it is)
         for index, struct in shadows.items():
             name = self.vars.entry_name(index)
             if name is not None and name not in mixed:
@@ -1770,13 +1834,14 @@ class FunctionWriter:
         return kinds
 
     def rom_result(self, statement, index):
-        """The kind, one memory.ROM_PARAM_KINDS names, of the pointer the call 'statement' returns in register 'index' and
-        the C gives to its variable; None for any other."""
+        """The kind, one memory.ROM_PARAM_KINDS names or an array's of the board's areas (memory.array_kinds), of the
+        pointer the call 'statement' returns in register 'index' and the C gives to its variable; None for any other."""
         if not isinstance(statement, ir.Call) or statement.target is None or self.rom_result_gone(statement, index):
             return None
         target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
         kind = self.emitter.result_structs.get(target)
-        return kind if kind in memory.ROM_PARAM_KINDS and self.emitter.returned(target) == ("r", index) else None
+        typed = kind in memory.ROM_PARAM_KINDS or kind in memory.array_kinds()
+        return kind if typed and self.emitter.returned(target) == ("r", index) else None
 
     def rom_result_gone(self, statement, index):
         """True when 'statement' is a call that hands back in register 'index' a pointer into the program ROM (of a kind
@@ -1855,6 +1920,10 @@ class FunctionWriter:
                         continue
                 if isinstance(statement, ir.SetReg) and isinstance(statement.value, ir.Load):
                     kind = self.rom_field_kind(self.fields.get(id(statement.value)))
+                    linked = self.mixed_board_access(statement.value)
+                    if linked is not None:
+                        found.setdefault(self.vars.def_name(statement, statement.index), set()).add(linked[1])
+                        continue
                     if kind is not None and self.emitter.rom_mixed:
                         # (a field that holds a number at times: a variable it is read into is a number,
                         # unless symbols.txt says it points)
@@ -1865,7 +1934,10 @@ class FunctionWriter:
                         found.setdefault(self.vars.def_name(statement, statement.index), set()).add(kind)
                 elif isinstance(statement, ir.Store):
                     kind = self.rom_field_kind(self.fields.get(id(statement)))
-                    if kind is not None and self.emitter.rom_mixed:
+                    linked = self.mixed_board_access(statement)
+                    if linked is not None:
+                        kind = linked[1]
+                    elif kind is not None and self.emitter.rom_mixed:
                         place = self.memory(statement.address, statement.bits, id(statement))
                         if place is not None and self.mixed_number(place[0]) is not None:
                             kind = None    # (what a field that holds a number at times is given may be one)
@@ -1891,8 +1963,8 @@ class FunctionWriter:
                 target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
                 self.current = statement
                 for index, kind in self.emitter.param_structs.get(target, {}).items():
-                    if kind not in memory.ROM_PARAM_KINDS or kind not in pointers.ROM_STRUCTS \
-                            or index in self.context:
+                    if (kind not in memory.ROM_PARAM_KINDS or kind not in pointers.ROM_STRUCTS) \
+                            and kind not in memory.array_kinds() or index in self.context:
                         continue
                     name = self.vars.implicit_name(statement, index)
                     if name is not None:
@@ -1906,12 +1978,14 @@ class FunctionWriter:
         link to: a ROM field read, a link read out of the program's data that symbols.txt types, the address
         of a table of the program's data of one of the structures 'wanted' (the ROM fields' the variable goes
         to), or a copy of a variable 'kinds' makes a pointer of the program's data (next_step = script_word);
-        else None."""
+        else None. The values of an array of the board's areas (memory.array_kinds) are kept as the program ROM's
+        are."""
+        typed = pointers.ROM_STRUCTS | memory.array_kinds()
         if isinstance(value, tuple) and value[0] == "handback":
-            return value[1] if value[1] in pointers.ROM_STRUCTS else None    # (a call's typed hand-back)
+            return value[1] if value[1] in typed else None    # (a call's typed hand-back)
         if isinstance(value, ir.Stack):
             kind = self.slot_kind(value.offset)    # (a stack slot every store of which is a link of one kind)
-            return kind if kind in pointers.ROM_STRUCTS else None
+            return kind if kind in typed else None
         if isinstance(value, ir.Temp) and memory.ROM_TEMPS and self.temp_kind(value) is not None:
             return self.temp_kind(value)
         kind = self.records_after_value(value, state)    # (the records after a native record: its member's)
@@ -1925,22 +1999,37 @@ class FunctionWriter:
             return element
         if isinstance(value, ir.Reg) and kinds is not None and self.own_web(value):
             kind = kinds.get(self.vars.use_name(value))
-            return kind if kind in pointers.ROM_STRUCTS else None
+            return kind if kind in typed else None
         if isinstance(value, ir.Const):
             return next((kind for kind in sorted(wanted)
                          if self.named_place(value.value & 0xFFFFFF, kind) is not None), None)
+        if isinstance(value, ir.Op) and value.name == "or" and value.bits == 32:
+            # (a link into an array of the board's areas put to its page, array_link: of the array's kind)
+            for kind in sorted(set(wanted) & memory.array_kinds()):
+                for high, low in (value.args, value.args[::-1]):
+                    if isinstance(high, ir.Op) and high.name == "and" and high.args[1] == ir.Const(0xFFFF0000, 32) \
+                            and isinstance(high.args[0], ir.Reg) and kinds is not None \
+                            and self.own_web(high.args[0]) and kinds.get(self.vars.use_name(high.args[0])) == kind:
+                        return kind
+                    if isinstance(high, ir.Const) and not isinstance(low, ir.Const) and any(
+                            high.value == start & 0xFFFF0000 for start, _m, each, _c in memory.board_arrays()
+                            if each == kind):
+                        return kind
         linked = self.link_value_kind(value) if (self.emitter.link_tables or self.emitter.link_records) else None
         if linked is not None:
-            return linked if linked in pointers.ROM_STRUCTS else None
+            return linked if linked in typed else None
         if not isinstance(value, ir.Load) or value.bits != pointers.POINTER_BITS:
             return None
+        linked = self.mixed_board_access(value)
+        if linked is not None:
+            return linked[1] if linked[1] in typed else None
         kind = self.rom_field_kind(self.fields.get(id(value)))
         if kind is not None and self.emitter.ram_fields and self.state_link_field(self.fields.get(id(value))):
             return kind    # (a link into the state, memory.RAM_FIELDS: a pointer of its kind too)
         if kind is None:
             target = pointers.target_of(value.address, state, value.bits)
             kind = pointers.link_kind(target)[0] if target is not None else None
-        return kind if kind in pointers.ROM_STRUCTS else None
+        return kind if kind in typed else None
 
     def plain_element(self, value, kind):
         """C for a pointer to values of the elements kind 'kind' of memory.ROM_OWN_POINTERS' in this function where
@@ -2117,11 +2206,28 @@ class FunctionWriter:
                             if not here and self.entry_offset_of(statement, index):
                                 return None    # (the start of a record, where the callee takes a place inside one)
                     if not defined:
-                        if any(self.vars.def_name(statement, index) == name
-                               for index in self.vars.statement_defs(statement)) \
-                                and not self.walk_handed_back(statement, name, struct):
+                        sets = [index for index in self.vars.statement_defs(statement)
+                                if self.vars.def_name(statement, index) == name]
+                        # (a call that hands a value of an array of the board's areas back into it, a handback
+                        # line's, or returns one: the callee's pointer)
+                        handed = struct in memory.array_kinds() and sets \
+                            and all(self.handed_struct(statement, index) == struct
+                                    or self.rom_result(statement, index) == struct for index in sets)
+                        if sets and not handed and not self.walk_handed_back(statement, name, struct):
                             return None    # (a call or an instruction that sets it)
                         continue
+                    if after is None and struct in memory.array_kinds():
+                        # (a value of an array of the board's areas pointers.py notes no place for: a constant one,
+                        # or its own pointer put to a constant low half of its page, LINKED)
+                        value = statement.value
+                        if isinstance(value, ir.Const):
+                            found = memory.array_value(value.value & 0xFFFFFF)
+                            after = (struct, 0) if found is not None and found[2] == struct else None
+                        elif isinstance(value, ir.Op) and value.name == "or" and any(
+                                isinstance(part, ir.Op) and part.name == "and"
+                                and part.args[1] == ir.Const(0xFFFF0000, 32) and isinstance(part.args[0], ir.Reg)
+                                and self.vars.use_name(part.args[0]) == name for part in value.args):
+                            after = (struct, 0)
                     if after is None or after[0] != struct:
                         return None
                     if step is None:
@@ -2430,7 +2536,10 @@ class FunctionWriter:
                     if memory.STATE_ENTRY_OFFSETS and memory.STATE_WALK_RECORDS and self.walk_offset(self.returned[1]):
                         found.add(None)    # (a place inside a record: no pointer to one)
                 elif isinstance(block.end, ir.TailCall):
-                    found.add(None)    # (what another function hands back: its own type)
+                    # (what another function hands back: its own type; a handback line's pointer, of its kind)
+                    self.current = block.end
+                    handed = self.handed_struct(block.end, self.returned[1])
+                    found.add(handed if handed in memory.array_kinds() else None)
             self.current = writing
             if len(found) == 1:
                 result = found.pop()
@@ -3119,6 +3228,26 @@ class FunctionWriter:
                 return memory.HOST, GLOBAL_FIELD, name, found[4], found[3]
         return None
 
+    def mixed_board_access(self, node):
+        """(the C of the host's pointer, its kind) for a read or a store of a variable's number that holds a link or a
+        pointer into an array of the board's areas (Emitter.mixed_links), by its address; None for any other."""
+        if not self.emitter.mixed_links or not isinstance(node, (ir.Load, ir.Store)) \
+                or not isinstance(node.address, ir.Const) or node.bits != pointers.POINTER_BITS:
+            return None
+        found = self.emitter.mixed_link_addresses.get(node.address.value & 0xFFFFFF)
+        return (f"{memory.HOST}->{found[0]}", found[1]) if found is not None else None
+
+    def mixed_board_link(self, text):
+        """(the C of the host's pointer, its kind) for the number of a variable that holds a link or a pointer into an
+        array of the board's areas (Emitter.mixed_links) when 'text' names its place; None for any other place."""
+        if not self.emitter.mixed_links:
+            return None
+        field = self.rom_field(text)
+        if field is None or field[1] is not GLOBAL_FIELD:
+            return None
+        found = self.emitter.mixed_links.get(("global", field[2]))
+        return (f"{memory.HOST}->{found[0]}", found[1]) if found is not None else None
+
     def mixed_number(self, text):
         """The C of the number a field that holds a link or a number (memory.ROM_MIXED) has when 'text' names
         its place, or None for any other place."""
@@ -3254,6 +3383,65 @@ class FunctionWriter:
             return f"{self.pointer_from(wanted)}({text})"
         return f"({self.emitter.pointer_ctype(wanted)}){text}"
 
+    def array_link(self, node, struct):
+        """C for a pointer to a value of an array of the board's areas (memory.array_kinds) where the original
+        moves a pointer into the array to another place of its 64 KB page by writing a constant low half
+        ((cell & 0xFFFF0000) | 0xF6B8: LINKED): the value at that address (&video->text_layer[TEXT_CELL(28, 13)]);
+        or a low half the code works out, the program's data's link into the array cut to its page, put to that pointer
+        or to the page's constant high half (LINKED(cell, output->cell), 0x310000 | cursor_cells[cursor]): the value
+        ARRAY_LINK gives (ARRAY_LINK(video->text_layer, output->cell)). None for any other value, and for an array
+        that crosses a page."""
+        if struct not in memory.array_kinds() or not isinstance(node, ir.Op) or node.name != "or" or node.bits != 32:
+            return None
+        arrays = [(start, member) for start, member, kind, count in memory.board_arrays()
+                  if kind == struct and start >> 16 == (start + memory.element_bytes(kind) * count - 1) >> 16]
+        if len(arrays) != 1:
+            return None
+        start, member = arrays[0]
+        def masked(part):
+            return isinstance(part, ir.Op) and part.name == "and" and part.args[1] == ir.Const(0xFFFF0000, 32)
+
+        high, low = node.args
+        if masked(low) or isinstance(low, ir.Const) and not masked(high):
+            high, low = low, high    # (the pointer's high half, or the page's constant one, first)
+        if isinstance(high, ir.Const):
+            # (the page's high half, constant: a low half the code works out)
+            if high.value != start & 0xFFFF0000 or isinstance(low, ir.Const):
+                return None
+        else:
+            if not isinstance(high, ir.Op) or high.name != "and" or high.args[1] != ir.Const(0xFFFF0000, 32):
+                return None
+            kept = self.kept_node(high.args[0])
+            if kept is None or kept[1] != struct:
+                return None
+        bare = low
+        while isinstance(bare, ir.Op) and bare.name in ("zext", "fits"):
+            bare = bare.args[0]
+        if not isinstance(bare, ir.Const):
+            return f"ARRAY_LINK({memory.block_owner(start)}->{member}, {self.expr(low)})"
+        address = (start & 0xFFFF0000) | (bare.value & 0xFFFF)
+        return self.named_place(address, struct) if memory.array_value(address) is not None else None
+
+    def array_step(self, node, struct):
+        """C for a pointer to a value of an array of the board's areas (memory.array_kinds) moved by a number of
+        values the code works out, where the original adds that many times the value's bytes to a pointer the C
+        keeps (cell + range_start * 2, cell + digit_count + digit_count): cell + range_start; None for any other."""
+        if struct not in memory.array_kinds() or not isinstance(node, ir.Op) or node.name != "add" or node.bits != 32:
+            return None
+        size = memory.element_bytes(struct)
+        left, right = node.args
+        count = None
+        if isinstance(right, ir.Op) and len(right.args) == 2 and isinstance(right.args[1], ir.Const):
+            amount = right.args[1].value
+            if right.name == "mul" and amount == size or right.name == "shl" and 1 << amount == size:
+                count = right.args[0]
+        if count is None and size == 2 and isinstance(left, ir.Op) and left.name == "add" and left.args[1] == right:
+            left, count = left.args[0], right    # (p + n + n)
+        kept = self.kept_node(left) if count is not None else None
+        if kept is None or kept[1] != struct:
+            return None
+        return f"{kept[0]} + {self.expr(count)}"
+
     def pointer_value(self, value, struct, shift=0):
         """C for the pointer to a 'struct' the C keeps where the original holds the address 'value' (and
         'shift' bytes on: the start of the record a value that points into it is in): the pointer another
@@ -3269,6 +3457,9 @@ class FunctionWriter:
             return "NULL"    # (no record: the loader makes the views, and 0 is no address of one)
         if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE and not shift:
             return table_places.pointer(self, node, struct)
+        linked = (self.array_link(node, struct) or self.array_step(node, struct)) if not shift else None
+        if linked is not None:
+            return linked
         if isinstance(node, ir.Stack) and self.slot_kind(node.offset) == struct \
                 and not shift + (self.slot_record(node.offset)[1] if pointers.SLOTS else 0):
             return self.slot_name(node)    # (a stack slot that holds a pointer of that kind)
@@ -3303,6 +3494,11 @@ class FunctionWriter:
             moved = self.rom_local_moved(base, offset, struct)
             if moved is not None:
                 return moved
+        if self.emitter.mixed_links and isinstance(base, ir.Load) and not offset:
+            place = self.memory(base.address, base.bits, id(base))
+            linked = self.mixed_board_link(place[0]) if place is not None else None
+            if linked is not None and linked[1] == struct:
+                return linked[0]
         if (self.emitter.rom_fields or self.emitter.record_fields or self.emitter.global_fields) \
                 and isinstance(base, ir.Load):
             place = self.memory(base.address, base.bits, id(base))
@@ -3768,6 +3964,9 @@ class FunctionWriter:
             return f"{found[0]}->{pointers.RECORD_VALUES[(found[1], found[2])][0]}"
         if struct not in pointers.ELEMENTS:
             return None
+        if struct in memory.array_kinds():
+            found = memory.array_value(address)
+            return f"&{memory.array_place(address)}" if found is not None and found[2] == struct else None
         bits, signed = self.emitter.layouts.TYPES[pointers.ELEMENTS[struct]]
         item = self.emitter.memory.tables.get(memory.own_copy(address))
         if struct in pointers.ROM_STRUCTS:
@@ -3947,6 +4146,14 @@ class FunctionWriter:
                     if (self.function.name, kind) in memory.ROM_TEMPS:
                         self._temp_kinds[statement.temp.name] = kind
                         self.emitter.temps_used.add((self.function.name, kind))
+                    elif kind in memory.array_kinds() and memory.BOARD_POINTERS:
+                        # (a copy of a pointer into an array of the board's areas, the cell an instruction writes
+                        # before it moves the pointer on: xor.h R0, [R10+])
+                        self._temp_kinds[statement.temp.name] = kind
+                    elif self.mixed_board_access(statement.value) is not None:
+                        # (a variable's number that holds a pointer into an array of the board's areas, read whole:
+                        # the host's pointer, Emitter.mixed_links)
+                        self._temp_kinds[statement.temp.name] = self.mixed_board_access(statement.value)[1]
                     elif self.emitter.ram_fields and isinstance(statement.value, ir.Load) \
                             and statement.value.bits == pointers.POINTER_BITS:
                         # (a state link read whole: the pointer its host part keeps)
@@ -4203,6 +4410,8 @@ class FunctionWriter:
             block_result = self.block_field(value, bits) if value is not None else None
             if block_result is not None:
                 return block_result
+            if value is not None and memory.array_place(value, bits) is not None:
+                return memory.array_access(value, bits)    # (a value of an array of the board's areas)
             block_result = self.block_variable_field(field[1], bits) or block_numbers.place(self, field[1], bits)
             if block_result is not None:
                 return block_result
@@ -4218,6 +4427,8 @@ class FunctionWriter:
             block_result = self.block_field(value, bits)
             if block_result is not None:
                 return block_result
+            if memory.array_place(value, bits) is not None:
+                return memory.array_access(value, bits)    # (a value of an array of the board's areas)
         own = self.own_element(address, bits) or block_numbers.place(self, address, bits)
         if own is not None:
             return own
@@ -5010,6 +5221,16 @@ class FunctionWriter:
             elif distance:
                 start = self.printer.wrap(self.printer.any(base), cprint.ADD)
                 pointer = f"{struct.upper()}({start} {'+' if distance > 0 else '-'} 0x{abs(distance):X}u)"
+            elif self.mixed_board_access(base) is not None \
+                    and self.mixed_board_access(base)[1] == struct:
+                # (through a variable's number that holds a pointer into an array of the board's areas, read
+                # whole: the host's pointer, world->test_mode_blink_address[0])
+                pointer = self.mixed_board_access(base)[0]
+            elif memory.BOARD_POINTERS and self.array_link(base, struct) is not None:
+                # (a link into an array of the board's areas put to its page: the value it names,
+                # ARRAY_LINK(video->text_layer, x)[0], video->text_layer[TEXT_CELL(0, 51)])
+                linked = self.array_link(base, struct)
+                pointer = f"({linked})" if linked.startswith("&") else linked
             else:
                 pointer = f"{struct.upper()}({self.printer.any(base).text})"
         if element_number is None and offset not in layouts.fields.get(struct, {}):
@@ -5055,6 +5276,8 @@ class FunctionWriter:
         elif index is not None or element or table is not None:
             # a record (or an element) by its number: STRUCT(p)[i].field, NAME(p)[i]
             pointer = f"{pointer}[{self.record_number(index)}]"
+            if element and pointer.startswith("(&") and pointer.endswith(")[0]") and pointer.count("(&") == 1:
+                pointer = pointer[2:-4]    # (the value a constant place of an array names: video->text_layer[...])
             member = "" if element else "."
         else:
             member = "->"
@@ -5535,6 +5758,20 @@ class FunctionWriter:
                                                  f"no {fstruct} nor {other[1]}")
                             if kind == other[1]:
                                 host, fstruct = self.rom_host(base_text, family, other[0]), kind
+                        linked = self.mixed_board_link(target[0])
+                        if linked is not None:
+                            # (the link's own value: its pointer; a pointer into an array of the board's areas: the
+                            # link none, the board's pointer set)
+                            if isinstance(constant, ir.Const) and constant.value == 0:
+                                raise SystemExit(f"ROM_MIXED: {self.function.name}: {target[0]} = 0, neither pointer")
+                            text = self.pointer_value(constant, fstruct, -fbias)
+                            if not text.startswith(("pointer_to(", "rom_pointer(")):
+                                return [f"{host} = {text};"]
+                            text = self.pointer_value(constant, linked[1])
+                            if text.startswith(("pointer_to(", "rom_pointer(")):
+                                raise SystemExit(f"ROM_MIXED: {self.function.name}: no pointer to {linked[1]} for "
+                                                 f"{linked[0]} = {text}")
+                            return [f"{host} = NULL;", f"{linked[0]} = {text};"]
                         number = self.mixed_number(target[0])
                         if number is not None:
                             # (a field that holds a link or a number: a link is the pointer's; anything else, the
@@ -7122,6 +7359,8 @@ class Emitter:
         self.global_fields = []     # (name, address, ctype, bias, struct) of its global.NAME entries
         self.rom_flags = {}         # (struct, link member) -> (the number's name, its bits): memory.ROM_FLAGS
         self.rom_mixed = {}         # (struct or "global", link member) -> the number's name (memory.ROM_MIXED)
+        self.mixed_link_addresses = {}    # the variable's address -> the same as mixed_links'
+        self.mixed_links = {}       # ("global", link name) -> (the number's name, its array kind): a host pointer
         self.link_tables = {}       # name -> structure: the tables of links the loader makes arrays of pointers of
         #                             (memory.ROM_LINK_TABLES)
         self.own_pointers_used = set()    # the pairs of memory.ROM_OWN_POINTERS, and of ROM_TEMPS, the C has
@@ -7429,6 +7668,9 @@ class Emitter:
         register = self.memory.register(address)
         if register is not None:
             return register, cprint.PRIMARY
+        place = memory.array_place(address)
+        if place is not None:
+            return f"address_of(&{place})", cprint.PRIMARY    # (a value's of an array of the board's areas)
         if 0x31F000 <= address < 0x31FF00 and not address & 1:
             cell = (address - 0x31F000) // 2
             return f"TEXT_CELL({cell % 64}, {cell // 64})", cprint.PRIMARY

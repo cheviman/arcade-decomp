@@ -117,6 +117,9 @@ CONSTANTS = False              # registers keep the constants they are set to, s
 PAGED = False                  # structures a page long, one per page: (p & FF00) | n is field n of p's (page_parts)
 # addresses that are a structure of the game: the blocks of the two screens (R25 of each task)
 BASE_KINDS = {}
+# the arrays of values of the board's areas the C keeps typed pointers into (memory.BOARD_POINTERS): (start, end,
+# kind, bytes a value); an address of a value there is a pointer of that kind, where it starts (decompile.py)
+BOARD_ARRAY_PLACES = ()
 # what the page of a structure's address plus a 16-bit link points at, where it is not the same structure:
 # the objects of a screen are in the page of its block (0x200400-0x207FFF, 0x210400-0x217FFF)
 PAGE_LINK_KINDS = {}
@@ -614,6 +617,9 @@ def kind_of(node, state, zeros):
             instance = instance_of(value)
             if instance is not None:
                 found = instance[1], instance[2]    # a place in a structure at a fixed address (INSTANCES)
+        if found is None:
+            found = next(((kind, 0) for start, end, kind, size in BOARD_ARRAY_PLACES
+                          if start <= value < end and not (value - start) % size), None)
         if found is None and in_work_ram(value):
             found = ("global", value)
         if found is None and rom_address(value):

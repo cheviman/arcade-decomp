@@ -107,8 +107,10 @@ KINDS = {
                    "(move_halfwords, move_string, set_bytes, search_bytes, copy_table)", None),
     "board_places": ("places of the board's plain memories (the video RAM, the sprite RAM, the sound program's) "
                      "the C reaches by their address: board(), board_byte(), BOARD16(...), a structure or elements "
-                     "over one (SPRITE_WORDS(x)), a NAME_ADDRESS there, the memories' constants (VIDEO_RAM, "
-                     "TEXT_CELL(...): memory.BOARD_PLACE_NAMES) and their addresses printed as numbers; a variable "
+                     "over one (SPRITE_WORDS(x)), a value of an array of them by its address's low half "
+                     "(ARRAY_LINK), a NAME_ADDRESS there, the memories' constants (VIDEO_RAM, "
+                     "TEXT_LAYER: memory.BOARD_PLACE_NAMES) and their addresses printed as numbers (the "
+                     "address of a place of memory.BOARD_AREAS', address_of(&video->text_layer[...])); a variable "
                      "ram.h keeps at its address there counts once, where ram.h defines it", None),
     "pointer_conversions": ("pointers the C keeps turned back into the address the original holds where the C "
                             "still needs it, or made from one (address_of(current_object), pointer_to(address), "
@@ -305,17 +307,23 @@ def memory_model(source):
 
     def words(names, call=""):
         return re.compile(r"\b(?:" + "|".join(sorted(names)) + r")\b" + call) if names else None
+    # (the address of a constant place of the board's areas, printed as a number where the C keeps one: no pointer
+    # turned back, a board's place by its address, address_of(&video->text_layer[TEXT_CELL(27, 26)]))
+    owners = sorted({area[0] for area in memory.BOARD_AREAS.values()})
+    area_address = r"address_of\(&(?:" + "|".join(owners) + r")->" if owners else None
     patterns = {
         "ram_structures": words(casts.get("ram", ()), r"\("),
         "ram_addresses": words(ram_names),
         "code_addresses": words(code_names | {"call_code"}),
         "table_addresses": words(casts.get("data_at", set()) | table_names),
         "page_links": re.compile(r"\b(?:LINKED|PAGE_ADD|IN_PAGE)\("),
-        "board_places": re.compile(r"\b(?:board|board_byte|BOARD(?:8|16|32)S?"
+        "board_places": re.compile(r"\b(?:board|board_byte|BOARD(?:8|16|32)S?|ARRAY_LINK"
                                    + "".join("|" + name for name in sorted(casts.get("board", set())
                                                                            | casts.get("board_byte", set())))
-                                   + r")\(" + (r"|\b(?:" + "|".join(sorted(board_names)) + r")\b" if board_names else "")),
-        "pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at)\("),
+                                   + r")\(" + (r"|\b(?:" + "|".join(sorted(board_names)) + r")\b" if board_names else "")
+                                   + (r"|\b" + area_address if area_address else "")),
+        "pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at)\("
+                                          + (r"(?!&(?:" + "|".join(owners) + r")->)" if owners else "")),
         "ram_blocks": re.compile(r"\b(?:move_(?:string|bytes|halfwords|bytes_backward|halfwords_backward|bits_down|bits_up)"
                                  r"|set_(?:bytes|halfwords)|search_(?:bytes|bits_up)|copy_table(?:_backward)?)\("),
     }
