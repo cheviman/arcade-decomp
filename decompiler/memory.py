@@ -88,6 +88,28 @@ NAMED_BASES = {}
 STATE = None
 # (address, member, structure or None, count of structures or bytes) of the blocks of STATE's structure
 STATE_BLOCKS = ()
+# The board's plain memories (PLAIN_HARDWARE) as areas of the game's native video and sound layer, each one
+# structure the C reaches through a pointer, as STATE is the work RAM: {area of HARDWARE: (pointer, structure,
+# the C of the board's bytes it lays over)}, e.g. {"VIDEO": ("video", "video_ram", "s32_board.video_ram")}. Its
+# variables (symbols.txt io lines there) are its members at their places (video->video_control), and its bytes
+# are the board's memory itself, which the board's devices read as the program runs (projection.c points it
+# there). Empty: each variable a macro over its address (BOARD16(NAME_ADDRESS))
+BOARD_AREAS = {}
+# of those, the areas whose memory keeps 16-bit words in the host's order: a byte there sits at its lane of the
+# word (BYTE_LANES, game/support.h)
+LANE_AREAS = frozenset()
+# The board's registers (a name of symbols.txt at an address of a device: the I/O chips, the interrupt controller,
+# the mixer...) by their numbers, not their addresses: an enum DEVICE_ENUM of their names in address order, their
+# addresses only in projection.c's DEVICE_TABLE, read and written through the runtime's device_read8(NAME),
+# device_write8(NAME, value)...; where the code works a place out from one, DEVICE_ADDRESS(NAME) gives its address.
+# False: each a #define of its address, read and written through io_read8(NAME)...
+DEVICE_NUMBERS = False
+DEVICE_ENUM, DEVICE_NONE, DEVICE_TABLE, DEVICE_ADDRESS = "board_register", "NO_REGISTER", "board_register_addresses", \
+    "device_address"
+DEVICE_READ, DEVICE_WRITE = "device_read", "device_write"
+# the names the game's support header gives the board's plain memories' places (VIDEO_RAM, TEXT_CELL(...)): what
+# noise_report.py's board_places counts besides ram.h's
+BOARD_PLACE_NAMES = ()
 TYPED_MOVES = False    # write a copy of a constant count as typed C when its ends are each one exact thing
 TYPED_POINTERS = False # carry proven state pointers through local values
 ZERO_BLOCK = None      # (start, end) of a block of zeros in the ROM: a copy from inside it is a memset
@@ -647,19 +669,112 @@ class Item:
         self.unnamed = False  # a name the decompiler made up for an address symbols.txt names nothing at
         self.state = False    # a variable of the game's state, a field of STATE's structure
         self.host = False     # ... kept in the host's memory, a field of HOST's structure
+        self.area = None      # a variable of a memory of the board: the pointer to its area (BOARD_AREAS)
 
     @property
     def c(self):
-        """The item as the C names it: a variable of the game's state as its field (game->frame_count),
-        anything else by its name."""
+        """The item as the C names it: a variable of the game's state as its field (game->frame_count), one of
+        an area of the board as the area's (video->video_control), anything else by its name."""
         if self.host:
             return f"{HOST}->{self.name}"
+        if self.area is not None:
+            return f"{self.area}->{self.name}"
         return f"{STATE}->{self.name}" if self.state else self.name
 
 
 # {address: where its data ends} of the data labels (data_names) whose end is known; what the code reads inside one
 # is a place in it (Memory.within), with no made up name of its own. None: of none
 LABEL_ENDS = None
+
+
+def item_members(items, blocks, end):
+    """(address, size, declaration, name) of variables at their places in a structure of memory: an array the
+    code indexes with no count of its own runs as far as the next name, or the end of the block it is in, or
+    'end'."""
+    starts = sorted({block[0] for block in blocks} | {item.address for item in items})
+    members = []
+    for item in items:
+        kind = TYPES[item.bits][1:] if item.signed else TYPES[item.bits]
+        count = item.count
+        if item.indexed and count is None:
+            limit = next((address for address in starts if address > item.address), end)
+            for address, size, _, _ in blocks:
+                if address <= item.address < address + size:
+                    limit = min(limit, address + size)
+            count = max((limit - item.address) // (item.bits // 8), 1)
+        members.append((item.address, item.bits // 8 * (count if item.indexed else 1),
+                        f"{kind} {item.name}" + (f"[0x{count:X}]" if item.indexed else "") + ";", item.name))
+    return members
+
+
+def laid_out(struct, start, end, members):
+    """The C lines of a packed structure 'struct' of the memory from 'start' to 'end' with its 'members' at their
+    places, (address, size, declaration, name): the ones that share bytes in a union, each at its place in it,
+    and padding between."""
+    clusters = []    # [first, end, members]: places that share bytes
+    for member in sorted(members, key=lambda member: (member[0], -member[1])):
+        if clusters and member[0] < clusters[-1][1]:
+            clusters[-1][1] = max(clusters[-1][1], member[0] + member[1])
+            clusters[-1][2].append(member)
+        else:
+            clusters.append([member[0], member[0] + member[1], [member]])
+    lines = ["#pragma pack(push, 1)", f"struct {struct}", "{"]
+    position = start
+    for first, last, found in clusters:
+        if first > position:
+            lines.append(f"\tuint8_t pad_{position:0{ADDRESS_DIGITS}X}[0x{first - position:X}];")
+        if len(found) == 1:
+            lines.append("\t" + found[0][2])
+        else:
+            # the union's ways of reading those bytes: each the places that follow one another without
+            # sharing any (an array, and beside it the names of its bytes one after another)
+            ways = []
+            for member in found:
+                way = next((way for way in ways if member[0] >= way[-1][0] + way[-1][1]), None)
+                if way is None:
+                    ways.append([member])
+                else:
+                    way.append(member)
+            lines += ["\tunion", "\t{"]
+            for way in ways:
+                if len(way) == 1 and way[0][0] == first:
+                    lines.append("\t\t" + way[0][2])
+                    continue
+                lines += ["\t\tstruct", "\t\t{"]
+                place = first
+                for address, size, declaration, name in way:
+                    if address > place:
+                        lines.append(f"\t\t\tuint8_t pad_to_{name}[0x{address - place:X}];")
+                    lines.append("\t\t\t" + declaration)
+                    place = address + size
+                lines.append("\t\t};")
+            lines.append("\t};")
+        position = last
+    if position < end:
+        lines.append(f"\tuint8_t pad_{position:0{ADDRESS_DIGITS}X}[0x{end - position:X}];")
+    return lines + ["};", "#pragma pack(pop)"]
+
+
+def byte_lanes(members, items):
+    """'members' (item_members()) of a memory that keeps 16-bit words in the host's order with each byte variable
+    made one of the two of its word: BYTE_LANES(even, odd) puts them in the order of the host's lanes."""
+    widths = {item.name: item for item in items}
+    words = {}
+    kept = []
+    for member in members:
+        item = widths[member[3]]
+        if item.bits != 8:
+            kept.append(member)
+            continue
+        if item.indexed:
+            raise SystemExit(f"BOARD_AREAS: {item.name} is an array of bytes in a memory of 16-bit words")
+        words.setdefault(member[0] & ~1, {})[member[0] & 1] = member
+    for word, pair in sorted(words.items()):
+        halves = [pair[lane][2] if lane in pair else f"uint8_t pad_{word + lane:0{ADDRESS_DIGITS}X};"
+                  for lane in (0, 1)]
+        name = "_".join(pair[lane][3] for lane in sorted(pair))
+        kept.append((word, 2, f"BYTE_LANES({halves[0]}, {halves[1]})", name))
+    return kept
 
 
 class Memory:
@@ -754,6 +869,10 @@ class Memory:
                       if plain_hardware(address)}
         for address in board_indexed & set(self.board):
             self.board[address].indexed = True
+        for address, item in self.board.items():
+            area = BOARD_AREAS.get(hardware_area(address))
+            if area is not None:
+                item.area = area[0]
         for address in indexed:
             for items in (self.variables, self.tables):
                 if address in items:
@@ -1066,7 +1185,8 @@ class Memory:
         memories), or None."""
         item = self.hardware.get(value)
         if item is not None:
-            return item.name
+            # (by its number, DEVICE_NUMBERS: its address as the code works places out from it)
+            return f"{DEVICE_ADDRESS}({item.name})" if DEVICE_NUMBERS else item.name
         item = self.board.get(value)
         return f"{item.name}_ADDRESS" if item is not None else None
 
@@ -1074,6 +1194,15 @@ class Memory:
         """Name of the register of a device at 'value' (none of the plain memories'), or None."""
         item = self.hardware.get(value)
         return item.name if item is not None else None
+
+    def device_table(self):
+        """projection.c's lines for DEVICE_NUMBERS: the address of each register of the board, by its number."""
+        lines = [f"/* where each register of the board is on its bus, by its number (enum {DEVICE_ENUM}): the only",
+                 "   place its address is */",
+                 f"const uint32_t {DEVICE_TABLE}[{DEVICE_ENUM.upper()}_COUNT] =", "{", "\t0,"]
+        lines += [f"\t0x{address:0{ADDRESS_DIGITS}X}u,    /* {item.name} */"
+                  for address, item in sorted(self.hardware.items())]
+        return lines + ["};", ""]
 
     # ---- the header ----
 
@@ -1102,7 +1231,16 @@ class Memory:
                 continue    # (a table of code is C data of function numbers: table.c)
             lines += self.declare(item, ROM_MACRO, ROM_FUNCTION)
         lines += [""] + NOTES["hardware"]
-        for address, item in sorted(self.hardware.items()):
+        if DEVICE_NUMBERS:
+            # (by number: the address of each is projection.c's, board_register_addresses)
+            unnamed = [item.name for item in self.hardware.values() if item.unnamed]
+            if unnamed:
+                raise SystemExit("DEVICE_NUMBERS: registers of the board with no name in symbols.txt: "
+                                 + ", ".join(sorted(unnamed)))
+            lines += [f"enum {DEVICE_ENUM}", "{", f"\t{DEVICE_NONE},"]
+            lines += [f"\t{item.name}," for _address, item in sorted(self.hardware.items())]
+            lines += [f"\t{DEVICE_ENUM.upper()}_COUNT", "};"]
+        for address, item in sorted(self.hardware.items()) if not DEVICE_NUMBERS else ():
             lines.append(f"#define {item.name} 0x{address:0{ADDRESS_DIGITS}X}u")
         if self.board:
             lines += [""] + NOTES.get("board", ["/* the board's plain memories, by name */"])
@@ -1125,8 +1263,8 @@ class Memory:
                     f"extern const void *{item.name}_data;",
                     f"#define {item.name} " + (f"({cast})" if item.indexed else f"(*{cast})")]
         lines = [f"#define {item.name}_ADDRESS 0x{item.address:0{ADDRESS_DIGITS}X}u"]
-        if item.state:
-            return lines    # (a field of the game's state: state_declaration())
+        if item.state or item.area is not None:
+            return lines    # (a field of the game's state or of an area of the board: state_declaration(), areas())
         if macro == ROM_MACRO and LOADED_TABLES:
             lines.append(f"extern const void *{item.name}_data;")
             if item.indexed:
@@ -1159,70 +1297,43 @@ class Memory:
             else:
                 blocks.append((address, pointers.STRUCTS[struct] * count,
                                f"struct {struct} {member}" + (f"[{count}]" if count > 1 else "") + ";", member))
-        items = self.state_items()
-        starts = sorted({block[0] for block in blocks} | {item.address for item in items})
-        members = list(blocks)
-        for item in items:
-            kind = TYPES[item.bits][1:] if item.signed else TYPES[item.bits]
-            count = item.count
-            if item.indexed and count is None:
-                limit = next((address for address in starts if address > item.address), end)
-                for address, size, _, _ in blocks:
-                    if address <= item.address < address + size:
-                        limit = min(limit, address + size)
-                count = max((limit - item.address) // (item.bits // 8), 1)
-            members.append((item.address, item.bits // 8 * (count if item.indexed else 1),
-                            f"{kind} {item.name}" + (f"[0x{count:X}]" if item.indexed else "") + ";", item.name))
+        members = list(blocks) + item_members(self.state_items(), blocks, end)
         names = [member[3] for member in members]
         if len(set(names)) != len(names):
             raise SystemExit("the game's state has two places of one name: " +
                              ", ".join(sorted({name for name in names if names.count(name) > 1})))
-        clusters = []    # [first, end, members]: places that share bytes
-        for member in sorted(members, key=lambda member: (member[0], -member[1])):
-            if clusters and member[0] < clusters[-1][1]:
-                clusters[-1][1] = max(clusters[-1][1], member[0] + member[1])
-                clusters[-1][2].append(member)
-            else:
-                clusters.append([member[0], member[0] + member[1], [member]])
-        lines = ["#pragma pack(push, 1)", f"struct {STATE}", "{"]
-        position = start
-        for first, last, found in clusters:
-            if first > position:
-                lines.append(f"\tuint8_t pad_{position:0{ADDRESS_DIGITS}X}[0x{first - position:X}];")
-            if len(found) == 1:
-                lines.append("\t" + found[0][2])
-            else:
-                # the union's ways of reading those bytes: each the places that follow one another without
-                # sharing any (an array, and beside it the names of its bytes one after another)
-                ways = []
-                for member in found:
-                    way = next((way for way in ways if member[0] >= way[-1][0] + way[-1][1]), None)
-                    if way is None:
-                        ways.append([member])
-                    else:
-                        way.append(member)
-                lines += ["\tunion", "\t{"]
-                for way in ways:
-                    if len(way) == 1 and way[0][0] == first:
-                        lines.append("\t\t" + way[0][2])
-                        continue
-                    lines += ["\t\tstruct", "\t\t{"]
-                    place = first
-                    for address, size, declaration, name in way:
-                        if address > place:
-                            lines.append(f"\t\t\tuint8_t pad_to_{name}[0x{address - place:X}];")
-                        lines.append("\t\t\t" + declaration)
-                        place = address + size
-                    lines.append("\t\t};")
-                lines.append("\t};")
-            position = last
-        if position < end:
-            lines.append(f"\tuint8_t pad_{position:0{ADDRESS_DIGITS}X}[0x{end - position:X}];")
-        lines += ["};", "#pragma pack(pop)",
-                  f"_Static_assert(sizeof(struct {STATE}) == 0x{end - start:X}, \"struct {STATE} is the work RAM\");"]
+        lines = laid_out(STATE, start, end, members)
+        lines += [f"_Static_assert(sizeof(struct {STATE}) == 0x{end - start:X}, \"struct {STATE} is the work RAM\");"]
         lines += [f"_Static_assert(offsetof(struct {STATE}, {member}) == 0x{address - start:X}, "
                   f"\"{member} at its place in the work RAM\");" for address, _, _, member in blocks]
         return lines + [f"extern struct {STATE} *{STATE};"] + below_functions()
+
+    def area_declarations(self):
+        """C lines for the areas of the board's plain memories (BOARD_AREAS): for each, a structure that is the
+        memory, its variables at their places as in state_declaration(), and its pointer. In a memory that keeps
+        16-bit words in the host's order (LANE_AREAS) a byte is one of the two of its word, at its lane."""
+        lines = []
+        for area, (pointer, struct, _storage) in sorted(BOARD_AREAS.items(), key=lambda pair: pair[1][0]):
+            start, end = next((start, end) for start, end, name in HARDWARE if name == area)
+            items = sorted((item for item in self.board.values() if item.area == pointer),
+                           key=lambda item: item.address)
+            members = item_members(items, [], end)
+            if area in LANE_AREAS:
+                members = byte_lanes(members, items)
+            names = [member[3] for member in members]
+            if len(set(names)) != len(names):
+                raise SystemExit(f"BOARD_AREAS: the area {pointer} has two places of one name: " +
+                                 ", ".join(sorted({name for name in names if names.count(name) > 1})))
+            lines += laid_out(struct, start, end, members)
+            lines += [f"_Static_assert(sizeof(struct {struct}) == 0x{end - start:X}, "
+                      f"\"struct {struct} is the board's memory\");",
+                      f"extern struct {struct} *{pointer};", ""]
+        return lines[:-1]
+
+    def area_definitions(self):
+        """C lines that point each area of the board's memories (BOARD_AREAS) at the board's bytes: projection.c's."""
+        return [f"struct {struct} *{pointer} = (struct {struct} *){storage};"
+                for _area, (pointer, struct, storage) in sorted(BOARD_AREAS.items(), key=lambda pair: pair[1][0])]
 
     def host_items(self):
         return sorted((item for item in self.state_items() if item.host), key=lambda item: item.address)

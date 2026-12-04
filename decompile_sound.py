@@ -145,6 +145,10 @@ def configure():
     memory.ROM_COPIES = False
     memory.ROM_STATE_RECORDS = {}
     memory.INTERRUPT_TABLE = None
+    # (the main program's board: its memories as areas and its registers by number; the sound board's are its own)
+    memory.BOARD_AREAS = {}
+    memory.LANE_AREAS = frozenset()
+    memory.DEVICE_NUMBERS = False
 
 
 def build_functions(program):

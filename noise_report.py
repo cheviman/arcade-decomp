@@ -105,6 +105,11 @@ KINDS = {
     "page_links": ("places worked out within a page of the board's memory (LINKED, PAGE_ADD, IN_PAGE)", None),
     "ram_blocks": ("memory moved, filled or searched through its address, as the V60's string instructions do "
                    "(move_halfwords, move_string, set_bytes, search_bytes, copy_table)", None),
+    "board_places": ("places of the board's plain memories (the video RAM, the sprite RAM, the sound program's) "
+                     "the C reaches by their address: board(), board_byte(), BOARD16(...), a structure or elements "
+                     "over one (SPRITE_WORDS(x)), a NAME_ADDRESS there, the memories' constants (VIDEO_RAM, "
+                     "TEXT_CELL(...): memory.BOARD_PLACE_NAMES) and their addresses printed as numbers; a variable "
+                     "ram.h keeps at its address there counts once, where ram.h defines it", None),
     "pointer_conversions": ("pointers the C keeps turned back into the address the original holds where the C "
                             "still needs it, or made from one (address_of(current_object), pointer_to(address), "
                             "rom_pointer(address); a record of a table a number of bytes into it that is not whole "
@@ -113,14 +118,15 @@ KINDS = {
 # the kinds that keep the game's state in the board's memory model, counted in the game's C (not the sound
 # program's, whose memory is the sound board's)
 MODEL = ("ram_structures", "ram_variables", "ram_addresses", "code_addresses", "table_addresses", "page_links",
-         "ram_blocks", "pointer_conversions")
+         "ram_blocks", "pointer_conversions", "board_places")
 INFORMATION = {
     "functions": "functions",
     "lines": "lines of C",
     "casts": "casts",
     "partial_writes": "partial writes of a variable ((x & ~0xFFFFu) | ...)",
     "mixed_partial_writes": "of those, the ones that put a part of one value into another ((y & ~0xFFu) | x)",
-    "board_registers": "reads and writes of a device of the board, through the bus (io_read8...)",
+    "board_registers": "reads and writes of a device of the board through the bus, at an address the code works "
+                       "out (io_read8...), and a register's address taken (device_address)",
     "clean_functions": "functions with nothing of the above in them (the partial writes too), per thousand",
     "clean_lines": "lines of code in the functions with nothing of the above, per thousand",
     "faithful_functions": "functions with nothing of the above but the faithful leftovers (the globals' registers, "
@@ -184,7 +190,7 @@ def count(paths):
             counts["partial_writes"] += len(re.findall(r"& ~0xF+u\) \|", line))
             if PARTIAL_WRITE.search(line) and not in_place(line):
                 counts["mixed_partial_writes"] += 1
-            counts["board_registers"] += len(re.findall(r"\bio_(?:read|write)\d+\(", line))
+            counts["board_registers"] += len(re.findall(r"\b(?:io_(?:read|write)\d+|device_address)\(", line))
     return counts
 
 
@@ -283,11 +289,17 @@ def memory_model(source):
                            header, re.M)
     counts["ram_variables"] = len(variables)
     ram_names, table_names = {"WORK_RAM", "PLAYER_BLOCK"}, set()
+    board_names = set(memory.BOARD_PLACE_NAMES)
     for name, value in re.findall(r"^#define (\w+) 0x([0-9A-F]+)u", header, re.M):
         if start <= int(value, 16) < end:
             ram_names.add(name)
+        elif memory.plain_hardware(int(value, 16)):
+            board_names.add(name)
         elif name.endswith("_ADDRESS"):
             table_names.add(name)
+    # (a variable of the board's memories ram.h keeps at its address: once, where ram.h defines it)
+    counts["board_places"] = len(re.findall(r"^#define (\w+) (?:BOARD(?:8|16|32)S?|\(\((?:const )?(?:struct )?\w+ \*\)"
+                                            r"board(?:_byte)?)\(\1_ADDRESS\)", header, re.M))
     code_names = set(re.findall(r"^#define (\w+_ADDRESS) 0x", game_h.read_text(encoding="ascii"), re.M)) \
         if game_h.exists() else set()
 
@@ -299,6 +311,10 @@ def memory_model(source):
         "code_addresses": words(code_names | {"call_code"}),
         "table_addresses": words(casts.get("data_at", set()) | table_names),
         "page_links": re.compile(r"\b(?:LINKED|PAGE_ADD|IN_PAGE)\("),
+        "board_places": re.compile(r"\b(?:board|board_byte|BOARD(?:8|16|32)S?"
+                                   + "".join("|" + name for name in sorted(casts.get("board", set())
+                                                                           | casts.get("board_byte", set())))
+                                   + r")\(" + (r"|\b(?:" + "|".join(sorted(board_names)) + r")\b" if board_names else "")),
         "pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at)\("),
         "ram_blocks": re.compile(r"\b(?:move_(?:string|bytes|halfwords|bytes_backward|halfwords_backward|bits_down|bits_up)"
                                  r"|set_(?:bytes|halfwords)|search_(?:bytes|bits_up)|copy_table(?:_backward)?)\("),
@@ -313,6 +329,8 @@ def memory_model(source):
             counts[kind] += len(pattern.findall(code))
         # and the work RAM's addresses the C prints as numbers (the tasks' stacks, places in the blocks)
         counts["ram_addresses"] += sum(start <= int(value, 16) < end for value in numbers.findall(code))
+        # and the board's memories' (a place in the video RAM)
+        counts["board_places"] += sum(memory.plain_hardware(int(value, 16)) for value in numbers.findall(code))
     return counts, patterns
 
 

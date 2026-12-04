@@ -1574,6 +1574,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             return found
     if memory.RAM_FIELDS and not memory.ROM_FIELDS:
         raise SystemExit("RAM_FIELDS: they are kept by ROM_FIELDS' machinery, which has none here")
+    if memory.BOARD_AREAS:
+        if not memory.CODE_FIELDS:
+            raise SystemExit("BOARD_AREAS: projection.c points the areas at the board's memories, and only "
+                             "CODE_FIELDS writes it")
+        for area in sorted(set(memory.BOARD_AREAS) - set(memory.PLAIN_HARDWARE)):
+            raise SystemExit(f"BOARD_AREAS: {area} is no plain memory of the board (PLAIN_HARDWARE)")
+    for area in sorted(memory.LANE_AREAS - set(memory.BOARD_AREAS)):
+        raise SystemExit(f"LANE_AREAS: {area} is no area of BOARD_AREAS")
+    if memory.DEVICE_NUMBERS and not memory.CODE_FIELDS:
+        raise SystemExit("DEVICE_NUMBERS: projection.c keeps the registers' addresses, and only CODE_FIELDS writes it")
     emitter.ram_fields = set()
 
     def state_target(kind):
@@ -2636,6 +2646,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         + "\n".join(numbers) + "\n\n/* the game's structures in work RAM */\n"
         + "\n".join(emitter.layouts.declarations()) + "\n\n"
         + ("\n".join(memory.NOTES.get("state", []) + named.state_declaration()) + "\n\n" if memory.STATE else "")
+        + ("\n".join(memory.NOTES.get("areas", []) + named.area_declarations()) + "\n\n" if memory.BOARD_AREAS else "")
         + ("\n".join(host_lines) + "\n\n" if memory.HOST else "")
         + "#endif\n")
     for (struct, member), number in sorted(emitter.rom_mixed.items()) if memory.ROM_FIELDS else ():
@@ -2798,6 +2809,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 "\tconst uint32_t number = function_number(address);",
                 "\treturn number != NO_FUNCTION ? number : address;",
                 "}", ""]
+        if memory.BOARD_AREAS:
+            proj += ["/* the board's plain memories as the areas of the game's video and sound layer (memory.BOARD_AREAS):",
+                     "   their bytes are the board's, which its devices read as the program runs */"]
+            proj += named.area_definitions() + [""]
+        if memory.DEVICE_NUMBERS:
+            proj += named.device_table()
         if memory.HOST:
             def conversions(function):
                 """C lines converting each code field of the state's records through 'function'."""

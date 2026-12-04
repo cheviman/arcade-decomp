@@ -559,6 +559,11 @@ class Names:
         """Name of the register of a device at a constant address (io_read8...), or None."""
         return self.writer.emitter.memory.device(address)
 
+    @property
+    def device_reader(self):
+        """What reads a register of a device by its name: by its number (memory.DEVICE_NUMBERS) or its address."""
+        return memory.DEVICE_READ if memory.DEVICE_NUMBERS else "io_read"
+
 
 class Printer(cprint.Printer):
     def __init__(self, writer):
@@ -4174,7 +4179,11 @@ class FunctionWriter:
                 return (f"{item.name}[{register}]" if size == 1 else f"{item.name}[{register} / {size}u]"), item.signed, False
             field = ("rom", 0, address, 0, None)
         if field is not None and field[0] == "io":
-            # through a pointer into a device of the board: the bus, at the address the code works out
+            # through a pointer into a device of the board: the bus, at the address the code works out (a
+            # register by its name where that address is one)
+            device = self.named_device(field[2])
+            if device is not None:
+                return f"{self.printer.names.device_reader}{bits}({device})", False, False
             return f"io_read{bits}({self.printer.any(field[2]).text})", False, False
         if field is not None and field[0] in pointers.REGIONS:
             # through a pointer into the ROM: a table with a name, or the data read straight
@@ -5460,7 +5469,12 @@ class FunctionWriter:
             value = statement.value
             field = self.fields.get(id(statement))
             if field is not None and field[0] == "io":
-                # (through a pointer into a device of the board: the bus, at the address the code works out)
+                # (through a pointer into a device of the board: the bus, at the address the code works out, or
+                # a register by its name where that address is one)
+                device = self.named_device(field[2])
+                if device is not None:
+                    writer = memory.DEVICE_WRITE if memory.DEVICE_NUMBERS else "io_write"
+                    return [f"{writer}{statement.bits}({device}, {self.stored(value, statement.bits)});"]
                 return [f"io_write{statement.bits}({self.printer.any(field[2]).text}, "
                         f"{self.stored(value, statement.bits)});"]
             flags = self.flags_store(statement) if memory.ROM_QUEUES else None
@@ -5604,7 +5618,8 @@ class FunctionWriter:
             text = self.stored(value, statement.bits)
             device = self.emitter.memory.device(address) if address is not None else None
             if device is not None:
-                return [f"io_write{statement.bits}({device}, {text});"]    # (a register of a device, by name)
+                writer = memory.DEVICE_WRITE if memory.DEVICE_NUMBERS else "io_write"
+                return [f"{writer}{statement.bits}({device}, {text});"]    # (a register of a device, by name)
             where = self.emitter.memory.register(address) if address is not None else None
             return [f"mem_write{statement.bits}({where or self.expr(statement.address)}, {text});"]
         if isinstance(statement, ir.Effect):
@@ -5612,6 +5627,13 @@ class FunctionWriter:
         if isinstance(statement, ir.Call):
             return self.call(statement)
         raise EmitError(f"{self.function.name}: cannot write {statement!r}")
+
+    def named_device(self, node):
+        """Name of the register of a device that the pointer 'node' is a constant address of (DEVICE_NUMBERS:
+        read and written by its number), or None."""
+        if not memory.DEVICE_NUMBERS or not isinstance(node, ir.Const):
+            return None
+        return self.emitter.memory.device(node.value & 0xFFFFFF)
 
     def object_link(self, load):
         """(C of the pointer, the number's member or None, its kind and offset) of the link an object takes

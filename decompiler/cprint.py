@@ -353,7 +353,8 @@ class Printer:
             device = getattr(self.names, "device_register", None)
             device = device(node.address.value & 0xFFFFFF) if device and isinstance(node.address, ir.Const) else None
             if device is not None:
-                return Value(f"io_read{node.bits}({device})", PRIMARY, True, ctype)    # (a register of a device)
+                reader = getattr(self.names, "device_reader", "io_read")
+                return Value(f"{reader}{node.bits}({device})", PRIMARY, True, ctype)    # (a register of a device)
             register = self.names.board_register(node.address.value & 0xFFFFFF) \
                 if isinstance(node.address, ir.Const) else None
             address = register or self.any(node.address).text
