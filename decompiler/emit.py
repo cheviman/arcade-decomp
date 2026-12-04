@@ -673,6 +673,20 @@ class Printer(cprint.Printer):
                 if near is not None:
                     return cprint.Value(f"{near[0]}_ADDRESS + 0x{near[1]:X}u", cprint.ADD, True, "u32")
                 self.writer.emitter.raw_addresses.setdefault(node.value, set()).add(self.writer.function.name)
+        if memory.BOARD_ARRAY_HELPERS and memory.array_kinds():
+            if isinstance(node, ir.Op) and node.name == "trunc" and node.bits == 16:
+                arg = node.args[0]
+                if isinstance(arg, ir.Reg):
+                    kept = self.writer.kept_node(arg)
+                    if kept is not None and kept[1] in memory.array_kinds():
+                        arrays = [(start, member) for start, member, kind, count in memory.board_arrays()
+                                  if kind == kept[1]
+                                  and start >> 16 == (start + memory.element_bytes(kind) * count - 1) >> 16]
+                        if len(arrays) == 1:
+                            start, member = arrays[0]
+                            return cprint.Value(
+                                f"LINK_OF({memory.block_owner(start)}->{member}, {kept[0]})",
+                                cprint.PRIMARY, True, "int")
         return super().emit(node)
 
 
@@ -6467,7 +6481,27 @@ class FunctionWriter:
                 typed = self.typed_fill(dest, length2.value)
                 if typed is not None:
                     return typed
+            typed = self.typed_array_fill(dest, size.value, length2, self.fill_register())
+            if typed is not None:
+                return typed
             return f"set_{unit}({self.address_argument(dest)}, {self.exact(length2)}, {self.fill_register()});"
+        return None
+
+    def typed_array_fill(self, dest, size, length, value):
+        """fill_halfwords(pointer, count, value) for a halfword fill with 'value' (its C) whose destination is a
+        pointer the C keeps into an array of the board's areas, or a constant place of one that the fill does not
+        run past, or None."""
+        if size != 2 or not memory.BOARD_ARRAY_HELPERS or not memory.array_kinds():
+            return None
+        kept = self.kept_node(dest)
+        if kept is not None and kept[1] in memory.array_kinds() and memory.element_bytes(kept[1]) == 2:
+            return f"fill_halfwords({kept[0]}, {self.exact(length)}, {value});"
+        if isinstance(dest, ir.Const) and isinstance(length, ir.Const):
+            address = dest.value & 0xFFFFFF
+            found = memory.array_value(address, 16)
+            if found is not None and found[2] in memory.array_kinds() and found[4] + length.value <= found[3]:
+                return f"fill_halfwords(&{memory.array_place(address, 16)}, " \
+                       f"{self.exact(length)}, {value});"
         return None
 
     def fill_register(self):

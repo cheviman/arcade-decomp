@@ -177,6 +177,11 @@ def from_zeros(writer, address, dest, count, largest, unit, downward, ends):
     if largest > zeros and (not isinstance(count, ir.Const) or (memory.ZERO_BLOCK[1] - address) % unit):
         stop(writer, f"a copy of up to 0x{largest:X} units from the block of zeros, which has 0x{zeros:X}")
     more = max(largest - zeros, 0)    # (a constant count's)
+    # (a fill of an array of the board's areas, where no host part of a record is made again after it)
+    synced = (writer.function.name, helper) in memory.ROM_FIELD_SYNCS
+    typed = writer.typed_array_fill(dest, unit, count, "0u") if not more and not synced else None
+    if typed is not None:
+        return [typed]
     line = f"{helper}({writer.address_argument(dest)}, " \
            f"{writer.exact(ir.Const(zeros, count.bits) if more else count)}, 0u)"
     syncs = writer.call_syncs(helper, line)

@@ -119,6 +119,9 @@ BOARD_POINTERS = False
 # an array of BOARD_BLOCKS (its member) -> how the C writes the number of one of its values: a function of the number
 # that gives its C (OutRunners' text layer: TEXT_CELL(column, row)); a number in hexadecimal for the others
 ARRAY_INDEXES = {}
+# with BOARD_POINTERS, the helpers of the C over a pointer into an array of BOARD_BLOCKS: a fill of its halfwords as
+# fill_halfwords(cell, count, value), the low half of its address as LINK_OF(video->text_layer, cell)
+BOARD_ARRAY_HELPERS = False
 
 
 def board_arrays():

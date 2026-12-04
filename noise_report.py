@@ -108,10 +108,11 @@ KINDS = {
     "board_places": ("places of the board's plain memories (the video RAM, the sprite RAM, the sound program's) "
                      "the C reaches by their address: board(), board_byte(), BOARD16(...), a structure or elements "
                      "over one (SPRITE_WORDS(x)), a value of an array of them by its address's low half "
-                     "(ARRAY_LINK), a NAME_ADDRESS there, the memories' constants (VIDEO_RAM, "
-                     "TEXT_LAYER: memory.BOARD_PLACE_NAMES) and their addresses printed as numbers (the "
-                     "address of a place of memory.BOARD_AREAS', address_of(&video->text_layer[...])); a variable "
-                     "ram.h keeps at its address there counts once, where ram.h defines it", None),
+                     "(ARRAY_LINK), and that low half of a pointer into one (LINK_OF), a NAME_ADDRESS there, the "
+                     "memories' constants (VIDEO_RAM, TEXT_LAYER: memory.BOARD_PLACE_NAMES) and their addresses "
+                     "printed as numbers (the address of a place of memory.BOARD_AREAS', "
+                     "address_of(&video->text_layer[...])); a variable ram.h keeps at its address there counts "
+                     "once, where ram.h defines it", None),
     "pointer_conversions": ("pointers the C keeps turned back into the address the original holds where the C "
                             "still needs it, or made from one (address_of(current_object), pointer_to(address), "
                             "rom_pointer(address); a record of a table a number of bytes into it that is not whole "
@@ -317,7 +318,7 @@ def memory_model(source):
         "code_addresses": words(code_names | {"call_code"}),
         "table_addresses": words(casts.get("data_at", set()) | table_names),
         "page_links": re.compile(r"\b(?:LINKED|PAGE_ADD|IN_PAGE)\("),
-        "board_places": re.compile(r"\b(?:board|board_byte|BOARD(?:8|16|32)S?|ARRAY_LINK"
+        "board_places": re.compile(r"\b(?:board|board_byte|BOARD(?:8|16|32)S?|ARRAY_LINK|LINK_OF"
                                    + "".join("|" + name for name in sorted(casts.get("board", set())
                                                                            | casts.get("board_byte", set())))
                                    + r")\(" + (r"|\b(?:" + "|".join(sorted(board_names)) + r")\b" if board_names else "")
