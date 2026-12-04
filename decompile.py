@@ -1582,6 +1582,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"BOARD_AREAS: {area} is no plain memory of the board (PLAIN_HARDWARE)")
     for area in sorted(memory.LANE_AREAS - set(memory.BOARD_AREAS)):
         raise SystemExit(f"LANE_AREAS: {area} is no area of BOARD_AREAS")
+    for address, member, struct, count in memory.BOARD_BLOCKS:
+        area = memory.hardware_area(address)
+        if area not in memory.BOARD_AREAS:
+            raise SystemExit(f"BOARD_BLOCKS: {member} is in no area of BOARD_AREAS")
+        if struct not in pointers.STRUCTS:
+            raise SystemExit(f"BOARD_BLOCKS: {member}'s {struct} is no structure of symbols.txt")
+        if address + pointers.STRUCTS[struct] * count > next(end for start, end, name in memory.HARDWARE if name == area):
+            raise SystemExit(f"BOARD_BLOCKS: {member} runs past the end of {area}")
     if memory.DEVICE_NUMBERS and not memory.CODE_FIELDS:
         raise SystemExit("DEVICE_NUMBERS: projection.c keeps the registers' addresses, and only CODE_FIELDS writes it")
     emitter.ram_fields = set()

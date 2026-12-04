@@ -34,6 +34,7 @@ import re
 
 from v60 import ir
 
+from . import block_numbers
 from . import cpu
 from . import cprint
 from . import dataflow
@@ -379,6 +380,7 @@ class Names:
 
     def register_node(self, node):
         """(C name, bits of the variable) for a register an expression reads."""
+        block_numbers.read(self.writer, node)    # (a variable that holds a record's number: only as the number)
         return self.writer.register_read(node)
 
     def flag(self, name):
@@ -804,12 +806,12 @@ def state_place(value, struct, layouts):
     &game->eeprom.settings.eeprom_write_count); None otherwise."""
     if memory.STATE is None:
         return None
-    for address, member, block_struct, count in memory.STATE_BLOCKS:
+    for address, member, block_struct, count in memory.all_blocks():
         size = pointers.STRUCTS.get(block_struct) if block_struct is not None else None
         if not size or not address <= value < address + size * count:
             continue
         number, offset = divmod(value - address, size)
-        place = f"{memory.STATE}->{member}" + (f"[{number}]" if count > 1 else "")
+        place = f"{memory.block_owner(address)}->{member}" + (f"[{number}]" if count > 1 else "")
         if offset == 0 and block_struct == struct:
             return f"&{place}" if count > 1 else f"&{place}"
         inside = layouts.member_at(block_struct, offset, struct)
@@ -830,10 +832,10 @@ def state_block(value, struct):
     the record of it there, or None for a block that is one) when one does (memory.STATE_BLOCKS); else None."""
     if memory.STATE is None:
         return None
-    for address, member, block_struct, count in memory.STATE_BLOCKS:
+    for address, member, block_struct, count in memory.all_blocks():
         size = pointers.STRUCTS.get(block_struct) if block_struct == struct else None
         if size and address <= value < address + size * count and (value - address) % size == 0:
-            return f"{memory.STATE}->{member}", (value - address) // size if count > 1 else None
+            return f"{memory.block_owner(address)}->{member}", (value - address) // size if count > 1 else None
     return None
 
 
@@ -842,10 +844,11 @@ def only_block(struct):
     record, no other block of that structure); None otherwise."""
     if memory.STATE is None:
         return None
-    blocks = [(member, count) for _, member, block_struct, count in memory.STATE_BLOCKS if block_struct == struct]
+    blocks = [(member, count, address) for address, member, block_struct, count in memory.all_blocks()
+              if block_struct == struct]
     if len(blocks) != 1 or blocks[0][1] != 1:
         return None
-    return f"{memory.STATE}->{blocks[0][0]}", None
+    return f"{memory.block_owner(blocks[0][2])}->{blocks[0][0]}", None
 
 
 def group_key(statements):
@@ -2010,7 +2013,7 @@ class FunctionWriter:
         address = value.value & 0xFFFFFF
         if address != value.value:
             return None
-        for start, member, struct, count in memory.STATE_BLOCKS:
+        for start, member, struct, count in memory.all_blocks():
             size = pointers.STRUCTS.get(struct, 0) if struct is not None else 0
             if not size or count is None or not start <= address < start + size * count:
                 continue
@@ -4200,7 +4203,7 @@ class FunctionWriter:
             block_result = self.block_field(value, bits) if value is not None else None
             if block_result is not None:
                 return block_result
-            block_result = self.block_variable_field(field[1], bits)
+            block_result = self.block_variable_field(field[1], bits) or block_numbers.place(self, field[1], bits)
             if block_result is not None:
                 return block_result
             return self.emitter.memory.access(field[1], bits, self.exact, indexed=True)
@@ -4215,7 +4218,7 @@ class FunctionWriter:
             block_result = self.block_field(value, bits)
             if block_result is not None:
                 return block_result
-        own = self.own_element(address, bits)
+        own = self.own_element(address, bits) or block_numbers.place(self, address, bits)
         if own is not None:
             return own
         return self.emitter.memory.access(address, bits, self.exact, indexed=self.counted_index(address),
@@ -4225,7 +4228,7 @@ class FunctionWriter:
         """(text, signed, True) for a field of a STATE_BLOCKS block at 'value', or None."""
         if memory.STATE is None:
             return None
-        for block_addr, member, structure, count in memory.STATE_BLOCKS:
+        for block_addr, member, structure, count in memory.all_blocks():
             if structure is None:
                 continue
             block_size = pointers.STRUCTS.get(structure, 0)
@@ -4263,13 +4266,13 @@ class FunctionWriter:
         if parts is None:
             return None
         constant, variable = parts
-        for block_addr, member, structure, count in memory.STATE_BLOCKS:
+        for block_addr, member, structure, count in memory.all_blocks():
             if structure is None or count != 1:
                 continue
             block_size = pointers.STRUCTS.get(structure, 0)
             if block_size == 0 or not (block_addr <= constant < block_addr + block_size):
                 continue
-            prefix = f"{memory.STATE}->{member}."
+            prefix = f"{memory.block_owner(block_addr)}->{member}."
             result = self.block_element(structure, constant - block_addr, variable, bits, prefix)
             if result is not None:
                 return result
@@ -4278,7 +4281,7 @@ class FunctionWriter:
                 return None
             offset = constant - block_addr
             place = variable if offset == 0 else ir.op("add", (variable, ir.Const(offset, 32)), 32)
-            return f"{macro}({memory.STATE}->{member}, {self.printer.any(place).text})", False, True
+            return f"{macro}({memory.block_owner(block_addr)}->{member}, {self.printer.any(place).text})", False, True
         return None
 
     def block_element(self, structure, offset, variable, bits, prefix):
@@ -4660,8 +4663,8 @@ class FunctionWriter:
         """(C, bits, signed) of the variable that starts at a work RAM address, or of the element of an
         array that does, or of the board's variable at an address of its plain memories (io lines there: the
         bookkeeping's halfwords in the RAM the sound program shares); None if none does."""
-        if bits is not None and memory.STATE_BLOCKS and memory.STATE is not None:
-            for block_addr, member, structure, count in memory.STATE_BLOCKS:
+        if bits is not None and memory.all_blocks() and memory.STATE is not None:
+            for block_addr, member, structure, count in memory.all_blocks():
                 if structure is None:
                     continue
                 block_size = pointers.STRUCTS.get(structure, 0)
@@ -4671,8 +4674,8 @@ class FunctionWriter:
                 element_offset = (address - block_addr) % block_size
                 if element_index >= count:
                     continue
-                prefix = (f"{memory.STATE}->{member}." if count == 1
-                          else f"{memory.STATE}->{member}[{element_index}].")
+                prefix = (f"{memory.block_owner(block_addr)}->{member}." if count == 1
+                          else f"{memory.block_owner(block_addr)}->{member}[{element_index}].")
                 result = self.layout_lvalue(structure, element_offset, bits // 8, prefix)
                 if result is not None and result[1][0] == "scalar":
                     return result[0], result[1][1], result[1][2]
@@ -4959,7 +4962,9 @@ class FunctionWriter:
             if link is not None and link[1] == struct:
                 held, kept = link, True
         if not kept and table is None and block is None and not base_offset and index is None:
-            native = state_tables.record(self, base, struct)    # (by its number: memory.STATE_OFFSET_TABLES)
+            # (by its number: memory.STATE_OFFSET_TABLES; a record of an array of the board's by the variable that
+            # holds its number: memory.BOARD_BLOCKS)
+            native = state_tables.record(self, base, struct) or block_numbers.record(self, base, struct)
             block = (native[1:], None) if native is not None else None
         if table is not None:
             # a table of records by its name: hud_gauge_positions_3p[player].y
@@ -5432,6 +5437,10 @@ class FunctionWriter:
             if low is not None:
                 # (a low part: what it writes, into a local; the global variable keeps the rest as it was)
                 return [f"{name} = {self.narrowed(low[1], self.widths.get(name, 32))};"]
+            number = block_numbers.definition(self, statement)
+            if number is not None:
+                # (the number of a record of an array of the board's, which the variable holds without the shift)
+                return [f"{name} = {self.narrowed(number, self.widths.get(name, 32))};"]
             struct = self.kept_pointer(statement.index) or self.local_pointers.get(name)
             walk = self.walks.get(name, {}).get(id(statement)) if struct is not None else None
             if walk is not None:
@@ -6336,8 +6345,8 @@ class FunctionWriter:
                     key = ("array", ("scalar", item.bits, item.signed), count) if item.indexed else \
                         ("scalar", item.bits, item.signed)
                     return item.c, key, bool(item.indexed)
-        if memory.STATE_BLOCKS and memory.STATE is not None:
-            for block_addr, member, structure, count in memory.STATE_BLOCKS:
+        if memory.all_blocks() and memory.STATE is not None:
+            for block_addr, member, structure, count in memory.all_blocks():
                 if structure is None:
                     continue
                 block_size = pointers.STRUCTS.get(structure, 0)
@@ -6352,16 +6361,16 @@ class FunctionWriter:
                     continue
                 if element_index == 0 and element_offset == 0 and length == total_size:
                     if count == 1:
-                        return f"{memory.STATE}->{member}", ("struct", structure), False
-                    return f"{memory.STATE}->{member}", ("array", ("struct", structure), count), True
+                        return f"{memory.block_owner(block_addr)}->{member}", ("struct", structure), False
+                    return f"{memory.block_owner(block_addr)}->{member}", ("array", ("struct", structure), count), True
                 if element_offset == 0 and length == block_size:
                     if count == 1:
-                        return f"{memory.STATE}->{member}", ("struct", structure), False
-                    return f"{memory.STATE}->{member}[{element_index}]", ("struct", structure), False
+                        return f"{memory.block_owner(block_addr)}->{member}", ("struct", structure), False
+                    return f"{memory.block_owner(block_addr)}->{member}[{element_index}]", ("struct", structure), False
                 if count == 1:
-                    prefix = f"{memory.STATE}->{member}."
+                    prefix = f"{memory.block_owner(block_addr)}->{member}."
                 else:
-                    prefix = f"{memory.STATE}->{member}[{element_index}]."
+                    prefix = f"{memory.block_owner(block_addr)}->{member}[{element_index}]."
                 return self.layout_lvalue(structure, element_offset, length, prefix)
         if memory.STATE is not None and memory.VARIABLES is not None and address >= memory.VARIABLES:
             return self.layout_lvalue("global", address - memory.VARIABLES, length, f"{memory.STATE}->")
@@ -7380,12 +7389,12 @@ class Emitter:
             if item is not None and not item.unnamed:
                 return f"{item.name}_ADDRESS", cprint.PRIMARY
             if memory.STATE is not None:
-                for state_address, member, block_struct, count in memory.STATE_BLOCKS:
+                for state_address, member, block_struct, count in memory.all_blocks():
                     size = pointers.STRUCTS.get(block_struct) if block_struct is not None else None
                     if not size or not state_address <= address < state_address + size * count:
                         continue
                     number, offset = divmod(address - state_address, size)
-                    place = f"{memory.STATE}->{member}" + (f"[{number}]" if count > 1 else "")
+                    place = f"{memory.block_owner(state_address)}->{member}" + (f"[{number}]" if count > 1 else "")
                     if offset == 0:
                         return f"address_of(&{place})", cprint.PRIMARY
                     layouts = self.layouts

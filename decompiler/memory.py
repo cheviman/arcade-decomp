@@ -110,6 +110,20 @@ DEVICE_READ, DEVICE_WRITE = "device_read", "device_write"
 # the names the game's support header gives the board's plain memories' places (VIDEO_RAM, TEXT_CELL(...)): what
 # noise_report.py's board_places counts besides ram.h's
 BOARD_PLACE_NAMES = ()
+# (address, member, structure, count) of the blocks inside the areas of BOARD_AREAS, as STATE_BLOCKS' in the state:
+# the C reaches them through their area's pointer (shared->screen_sound_pages[1].command)
+BOARD_BLOCKS = ()
+
+
+def all_blocks():
+    """The blocks of the state (STATE_BLOCKS) and of the board's areas (BOARD_BLOCKS)."""
+    return tuple(STATE_BLOCKS) + tuple(BOARD_BLOCKS)
+
+
+def block_owner(address):
+    """The pointer the C reaches the block at 'address' through: its area's (BOARD_AREAS) or the state's."""
+    area = BOARD_AREAS.get(hardware_area(address))
+    return area[0] if area is not None else STATE
 TYPED_MOVES = False    # write a copy of a constant count as typed C when its ends are each one exact thing
 TYPED_POINTERS = False # carry proven state pointers through local values
 ZERO_BLOCK = None      # (start, end) of a block of zeros in the ROM: a copy from inside it is a memset
@@ -852,7 +866,7 @@ class Memory:
                 continue
             if where is None or (where == "hardware" and parts is not None):
                 continue
-            if where == "variables" and self.layouts is not None and self._in_block_field(value, bits):
+            if where in ("variables", "hardware") and self.layouts is not None and self._in_block_field(value, bits):
                 continue
             widths[where].setdefault(value, Counter())[bits] += 1
             if parts is not None:
@@ -917,10 +931,10 @@ class Memory:
             item.host = True
 
     def _in_block_field(self, address, bits):
-        """Whether the 'bits' at a constant address inside a STATE_BLOCKS block (structure not None) are
-        named by the block's layout (_block_has_field): the block's member path names them, so Memory adds
-        no unnamed item for them."""
-        for block_addr, member, structure, count in STATE_BLOCKS:
+        """Whether the 'bits' at a constant address inside a block of STATE_BLOCKS or BOARD_BLOCKS (structure
+        not None) are named by the block's layout (_block_has_field): the block's member path names them, so
+        Memory adds no unnamed item for them."""
+        for block_addr, member, structure, count in all_blocks():
             if structure is None:
                 continue
             block_size = pointers.STRUCTS.get(structure, 0)
@@ -1317,17 +1331,30 @@ class Memory:
             start, end = next((start, end) for start, end, name in HARDWARE if name == area)
             items = sorted((item for item in self.board.values() if item.area == pointer),
                            key=lambda item: item.address)
-            members = item_members(items, [], end)
+            blocks = []
+            for address, member, block_struct, count in BOARD_BLOCKS:
+                if hardware_area(address) != area:
+                    continue
+                if area in LANE_AREAS:
+                    # (a structure's bytes there would each sit at its lane: none yet)
+                    raise SystemExit(f"BOARD_BLOCKS: {member} is in a memory of 16-bit words in the host's order "
+                                     f"(LANE_AREAS)")
+                blocks.append((address, pointers.STRUCTS[block_struct] * count,
+                               f"struct {block_struct} {member}" + (f"[{count}]" if count > 1 else "") + ";", member))
+            members = item_members(items, blocks, end)
             if area in LANE_AREAS:
                 members = byte_lanes(members, items)
+            members = blocks + members
             names = [member[3] for member in members]
             if len(set(names)) != len(names):
                 raise SystemExit(f"BOARD_AREAS: the area {pointer} has two places of one name: " +
                                  ", ".join(sorted({name for name in names if names.count(name) > 1})))
             lines += laid_out(struct, start, end, members)
             lines += [f"_Static_assert(sizeof(struct {struct}) == 0x{end - start:X}, "
-                      f"\"struct {struct} is the board's memory\");",
-                      f"extern struct {struct} *{pointer};", ""]
+                      f"\"struct {struct} is the board's memory\");"]
+            lines += [f"_Static_assert(offsetof(struct {struct}, {member}) == 0x{address - start:X}, "
+                      f"\"{member} at its place in the board's memory\");" for address, _, _, member in blocks]
+            lines += [f"extern struct {struct} *{pointer};", ""]
         return lines[:-1]
 
     def area_definitions(self):
