@@ -2184,6 +2184,18 @@ class FunctionWriter:
                         and inside % 0x100 + found[2] < 0x100:
                     self.emitter.paged_walks_used.add((self.entry, None))
                     return kind
+        if memory.ROM_TEMPS and isinstance(value, ir.Temp) and state_structure(self.temp_kind(value)):
+            return self.temp_kind(value)    # (a temporary that is a pointer of a kind: ex de,hl's)
+        if pointers.SLOTS and isinstance(value, ir.Temp):
+            # (a temporary that holds what a stack slot keeps: the pair a POP fills, split)
+            sets = [statement for block in self.function.blocks.values() for statement in block.statements
+                    if isinstance(statement, ir.SetTemp) and statement.temp.name == value.name]
+            if len(sets) == 1 and isinstance(sets[0].value, ir.Stack):
+                value = sets[0].value
+        if pointers.SLOTS and isinstance(value, ir.Stack) and value.offset != 0:
+            # (a stack slot that keeps a pointer to the start of a record: memory.STATE_SLOTS)
+            kind = self.slot_kind(value.offset)
+            return kind if state_structure(kind) and not self.slot_record(value.offset)[1] else None
         if isinstance(value, ir.Load):
             if value.bits != pointers.POINTER_BITS:
                 return None

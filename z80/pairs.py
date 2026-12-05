@@ -151,12 +151,56 @@ def part_of(value, part):
     return ir.trunc(ir.op("shr", (value, SHIFT), 16), 8)
 
 
+SAME_ACROSS_BLOCKS = False    # the split bytes that hold the pair's on every way into a block (Splitter.same_at)
+SAME_USED = []    # the functions where that leaves out a putting back (SAME_ACROSS_BLOCKS has to do something)
+
+
 class Splitter:
     def __init__(self, function, flow, signature):
         self.function = function
         self.flow = flow
         self.signature = signature
         self.counts = {}
+
+    def same_after(self, statement, pair, split, same):
+        """The split bytes that hold what the pair holds after 'statement', from 'same' before it: as split()
+        leaves them (a call has the bytes it reads put back and those it writes taken out, a write of the pair
+        takes its bytes out or changes one)."""
+        if isinstance(statement, ir.Call):
+            reads, writes, always = self.flow.call_effect(statement)
+            wanted = self.parts_of(reads, pair) | (self.parts_of(writes, pair) - self.parts_of(always, pair))
+            return same | (wanted & split) | (self.parts_of(writes, pair) & split)
+        if isinstance(statement, ir.SetReg) and statement.index == pair:
+            parts = dataflow.partial_write(statement)[0] & {0, 1}
+            if len(parts) == 1:
+                return same - parts
+            return set() if split == {0, 1} else set(split)
+        return same
+
+    def same_at(self, pair, split):
+        """{label: the split bytes that hold what the pair holds on every way into the block} (SAME_ACROSS_BLOCKS;
+        none where the function starts, but its parameter's bytes, taken from it there)."""
+        function = self.function
+        params = {value[1] for value in self.signature.params if value[0] == "r"}
+        start = {function.entry: set(split) if pair in params else set()}
+        reached = {}
+        pending = [function.entry]
+        while pending:
+            label = pending.pop()
+            same = set(start[label])
+            for statement in function.blocks[label].statements:
+                same = self.same_after(statement, pair, split, same)
+            for successor in function.blocks[label].successors():
+                if successor == function.entry and pair not in params:
+                    continue    # (the start brings none in)
+                old = reached.get(successor)
+                new = set(same) if old is None else old & same
+                if new != old:
+                    reached[successor] = new
+                    if successor != function.entry:
+                        start[successor] = new
+                    pending.append(successor)
+        return start
 
     def temp(self, value, origin):
         """A temporary for the pair's value an instruction writes: pADDR_N_pair, the Nth at that instruction
@@ -256,16 +300,25 @@ class Splitter:
         function = self.function
         results = {value[1] for value in self.signature.results if value[0] == "r"}
         params = {value[1] for value in self.signature.params if value[0] == "r"}
+        across = self.same_at(pair, split) if SAME_ACROSS_BLOCKS else {}
         for label, block in function.blocks.items():
             statements = []
             # the split bytes that still hold what the pair holds there (taken from it, and neither
-            # changed since): putting them back would change nothing
-            same = set()
+            # changed since): putting them back would change nothing (on every way into the block too, with
+            # SAME_ACROSS_BLOCKS)
+            same = set(across.get(label, ()))
+            # (and as they are from the block's start alone, to see what the ways into it leave out)
+            local, previous = set(), None
             if label == function.entry and pair in params:
                 # (where the function starts: "local" lines name its bytes by it)
                 statements += self.unpack(pair, split, function.entry)
                 same = set(split)
+            if label == function.entry and pair in params:
+                local = set(split)
             for statement in block.statements:
+                if previous is not None:
+                    local = self.same_after(previous, pair, split, local)
+                previous = statement
                 origin = getattr(statement, "origin", None)
                 if isinstance(statement, ir.Call):
                     reads, writes, always = self.flow.call_effect(statement)
@@ -274,6 +327,8 @@ class Splitter:
                     wanted = self.parts_of(reads, pair) | (self.parts_of(writes, pair)
                                                            - self.parts_of(always, pair))
                     packed = self.pack(pair, split, origin, wanted - same)
+                    if SAME_ACROSS_BLOCKS and (wanted - same) & split != (wanted - local) & split:
+                        SAME_USED.append(function.name)    # (a byte left out for the ways into the block)
                     if packed is not None:
                         statements.append(packed)
                         same |= wanted & split

@@ -165,6 +165,8 @@ def configure():
     # the functions whose stack slots, used for things apart, are a slot for each (SOUND_SLOT_WEBS: z80/pairs.py,
     # before the pairs are split)
     pairs.SLOT_WEBS = frozenset(getattr(game_profile, "SOUND_SLOT_WEBS", ()))
+    # and the split bytes that hold the pair's on every way into a block not put back there (SOUND_PAIRS_ACROSS_BLOCKS)
+    pairs.SAME_ACROSS_BLOCKS = getattr(game_profile, "SOUND_PAIRS_ACROSS_BLOCKS", False)
 
 
 def build_functions(program):
@@ -318,6 +320,8 @@ def write_c(program, out_dir, variables_path=None):
     whole = emit.page_step_pairs(disassemble.load_names(SYMBOLS, REGISTERS), load_arrays(SYMBOLS))
     for entry, function in built.items():
         pairs.split(function, flow, found[entry], whole.get(names[entry], ()))
+    if pairs.SAME_ACROSS_BLOCKS and not pairs.SAME_USED:
+        raise SystemExit("SOUND_PAIRS_ACROSS_BLOCKS: no split byte is left out of a pair where it holds the pair's")
     # a stack slot used for things apart: a slot for each (SOUND_SLOT_WEBS' functions)
     for function_name in sorted(pairs.SLOT_WEBS):
         entry = next((entry for entry, name in names.items() if name == function_name), None)
@@ -500,6 +504,8 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit("STATE_PAGE_STEPS: no pointer of the C moves by a number of pages worked out")
     if memory.STATE_HELD_MOVES and not any(entry in writers for entry in emitter.held_moves_used):
         raise SystemExit("STATE_HELD_MOVES: no pointer of the C moves by records a register holds")
+    for function, kind in sorted(memory.ROM_TEMPS - emitter.temps_used):
+        raise SystemExit(f"SOUND_TEMPS: {function} has no temporary that is a pointer to {kind}")
     for function, kind in sorted(memory.STATE_SLOTS - emitter.slots_used):
         raise SystemExit(f"STATE_SLOTS: {function} keeps no pointer to {kind} on its stack")
     if memory.STATE_ENTRY_OFFSETS and not emitter.param_offsets:

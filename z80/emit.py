@@ -73,6 +73,8 @@ def use_memory_map(names, arrays):
     # PUSH HL keeps across a loop's body)
     memory.STATE_SLOTS = frozenset(getattr(game_profile, "SOUND_STATE_SLOTS", ()))
     pointers.SLOTS = memory.STATE_SLOTS
+    # and its temporaries that are pointers to the state's records (SOUND_TEMPS: (function, kind), ex de,hl's)
+    memory.ROM_TEMPS = frozenset(getattr(game_profile, "SOUND_TEMPS", ()))
     # and its parameters that come in past their record's start (SOUND_ENTRY_OFFSETS: the voice at its chip_channel),
     # on with the walks they take that from (STATE_WALK_RECORDS)
     memory.STATE_ENTRY_OFFSETS = memory.STATE_WALK_RECORDS = getattr(game_profile, "SOUND_ENTRY_OFFSETS", False)

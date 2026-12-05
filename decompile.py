@@ -1420,6 +1420,20 @@ def state_signatures(emitter, writers, hints):
                                    for defined in writer.vars.statement_defs(statement)):
                                 valid = False
                                 break
+                            if pointers.SLOTS and isinstance(statement, ir.SetStack) \
+                                    and isinstance(statement.value, ir.Reg) \
+                                    and writer.vars.use_name(statement.value) == name \
+                                    and writer.slot_kind(statement.offset) is not None:
+                                # (kept whole in a stack slot that keeps a pointer of a kind: memory.STATE_SLOTS)
+                                uses.append(writer.slot_kind(statement.offset))
+                                continue
+                            if memory.ROM_TEMPS and isinstance(statement, ir.SetTemp) \
+                                    and isinstance(statement.value, ir.Reg) \
+                                    and writer.vars.use_name(statement.value) == name \
+                                    and writer.temp_kind(statement.temp) is not None:
+                                # (copied whole into a temporary that is a pointer of a kind: ex de,hl)
+                                uses.append(writer.temp_kind(statement.temp))
+                                continue
                             if any(isinstance(node, ir.Reg) and writer.vars.use_name(node) == name
                                    for expression in ir.statement_expressions(statement)
                                    for node in ir.walk(expression)):
