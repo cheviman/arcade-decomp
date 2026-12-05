@@ -46,6 +46,7 @@ from decompile import fewer_controls  # noqa: E402
 from decompile import fewer_write_backs  # noqa: E402
 from decompile import twin  # noqa: E402
 from decompile import source_files  # noqa: E402
+from decompile import load_handbacks  # noqa: E402
 from decompile import state_signatures  # noqa: E402
 from decompile import write_sources  # noqa: E402
 from decompile import write_variables  # noqa: E402
@@ -404,6 +405,9 @@ def write_c(program, out_dir, variables_path=None):
                            for (function, register), name in known.params.items() if function in entries_by_name}
     emitter.result_names = {(entries_by_name[function], register): name
                             for (function, register), name in known.results.items() if function in entries_by_name}
+    # what a function takes and hands back as another value in one register, as the game's (sound_symbols.txt's
+    # handback lines; decompile.py)
+    load_handbacks(emitter, known, entries_by_name)
     emitter.local_sites = {(spot, value): name for (function, spot, value), name in known.locals.items()
                            if spot != "entry"}
     emitter.local_names = {(entries_by_name[function], spot, value): name
@@ -471,6 +475,13 @@ def write_c(program, out_dir, variables_path=None):
         for entry, problem in problems[:20]:
             print(f"  {entry:04X}  {problem}")
         raise SystemExit(f"{len(problems)} functions could not be written")
+    # (each of the walks' switches, where the profile turns it on, makes a pointer of the C walk its records)
+    if memory.STATE_WALK_HELD and not any(name in writers[entry].walks
+                                          for entry, name in emitter.walk_held_used if entry in writers):
+        raise SystemExit("STATE_WALK_HELD: no pointer that walks the state's records moves by a register's constant")
+    if memory.STATE_WALK_HANDED and not any(name in writers[entry].walks
+                                            for entry, name in emitter.walk_handed_used if entry in writers):
+        raise SystemExit("STATE_WALK_HANDED: no call sets a pointer that walks the state's records")
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
     # the reports of the sound program's source go beside the build; those of another copy, with it

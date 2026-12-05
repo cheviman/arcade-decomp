@@ -58,6 +58,10 @@ def use_memory_map(names, arrays):
     # (sound->voices[n]); None: each variable a macro over its address (SOUND_RAM8(NAME_ADDRESS))
     memory.STATE = getattr(game_profile, "SOUND_STATE", None)
     memory.STATE_MEMORY = "the RAM it shares"
+    # its pointers that walk the state's records across calls (game_profile.SOUND_WALK_HANDED: the voice a call hands
+    # back), and by a register that holds a record's size (SOUND_WALK_HELD: add hl,de)
+    memory.STATE_WALK_HANDED = getattr(game_profile, "SOUND_WALK_HANDED", False)
+    memory.STATE_WALK_HELD = getattr(game_profile, "SOUND_WALK_HELD", False)
     memory.STATE_BLOCKS = tuple(sorted((first, f"{struct}s", struct, count) for struct, (first, count) in arrays.items())) \
         if memory.STATE is not None else ()
     memory.NOTES = dict(game_profile.SOUND_NOTES)

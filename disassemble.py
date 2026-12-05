@@ -738,7 +738,8 @@ def load_names(path, registers=None):
             raise SystemExit(f"{path.name}: points at '{pointed}', which is no struct (nor 'rom', 'io' or 'code')")
     for (function, register), (_name, pointed) in names.handbacks.items():
         if pointed is not None and pointed not in names.structs:
-            raise SystemExit(f"{path.name}: {function}'s R{register} is handed back as a pointer to '{pointed}', which is "
+            place = next((name.upper() for name, number in registers.items() if number == register), f"R{register}")
+            raise SystemExit(f"{path.name}: {function}'s {place} is handed back as a pointer to '{pointed}', which is "
                              "no struct")
     for (function, _), pointed in names.param_structs.items():
         if not structure(pointed) and pointed not in ("rom", "io"):

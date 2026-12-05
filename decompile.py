@@ -994,7 +994,7 @@ def twin(function, notes, made=None):
             elif isinstance(key, tuple) and len(key) == 2 and key[0] == "end" and key[1] in made:
                 note[("end", id(made[key[1]]))] = note[key]
         moves = getattr(note, "moves", None)
-        if moves and memory.ROM_FIELDS:
+        if moves and (memory.ROM_FIELDS or memory.STATE_WALK_HANDED):
             # (where the registers point, by statement, for the copy's statements as for the original's: a
             # variable that walks a record is then a pointer in every way of writing the function, as a ROM
             # field's has to be, road_row_hit_check's item_hit_box. Only with ROM fields, so that the C of a
@@ -1507,8 +1507,37 @@ def state_signatures(emitter, writers, hints):
                     struct = writer.handed_struct(statement, index)
                     if name is not None and writer.local_pointers.get(name) != struct:
                         target = emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
-                        raise SystemExit(f"handback {emitter.names.get(target)} R{index}: "
+                        raise SystemExit(f"handback {emitter.names.get(target)} {emit.register_name(index).upper()}: "
                                          f"{writer.function.name} keeps {name} as no pointer to {struct}")
+
+
+def load_handbacks(emitter, known, entries_by_name):
+    """symbols.txt's handback lines (sound_symbols.txt's for the sound program) into emitter.handbacks."""
+    # a register a function takes as one value and hands back as another (symbols.txt's handback lines): what comes
+    # in is a parameter by value, what goes out a result of its own, by the line's name, a pointer to its structure
+    # where it gives one; the function has to write the register whole on every way back
+    emitter.handbacks = {}
+    for (function, register), (name, struct) in sorted(known.handbacks.items()):
+        place = emit.register_name(register).upper()    # (R13; the Z80's HL)
+        if function not in entries_by_name:
+            raise SystemExit(f"handback {function} {place}: no such function")
+        entry = entries_by_name[function]
+        signature = emitter.signatures[entry]
+        if ("r", register) not in signature.params or ("r", register) not in signature.results:
+            raise SystemExit(f"handback {function} {place}: no value the function both takes and hands back")
+        if not emitter.always_written(entry, ("r", register)) or emitter.written_mask(entry, register) != 0xFFFFFFFF:
+            raise SystemExit(f"handback {function} {place}: not written whole on every way back")
+        if struct is not None and struct not in pointers.STRUCTS:
+            raise SystemExit(f"handback {function} {place}: {struct} is no structure")
+        # (the line's name is the param line's and the register is a scratch context register, which the callers hold
+        # as a number: one variable in and out, a pointer to STRUCT inside the function, the number the original holds
+        # outside it, converted where it comes in and goes out: race_car_put_sprite's piece, walked and left for the
+        # next handler to read in R12. For any other register the value comes in by value, typed, and goes out typed)
+        same = known.params.get((function, register)) == name and register in signatures.SCRATCH_CONTEXT
+        if same and struct is None:
+            raise SystemExit(f"handback {function} {place}: {name} comes in and goes out as one variable: a structure "
+                             "is needed")
+        emitter.handbacks.setdefault(entry, {})[register] = (name, struct, same)
 
 
 def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False, fields_path=None):
@@ -2395,30 +2424,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                            for (function, register), name in known.params.items() if function in entries_by_name}
     emitter.result_names = {(entries_by_name[function], register): name
                             for (function, register), name in known.results.items() if function in entries_by_name}
-    # a register a function takes as one value and hands back as another (symbols.txt's handback lines): what comes
-    # in is a parameter by value, what goes out a result of its own, by the line's name, a pointer to its structure
-    # where it gives one; the function has to write the register whole on every way back
-    emitter.handbacks = {}
-    for (function, register), (name, struct) in sorted(known.handbacks.items()):
-        if function not in entries_by_name:
-            raise SystemExit(f"handback {function} R{register}: no such function")
-        entry = entries_by_name[function]
-        signature = emitter.signatures[entry]
-        if ("r", register) not in signature.params or ("r", register) not in signature.results:
-            raise SystemExit(f"handback {function} R{register}: no value the function both takes and hands back")
-        if not emitter.always_written(entry, ("r", register)) or emitter.written_mask(entry, register) != 0xFFFFFFFF:
-            raise SystemExit(f"handback {function} R{register}: not written whole on every way back")
-        if struct is not None and struct not in pointers.STRUCTS:
-            raise SystemExit(f"handback {function} R{register}: {struct} is no structure")
-        # (the line's name is the param line's and the register is a scratch context register, which the callers hold
-        # as a number: one variable in and out, a pointer to STRUCT inside the function, the number the original holds
-        # outside it, converted where it comes in and goes out: race_car_put_sprite's piece, walked and left for the
-        # next handler to read in R12. For any other register the value comes in by value, typed, and goes out typed)
-        same = known.params.get((function, register)) == name and register in signatures.SCRATCH_CONTEXT
-        if same and struct is None:
-            raise SystemExit(f"handback {function} R{register}: {name} comes in and goes out as one variable: a structure "
-                             "is needed")
-        emitter.handbacks.setdefault(entry, {})[register] = (name, struct, same)
+    load_handbacks(emitter, known, entries_by_name)
     # a local is found by the instruction that writes it, wherever that code now is; what a register holds
     # when a function starts, by the function
     emitter.local_sites = {(spot, value): name for (function, spot, value), name in known.locals.items()

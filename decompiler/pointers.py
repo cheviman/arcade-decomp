@@ -1390,6 +1390,7 @@ class Hits(dict):
     def __init__(self):
         super().__init__()
         self.moves = {}
+        self.held = {}       # with CONSTANTS: the constants the registers hold before each statement
         self.touched = []    # (struct, offset, bits, family or None) of every access to a field (own_fields)
         self.told = []       # with CONTEXT_STARTS: (function, the kinds of its registers) of every call, as it ends
 
@@ -1783,6 +1784,9 @@ class Program:
                 if record is not None:
                     self.note(statement, state, record, zeros)
                     before = pointing(state)
+                    if CONSTANTS:
+                        record[0].held[id(statement)] = {index: kind[1] for index, kind in state.items()
+                                                         if isinstance(index, int) and kind[0] == "const"}
                 self.step(statement, state, zeros, record)
                 if record is not None:
                     record[0].moves[id(statement)] = (before, state.get(statement.index)

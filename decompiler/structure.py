@@ -972,6 +972,14 @@ def join_exits(function, notes, tail_calls=False):
     joined.statements = []
     joined.end = ir.Return()
     function.blocks[joined.label] = joined
+    # (pointers.py's record of where the registers point, memory.STATE_WALK_HANDED: at the joined way back, where
+    # every way out agrees)
+    for note in notes:
+        moves = getattr(note, "moves", None)
+        if moves and memory.STATE_WALK_HANDED:
+            found = [moves.get(id(function.blocks[label].end)) for label in exits]
+            if found[0] is not None and all(state == found[0] for state in found):
+                moves[id(joined.end)] = found[0]
     for label in exits:
         block = function.blocks[label]
         if isinstance(block.end, ir.TailCall):
@@ -984,6 +992,9 @@ def join_exits(function, notes, tail_calls=False):
             for note in notes:
                 if ("end", id(block)) in note:
                     note[id(call)] = note[("end", id(block))]
+                moves = getattr(note, "moves", None)
+                if moves and memory.STATE_WALK_HANDED and id(block.end) in moves:
+                    moves[id(call)] = moves[id(block.end)]
         else:
             for note in notes:
                 if ("end", id(block)) in note:

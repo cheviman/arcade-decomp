@@ -2248,6 +2248,15 @@ class FunctionWriter:
                     step, distance = None, 0
                     if defined:
                         inner, distance = constant_parts(statement.value)
+                        held = getattr(self.fields, "held", {}).get(id(statement), {}) if memory.STATE_WALK_HELD else {}
+                        if isinstance(inner, ir.Op) and inner.name in ("add", "sub") \
+                                and isinstance(inner.args[1], ir.Reg) and inner.args[1].index in held:
+                            # (on by a register that holds a constant: the Z80's add hl,de)
+                            amount = held[inner.args[1].index] & 0xFFFF
+                            amount = amount - 0x10000 if amount & 0x8000 else amount
+                            distance += amount if inner.name == "add" else -amount
+                            inner = inner.args[0]
+                            self.emitter.walk_held_used.add((self.entry, name))
                         if isinstance(inner, ir.Reg) and self.vars.use_name(inner) == name:
                             step = inner    # (its own step: from where it points, on by constants)
                     # any other read of it: where it points at the start of its record (address_of(name)). The
@@ -2280,9 +2289,11 @@ class FunctionWriter:
                                 if self.vars.def_name(statement, index) == name]
                         # (a call that hands a value of an array of the board's areas back into it, a handback
                         # line's, or returns one: the callee's pointer)
-                        handed = struct in memory.array_kinds() and sets \
+                        handed = (struct in memory.array_kinds() or memory.STATE_WALK_HANDED) and sets \
                             and all(self.handed_struct(statement, index) == struct
                                     or self.rom_result(statement, index) == struct for index in sets)
+                        if handed and struct not in memory.array_kinds():
+                            self.emitter.walk_handed_used.add((self.entry, name))
                         if sets and not handed and not self.walk_handed_back(statement, name, struct):
                             return None    # (a call or an instruction that sets it)
                         continue
@@ -7582,6 +7593,8 @@ class Emitter:
         self.below_used = set()           # the structures below others reached through UNDER_of (memory.STATE_BELOW)
         self.walk_records_used = set()    # the functions that read a field behind a walking pointer (memory.STATE_WALK_RECORDS)
         self.walk_handbacks_used = set()    # (entry, name): a walking pointer a call sets (memory.STATE_WALK_HANDBACKS)
+        self.walk_handed_used = set()    # (entry, name): ... a call sets by its structure (memory.STATE_WALK_HANDED)
+        self.walk_held_used = set()    # (entry, name): ... a register that holds a constant moves (memory.STATE_WALK_HELD)
         self.low_parts_used = set()       # the functions with a low part made local (memory.SCRATCH_LOW_PARTS)
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used

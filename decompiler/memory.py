@@ -453,6 +453,16 @@ STATE_COUNTS = frozenset()
 # (hit_box = player_car_write_hit_box(...), which writes a box and hands back the next one). False: such a pointer is
 # no walk
 STATE_WALK_HANDBACKS = False
+# True: a pointer that walks the state's records goes across calls: a call that hands one back by a handback
+# line's structure, or returns one, sets it (the sound program's voice, set_voice_modulation_screen_1), and
+# every way of writing a function (decompile.twin, structure.join_exits) keeps pointers.py's record of where
+# the registers point. False: only an array of the board's areas' is set by a call, and only with ROM fields
+# do the ways keep the record
+STATE_WALK_HANDED = False
+# True: a pointer that walks the state's records moves by records where a register that holds a constant
+# (pointers.CONSTANTS) moves it, the size of a record or a multiple (the sound program's add hl,de with de =
+# 9: voice++). False: only a constant in the code itself moves it by records
+STATE_WALK_HELD = False
 # the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
 # entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
 # race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",
