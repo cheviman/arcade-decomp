@@ -3663,6 +3663,17 @@ class FunctionWriter:
                     offset += amount if base.name == "add" else -amount
                     base = base.args[0]
                     self.emitter.held_moves_used.add(self.entry)
+        if pointers.SLOTS and isinstance(base, ir.Stack) and base.offset != 0 and self.slot_kind(base.offset) == struct:
+            # (a stack slot that keeps a pointer to a record of that kind, wherever in it, read moved by whole
+            # records: the sound program's voice popped at its MIDI channel and moved 6 on, pushed_music_voice + 1;
+            # the move at the pointer's width, so the Z80's FFFA is 6 back: take_voice's oldest voice, popped at
+            # its allocation_order)
+            half = 1 << (pointers.POINTER_BITS - 1)
+            moved = (offset + half) % (2 * half) - half + self.slot_record(base.offset)[1]
+            size = pointers.STRUCTS[struct]
+            if moved % size == 0:
+                count, name = moved // size, self.slot_name(base)
+                return name if not count else f"{name} + {count}" if count > 0 else f"{name} - {-count}"
         back = self.moved_back(base, struct) if not offset and struct in memory.ROM_BACK_LISTS else None
         if back is not None:
             return back

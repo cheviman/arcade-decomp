@@ -162,6 +162,9 @@ def configure():
     memory.DEVICE_PLACES = False
     memory.DEVICES = ()
     memory.DEVICE_UNITS = {}
+    # the functions whose stack slots, used for things apart, are a slot for each (SOUND_SLOT_WEBS: z80/pairs.py,
+    # before the pairs are split)
+    pairs.SLOT_WEBS = frozenset(getattr(game_profile, "SOUND_SLOT_WEBS", ()))
 
 
 def build_functions(program):
@@ -315,6 +318,11 @@ def write_c(program, out_dir, variables_path=None):
     whole = emit.page_step_pairs(disassemble.load_names(SYMBOLS, REGISTERS), load_arrays(SYMBOLS))
     for entry, function in built.items():
         pairs.split(function, flow, found[entry], whole.get(names[entry], ()))
+    # a stack slot used for things apart: a slot for each (SOUND_SLOT_WEBS' functions)
+    for function_name in sorted(pairs.SLOT_WEBS):
+        entry = next((entry for entry, name in names.items() if name == function_name), None)
+        if entry is None or entry not in built or not pairs.split_slot_webs(built[entry]):
+            raise SystemExit(f"SOUND_SLOT_WEBS: {function_name} has no stack slot used for things apart")
 
     before = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     arguments = {}
@@ -492,6 +500,10 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit("STATE_PAGE_STEPS: no pointer of the C moves by a number of pages worked out")
     if memory.STATE_HELD_MOVES and not any(entry in writers for entry in emitter.held_moves_used):
         raise SystemExit("STATE_HELD_MOVES: no pointer of the C moves by records a register holds")
+    for function, kind in sorted(memory.STATE_SLOTS - emitter.slots_used):
+        raise SystemExit(f"STATE_SLOTS: {function} keeps no pointer to {kind} on its stack")
+    if memory.STATE_ENTRY_OFFSETS and not emitter.param_offsets:
+        raise SystemExit("STATE_ENTRY_OFFSETS: no parameter comes in past the start of its record")
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
     # the reports of the sound program's source go beside the build; those of another copy, with it

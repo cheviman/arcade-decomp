@@ -69,6 +69,13 @@ def use_memory_map(names, arrays):
     memory.STATE_PAGE_STEPS = getattr(game_profile, "SOUND_PAGE_STEPS", False)
     # ... and any pointer moved by a register that holds a whole number of its records (SOUND_HELD_MOVES: add ix,de)
     memory.STATE_HELD_MOVES = getattr(game_profile, "SOUND_HELD_MOVES", False)
+    # its stack slots that keep a pointer to a record of the state's (SOUND_STATE_SLOTS: (function, kind), the voice
+    # PUSH HL keeps across a loop's body)
+    memory.STATE_SLOTS = frozenset(getattr(game_profile, "SOUND_STATE_SLOTS", ()))
+    pointers.SLOTS = memory.STATE_SLOTS
+    # and its parameters that come in past their record's start (SOUND_ENTRY_OFFSETS: the voice at its chip_channel),
+    # on with the walks they take that from (STATE_WALK_RECORDS)
+    memory.STATE_ENTRY_OFFSETS = memory.STATE_WALK_RECORDS = getattr(game_profile, "SOUND_ENTRY_OFFSETS", False)
     memory.STATE_BLOCKS = tuple(sorted((first, f"{struct}s", struct, count) for struct, (first, count) in arrays.items())) \
         if memory.STATE is not None else ()
     memory.NOTES = dict(game_profile.SOUND_NOTES)
