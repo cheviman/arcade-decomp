@@ -182,6 +182,16 @@ def from_zeros(writer, address, dest, count, largest, unit, downward, ends):
     typed = writer.typed_array_fill(dest, unit, count, "0u") if not more and not synced else None
     if typed is not None:
         return [typed]
+    if more and not synced and isinstance(dest, ir.Const) and isinstance(count, ir.Const):
+        # (over an array of bytes of a memory of HALF_AREAS, the link board's: memset for the zeros, then each of
+        # the table's halfwords as the bus writes it, its low byte one byte of the array)
+        fill = writer.typed_array_fill(dest, unit, ir.Const(zeros, count.bits), "0u")
+        rest = (dest.value + zeros * unit) & 0xFFFFFF
+        found = memory.array_value(rest, 16)
+        if fill is not None and fill.startswith("memset(") and found is not None and memory.half_kind(found[2]) \
+                and found[4] + more <= found[3]:
+            return [fill] + from_table(writer, memory.ZERO_BLOCK[1], ("low bytes", f"&{memory.array_place(rest, 16)}"),
+                                       ir.Const(more, count.bits), more, unit, 0, ends)
     line = f"{helper}({writer.address_argument(dest)}, " \
            f"{writer.exact(ir.Const(zeros, count.bits) if more else count)}, 0u)"
     syncs = writer.call_syncs(helper, line)
@@ -226,7 +236,12 @@ def from_link(writer, link, dest, count, unit, downward, ends):
 
 def values(writer, text, width, dest, count, unit, downward, ends):
     """copy_table's line: the values 'width' bytes wide that 'count' units from the table 'text' are. 'dest' is an
-    address, or the C of one that is even as the units are (where a fill ends)."""
+    address, or the C of one that is even as the units are (where a fill ends), or ("low bytes", C of a pointer into
+    an array of bytes of a memory of HALF_AREAS) for copy_table_low_bytes."""
+    if isinstance(dest, tuple):
+        if width != 2 or unit != 2 or downward or ends:
+            stop(writer, f"a copy from {text} into an array of bytes of something other than halfwords")
+        return [f"copy_table_low_bytes({dest[1]}, {text}, {writer.exact(count)});"]
     place = dest if isinstance(dest, str) else writer.address_argument(dest)
     if downward and (width != 2 or unit != 2 or ends):
         stop(writer, f"a copy down from {text} of something other than halfwords, or whose end the code reads")

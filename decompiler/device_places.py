@@ -25,11 +25,19 @@ WRAPPERS = ("zext", "fits", "trunc")
 
 
 def device_of(value):
-    """(name, offset) of the device of memory.DEVICES the bus address 'value' is in, or None."""
+    """(name, offset) of the device of memory.DEVICES the bus address 'value' is in, or None: the offset is the low
+    half of the address, the device lying in one 64 KB page (check_devices)."""
     for start, size, name in memory.DEVICES:
         if start <= value < start + size:
-            return name, value - start
+            return name, value & 0xFFFF
     return None
+
+
+def check_devices():
+    """Each device of memory.DEVICES lies in one 64 KB page of the bus: its place's offset is its address's low half."""
+    for start, size, name in memory.DEVICES:
+        if not size or start >> 16 != (start + size - 1) >> 16:
+            raise SystemExit(f"DEVICES: {name} ({start:06X}, {size:X} bytes) does not lie in one 64 KB page")
 
 
 def children(node):
@@ -78,12 +86,10 @@ def unit(node):
 
 
 def low_bits():
-    """The bits a place has as low as its address has them: the devices of memory.DEVICES start on a boundary of
-    that many bits (a place's low byte is its address's, IN_PAGE(port_b, (uint8_t)port_a))."""
-    for bits in (16, 8):
-        if all(start % (1 << bits) == 0 for start, _size, _name in memory.DEVICES):
-            return bits
-    return 0
+    """The bits a place has as low as its address has them: its offset is the address's low half (device_of), so 16
+    (a place's low byte is its address's, IN_PAGE(port_b, (uint8_t)port_a); the memory tests' patterns of its low
+    half, (uint16_t)tested_address)."""
+    return 16
 
 
 SIMPLE = __import__("re").compile(r"^[\w.\->\[\]]+$|^\w+\([^()]*\)$")
@@ -347,7 +353,14 @@ class Places:
         if node.name == "add":
             carrying = next(arg for arg in node.args if self.carries(arg, self.places))
             others = [arg for arg in node.args if arg is not carrying]
-            return " + ".join([self.inner(carrying)] + [self.number(arg) for arg in others])
+            text = self.inner(carrying)
+            for arg in others:
+                if isinstance(arg, ir.Const) and arg.value & 0x80000000:
+                    # (a step back: checked_address - 2u, not + 0xFFFFFFFEu)
+                    text += f" - {cprint.literal(-arg.value & 0xFFFFFFFF, 32)}"
+                else:
+                    text += f" + {self.number(arg)}"
+            return text
         if node.name == "sub":
             return f"{self.inner(node.args[0])} - {self.number(node.args[1])}"
         # (LINKED, IN_PAGE: as the C writes them, over the place)
@@ -368,6 +381,7 @@ def choose_all(emitter, writers, opened):
     emitter.place_params, emitter.place_results = set(), set()
     if not (memory.DEVICE_PLACES and memory.DEVICES):
         return
+    check_devices()
     calls = {}      # callee -> [(caller's writer, statement)]
     for writer in writers.values():
         for block in writer.function.blocks.values():

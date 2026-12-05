@@ -6572,20 +6572,27 @@ class FunctionWriter:
         return None
 
     def typed_array_fill(self, dest, size, length, value):
-        """fill_halfwords(pointer, count, value) for a halfword fill with 'value' (its C) whose destination is a
-        pointer the C keeps into an array of the board's areas, or a constant place of one that the fill does not
-        run past, or None."""
+        """For a halfword fill with 'value' (its C) whose destination is a pointer the C keeps into an array of the
+        board's areas, or a constant place of one that the fill does not run past: fill_halfwords(pointer, count,
+        value) for an array of halfwords, memset for one of bytes of a memory of HALF_AREAS (each halfword the fill
+        writes is one of its bytes, on the low lane), or None."""
         if size != 2 or not memory.BOARD_ARRAY_HELPERS or not memory.array_kinds():
             return None
+
+        def fill(place, kind):
+            if memory.element_bytes(kind) != 2:
+                return None
+            if memory.half_kind(kind):
+                return f"memset({place}, {value}, {self.exact(length)});"
+            return f"fill_halfwords({place}, {self.exact(length)}, {value});"
         kept = self.kept_node(dest)
-        if kept is not None and kept[1] in memory.array_kinds() and memory.element_bytes(kept[1]) == 2:
-            return f"fill_halfwords({kept[0]}, {self.exact(length)}, {value});"
+        if kept is not None and kept[1] in memory.array_kinds():
+            return fill(kept[0], kept[1])
         if isinstance(dest, ir.Const) and isinstance(length, ir.Const):
             address = dest.value & 0xFFFFFF
             found = memory.array_value(address, 16)
             if found is not None and found[2] in memory.array_kinds() and found[4] + length.value <= found[3]:
-                return f"fill_halfwords(&{memory.array_place(address, 16)}, " \
-                       f"{self.exact(length)}, {value});"
+                return fill(f"&{memory.array_place(address, 16)}", found[2])
         return None
 
     def fill_register(self):

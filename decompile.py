@@ -50,6 +50,7 @@ from decompiler import closed_lists  # noqa: E402
 from decompiler import conditions  # noqa: E402
 from decompiler import context_masks  # noqa: E402
 from decompiler import constants  # noqa: E402
+from decompiler import context_constants  # noqa: E402
 from decompiler import counted_places  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import device_places  # noqa: E402
@@ -2149,6 +2150,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         structure.split_loop_entries(function, notes)
     writers = {entry: emit.FunctionWriter(emitter, function, live_after[entry], fields[entry], live_at_start[entry])
                for entry, function in built.items()}
+    if memory.CONTEXT_CONSTANTS:
+        # a context register's reads where, as the C has it, it holds one number of the board's: that number
+        # (context_constants.py); the functions it changes are written from their folded code, so that what the
+        # writer works out (its pointers, the places it keeps) starts from the number
+        for entry in context_constants.fold(emitter, writers, set(code_table(program, flow)) | set(signatures.OPEN)
+                                            | set(program.second_entries) | {RESET_ADDRESS}):
+            if entry in joined or entry in redispatched:
+                raise SystemExit(f"CONTEXT_CONSTANTS: {built[entry].name} has other ways, which are not folded")
+            writers[entry] = emit.FunctionWriter(emitter, built[entry], live_after[entry], fields[entry],
+                                                 live_at_start[entry])
     if memory.STATE is not None:
         # the parameters and results that are C pointers, from each function's own code, before any call to
         # it is written; then each function's pointers again, its parameters among them

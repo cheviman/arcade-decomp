@@ -108,7 +108,8 @@ DEVICE_ENUM, DEVICE_NONE, DEVICE_TABLE, DEVICE_ADDRESS = "board_register", "NO_R
     "device_address"
 DEVICE_READ, DEVICE_WRITE = "device_read", "device_write"
 # The places of the board's devices the C keeps (device_places.py): a variable that holds a place in a device holds
-# DEVICE_PLACE(DEVICE, offset), the device's number and the offset in it, and reaches it through device_read8_at(place),
+# DEVICE_PLACE(DEVICE, offset), the device's number and the low half of its address (each device lies in one 64 KB page
+# of the bus: a place's low half is its address's), and reaches it through device_read8_at(place),
 # device_write32_at(place, value)...; a register's place is register_place(NAME). DEVICES: (start, size, name) of
 # each device on the bus, in the order of their numbers (an enum DEVICE_PLACE_ENUM, from 1; the windows in
 # projection.c's DEVICE_WINDOWS); DEVICE_UNITS: (base, shift) -> the first device of a run of them that a number picks
@@ -119,6 +120,10 @@ DEVICES = ()
 DEVICE_UNITS = {}
 DEVICE_PLACE_ENUM, DEVICE_PLACE_NONE, DEVICE_WINDOWS = "board_device", "NO_DEVICE", "board_device_windows"
 DEVICE_REGISTER_PLACE, DEVICE_READ_AT, DEVICE_WRITE_AT = "register_place", "device_read", "device_write"
+# context registers whose global variable's reads are the number of the board's it holds where every way to the read,
+# as the C has it, brings one (context_constants.py: the network check's R12, the link board at 0x800000, which it and
+# the functions it calls reach their places from). Empty: off
+CONTEXT_CONSTANTS = frozenset()
 # the names the game's support header gives the board's plain memories' places (VIDEO_RAM, TEXT_LAYER): what
 # noise_report.py's board_places counts besides ram.h's
 BOARD_PLACE_NAMES = ()
