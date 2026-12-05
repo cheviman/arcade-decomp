@@ -731,11 +731,14 @@ def tidy_block(block, kept):
                    for expression in ir.statement_expressions(statement) for node in ir.walk(expression))}
 
 
-def split(function, flow, signature):
-    """Splits, in place, the bytes of pairs 'function' writes on their own; returns the pairs it split."""
+def split(function, flow, signature, whole=()):
+    """Splits, in place, the bytes of pairs 'function' writes on their own, but those of 'whole'; returns the pairs
+    it split."""
     splitter = Splitter(function, flow, signature)
     done = []
     for pair in PAIRS:
+        if pair in whole:
+            continue
         parts = splitter.bytes_to_split(pair)
         if parts:
             splitter.split(pair, parts)

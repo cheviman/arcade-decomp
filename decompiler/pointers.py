@@ -133,6 +133,10 @@ BOARD_BYTE_FUNCTION = "board"  # ... to a byte of those (a game whose board keep
 CONSTANTS = False              # registers keep the constants they are set to, so that a pointer moved by one
                                # (the Z80's "ld de,12h ... add iy,de") keeps its kind
 PAGED = False                  # structures a page long, one per page: (p & FF00) | n is field n of p's (page_parts)
+PAGE_MOVES = False             # ... and the moves within a page and onto the next as such (dec l; inc h with L
+                               # kept: page_parts), memory.STATE_PAGED_WALKS
+PAGE_STEPS = False             # ... and by a number of pages worked out: ((p >> 8) + n) << 8, n any byte
+                               # (memory.STATE_PAGE_STEPS)
 # addresses that are a structure of the game: the blocks of the two screens (R25 of each task)
 BASE_KINDS = {}
 # the arrays of values of the board's areas the C keeps typed pointers into (memory.BOARD_POINTERS): (start, end,
@@ -265,6 +269,95 @@ def is_page_mask(node):
         and node.args[1].value == 0xFF00 and node.bits == 16
 
 
+def stripped(node):
+    """'node' without the widenings and narrowings around it."""
+    while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc"):
+        node = node.args[0]
+    return node
+
+
+def page_step(node):
+    """(p, n) where 'node' is ((p >> 8) + n) << 8 with n a byte worked out (not a constant: page_parts takes
+    those), in either order: p's record moved n pages on, at its start (PAGE_STEPS); else None."""
+    if not PAGE_STEPS:
+        return None
+    node = stripped(node)
+    if not (isinstance(node, ir.Op) and node.name == "shl" and isinstance(node.args[1], ir.Const)
+            and node.args[1].value == 8):
+        return None
+    page = stripped(node.args[0])
+    if not (isinstance(page, ir.Op) and page.name == "add" and page.bits == 8):
+        return None
+    for shifted, amount in (page.args, tuple(reversed(page.args))):
+        shifted = stripped(shifted)
+        if isinstance(shifted, ir.Op) and shifted.name == "shr" and isinstance(shifted.args[1], ir.Const) \
+                and shifted.args[1].value == 8 and isinstance(stripped(shifted.args[0]), ir.Reg) \
+                and not isinstance(amount, ir.Const):
+            return stripped(shifted.args[0]), amount
+    return None
+
+
+def page_moved(kept, high):
+    """(p, n) where 'kept' is p & FF and 'high' ((p >> 8) + n) << 8: p moved n pages on ("inc h", L kept);
+    else None."""
+    if not (isinstance(kept, ir.Op) and kept.name == "and" and isinstance(kept.args[1], ir.Const)
+            and kept.args[1].value == 0xFF):
+        return None
+    high = stripped(high)
+    if not (isinstance(high, ir.Op) and high.name == "shl" and isinstance(high.args[1], ir.Const)
+            and high.args[1].value == 8):
+        return None
+    page = stripped(high.args[0])
+    if not (isinstance(page, ir.Op) and page.name in ("add", "sub") and isinstance(page.args[1], ir.Const)):
+        return None
+    shifted = stripped(page.args[0])
+    if not (isinstance(shifted, ir.Op) and shifted.name == "shr" and isinstance(shifted.args[1], ir.Const)
+            and shifted.args[1].value == 8 and shifted.args[0] == kept.args[0]):
+        return None
+    return kept.args[0], page.args[1].value if page.name == "add" else -page.args[1].value
+
+
+def masked_register(node):
+    """(p, c) for p, or p + c with c a byte, under a page mask; else None."""
+    node = stripped(node)
+    if isinstance(node, ir.Reg):
+        return node, 0
+    if isinstance(node, ir.Op) and node.name == "add" and isinstance(node.args[1], ir.Const) \
+            and isinstance(stripped(node.args[0]), ir.Reg) and node.args[1].value < 0x100:
+        return stripped(node.args[0]), node.args[1].value
+    return None
+
+
+def page_record(node):
+    """(p, n, c) where 'node' is in the page of register p's value plus c (a byte: the caller checks that it
+    stays in the page), n pages on: p & FF00, (p + c) & FF00, (p & FF00) | low, ((p >> 8) + n) << 8,
+    (p & FF) | ((p >> 8) + n) << 8 (PAGE_MOVES); else None."""
+    if not PAGE_MOVES:
+        return None
+    node = stripped(node)
+    if is_page_mask(node) and masked_register(node.args[0]) is not None:
+        register, low = masked_register(node.args[0])
+        return register, 0, low
+    if not isinstance(node, ir.Op) or node.bits != 16:
+        return None
+    if node.name == "or":
+        for kept, other in (node.args, tuple(reversed(node.args))):
+            moved = page_moved(kept, other)
+            if moved is not None and isinstance(moved[0], ir.Reg):
+                return moved[0], moved[1], 0
+            if is_page_mask(kept) and masked_register(kept.args[0]) is not None:
+                register, low = masked_register(kept.args[0])
+                return register, 0, low
+    if node.name == "shl" and isinstance(node.args[1], ir.Const) and node.args[1].value == 8:
+        page = stripped(node.args[0])
+        if isinstance(page, ir.Op) and page.name == "add" and isinstance(page.args[1], ir.Const):
+            shifted = stripped(page.args[0])
+            if isinstance(shifted, ir.Op) and shifted.name == "shr" and isinstance(shifted.args[1], ir.Const) \
+                    and shifted.args[1].value == 8 and isinstance(shifted.args[0], ir.Reg):
+                return shifted.args[0], page.args[1].value, 0
+    return None
+
+
 def page_parts(node, state, zeros):
     """(structure, field offset, the structure's address) for a pointer into a paged structure set a byte
     at a time: p & FF00 (the structure), (p & FF00) | n ("ld l,n"), (p & FF00) | (p + n) & FF ("inc l"), or
@@ -278,6 +371,10 @@ def page_parts(node, state, zeros):
         page = node.args[0]
         while isinstance(page, ir.Op) and page.name in ("zext", "fits", "trunc"):
             page = page.args[0]
+        stepped = page_step(node)
+        if stepped is not None:
+            inner = kind_of(stepped[0], state, zeros)
+            return (inner[0], 0, node) if paged(inner) else None
         if isinstance(page, ir.Op) and page.name == "add" and isinstance(page.args[1], ir.Const):
             high = page.args[0]
             while isinstance(high, ir.Op) and high.name in ("zext", "fits", "trunc"):
@@ -290,6 +387,13 @@ def page_parts(node, state, zeros):
         return None
     if not (isinstance(node, ir.Op) and node.name == "or" and node.bits == 16):
         return None
+    for kept, high in (node.args, tuple(reversed(node.args))) if PAGE_MOVES else ():
+        # the same field of another record ("inc h" with L kept): (p & FF) | ((p >> 8) + n) << 8
+        moved = page_moved(kept, high)
+        if moved is not None:
+            inner = kind_of(moved[0], state, zeros)
+            if paged(inner):
+                return inner[0], inner[1], node
     for kept, low in (node.args, tuple(reversed(node.args))):
         if is_page_mask(kept):
             inner = kind_of(kept.args[0], state, zeros)
@@ -300,12 +404,14 @@ def page_parts(node, state, zeros):
             byte = low
             while isinstance(byte, ir.Op) and byte.name in ("zext", "fits", "trunc"):
                 byte = byte.args[0]
-            if isinstance(byte, ir.Op) and byte.name == "add" and isinstance(byte.args[1], ir.Const):
+            if isinstance(byte, ir.Op) and (byte.name == "add" or byte.name == "sub" and PAGE_MOVES) \
+                    and isinstance(byte.args[1], ir.Const):
                 moved = byte.args[0]
                 while isinstance(moved, ir.Op) and moved.name in ("zext", "fits", "trunc"):
                     moved = moved.args[0]
                 if moved == kept.args[0]:
-                    return inner[0], (inner[1] + byte.args[1].value) & 0xFF, kept
+                    step = byte.args[1].value if byte.name == "add" else -byte.args[1].value
+                    return inner[0], (inner[1] + step) & 0xFF, kept
         elif isinstance(low, ir.Const) and low.value < 0x100:
             inner = kind_of(kept, state, zeros)
             if paged(inner) and inner[1] == 0:

@@ -1067,7 +1067,8 @@ class FunctionWriter:
         self.emitter = emitter
         # pointers.py: memory accesses that are fields of a structure (with its notes of where the registers point,
         # which a function with no such access needs too for memory.ROM_OWN_POINTERS)
-        self.fields = fields if fields or fields is not None and memory.ROM_OWN_POINTERS else {}
+        self.fields = fields if fields or fields is not None and (memory.ROM_OWN_POINTERS or memory.STATE_PAGE_STEPS) \
+            else {}
         self.function = function
         self.entry = function.entry
         self.signature = emitter.signatures[function.entry]
@@ -1829,7 +1830,10 @@ class FunctionWriter:
                 for name, values in definitions.items():
                     if name in excluded or name in mixed or name in walked or name in other_definitions:
                         continue
-                    produced = [self.typed_definition_kind(value, before, known) for value, before in values]
+                    # (a definition that is the variable itself again, "ld l,0" on its page's start: says nothing)
+                    produced = [self.typed_definition_kind(value, before, known) for value, before in values
+                                if not (memory.STATE_PAGED_WALKS and isinstance(value, ir.Reg)
+                                        and self.vars.use_name(value) == name)]
                     if not produced or any(kind is None for kind in produced) or len(set(produced)) != 1:
                         continue
                     struct = produced[0]
@@ -1877,6 +1881,13 @@ class FunctionWriter:
             name = self.vars.entry_name(index)
             if name is not None and name not in mixed:
                 kinds[name] = struct
+        if memory.STATE_PAGE_STEPS:
+            # (one that moves by pages worked out from a paged record, and reads nothing through it: a pointer that
+            # walks those records, select_channel_player's player)
+            for name, struct in self.page_steppers().items():
+                if name not in kinds and name not in mixed and name not in excluded:
+                    kinds[name] = struct
+                    walked.add(name)
         walks = {}
         walk_parameters = ({self.vars.entry_name(value[1]) for value in self.params if value[0] == "r"}
                            if with_params else
@@ -2160,6 +2171,19 @@ class FunctionWriter:
             parameter = self.emitter.param_structs.get(self.entry, {}).get(value.index)
             if state_structure(parameter):
                 return parameter
+        if memory.STATE_PAGED_WALKS:
+            # (the start of the paged record a pointer of that kind is in, "ld l,0": that kind)
+            found = pointers.page_record(value)
+            if found is not None and not found[1] and isinstance(value, ir.Op) \
+                    and (value.name == "and" or any(isinstance(part, ir.Const) and part.value == 0
+                                                    for part in value.args)):
+                kind = self.typed_definition_kind(found[0], state, known)
+                held = (state or {}).get(found[0].index)
+                inside = held[1] if held is not None and held[0] == kind else None if found[2] else 0
+                if kind is not None and pointers.paged((kind, 0)) and inside is not None \
+                        and inside % 0x100 + found[2] < 0x100:
+                    self.emitter.paged_walks_used.add((self.entry, None))
+                    return kind
         if isinstance(value, ir.Load):
             if value.bits != pointers.POINTER_BITS:
                 return None
@@ -2246,6 +2270,16 @@ class FunctionWriter:
                         bases += 1
                     defined = isinstance(statement, ir.SetReg) and self.vars.def_name(statement, statement.index) == name
                     step, distance = None, 0
+                    stepped = pointers.page_step(statement.value) if defined and memory.STATE_PAGE_STEPS else None
+                    if stepped is not None and isinstance(stepped[0], ir.Reg) and self.vars.use_name(stepped[0]) == name:
+                        # (on by a number of pages worked out, from where it points: as many records)
+                        kind = before.get(stepped[0].index)
+                        if kind is None or kind[0] != struct or after is None or after[0] != struct:
+                            return None
+                        steps[id(statement)] = ("pages", stepped[1])
+                        has_moved = has_moved or typed_parameter
+                        self.emitter.page_steps_used.add((self.entry, name))
+                        continue
                     if defined:
                         inner, distance = constant_parts(statement.value)
                         held = getattr(self.fields, "held", {}).get(id(statement), {}) if memory.STATE_WALK_HELD else {}
@@ -2313,6 +2347,10 @@ class FunctionWriter:
                         return None
                     if step is None:
                         steps[id(statement)] = ("set", after[1] % size if memory.STATE_WALK_RECORDS else after[1])
+                        # (a typed parameter set within its paged record has moved: its fields past the start)
+                        if typed_parameter and memory.STATE_PAGED_WALKS and not has_moved:
+                            has_moved = True
+                            self.emitter.paged_walks_used.add((self.entry, name))
                         continue
                     kind = before.get(step.index)
                     if kind is None or kind[0] != struct:
@@ -2334,6 +2372,29 @@ class FunctionWriter:
         finally:
             self.current = writing
         return steps
+
+    def page_steppers(self):
+        """{name: structure} of the variables a statement moves by a number of pages worked out from where they point
+        into a paged record (pointers.page_step), as pointers.py's notes say (memory.STATE_PAGE_STEPS)."""
+        found, writing = {}, self.current
+        moves = getattr(self.fields, "moves", None) or {}
+        try:
+            for block in self.function.blocks.values():
+                for statement in block.statements:
+                    if not isinstance(statement, ir.SetReg):
+                        continue
+                    stepped = pointers.page_step(statement.value)
+                    if stepped is None or stepped[0].index != statement.index:
+                        continue
+                    self.current = statement
+                    name = self.vars.def_name(statement, statement.index)
+                    kind = moves.get(id(statement), ({}, None))[0].get(statement.index)
+                    if name is not None and self.vars.use_name(stepped[0]) == name and kind is not None \
+                            and pointers.paged(kind):
+                        found[name] = kind[0]
+        finally:
+            self.current = writing
+        return found
 
     def walk_handed_back(self, statement, name, struct):
         """True where 'statement' is a call that sets 'name', a pointer that walks its 'struct' records, only by the
@@ -2561,6 +2622,16 @@ class FunctionWriter:
         a step within the record, the pointer moved by records for one onto another, else the pointer to
         the record its value points into."""
         how, amount = walk
+        if how == "pages":
+            # (memory.STATE_PAGE_STEPS: a byte the page moves by, on or back)
+            return [f"{name} += (int8_t)({self.expr(amount)});"]
+        if how == "set" and memory.STATE_PAGE_STEPS and pointers.paged((struct, 0)):
+            # (a paged record's pointer moved onto another record, "inc h" with L kept: by records)
+            text = self.pointer_value(statement.value, struct, -amount)
+            if text in (f"{name} + 1", f"{name} - 1"):
+                return [f"{name}{'++' if text[-3] == '+' else '--'};"]
+            if text.startswith((f"{name} + ", f"{name} - ")):
+                return [f"{name} {text[len(name) + 1]}= {text[len(name) + 3:]};"]
         if how == "set":
             text = self.pointer_value(statement.value, struct, -amount)
             if text == name:
@@ -2584,6 +2655,8 @@ class FunctionWriter:
                 return f"{name} -= {text[len(name) + 3:]};"
         if (self.function.name, struct) in pointers.BYTE_COUNTS and text.startswith(f"{name} + "):
             return f"{name} += {text[len(name) + 3:]};"
+        if memory.STATE_HELD_MOVES and text in (f"{name} + 1", f"{name} - 1"):
+            return f"{name}{'++' if text[-3] == '+' else '--'};"    # (moved by a record, held_moves)
         return f"{name} = {text};"
 
     def signature_pointers(self):
@@ -3442,6 +3515,8 @@ class FunctionWriter:
             origin = getattr(self.current, "origin", None)
             where = f" (at {origin:06X})" if origin is not None else ""
             raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: a pointer to {struct} made from a number{where}")
+        if memory.STATE_PAGED_WALKS and pointers.paged((struct, 0)):
+            return "record_in_page"
         return "rom_pointer" if struct in pointers.ROM_STRUCTS else "pointer_to"
 
     def converted(self, text, held, wanted):
@@ -3523,6 +3598,28 @@ class FunctionWriter:
             return None
         return f"{kept[0]} + {self.expr(count)}"
 
+    def page_pointer(self, base, struct, distance=0, bare=False):
+        """memory.STATE_PAGED_WALKS: the C pointer of the paged record 'base' is in, the page of a pointer the C
+        keeps (sequence_player; (sequence_player + 1) a page on, sequence_player + 1 'bare'); None for any
+        other."""
+        if distance or not memory.STATE_PAGED_WALKS or not pointers.paged((struct, 0)):
+            return None
+        found = pointers.page_record(base)
+        if found is None and memory.STATE_PAGE_STEPS and isinstance(pointers.stripped(base), ir.Reg):
+            found = pointers.stripped(base), 0, 0
+        kept = self.kept_node(found[0]) if found is not None else None
+        if kept is None or kept[1] != struct:
+            return None
+        name, count, low = kept[0], found[1], found[2]
+        if (self.walk_offset(found[0].index) if name in self.walks else 0) + low >= 0x100:
+            return None    # (past its page: another record's)
+        self.emitter.paged_walks_used.add((self.entry, None))
+        if not count:
+            return name
+        if bare:
+            return f"{name} + {count}" if count > 0 else f"{name} - {-count}"
+        return f"({name} + {count})" if count > 0 else f"({name} - {-count})"
+
     def pointer_value(self, value, struct, shift=0):
         """C for the pointer to a 'struct' the C keeps where the original holds the address 'value' (and
         'shift' bytes on: the start of the record a value that points into it is in): the pointer another
@@ -3549,8 +3646,23 @@ class FunctionWriter:
         word = self.word_record(node) if not shift else None
         if word is not None and word[1] == struct:
             return word[0]    # (a 24-bit link and the byte on top of it, read together: the record they are in)
+        text = self.page_pointer(node, struct, bare=True)
+        if text is not None:
+            return text    # (a value in the page of a pointer's paged record, wherever in it: that record)
         base, offset = constant_parts(node)
         offset += shift
+        if memory.STATE_HELD_MOVES and isinstance(base, ir.Op) and base.name in ("add", "sub") \
+                and isinstance(base.args[1], ir.Reg) and self.kept_node(base.args[0]) is not None \
+                and self.kept_node(base.args[0])[1] == struct:
+            # (on by a register that holds a constant, a whole number of its records: the Z80's add ix,de)
+            held = getattr(self.fields, "held", {}).get(id(self.current), {})
+            amount = held.get(base.args[1].index)
+            if amount is not None:
+                amount = (amount & 0xFFFF) - 0x10000 if amount & 0x8000 else amount & 0xFFFF
+                if amount % pointers.STRUCTS[struct] == 0:
+                    offset += amount if base.name == "add" else -amount
+                    base = base.args[0]
+                    self.emitter.held_moves_used.add(self.entry)
         back = self.moved_back(base, struct) if not offset and struct in memory.ROM_BACK_LISTS else None
         if back is not None:
             return back
@@ -5345,6 +5457,9 @@ class FunctionWriter:
             elif below is not None and not below.startswith("&"):
                 # (the structure below the one a pointer the C keeps points at: object_area_of(screen))
                 pointer = below
+            elif self.page_pointer(base, struct, distance) is not None:
+                # (a field of a paged record through the page of a pointer the C keeps: sequence_player->bank)
+                pointer = self.page_pointer(base, struct, distance)
             elif distance:
                 start = self.printer.wrap(self.printer.any(base), cprint.ADD)
                 pointer = f"{struct.upper()}({start} {'+' if distance > 0 else '-'} 0x{abs(distance):X}u)"
@@ -7165,6 +7280,10 @@ class FunctionWriter:
                 if not mask:
                     self.not_copied.add(value)
                     continue    # it never writes it (a result only for the others it shares a signature with)
+                if mask != 0xFFFFFFFF and memory.STATE_PAGE_STEPS and self.entry in self.emitter.page_handbacks \
+                        and self.emitter.handback_struct(self.entry, value[1]) is not None:
+                    lines.append(f"*p_{name} = {text};")
+                    continue
                 if mask != 0xFFFFFFFF:
                     width = self.widths.get(text, 32)
                     part = text if width <= mask.bit_length() else f"({text} & 0x{mask:X}u)"
@@ -7595,6 +7714,9 @@ class Emitter:
         self.walk_handbacks_used = set()    # (entry, name): a walking pointer a call sets (memory.STATE_WALK_HANDBACKS)
         self.walk_handed_used = set()    # (entry, name): ... a call sets by its structure (memory.STATE_WALK_HANDED)
         self.walk_held_used = set()    # (entry, name): ... a register that holds a constant moves (memory.STATE_WALK_HELD)
+        self.paged_walks_used = set()    # (entry, walk or None) where memory.STATE_PAGED_WALKS made a paged record's pointer
+        self.page_steps_used = set()    # (entry, walk) a pointer moves by pages worked out (memory.STATE_PAGE_STEPS)
+        self.held_moves_used = set()    # entries a pointer moves by records a register holds (memory.STATE_HELD_MOVES)
         self.low_parts_used = set()       # the functions with a low part made local (memory.SCRATCH_LOW_PARTS)
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used

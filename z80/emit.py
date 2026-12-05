@@ -62,6 +62,13 @@ def use_memory_map(names, arrays):
     # back), and by a register that holds a record's size (SOUND_WALK_HELD: add hl,de)
     memory.STATE_WALK_HANDED = getattr(game_profile, "SOUND_WALK_HANDED", False)
     memory.STATE_WALK_HELD = getattr(game_profile, "SOUND_WALK_HELD", False)
+    # and the sequence players, one per page, as pointers that walk them within a page and onto the next
+    # (SOUND_PAGED_WALKS: ld l,n; inc l; dec l; inc h)
+    memory.STATE_PAGED_WALKS = getattr(game_profile, "SOUND_PAGED_WALKS", False)
+    # ... and moved by a number of pages worked out (SOUND_PAGE_STEPS: add a,h; ld h,a)
+    memory.STATE_PAGE_STEPS = getattr(game_profile, "SOUND_PAGE_STEPS", False)
+    # ... and any pointer moved by a register that holds a whole number of its records (SOUND_HELD_MOVES: add ix,de)
+    memory.STATE_HELD_MOVES = getattr(game_profile, "SOUND_HELD_MOVES", False)
     memory.STATE_BLOCKS = tuple(sorted((first, f"{struct}s", struct, count) for struct, (first, count) in arrays.items())) \
         if memory.STATE is not None else ()
     memory.NOTES = dict(game_profile.SOUND_NOTES)
@@ -94,6 +101,23 @@ def use_memory_map(names, arrays):
     pointers.ROM_FUNCTION = "sound_rom_at"
     pointers.CONSTANTS = True
     pointers.PAGED = True    # the sequence players, one per page from E900
+    pointers.PAGE_MOVES = memory.STATE_PAGED_WALKS
+    pointers.PAGE_STEPS = memory.STATE_PAGE_STEPS
+
+
+
+def page_step_pairs(names, arrays):
+    """{function name: {pair}}: the pairs a param line types as a pointer to a paged record (a structure a page
+    long whose array starts on a page: the sequence players), which z80/pairs.py leaves whole so that the C pointer
+    moves by pages as one value (the profile's SOUND_PAGE_STEPS, memory.STATE_PAGE_STEPS); {} without it."""
+    import game_profile
+    if not getattr(game_profile, "SOUND_PAGE_STEPS", False):
+        return {}
+    found = {}
+    for (function, register), struct in names.param_structs.items():
+        if names.structs.get(struct) == 0x100 and struct in arrays and arrays[struct][0] & 0xFF == 0:
+            found.setdefault(function, set()).add(register)
+    return found
 
 
 class SoundNames(emit.Names):

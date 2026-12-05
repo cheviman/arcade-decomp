@@ -397,7 +397,7 @@ def sound_model(source):
         "sound_ram_addresses": words(ram_names),
         "sound_table_addresses": words(table_names),
         "sound_page_links": re.compile(r"\b(?:LINKED|PAGE_ADD|IN_PAGE)\("),
-        "sound_pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at)\("),
+        "sound_pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at|record_in_page)\("),
     }
     patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
     numbers = re.compile(r"(?<!& )\b0x([0-9A-F]{4})u\b")

@@ -1517,6 +1517,7 @@ def load_handbacks(emitter, known, entries_by_name):
     # in is a parameter by value, what goes out a result of its own, by the line's name, a pointer to its structure
     # where it gives one; the function has to write the register whole on every way back
     emitter.handbacks = {}
+    emitter.page_handbacks = set()    # (functions a handback line's pointer to a paged record leaves in its field)
     for (function, register), (name, struct) in sorted(known.handbacks.items()):
         place = emit.register_name(register).upper()    # (R13; the Z80's HL)
         if function not in entries_by_name:
@@ -1525,10 +1526,16 @@ def load_handbacks(emitter, known, entries_by_name):
         signature = emitter.signatures[entry]
         if ("r", register) not in signature.params or ("r", register) not in signature.results:
             raise SystemExit(f"handback {function} {place}: no value the function both takes and hands back")
-        if not emitter.always_written(entry, ("r", register)) or emitter.written_mask(entry, register) != 0xFFFFFFFF:
-            raise SystemExit(f"handback {function} {place}: not written whole on every way back")
         if struct is not None and struct not in pointers.STRUCTS:
             raise SystemExit(f"handback {function} {place}: {struct} is no structure")
+        whole = emitter.always_written(entry, ("r", register)) and emitter.written_mask(entry, register) == 0xFFFFFFFF
+        if not whole and memory.STATE_PAGE_STEPS and struct is not None and pointers.paged((struct, 0)) \
+                and emitter.written_mask(entry, register) == 0xFFFFFF00 \
+                and {("r", register, 1), ("r", register, 2)} <= emitter.always.get(entry, set()):
+            whole = True    # (a pointer to a paged record moved by pages: the record's byte; the field's, the caller's)
+            emitter.page_handbacks.add(entry)
+        if not whole:
+            raise SystemExit(f"handback {function} {place}: not written whole on every way back")
         # (the line's name is the param line's and the register is a scratch context register, which the callers hold
         # as a number: one variable in and out, a pointer to STRUCT inside the function, the number the original holds
         # outside it, converted where it comes in and goes out: race_car_put_sprite's piece, walked and left for the

@@ -463,6 +463,20 @@ STATE_WALK_HANDED = False
 # (pointers.CONSTANTS) moves it, the size of a record or a multiple (the sound program's add hl,de with de =
 # 9: voice++). False: only a constant in the code itself moves it by records
 STATE_WALK_HELD = False
+# True: the state's paged records (pointers.PAGED: one a page long on each page) are C pointers that walk them
+# where the code moves within a page or onto the next (pointers.PAGE_MOVES: ld l,n; inc l; dec l; inc h): a
+# value in the page of a pointer's is that pointer's record, a field reached through it is the pointer's
+# (sequence_player->delta_time_high, not z80_write8(IN_PAGE(...))). False: the page's numbers (IN_PAGE)
+STATE_PAGED_WALKS = False
+# True: a paged record's pointer moved by a number of pages the code works out (the Z80's add a,h; ld h,a) is the C
+# pointer moved by that many records (player += (int8_t)(...): pointers.PAGE_STEPS); the pair a param line types
+# as one stays whole for it (z80/pairs.py), and a handback line's may be written only in its record's byte, the
+# field's the caller's. False: the page's numbers
+STATE_PAGE_STEPS = False
+# True: a pointer the C keeps that the code moves by a register holding a constant (pointers.CONSTANTS), a whole
+# number of its records, is moved by records whether it walks them or not (the sound program's add ix,de with de = 9:
+# voice++). False: only the pointers that walk their records (STATE_WALK_HELD); the rest, the address moved
+STATE_HELD_MOVES = False
 # the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
 # entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
 # race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",

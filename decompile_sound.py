@@ -310,9 +310,11 @@ def write_c(program, out_dir, variables_path=None):
     for entry, function_name in names.items():
         if not IDENTIFIER.match(function_name):
             raise SystemExit(f"{entry:04X}: '{function_name}' cannot be a C function name")
-    # a pair the function writes a byte at a time: its bytes as variables of their own
+    # a pair the function writes a byte at a time: its bytes as variables of their own (but a pointer to a paged
+    # record a param line types, with SOUND_PAGE_STEPS)
+    whole = emit.page_step_pairs(disassemble.load_names(SYMBOLS, REGISTERS), load_arrays(SYMBOLS))
     for entry, function in built.items():
-        pairs.split(function, flow, found[entry])
+        pairs.split(function, flow, found[entry], whole.get(names[entry], ()))
 
     before = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     arguments = {}
@@ -482,6 +484,14 @@ def write_c(program, out_dir, variables_path=None):
     if memory.STATE_WALK_HANDED and not any(name in writers[entry].walks
                                             for entry, name in emitter.walk_handed_used if entry in writers):
         raise SystemExit("STATE_WALK_HANDED: no call sets a pointer that walks the state's records")
+    if memory.STATE_PAGED_WALKS and not any(entry in writers and (name is None or name in writers[entry].walks)
+                                            for entry, name in emitter.paged_walks_used):
+        raise SystemExit("STATE_PAGED_WALKS: no pointer of the C walks a paged record")
+    if memory.STATE_PAGE_STEPS and not any(entry in writers and name in writers[entry].walks
+                                           for entry, name in emitter.page_steps_used):
+        raise SystemExit("STATE_PAGE_STEPS: no pointer of the C moves by a number of pages worked out")
+    if memory.STATE_HELD_MOVES and not any(entry in writers for entry in emitter.held_moves_used):
+        raise SystemExit("STATE_HELD_MOVES: no pointer of the C moves by records a register holds")
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
     # the reports of the sound program's source go beside the build; those of another copy, with it
