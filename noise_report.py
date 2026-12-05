@@ -4,7 +4,7 @@ Description: counts what is left of the CPU and of the decompiler in the C (src/
              with the counts last saved
 Version:     0.1.0
 Created:     17-10-2026
-Modified:    30-10-2026
+Modified:    05-12-2026
 Author:      Sebastian Toyos
 
 Every kind of leftover the C can still have, counted in one pass over the generated C, so a round of work
@@ -34,6 +34,12 @@ structures it reaches by casting an address of the work RAM, the variables src/r
 address, addresses of the work RAM, of code and of tables used as values, places worked out within a page,
 memory moved, filled or searched through its address; and how much of the game's C has none of them. Names made up of an address or an offset count where a
 comment still gives one, or a structure declares one no code reads.
+
+Where the game's profile says so (SOUND_MODEL), the same of the sound program's C (src/sound), in kinds of its own
+(SOUND_KINDS): the sound board's memory reached through the Z80's bus at an address the code works out, the
+structures it reaches by casting an address of the shared RAM, the variables src/sound/sound.h keeps at a fixed
+address, addresses of the shared RAM and of the program ROM's tables used as values, places worked out within a page;
+and how much of the sound program's C has none of them.
 
 Usage: python tools/noise_report.py [--save] [--src DIR] [--files]
   --save   write the counts as the new baseline (after a round that took something away)
@@ -122,6 +128,21 @@ KINDS = {
 # program's, whose memory is the sound board's)
 MODEL = ("ram_structures", "ram_variables", "ram_addresses", "code_addresses", "table_addresses", "page_links",
          "ram_blocks", "pointer_conversions", "board_places")
+# the kinds that keep the sound program's state in the sound board's memory model, counted in its C (src/sound)
+# where the game's profile says so; off, the report is the one before
+SOUND_MODEL = getattr(game_profile, "SOUND_MODEL", False)
+SOUND_KINDS = {
+    "sound_bus": "the sound board's memory reached through the Z80's bus at an address the code works out "
+                 "(z80_read8, z80_write8; a register by its number, sound_device_read8, is none)",
+    "sound_structures": "structures of the shared RAM reached by casting its address (SEQUENCE_PLAYER(x)->field)",
+    "sound_variables": "variables and arrays src/sound/sound.h keeps at a fixed address of the shared RAM "
+                       "(SOUND_RAM8(NAME_ADDRESS)), once, where it defines them",
+    "sound_ram_addresses": "addresses of the shared RAM used as values (NAME_ADDRESS, VOICE_ADDRESS(n), 0xE100u)",
+    "sound_table_addresses": "tables of the sound program's ROM reached through their address (instruments_ADDRESS)",
+    "sound_page_links": "places worked out within a page of the shared RAM (IN_PAGE)",
+}
+if SOUND_MODEL:
+    KINDS.update({kind: (what, None) for kind, what in SOUND_KINDS.items()})
 INFORMATION = {
     "functions": "functions",
     "lines": "lines of C",
@@ -345,6 +366,77 @@ def memory_model(source):
     return counts, patterns
 
 
+def sound_model(source):
+    """(the SOUND_KINDS counts, [patterns counted in the code], the shared RAM's numbers) of the sound program's C
+    under 'source' (src/sound), the way its sound.h defines them: variables count where sound.h puts them at their
+    address, the rest where the code uses it. The shared RAM is E000-FFFF of the Z80's map; a number there that the
+    code masks with (x & 0xFF00u) is no address."""
+    counts = {kind: 0 for kind in SOUND_KINDS}
+    header_path = source / "sound" / "sound.h"
+    if not header_path.exists():
+        return counts, [], None
+    header = header_path.read_text(encoding="ascii")
+    casts = re.findall(r"^#define (\w+)\(address\) \(\((?:const )?(?:struct )?\w+ \*\)sound_ram_at\(address\)\)",
+                       header, re.M)
+    counts["sound_variables"] = len(re.findall(r"^#define (\w+) (?:SOUND_RAM(?:8|16)S?|\(\((?:const )?(?:struct )?\w+ "
+                                               r"\*\)sound_ram_at)\(\1_ADDRESS\)", header, re.M))
+    ram_names, table_names = set(), set()
+    for name, value in re.findall(r"^#define (\w+_ADDRESS)(?:\(\w+\))? \(?0x([0-9A-F]+)u", header, re.M):
+        if int(value, 16) >= 0xE000:
+            ram_names.add(name)
+        elif name[0].islower():
+            table_names.add(name)    # (the ports' names are capitals: FM_ADDRESS)
+
+    def words(names, call=""):
+        return re.compile(r"\b(?:" + "|".join(sorted(names)) + r")\b" + call) if names else None
+    patterns = {
+        "sound_bus": re.compile(r"\bz80_(?:read|write)(?:8|16)\("),
+        "sound_structures": words(casts, r"\("),
+        "sound_ram_addresses": words(ram_names),
+        "sound_table_addresses": words(table_names),
+        "sound_page_links": re.compile(r"\b(?:LINKED|PAGE_ADD|IN_PAGE)\("),
+    }
+    patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
+    numbers = re.compile(r"(?<!& )\b0x([0-9A-F]{4})u\b")
+    for path in sorted((source / "sound").glob("*.c")):
+        code = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="ascii", errors="replace"), flags=re.S)
+        for kind, pattern in patterns.items():
+            counts[kind] += len(pattern.findall(code))
+        counts["sound_ram_addresses"] += sum(int(value, 16) >= 0xE000 for value in numbers.findall(code))
+    return counts, list(patterns.values()), numbers
+
+
+def sound_model_measure(source, patterns, numbers):
+    """(functions of the sound program's C with none of its memory model's 'patterns' and shared RAM's numbers,
+    functions, lines of code with none, lines of code in functions)."""
+    free_functions = functions = free_lines = lines = 0
+    for path in sorted((source / "sound").glob("*.c")):
+        text = path.read_text(encoding="ascii", errors="replace").splitlines()
+        inside, touched = False, False
+        for index, line in enumerate(text):
+            if line.startswith(("/*", "   ", " *")):
+                continue
+            if FUNCTION.match(line) and index + 1 < len(text) and text[index + 1] == "{":
+                inside, touched = True, False
+                continue
+            if not inside:
+                continue
+            if line == "}":
+                functions += 1
+                free_functions += not touched
+                inside = False
+                continue
+            if line.strip() in ("", "{", "}"):
+                continue
+            lines += 1
+            if any(pattern.search(line) for pattern in patterns) \
+                    or any(int(value, 16) >= 0xE000 for value in numbers.findall(line)):
+                touched = True
+            else:
+                free_lines += 1
+    return free_functions, functions, free_lines, lines
+
+
 def model_measure(source, patterns):
     """(functions of the game's C with none of the memory model's 'patterns', functions, lines of code with
     none, lines of code in functions)."""
@@ -427,6 +519,9 @@ def main():
                 r"^\s+\w+ (unk_[0-9A-F]{2,4})(?:\[[^]]*\])?;", header.read_text(encoding="ascii"), re.M))
     model, model_patterns = memory_model(source)
     counts.update(model)
+    if SOUND_MODEL:
+        sound, sound_patterns, sound_numbers = sound_model(source)
+        counts.update(sound)
     measure = clean_measure(sources, [table_use] if table_use is not None else [], register_use)
     faithful = clean_measure(sources, [table_use] if table_use is not None else [], register_use, faithful=True)
     counts["faithful_functions"], counts["faithful_lines"] = faithful[0] * 1000 // max(faithful[1], 1), \
@@ -458,6 +553,11 @@ def main():
         print(f"out of the board's memory model: {free[0]} of {free[1]} functions of the game "
               f"({free[0] * 100 / max(free[1], 1):.1f}%), {free[2]} of {free[3]} lines of code "
               f"({free[2] * 100 / max(free[3], 1):.1f}%) with none of its {', '.join(MODEL)}")
+    if SOUND_MODEL and sound_numbers is not None:
+        free = sound_model_measure(source, sound_patterns, sound_numbers)
+        print(f"out of the sound board's memory model: {free[0]} of {free[1]} functions of the sound program "
+              f"({free[0] * 100 / max(free[1], 1):.1f}%), {free[2]} of {free[3]} lines of code "
+              f"({free[2] * 100 / max(free[3], 1):.1f}%) with none of its {', '.join(SOUND_KINDS)}")
     if "--files" in arguments:
         print()
         print(f"{'rom_reads':>9s} {'rom_names':>9s}")
