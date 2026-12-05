@@ -631,6 +631,11 @@ def load_names(path, registers=None):
             continue
         if parts[1] == "table" and len(parts) == 4 and parts[3] not in VALUE_TYPES:
             # a table of records: checked against the structures once they are all read
+            counted = re.fullmatch(r"(\w+)\[([0-9]+)\]", parts[2])
+            if counted is not None:
+                # (NAME[COUNT]: how many, for a table of links whose array of pointers is made from it, z80/links.py)
+                parts[2] = counted.group(1)
+                names.counts[int(parts[0], 16)] = int(counted.group(2))
             names.record_tables[int(parts[0], 16)] = (parts[2], parts[3])
             continue
         if len(parts) not in (4, 5) or parts[3] not in VALUE_TYPES or (len(parts) == 5 and parts[1] == "io"):
