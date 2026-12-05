@@ -329,7 +329,7 @@ class SoundWriter(emit.FunctionWriter):
         if id(statement) in self.filled:
             return []
         if id(statement) in self.fills:
-            return [self.fills[id(statement)]] + self.fill_links[id(statement)]
+            return [self.fills[id(statement)]] + self.fill_links.get(id(statement), [])    # (state_arrays.pair_stores: none)
         linked = host_links.store(self, statement)
         if linked is not None:
             return linked
