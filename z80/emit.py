@@ -22,6 +22,7 @@ from decompiler import emit
 from decompiler import memory
 from decompiler import pointers
 from v60 import ir
+from z80 import host_links
 from z80 import queues
 
 SHARED_RAM = (0xE000, 0x10000)
@@ -77,6 +78,8 @@ def use_memory_map(names, arrays):
     memory.STATE_FILLS = getattr(game_profile, "SOUND_FILLS", False)
     # ... and its slots that keep a pointer's page (SOUND_PAGE_SLOTS)
     memory.STATE_PAGE_SLOTS = getattr(game_profile, "SOUND_PAGE_SLOTS", False)
+    # ... and its variables that hold a record's address as pointers in a host part (SOUND_HOST_LINKS: next_voice)
+    memory.STATE_HOST_LINKS = frozenset(getattr(game_profile, "SOUND_HOST_LINKS", ()))
     # its stack slots that keep a pointer to a record of the state's (SOUND_STATE_SLOTS: (function, kind), the voice
     # PUSH HL keeps across a loop's body)
     memory.STATE_SLOTS = frozenset(getattr(game_profile, "SOUND_STATE_SLOTS", ()))
@@ -122,6 +125,7 @@ def use_memory_map(names, arrays):
     pointers.PAGED = True    # the sequence players, one per page from E900
     pointers.PAGE_MOVES = memory.STATE_PAGED_WALKS
     pointers.PAGE_STEPS = memory.STATE_PAGE_STEPS
+    host_links.configure(names, arrays)
 
 
 
@@ -141,6 +145,7 @@ def page_step_pairs(names, arrays):
 
 class SoundNames(emit.Names):
     def memory(self, load):
+        host_links.reached(self.writer, load)
         found = queues.place(self.writer, load)    # (a MIDI queue's byte: memory.STATE_QUEUE_PAIRS)
         if found is not None:
             return found
@@ -173,7 +178,8 @@ class SoundPrinter(emit.Printer):
         found = queues.compared(self.writer, node)    # (a MIDI queue compared with one: memory.STATE_QUEUE_PAIRS)
         if found is not None:
             return cprint.Value(found, cprint.EQUALITY, True, "int")
-        return super().emit(node)
+        tested = host_links.low_byte_test(self.writer, node)
+        return tested if tested is not None else super().emit(node)
 
     def bitwise(self, node):
         name, args, bits = node.name, node.args, node.bits
@@ -213,6 +219,7 @@ class SoundWriter(emit.FunctionWriter):
         self.printer = SoundPrinter(self)
         self.fills = {}         # id of a fill's move_block -> its fill_block (memory.STATE_FILLS)
         self.filled = set()     # ids of the stores those fills start with
+        self.fill_links = {}    # id of a fill's move_block -> the lines after it for the links it clears (host_links)
 
     def written_statements(self, node):
         statements = super().written_statements(node)
@@ -222,6 +229,7 @@ class SoundWriter(emit.FunctionWriter):
                 if fill is not None:
                     self.fills[id(statements[at])] = fill
                     self.filled.add(id(statements[at - 1]))
+                    self.fill_links[id(statements[at])] = host_links.cleared(statements[at - 1], statements[at])
         return statements
 
     def fill(self, statements, at):
@@ -315,7 +323,10 @@ class SoundWriter(emit.FunctionWriter):
         if id(statement) in self.filled:
             return []
         if id(statement) in self.fills:
-            return [self.fills[id(statement)]]
+            return [self.fills[id(statement)]] + self.fill_links[id(statement)]
+        linked = host_links.store(self, statement)
+        if linked is not None:
+            return linked
         if isinstance(statement, ir.Store):
             target = self.memory(statement.address, statement.bits, id(statement))
             if target is not None and target[2]:
@@ -335,6 +346,10 @@ class SoundWriter(emit.FunctionWriter):
                 return [f"{memory.DEVICE_WRITE}{statement.bits}({device}, {self.stored(statement.value, statement.bits)});"]
             return [f"z80_write{statement.bits}({self.address(statement.address)}, {self.stored(statement.value, statement.bits)});"]
         return super().statement(statement)
+
+    def pointer_value(self, value, struct, shift=0):
+        linked = host_links.load(self, value, struct, shift)
+        return linked if linked is not None else super().pointer_value(value, struct, shift)
 
     def address(self, node):
         """C for the address of a memory access over the bus (a pointer: SoundPrinter.bitwise)."""
@@ -367,6 +382,7 @@ class SoundWriter(emit.FunctionWriter):
         if name == "port_out":
             return [f"port_out({self.port(args[0])}, {self.exact(args[1])});"]
         if name == "move_block":
+            host_links.moved(self, statement)
             source, destination, count, upward = (self.exact(arg) for arg in args)
             return [f"move_block({source}, {destination}, {count}, {upward});"]
         raise emit.EmitError(f"{self.function.name}: effect {name}")
@@ -383,6 +399,7 @@ class SoundEmitter(emit.Emitter):
         self.saved_locals = True
         self.reroll = True    # copy_sample_page's 256 LDI in a row
         self.fills_used = []    # functions with a fill as a fill_block (memory.STATE_FILLS)
+        self.host_links_used = set()    # (link, "read" or "store"), (kind, "test"): memory.STATE_HOST_LINKS
         self.flow = None
 
     def restores_current(self, entry):
