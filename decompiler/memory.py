@@ -490,6 +490,11 @@ STATE_FILLS = False
 # True: a stack slot of memory.STATE_SLOTS that keeps a pointer's page (p & FF00, p into a paged record: ld l,0 then
 # PUSH HL) keeps the record's start, a pointer to it (the sound program's step_player). False: the number
 STATE_PAGE_SLOTS = False
+# the variables of the state that hold the address of a record of one of its arrays (the sound program's next_voice,
+# a voice): the C keeps a typed pointer for each in a host part (sound_host->next_voice), and the generated projection
+# (z80/host_links.py: sound_project, sound_unproject) puts its address into the state's bytes and takes it back.
+# Empty: none
+STATE_HOST_LINKS = frozenset()
 # the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
 # entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
 # race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",

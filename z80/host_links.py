@@ -1,0 +1,252 @@
+# license:BSD-3-Clause
+# copyright-holders:Sebastian Toyos
+"""
+Name:        host_links.py
+Description: the sound program's state variables that hold a record's address as typed pointers in a host part
+Version:     0.1.0
+Created:     05-12-2026
+Modified:    05-12-2026
+Author:      Sebastian Toyos
+
+The state is struct sound over the board's shared RAM (memory.STATE, "sound"); the C reaches its bytes as
+sound->member. A few of those bytes hold the address of a record of an array of the state (next_voice at E028,
+a u16 that holds the address of a struct voice of sound->voices[30]). The C keeps a typed pointer for each in
+struct sound_host, reached through the pointer sound_host (sound_host->next_voice), and the bytes in struct
+sound stay the board's: sound_project / sound_unproject (src/sound/host.c) put the pointer's address into them
+and take it back. LINKS maps the address of each link to (name, struct); configure fills it from
+memory.STATE_HOST_LINKS, the rest reads and writes through it.
+"""
+from decompiler import cprint
+from decompiler import memory
+from decompiler import pointers
+from v60 import ir
+
+LINKS = {}    # address -> (name, struct) of each link
+
+
+def configure(names, arrays):
+    """Fills LINKS from memory.STATE_HOST_LINKS: for each name, the one variable of that name whose target
+    names.targets types as a record of an array of the state (the type text is uPOINTER_BITS, the target's struct
+    is in arrays), else SystemExit; LINKS[address] = (name, struct)."""
+    LINKS.clear()
+    for name in sorted(memory.STATE_HOST_LINKS):
+        addresses = [address for address, (variable, _) in names.variables.items() if variable == name]
+        if len(addresses) != 1:
+            raise SystemExit(f"SOUND_HOST_LINKS: {name} is no variable of sound_symbols.txt")
+        address = addresses[0]
+        target = names.targets.get(("global", address))
+        if (names.variables[address][1] != f"u{pointers.POINTER_BITS}"
+                or target is None or target[0] not in arrays):
+            raise SystemExit(f"SOUND_HOST_LINKS: {name} is no u{pointers.POINTER_BITS} that sound_symbols.txt "
+                             f"types as a record of an array of the state")
+        LINKS[address] = (name, target[0])
+
+
+def host(name):
+    """The C name of the pointer 'name' in the host part: sound_host->NAME."""
+    return f"{memory.STATE}_host->{name}"
+
+
+def covered(first, size):
+    """The list of (address, name, struct) of LINKS whose bytes [address, address + POINTER_BITS // 8) overlap
+    [first, first + size)."""
+    width = pointers.POINTER_BITS // 8
+    found = []
+    for address, (name, struct) in LINKS.items():
+        if address < first + size and first < address + width:
+            found.append((address, name, struct))
+    return found
+
+
+def load(writer, node, struct, shift):
+    """The C for the pointer to 'struct' read from a link (FunctionWriter.pointer_value's case), or None. None
+    unless LINKS, not shift, and node is an ir.Load whose address is an ir.Const in LINKS; a load of another width
+    or to another struct raises SystemExit; else the pointer's name in the host part, marked as read."""
+    if not LINKS or shift or not isinstance(node, ir.Load) or not isinstance(node.address, ir.Const) \
+            or node.address.value not in LINKS:
+        return None
+    name, target = LINKS[node.address.value]
+    if node.bits != pointers.POINTER_BITS or target != struct:
+        raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: {name} read as a pointer to {struct}")
+    writer.emitter.host_links_used.add((name, "read"))
+    return host(name)
+
+
+def store(writer, statement):
+    """The C lines of a store into a link, or None. None unless LINKS, statement is an ir.Store with an ir.Const
+    address and covered(address, statement.bits // 8) is not empty; a store that is not exactly one link of
+    POINTER_BITS raises SystemExit; else the pointer's value through writer.pointer_value (a number raises
+    SystemExit), marked as stored."""
+    if not LINKS or not isinstance(statement, ir.Store) or not isinstance(statement.address, ir.Const):
+        return None
+    address = statement.address.value
+    found = covered(address, statement.bits // 8)
+    if not found:
+        return None
+    if len(found) != 1 or found[0][0] != address or statement.bits != pointers.POINTER_BITS:
+        raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: a store of {statement.bits} bits at "
+                         f"{address:04X} over {found[0][1]}")
+    name, struct = found[0][1], found[0][2]
+    text = writer.pointer_value(statement.value, struct)
+    if text.startswith(("pointer_to(", "record_in_page(", "rom_pointer(")):
+        raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: {name} stored from a number ({text})")
+    writer.emitter.host_links_used.add((name, "store"))
+    return [f"{host(name)} = {text};"]
+
+
+def reached(writer, node):
+    """Called for a load printed as a number: raises SystemExit when LINKS and node is an ir.Load with an
+    ir.Const address whose bytes cover a link; returns None otherwise."""
+    found = covered(node.address.value, node.bits // 8) \
+        if LINKS and isinstance(node, ir.Load) and isinstance(node.address, ir.Const) else []
+    if found:
+        raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: {found[0][1]} read as a number")
+    return None
+
+
+def cleared(store, move):
+    """The C lines after a fill (a byte stored at a constant address, then a move_block that copies it upward:
+    move.args = (source, destination, count, upward), the fill covers count.value + 1 bytes from
+    store.address.value). [] unless LINKS and store.address is an ir.Const and move.args[2] is an ir.Const; for
+    each covered link: a zero fill clears the pointer to NULL, another value raises SystemExit."""
+    if not LINKS or not isinstance(store.address, ir.Const) or not isinstance(move.args[2], ir.Const):
+        return []
+    address = store.address.value
+    length = move.args[2].value + 1
+    found = covered(address, length)
+    if not found:
+        return []
+    lines = []
+    for _, name, _ in found:
+        if isinstance(store.value, ir.Const) and store.value.value == 0:
+            lines.append(f"{host(name)} = NULL;")
+        else:
+            raise SystemExit(f"SOUND_HOST_LINKS: a fill of {address:04X}-"
+                             f"{address + length - 1:04X} over {name} with another value than 0")
+    return lines
+
+
+def moved(writer, move):
+    """A move_block (move.args as in cleared) whose destination and count are ir.Const and whose destination
+    bytes cover a link: raises SystemExit; else None."""
+    if not LINKS:
+        return None
+    if not (isinstance(move.args[1], ir.Const) and isinstance(move.args[2], ir.Const)):
+        return None
+    destination = move.args[1].value
+    count = move.args[2].value
+    found = covered(destination, count)
+    if found:
+        raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: a move over {found[0][1]}")
+    return None
+
+
+def low_byte_test(writer, node):
+    """A cprint.Value or None: for an ir.Op named "eq" or "ne" with two args, in either order (low, constant)
+    where low is ir.Op named "trunc" with bits 8 and constant an ir.Const: the pointer writer.kept_node holds,
+    when its struct is one of the LINKS' and the array has exactly one record whose low byte matches the
+    constant, the C of the comparison against that record's pointer, marked as a test."""
+    if not LINKS or not isinstance(node, ir.Op) or node.name not in ("eq", "ne") or len(node.args) != 2:
+        return None
+    for low, constant in (node.args, node.args[::-1]):
+        if not (isinstance(low, ir.Op) and low.name == "trunc" and low.bits == 8
+                and isinstance(constant, ir.Const)):
+            continue
+        kept = writer.kept_node(low.args[0])
+        if kept is None:
+            continue
+        name, struct = kept
+        if struct not in {kind for _, kind in LINKS.values()}:
+            continue
+        first, count = pointers.ARRAYS[struct]
+        size = pointers.STRUCTS[struct]
+        numbers = [n for n in range(count + 1) if (first + n * size) & 0xFF == constant.value]
+        if len(numbers) != 1:
+            raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: the low byte {constant.value:02X} of "
+                             f"{name} is {len(numbers)} records' of {struct}s")
+        place = writer.pointer_value(ir.Const(first + numbers[0] * size, pointers.POINTER_BITS), struct)
+        if place.startswith("pointer_to("):
+            raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: the low byte {constant.value:02X} of "
+                             f"{name} is past the array")
+        writer.emitter.host_links_used.add((struct, "test"))
+        return cprint.Value(f"{name} {'==' if node.name == 'eq' else '!='} {place}", cprint.EQUALITY, True, "int")
+    return None
+
+
+def check(emitter):
+    """The guard: when memory.STATE_HOST_LINKS, every link needs both (name, "read") and (name, "store") in
+    emitter.host_links_used, else SystemExit."""
+    if not memory.STATE_HOST_LINKS:
+        return
+    for name, _ in LINKS.values():
+        if (name, "read") not in emitter.host_links_used:
+            raise SystemExit(f"SOUND_HOST_LINKS: {name} is never read as a pointer")
+        if (name, "store") not in emitter.host_links_used:
+            raise SystemExit(f"SOUND_HOST_LINKS: {name} is never stored as a pointer")
+
+
+def declarations():
+    """The lines for sound.h: [] without LINKS; else the comment, struct sound_host with one pointer per link,
+    the extern sound_host, and sound_project / sound_unproject."""
+    if not LINKS:
+        return []
+    state = memory.STATE
+    lines = [
+        "/* the links into the state the C keeps as pointers where the original holds an address",
+        f"   (memory.STATE_HOST_LINKS): {state}_project puts their addresses into the state's bytes, where the board",
+        f"   and the V70 read them, and {state}_unproject takes them back (runtime/src/sound_cpu.c, around each run",
+        "   of the program) */",
+        f"struct {state}_host",
+        "{",
+    ]
+    for address, (name, struct) in sorted(LINKS.items()):
+        lines.append(f"\tstruct {struct} *{name};    /* {address:04X} */")
+    lines += [
+        "};",
+        "",
+        f"extern struct {state}_host *{state}_host;",
+        "",
+        f"void {state}_project(void);",
+        f"void {state}_unproject(void);",
+    ]
+    return lines
+
+
+def source(header):
+    """The text of host.c: None without LINKS; else the header, the includes, the static first_sound_host and
+    the pointer sound_host, the static record_at helper, and sound_project / sound_unproject with one line per
+    link, in the project's C style (tabs, Allman braces)."""
+    if not LINKS:
+        return None
+    text = header("host.c", "the links into the state the C keeps as pointers, and their addresses in the "
+                 "state's bytes")
+    text += '#include "sound.h"\n\n'
+    state = memory.STATE
+    text += f"/* the host part, the runtime's one */\nstatic struct {state}_host first_{state}_host;\n"
+    text += f"struct {state}_host *{state}_host = &first_{state}_host;\n\n"
+    text += "/* the record of the array at 'first' ('count' records of 'size' bytes) whose start is 'address'; none for\n"
+    text += "   any other address */\n"
+    text += "static void *record_at(uint16_t address, void *first, size_t size, size_t count)\n"
+    text += "{\n"
+    text += "\tconst uint16_t offset = (uint16_t)(address - address_of(first));\n\n"
+    text += "\tif (offset % size == 0 && offset / size < count)\n"
+    text += "\t\treturn (uint8_t *)first + offset;\n"
+    text += "\treturn NULL;\n"
+    text += "}\n\n"
+    text += "/* Puts each link's pointer's address into the state's bytes, where the board and the V70 read it (none: the\n"
+    text += "   bytes stay as they are) */\n"
+    text += f"void {state}_project(void)\n"
+    text += "{\n"
+    for name, _ in sorted(LINKS.values()):
+        text += f"\tif ({host(name)} != NULL)\n"
+        text += f"\t\t{state}->{name} = address_of({host(name)});\n"
+    text += "}\n\n"
+    text += "/* Takes each link's pointer back from the state's bytes: the record whose address they hold, or none */\n"
+    text += f"void {state}_unproject(void)\n"
+    text += "{\n"
+    for name, struct in sorted(LINKS.values()):
+        array = f"{struct}s"
+        text += f"\t{host(name)} = record_at({state}->{name}, {state}->{array}, sizeof {state}->{array}[0],\n"
+        text += f"\t\tsizeof {state}->{array} / sizeof {state}->{array}[0]);\n"
+    text += "}\n"
+    return text
