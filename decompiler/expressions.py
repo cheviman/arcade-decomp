@@ -4,7 +4,7 @@ Description: makes the statements of a function read as expressions: temporaries
              uses them, constants fold, and register writes that keep bits nobody reads write the value
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    29-10-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 The lifter binds every value an instruction reads or computes to a temporary, in the order MAME's core
@@ -82,9 +82,9 @@ def simplify_one(node):
     if name in ("add", "sub", "and", "or", "xor") and all(value is not None for value in constants):
         a, b = constants
         value = {"add": a + b, "sub": a - b, "and": a & b, "or": a | b, "xor": a ^ b}[name]
-        return ir.Const(value & mask_of(bits), bits)
+        return ir.folded(value & mask_of(bits), bits, name, args)
     if name in ("zext", "trunc") and constants[0] is not None:
-        return ir.Const(constants[0] & mask_of(bits), bits)
+        return ir.folded(constants[0] & mask_of(bits), bits, name, args)
     if name in ("shl", "shr", "sar", "mul") and constants[0] is not None and constants[1] is not None \
             and bits <= 64:
         value, count = constants
@@ -95,7 +95,7 @@ def simplify_one(node):
             if name == "shl":
                 return ir.Const((value << count) & mask, bits)
             if name == "shr":
-                return ir.Const((value & mask) >> count, bits)
+                return ir.folded((value & mask) >> count, bits, name, args)
             signed = value - (1 << bits) if (value >> (bits - 1)) & 1 else value
             return ir.Const((signed >> count) & mask, bits)
     if name == "shr" and constants[1] is not None and isinstance(args[0], ir.Op) and args[0].name == "or" \
@@ -128,12 +128,12 @@ def simplify_one(node):
         inner = args[0]
         if isinstance(inner, ir.Op) and inner.name == "add" and inner.bits == bits \
                 and isinstance(inner.args[1], ir.Const):
-            return ir.op("add", (inner.args[0], ir.Const((inner.args[1].value + constants[1]) & mask_of(bits), bits)),
-                         bits)
+            return ir.op("add", (inner.args[0], ir.folded((inner.args[1].value + constants[1]) & mask_of(bits), bits,
+                                                          "add", (inner.args[1], args[1]))), bits)
         if isinstance(inner, ir.Op) and inner.name == "add" and inner.bits == bits \
                 and isinstance(inner.args[0], ir.Const):
-            return ir.op("add", (ir.Const((inner.args[0].value + constants[1]) & mask_of(bits), bits), inner.args[1]),
-                         bits)
+            return ir.op("add", (ir.folded((inner.args[0].value + constants[1]) & mask_of(bits), bits, "add",
+                                           (inner.args[0], args[1])), inner.args[1]), bits)
     if name == "trunc":
         inner = args[0]
         if isinstance(inner, ir.Op) and inner.name == "mul" and inner.bits == 2 * bits:
