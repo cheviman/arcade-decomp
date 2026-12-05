@@ -142,6 +142,10 @@ BASE_KINDS = {}
 # the arrays of values of the board's areas the C keeps typed pointers into (memory.BOARD_POINTERS): (start, end,
 # kind, bytes a value); an address of a value there is a pointer of that kind, where it starts (decompile.py)
 BOARD_ARRAY_PLACES = ()
+# of the arrays of values the C keeps typed pointers into, those of the state's (memory.STATE_VALUE_ARRAYS, the same
+# form): a pointer at their start, or at one of their values, plus a number of values the code works out points at a
+# value (state_arrays.indexed_kind). Empty: none
+VALUE_ARRAY_PLACES = ()
 # of those, the kinds of a memory that keeps a byte for each halfword of address (memory.HALF_AREAS): a pointer of
 # one moved off its value (past it, or back to the odd address before it) is a place on the bus there, a device's
 HALF_KINDS = frozenset()
@@ -802,6 +806,11 @@ def kind_of(node, state, zeros):
                     return inner[:2]
     if CONSTANTS and name == "add":
         args = tuple(held_constant(arg, state) for arg in args)
+    if name == "add" and VALUE_ARRAY_PLACES:
+        from decompiler import state_arrays    # (an array of values of the state's, by a number of its values)
+        found = state_arrays.indexed_kind(args, zeros)
+        if found is not None:
+            return found
     if name == "add" and node.bits == POINTER_BITS and RECORD_ARRAY_READS and isinstance(args[1], ir.Const):
         # a pointer to a record moved past its end where records of another kind follow it (RECORD_ARRAYS), with
         # the native records on: into those, not the next record of its kind (road_palettes + 4 is

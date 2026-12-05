@@ -44,6 +44,7 @@ from . import memory
 from . import pointers
 from . import rom_copies
 from . import signatures
+from . import state_arrays
 from . import state_places
 from . import state_tables
 from . import structure
@@ -2362,7 +2363,8 @@ class FunctionWriter:
                         # (a typed parameter set within its paged record has moved: its fields past the start)
                         if typed_parameter and memory.STATE_PAGED_WALKS and not has_moved:
                             has_moved = True
-                            self.emitter.paged_walks_used.add((self.entry, name))
+                            if not state_arrays.is_value_kind(struct):    # (no paged record: an array of values)
+                                self.emitter.paged_walks_used.add((self.entry, name))
                         continue
                     kind = before.get(step.index)
                     if kind is None or kind[0] != struct:
@@ -3594,7 +3596,8 @@ class FunctionWriter:
         """C for a pointer to a value of an array of the board's areas (memory.array_kinds) moved by a number of
         values the code works out, where the original adds that many times the value's bytes to a pointer the C
         keeps (cell + range_start * 2, cell + digit_count + digit_count): cell + range_start; None for any other."""
-        if struct not in memory.array_kinds() or not isinstance(node, ir.Op) or node.name != "add" or node.bits != 32:
+        if struct not in memory.array_kinds() or not isinstance(node, ir.Op) or node.name != "add" \
+                or node.bits != pointers.POINTER_BITS:
             return None
         size = memory.element_bytes(struct)
         left, right = node.args
@@ -3647,7 +3650,8 @@ class FunctionWriter:
             return "NULL"    # (no record: the loader makes the views, and 0 is no address of one)
         if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE and not shift:
             return table_places.pointer(self, node, struct)
-        linked = (self.array_link(node, struct) or self.array_step(node, struct)) if not shift else None
+        linked = (self.array_link(node, struct) or self.array_step(node, struct)
+                  or state_arrays.indexed_place(self, node, struct)) if not shift else None
         if linked is not None:
             return linked
         if isinstance(node, ir.Stack) and self.slot_kind(node.offset) == struct \
@@ -5503,6 +5507,9 @@ class FunctionWriter:
                 # ARRAY_LINK(video->text_layer, x)[0], video->text_layer[TEXT_CELL(0, 51)])
                 linked = self.array_link(base, struct)
                 pointer = f"({linked})" if linked.startswith("&") else linked
+            elif state_arrays.indexed_place(self, base, struct) is not None:
+                # (an array of values of the state's by a number of its values: sound->screen_1_channel_controls[i])
+                pointer = f"({state_arrays.indexed_place(self, base, struct)})"
             else:
                 pointer = f"{struct.upper()}({self.printer.any(base).text})"
         if element_number is None and offset not in layouts.fields.get(struct, {}):

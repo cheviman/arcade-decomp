@@ -21,6 +21,7 @@ from decompiler import cprint
 from decompiler import emit
 from decompiler import memory
 from decompiler import pointers
+from decompiler import state_arrays
 from v60 import ir
 
 SHARED_RAM = (0xE000, 0x10000)
@@ -76,6 +77,8 @@ def use_memory_map(names, arrays):
     memory.STATE_FILLS = getattr(game_profile, "SOUND_FILLS", False)
     # ... and its slots that keep a pointer's page (SOUND_PAGE_SLOTS)
     memory.STATE_PAGE_SLOTS = getattr(game_profile, "SOUND_PAGE_SLOTS", False)
+    # ... and its arrays of values it keeps typed pointers into (SOUND_VALUE_ARRAYS: member -> elements kind)
+    memory.STATE_VALUE_ARRAYS = dict(getattr(game_profile, "SOUND_VALUE_ARRAYS", {}))
     # its stack slots that keep a pointer to a record of the state's (SOUND_STATE_SLOTS: (function, kind), the voice
     # PUSH HL keeps across a loop's body)
     memory.STATE_SLOTS = frozenset(getattr(game_profile, "SOUND_STATE_SLOTS", ()))
@@ -210,6 +213,9 @@ class SoundWriter(emit.FunctionWriter):
                 if fill is not None:
                     self.fills[id(statements[at])] = fill
                     self.filled.add(id(statements[at - 1]))
+        if memory.STATE_VALUE_ARRAYS:
+            state_arrays.inline_counts(self, statements)    # (a number of its values kept in a register)
+            state_arrays.pair_stores(self, statements)    # (one of its values stored a byte at a time)
         return statements
 
     def fill(self, statements, at):
