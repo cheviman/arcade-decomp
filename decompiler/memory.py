@@ -477,6 +477,11 @@ STATE_PAGE_STEPS = False
 # number of its records, is moved by records whether it walks them or not (the sound program's add ix,de with de = 9:
 # voice++). False: only the pointers that walk their records (STATE_WALK_HELD); the rest, the address moved
 STATE_HELD_MOVES = False
+# True: the parameters a param line gives a structure of the state that type each other in a cycle (the sound
+# program's start_sound and take_sound_command: each hands the player to the other's) are pointers, all taken as
+# such once the closure of decompile.state_signatures is done and any whose uses or callers do not hold up dropped,
+# until the rest hold. False: the closure's alone, which only grows
+STATE_PARAM_CYCLES = False
 # the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
 # entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
 # race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",

@@ -504,6 +504,8 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit("STATE_PAGE_STEPS: no pointer of the C moves by a number of pages worked out")
     if memory.STATE_HELD_MOVES and not any(entry in writers for entry in emitter.held_moves_used):
         raise SystemExit("STATE_HELD_MOVES: no pointer of the C moves by records a register holds")
+    if memory.STATE_PARAM_CYCLES and not emitter.param_cycles_used:
+        raise SystemExit("STATE_PARAM_CYCLES: no parameter typed in a cycle")
     for function, kind in sorted(memory.ROM_TEMPS - emitter.temps_used):
         raise SystemExit(f"SOUND_TEMPS: {function} has no temporary that is a pointer to {kind}")
     for function, kind in sorted(memory.STATE_SLOTS - emitter.slots_used):

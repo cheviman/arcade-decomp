@@ -69,6 +69,8 @@ def use_memory_map(names, arrays):
     memory.STATE_PAGE_STEPS = getattr(game_profile, "SOUND_PAGE_STEPS", False)
     # ... and any pointer moved by a register that holds a whole number of its records (SOUND_HELD_MOVES: add ix,de)
     memory.STATE_HELD_MOVES = getattr(game_profile, "SOUND_HELD_MOVES", False)
+    # ... and its parameters that type each other in a cycle (SOUND_PARAM_CYCLES: start_sound, take_sound_command)
+    memory.STATE_PARAM_CYCLES = getattr(game_profile, "SOUND_PARAM_CYCLES", False)
     # its stack slots that keep a pointer to a record of the state's (SOUND_STATE_SLOTS: (function, kind), the voice
     # PUSH HL keeps across a loop's body)
     memory.STATE_SLOTS = frozenset(getattr(game_profile, "SOUND_STATE_SLOTS", ()))

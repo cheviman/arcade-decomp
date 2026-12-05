@@ -1394,6 +1394,88 @@ def state_signatures(emitter, writers, hints):
                                              getattr(statement, "entry", None))[0]
                     callers.setdefault(target, []).append((caller, statement))
 
+        def param_uses(writer, name):
+            """The kinds of pointer each use of the parameter 'name' of 'writer' takes (a call's parameter of that
+            kind, a slot or a temporary of it), or None where one is a definition of it or any other use."""
+            uses = []
+            valid = True
+            for block in writer.function.blocks.values():
+                for statement in block.statements + ([block.end] if block.end is not None else []):
+                    if statement is None:
+                        continue
+                    if any(writer.vars.def_name(statement, defined) == name
+                           and not writer.rom_result_gone(statement, defined)
+                           for defined in writer.vars.statement_defs(statement)):
+                        valid = False
+                        break
+                    if pointers.SLOTS and isinstance(statement, ir.SetStack) \
+                            and isinstance(statement.value, ir.Reg) \
+                            and writer.vars.use_name(statement.value) == name \
+                            and writer.slot_kind(statement.offset) is not None:
+                        # (kept whole in a stack slot that keeps a pointer of a kind: memory.STATE_SLOTS)
+                        uses.append(writer.slot_kind(statement.offset))
+                        continue
+                    if memory.ROM_TEMPS and isinstance(statement, ir.SetTemp) \
+                            and isinstance(statement.value, ir.Reg) \
+                            and writer.vars.use_name(statement.value) == name \
+                            and writer.temp_kind(statement.temp) is not None:
+                        # (copied whole into a temporary that is a pointer of a kind: ex de,hl)
+                        uses.append(writer.temp_kind(statement.temp))
+                        continue
+                    if any(isinstance(node, ir.Reg) and writer.vars.use_name(node) == name
+                           for expression in ir.statement_expressions(statement)
+                           for node in ir.walk(expression)):
+                        valid = False
+                        break
+                    for statement_id, used_index in writer.vars.implicit:
+                        if statement_id != id(statement) \
+                                or writer.vars.implicit_name(statement, used_index) != name:
+                            continue
+                        if not isinstance(statement, (ir.Call, ir.TailCall)) \
+                                or statement.target is None:
+                            valid = False
+                            break
+                        target = emitter.resolve(
+                            statement.target & 0xFFFFFF,
+                            getattr(statement, "entry", None))[0]
+                        arguments = [argument for argument in emitter.by_value(target)
+                                     if argument[0] == "r" and argument[1] == used_index]
+                        if len(arguments) != 1:
+                            valid = False
+                            break
+                        kind = emitter.param_structs.get(target, {}).get(arguments[0][1])
+                        if not state_pointer(kind) and not rom_param(kind):
+                            valid = False
+                            break
+                        uses.append(kind)
+                    if not valid:
+                        break
+                if not valid:
+                    break
+            return uses if valid else None
+
+        def callers_hand(entry, index, kind):
+            """True when every call to 'entry' hands a pointer of 'kind' in register 'index'."""
+            valid = True
+            for caller, statement in callers.get(entry, ()):
+                previous = caller.current
+                caller.current = statement
+                try:
+                    caller_name = caller.implicit_value(index)
+                    held = caller.local_pointers.get(caller_name)
+                    if held is None:
+                        held = caller.kept_pointer(index)
+                    if held is None and caller_name is not None \
+                            and caller_name == caller.vars.entry_name(index):
+                        # (the caller's own parameter, passed on as it came)
+                        held = emitter.param_structs.get(caller.entry, {}).get(index)
+                finally:
+                    caller.current = previous
+                if held != kind:
+                    valid = False
+                    break
+            return valid
+
         while True:
             added = False
             for entry, writer in writers.items():
@@ -1409,62 +1491,8 @@ def state_signatures(emitter, writers, hints):
                     if name is None or name != emitter.param_name(entry, value):
                         continue
 
-                    uses = []
-                    valid = True
-                    for block in writer.function.blocks.values():
-                        for statement in block.statements + ([block.end] if block.end is not None else []):
-                            if statement is None:
-                                continue
-                            if any(writer.vars.def_name(statement, defined) == name
-                                   and not writer.rom_result_gone(statement, defined)
-                                   for defined in writer.vars.statement_defs(statement)):
-                                valid = False
-                                break
-                            if pointers.SLOTS and isinstance(statement, ir.SetStack) \
-                                    and isinstance(statement.value, ir.Reg) \
-                                    and writer.vars.use_name(statement.value) == name \
-                                    and writer.slot_kind(statement.offset) is not None:
-                                # (kept whole in a stack slot that keeps a pointer of a kind: memory.STATE_SLOTS)
-                                uses.append(writer.slot_kind(statement.offset))
-                                continue
-                            if memory.ROM_TEMPS and isinstance(statement, ir.SetTemp) \
-                                    and isinstance(statement.value, ir.Reg) \
-                                    and writer.vars.use_name(statement.value) == name \
-                                    and writer.temp_kind(statement.temp) is not None:
-                                # (copied whole into a temporary that is a pointer of a kind: ex de,hl)
-                                uses.append(writer.temp_kind(statement.temp))
-                                continue
-                            if any(isinstance(node, ir.Reg) and writer.vars.use_name(node) == name
-                                   for expression in ir.statement_expressions(statement)
-                                   for node in ir.walk(expression)):
-                                valid = False
-                                break
-                            for statement_id, used_index in writer.vars.implicit:
-                                if statement_id != id(statement) \
-                                        or writer.vars.implicit_name(statement, used_index) != name:
-                                    continue
-                                if not isinstance(statement, (ir.Call, ir.TailCall)) \
-                                        or statement.target is None:
-                                    valid = False
-                                    break
-                                target = emitter.resolve(
-                                    statement.target & 0xFFFFFF,
-                                    getattr(statement, "entry", None))[0]
-                                arguments = [argument for argument in emitter.by_value(target)
-                                             if argument[0] == "r" and argument[1] == used_index]
-                                if len(arguments) != 1:
-                                    valid = False
-                                    break
-                                kind = emitter.param_structs.get(target, {}).get(arguments[0][1])
-                                if not state_pointer(kind) and not rom_param(kind):
-                                    valid = False
-                                    break
-                                uses.append(kind)
-                            if not valid:
-                                break
-                        if not valid:
-                            break
-                    if not valid or not uses or len(set(uses)) != 1:
+                    uses = param_uses(writer, name)
+                    if not uses or len(set(uses)) != 1:
                         continue
 
                     # (with no call to it the program makes known, nothing agrees: a function only a task,
@@ -1485,28 +1513,45 @@ def state_signatures(emitter, writers, hints):
                             if not held_here:
                                 del emitter.param_structs[entry]
                         continue
-                    for caller, statement in entry_callers:
-                        previous = caller.current
-                        caller.current = statement
-                        try:
-                            caller_name = caller.implicit_value(index)
-                            held = caller.local_pointers.get(caller_name)
-                            if held is None:
-                                held = caller.kept_pointer(index)
-                            if held is None and caller_name is not None \
-                                    and caller_name == caller.vars.entry_name(index):
-                                # (the caller's own parameter, passed on as it came)
-                                held = emitter.param_structs.get(caller.entry, {}).get(index)
-                        finally:
-                            caller.current = previous
-                        if held != kind:
-                            valid = False
-                            break
-                    if valid:
+                    if callers_hand(entry, index, kind):
                         emitter.param_structs.setdefault(entry, {})[index] = kind
                         added = True
             if not added:
                 break
+
+        if memory.STATE_PARAM_CYCLES:
+            # (the parameters a param line gives a structure of the state, all taken as pointers, any whose uses or
+            # callers do not hold up dropped, until the rest hold: those that type each other in a cycle)
+            assumed = {}
+            for entry, kinds in hints.items():
+                writer = writers.get(entry)
+                if writer is None or emitter.names.get(entry) in emitter.replaced \
+                        or emitter.second_entries.get(entry) or entry in emitter.needs_return_address \
+                        or not callers.get(entry):
+                    continue
+                for value in writer.params:
+                    kind = kinds.get(value[1]) if value[0] == "r" else None
+                    if kind is None or len(kind) != 2 or kind[1] or not state_pointer(kind[0]) \
+                            or value[1] in emitter.param_structs.get(entry, {}):
+                        continue
+                    name = writer.vars.entry_name(value[1])
+                    if name is None or name != emitter.param_name(entry, value):
+                        continue
+                    assumed[(entry, value[1])] = kind[0]
+                    emitter.param_structs.setdefault(entry, {})[value[1]] = kind[0]
+            while True:
+                dropped = [(entry, index) for (entry, index), kind in assumed.items()
+                           if param_uses(writers[entry], writers[entry].vars.entry_name(index)) is None
+                           or set(param_uses(writers[entry], writers[entry].vars.entry_name(index))) != {kind}
+                           or not callers_hand(entry, index, kind)]
+                if not dropped:
+                    break
+                for entry, index in dropped:
+                    del assumed[(entry, index)]
+                    del emitter.param_structs[entry][index]
+                    if not emitter.param_structs[entry]:
+                        del emitter.param_structs[entry]
+            emitter.param_cycles_used = set(assumed)
 
     for writer in writers.values():
         writer.retype()

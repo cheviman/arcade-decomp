@@ -7740,6 +7740,7 @@ class Emitter:
         self.paged_walks_used = set()    # (entry, walk or None) where memory.STATE_PAGED_WALKS made a paged record's pointer
         self.page_steps_used = set()    # (entry, walk) a pointer moves by pages worked out (memory.STATE_PAGE_STEPS)
         self.held_moves_used = set()    # entries a pointer moves by records a register holds (memory.STATE_HELD_MOVES)
+        self.param_cycles_used = set()    # (entry, register) the cycles' pass types (memory.STATE_PARAM_CYCLES)
         self.low_parts_used = set()       # the functions with a low part made local (memory.SCRATCH_LOW_PARTS)
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
