@@ -4384,12 +4384,19 @@ class FunctionWriter:
         moves = getattr(self.fields, "moves", {})
         found = set()
         for statement in self.slot_stores(offset):
-            base, distance = constant_parts(statement.value)
+            value, page = statement.value, False
+            if memory.STATE_PAGE_SLOTS and pointers.is_page_mask(pointers.stripped(value)):
+                # (a pointer's page: ld l,0 on a pointer into a paged record, the record's start)
+                value, page = pointers.stripped(pointers.stripped(value).args[0]), True
+            base, distance = constant_parts(value)
             held = moves.get(id(statement), ({}, None))[0].get(base.index) if isinstance(base, ir.Reg) else None
             if held is None or len(held) != 2 or statement.bits != pointers.POINTER_BITS \
-                    or (self.function.name, held[0]) not in pointers.SLOTS:
+                    or (self.function.name, held[0]) not in pointers.SLOTS \
+                    or page and not pointers.paged((held[0], 0)):
                 return None, 0
-            found.add((held[0], (held[1] + distance) % pointers.STRUCTS[held[0]]))
+            if page:
+                self.emitter.page_slots_used.add((self.function.name, offset))
+            found.add((held[0], 0 if page else (held[1] + distance) % pointers.STRUCTS[held[0]]))
         if len(found) != 1:
             return None, 0
         kind, inside = found.pop()
@@ -7741,6 +7748,7 @@ class Emitter:
         self.page_steps_used = set()    # (entry, walk) a pointer moves by pages worked out (memory.STATE_PAGE_STEPS)
         self.held_moves_used = set()    # entries a pointer moves by records a register holds (memory.STATE_HELD_MOVES)
         self.param_cycles_used = set()    # (entry, register) the cycles' pass types (memory.STATE_PARAM_CYCLES)
+        self.page_slots_used = set()    # (function, slot) that keeps a pointer's page (memory.STATE_PAGE_SLOTS)
         self.low_parts_used = set()       # the functions with a low part made local (memory.SCRATCH_LOW_PARTS)
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used

@@ -487,6 +487,9 @@ STATE_PARAM_CYCLES = False
 # an array, a record's bytes from its start through a member, the state's from its start (the sound program's
 # sound_reset, clear_player). False: the store and move_block(source, destination, count, 1)
 STATE_FILLS = False
+# True: a stack slot of memory.STATE_SLOTS that keeps a pointer's page (p & FF00, p into a paged record: ld l,0 then
+# PUSH HL) keeps the record's start, a pointer to it (the sound program's step_player). False: the number
+STATE_PAGE_SLOTS = False
 # the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
 # entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
 # race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",

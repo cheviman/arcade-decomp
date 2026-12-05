@@ -508,6 +508,8 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit("STATE_PARAM_CYCLES: no parameter typed in a cycle")
     if memory.STATE_FILLS and not emitter.fills_used:
         raise SystemExit("STATE_FILLS: no fill of the state is a fill_block")
+    if memory.STATE_PAGE_SLOTS and not emitter.page_slots_used:
+        raise SystemExit("STATE_PAGE_SLOTS: no stack slot keeps a pointer's page")
     for function, kind in sorted(memory.ROM_TEMPS - emitter.temps_used):
         raise SystemExit(f"SOUND_TEMPS: {function} has no temporary that is a pointer to {kind}")
     for function, kind in sorted(memory.STATE_SLOTS - emitter.slots_used):
