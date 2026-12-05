@@ -253,8 +253,8 @@ def values(writer, text, width, dest, count, unit, downward, ends):
     else:
         found = writer.device_places.move_place(dest)
         place, at = (found, "_at") if found is not None else (writer.address_argument(dest), "")
-    if at and (width != unit or downward):
-        stop(writer, f"a copy from {text} into a device's places of other values than its units, or down")
+    if at and width != unit:
+        stop(writer, f"a copy from {text} into a device's places of other values than its units")
     if downward and (width != 2 or unit != 2 or ends):
         stop(writer, f"a copy down from {text} of something other than halfwords, or whose end the code reads")
     if width != unit:

@@ -59,7 +59,11 @@ def statements(function):
 
 
 class Values:
-    """The numbers 'register' holds through every function of 'writers' (emit.FunctionWriter), as the C has it."""
+    """The numbers 'register' holds through every function of 'writers' (emit.FunctionWriter), as the C has it.
+    'meet' and 'unknown' are what two ways bring together and what a way that leaves no number known brings (a kind
+    of its own may change them: device_places.GlobalPlaces)."""
+    meet = staticmethod(meet)
+    unknown = UNKNOWN
 
     def __init__(self, emitter, writers, opened, register):
         self.emitter, self.writers, self.register = emitter, writers, register
@@ -142,7 +146,7 @@ class Values:
             return UNKNOWN
         found = None
         for caller, statement in self.callers[entry]:
-            found = meet(found, self.passed.get((caller, id(statement))))
+            found = self.meet(found, self.passed.get((caller, id(statement))))
         return found
 
     def run(self, entry):
@@ -162,13 +166,13 @@ class Values:
                 if statement is not block.end:
                     value = self.step(writer, statement, value)
             if isinstance(block.end, ir.Return):
-                left = meet(left, value)
+                left = self.meet(left, value)
             elif isinstance(block.end, ir.TailCall):
-                left = meet(left, self.after_call(writer, block.end, value))
+                left = self.meet(left, self.after_call(writer, block.end, value))
             elif isinstance(block.end, (ir.InterruptReturn, ir.ComputedJump)):
-                left = meet(left, UNKNOWN)
+                left = self.meet(left, self.unknown)
             for successor in block.successors():
-                new = meet(before.get(successor), value)
+                new = self.meet(before.get(successor), value)
                 if successor not in seen or new != before[successor]:
                     before[successor] = new
                     seen.add(successor)
@@ -213,10 +217,13 @@ class Values:
         return count + spread(writer) if count else 0
 
 
-def spread(writer):
+def spread(writer, bits=32, place=None):
     """A variable of the function's own that the fold leaves one place of the board (its only definition one of the
     number, board_answer = 0x10u + r12): its reads are that place, and the definition goes. Only where each read has
-    that definition alone and nothing else (a call, a way back) takes the variable. Returns how many reads."""
+    that definition alone and nothing else (a call, a way back) takes the variable. Returns how many reads. 'bits'
+    and 'place' (a test of the number; board_place by default) for another program's (the sound program's
+    registers, decompile_sound.py)."""
+    place = place or board_place
     function, vars_, count = writer.function, writer.vars, 0
     reads = {}      # definition -> [register nodes that read it]
     for statement in statements(function):
@@ -231,21 +238,21 @@ def spread(writer):
     for block in function.blocks.values():
         for statement in list(block.statements):
             if not isinstance(statement, ir.SetReg) or not isinstance(statement.value, ir.Const) \
-                    or statement.index in writer.context or not board_place(statement.value.value):
+                    or statement.index in writer.context or not place(statement.value.value):
                 continue
             definition = vars_.defined.get((id(statement), statement.index))
             nodes = reads.get(definition, [])
             if definition is None or definition in implicit or not nodes \
-                    or any(node.bits != 32 or set(vars_.uses.get(id(node), ())) != {definition} for node in nodes):
+                    or any(node.bits != bits or set(vars_.uses.get(id(node), ())) != {definition} for node in nodes):
                 continue
             number, found = statement.value.value, {id(node) for node in nodes}
 
             def change(node):
                 if isinstance(node, ir.Reg) and id(node) in found:
-                    return ir.Const(number, 32)
-                if isinstance(node, ir.Op) and node.name in ("add", "sub") and node.bits == 32 \
+                    return ir.Const(number, bits)
+                if isinstance(node, ir.Op) and node.name in ("add", "sub") and node.bits == bits \
                         and all(isinstance(arg, ir.Const) for arg in node.args):
-                    return ir.Const(evaluate(node, None, None), 32)
+                    return ir.Const(evaluate(node, None, None), bits)
                 return None
             for other in statements(function):
                 old = other.address if isinstance(other, ir.Store) else None

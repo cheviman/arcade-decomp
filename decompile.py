@@ -1958,6 +1958,13 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             signed = emitter.layouts.signed[kind][offset]
             count = emitter.layouts.array_count(kind, offset)
             target = pointers.TARGETS.get((kind, offset))
+            if f"{kind}.{name}" in memory.DEVICE_FIELDS:
+                # (a device's address: the loader puts its place there, ROM_MEMBER_DEVICE)
+                if bits != 32 or count is not None or target is not None and target[0] != "io" \
+                        or kind in variants.RECORDS:
+                    raise SystemExit(f"DEVICE_FIELDS: {kind}.{name} is no single 32-bit value of a record of one size")
+                members.append((name, offset, "device", None, None))
+                continue
             taken = memory.ROM_OBJECT_LINKS.get(f"{kind}.{name}")
             if taken is not None:
                 # (the link an object takes from it, as its function's family keeps it: beside the number, or alone)
@@ -2032,6 +2039,54 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 raise SystemExit(f"ROM_OBJECT_LINKS: {kind}'s {name} is not beside its record's one function")
         emitter.link_records[kind] = members
         pointers.LINK_RECORDS[kind] = members
+    emitter.device_fields, emitter.device_tables = {}, set()
+    if memory.DEVICE_FIELDS and not (memory.DEVICE_PLACES and memory.DEVICES):
+        raise SystemExit("DEVICE_FIELDS: the C keeps a device's place only with DEVICE_PLACES and DEVICES")
+    tables_by_name = {item.name: item for item in emitter.memory.tables.values()}
+    for entry in sorted(memory.DEVICE_FIELDS):
+        # (what holds a device's place: a table's values, a native record's member, a field of the state's)
+        parts = entry.split(".")
+        if len(parts) == 1:
+            item = tables_by_name.get(entry)
+            if not memory.LOADED_TABLES or item is None or item.bits != 32 or entry in pointers.LINK_TABLES:
+                raise SystemExit(f"DEVICE_FIELDS: {entry} is no table of 32-bit values the game loads")
+            emitter.device_tables.add(entry)
+            continue
+        if len(parts) == 2 and parts[0] in memory.ROM_LINK_RECORDS:
+            found = next((m for m in emitter.link_records.get(parts[0], ()) if m[0] == parts[1] and m[2] == "device"), None)
+            if found is None:
+                raise SystemExit(f"DEVICE_FIELDS: {entry} is no single 32-bit value of a record of one size")
+            emitter.device_fields[(parts[0], found[1])] = entry
+            continue
+        if not memory.HOST or not memory.CODE_FIELDS:
+            raise SystemExit(f"DEVICE_FIELDS: {entry}: the projection that puts the addresses back is HOST's, and an "
+                             "object's family is its handler's (memory.HOST, memory.CODE_FIELDS)")
+        if len(parts) == 3 and parts[0] == "object":
+            family, member = parts[1:]
+            scoped = emitter.layouts.scoped.get("object", {}).get(family, {})
+            offset = next((place for place, (name, _bits, _signed) in scoped.items() if name == member), None)
+            if offset is None or offset % 4 or scoped[offset][1] != 32:
+                raise SystemExit(f"DEVICE_FIELDS: {entry} is no 32-bit field of object family {family}")
+            target = pointers.SCOPED_TARGETS.get(("object", family, offset))
+            if target is not None and target[0] != "io" or entry in memory.ROM_FIELDS | memory.RAM_FIELDS:
+                raise SystemExit(f"DEVICE_FIELDS: {entry} holds a link already")
+            emitter.device_fields[(f"object.{family}", offset)] = entry
+            continue
+        struct = parts[0]
+        if len(parts) != 2 or struct == "object" or struct not in emitter.layouts.names \
+                or struct in pointers.ROM_STRUCTS or struct in pointers.BOARD_STRUCTS:
+            raise SystemExit(f"DEVICE_FIELDS: {entry} is no struct.member of the state's, object.family.member, "
+                             "member of a kind of ROM_LINK_RECORDS, nor a table")
+        offset = next((place for place, name in emitter.layouts.names[struct].items() if name == parts[1]), None)
+        if offset is None or offset % 4 or emitter.layouts.fields[struct][offset] != 32 \
+                or emitter.layouts.array_count(struct, offset) is not None:
+            raise SystemExit(f"DEVICE_FIELDS: {entry} is no single 32-bit field of struct {struct}")
+        target = pointers.TARGETS.get((struct, offset))
+        if target is not None and target[0] != "io" or entry in memory.ROM_FIELDS | memory.RAM_FIELDS | memory.CODE_FIELDS:
+            raise SystemExit(f"DEVICE_FIELDS: {entry} holds a link already")
+        emitter.device_fields[(struct, offset)] = entry
+    if any(key[0].startswith("object.") for key in emitter.device_fields) and not memory.ROM_FIELDS:
+        raise SystemExit("DEVICE_FIELDS: an object's fields go by its family, which ROM_FIELDS' projection gives")
     for entry, number in sorted(memory.ROM_LINK_MIXED.items()):
         kind, _dot, member = entry.partition(".")
         found = next((m for m in emitter.link_records.get(kind, ()) if m[0] == member), None)
@@ -2902,11 +2957,27 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             proj += named.device_table()
         if memory.DEVICE_PLACES and memory.DEVICES:
             proj += named.device_windows()
+        if emitter.device_fields:
+            proj += ["/* a device's place in a field of the state's as the address the original holds there, for the state's",
+                     "   hash, and back (memory.DEVICE_FIELDS); anything else, 0 and what other members of a union hold",
+                     "   there, as it is */",
+                     "static uint32_t device_field_address(uint32_t place)",
+                     "{",
+                     "\tconst uint32_t address = device_address_if_any(place);",
+                     "\treturn address != 0u ? address : place;",
+                     "}", "",
+                     "/* and back: a device's address as its place, anything else as it is */",
+                     "static uint32_t device_field_place(uint32_t address)",
+                     "{",
+                     "\tconst uint32_t place = device_place_if_any(address);",
+                     "\treturn place != 0u ? place : address;",
+                     "}", ""]
         if memory.HOST:
-            def conversions(function):
-                """C lines converting each code field of the state's records through 'function'."""
+            def conversions(function, entries=None):
+                """C lines converting each code field of the state's records through 'function' (or each of
+                'entries', fields of the state's records)."""
                 lines = []
-                for entry in sorted(memory.CODE_FIELDS):
+                for entry in sorted(memory.CODE_FIELDS if entries is None else entries):
                     if "." not in entry:
                         if entry not in memory.HOST_VARIABLES:
                             raise SystemExit(f"CODE_FIELDS: no HOST variable {entry}")
@@ -3186,6 +3257,23 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("")
                 if spares:
                     proj_block += spare_lines(rom_fields)
+                device_families = sorted({key[0][len("object."):] for key in emitter.device_fields
+                                          if key[0].startswith("object.")})
+                if device_families:
+                    proj_block.append("/* an object's fields that hold a device's place, by its handler's family, through "
+                                      "'convert' (memory.DEVICE_FIELDS) */")
+                    proj_block.append("static void object_devices(struct object *object, uint32_t (*convert)(uint32_t))")
+                    proj_block.append("{")
+                    proj_block.append("\tswitch (object_family(object))")
+                    proj_block.append("\t{")
+                    for family in device_families:
+                        proj_block.append(f"\tcase OBJECT_FAMILY_{family}:")
+                        for (owner, offset), entry in sorted(emitter.device_fields.items()):
+                            if owner == f"object.{family}":
+                                member = entry.split(".")[2]
+                                proj_block.append(f"\t\tobject->{family}.{member} = convert(object->{family}.{member});")
+                        proj_block.append("\t\tbreak;")
+                    proj_block += ["\tdefault:", "\t\tbreak;", "\t}", "}", ""]
                 proj_block.append("/* the host part of an object of the state's (host_of): its union object_host in struct "
                                   + memory.HOST + ", by its place */")
                 proj_block.append("union object_host *object_host(const struct object *object)")
@@ -3506,15 +3594,31 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 object_unproject_lines.append(f"\t{host} = {linked_text('rom_link', kind, f'{memory.STATE}->{name}', bias)};")
             proj += named.host_projection()
             proj.append("")
+
+            def device_lines(function):
+                """C lines converting the state's fields of memory.DEVICE_FIELDS through 'function': the records',
+                then the objects', by their families (their handlers' numbers)."""
+                lines = conversions(function, [entry for (owner, _offset), entry in emitter.device_fields.items()
+                                               if owner in emitter.layouts.names and owner != "object"
+                                               and owner not in memory.ROM_LINK_RECORDS])
+                if any(owner.startswith("object.") for owner, _offset in emitter.device_fields):
+                    for text, loops in object_places:
+                        if loops:
+                            lines.append(f"\tfor (size_t index = 0; index < 0x{loops[0]:X}; index++)")
+                            lines.append(f"\t\tobject_devices(&{text}, {function});")
+                        else:
+                            lines.append(f"\tobject_devices(&{text}, {function});")
+                return lines
             for index, line in enumerate(proj):
                 if line == f"void {memory.HOST}_project(void)":
                     end = index
                     while proj[end] != "}":
                         end += 1
                     if rom_fields or record_fields:
-                        proj[end:end] = object_project_lines + conversions("function_address")
+                        proj[end:end] = object_project_lines + device_lines("device_field_address") \
+                            + conversions("function_address")
                     else:
-                        proj[end:end] = conversions("function_address")
+                        proj[end:end] = device_lines("device_field_address") + conversions("function_address")
                     break
             for index, line in enumerate(proj):
                 if line == f"void {memory.HOST}_unproject(void)":
@@ -3522,9 +3626,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     while proj[start] != "{":
                         start += 1
                     if rom_fields or record_fields:
-                        proj[start + 1:start + 1] = conversions("address_function") + object_unproject_lines
+                        proj[start + 1:start + 1] = conversions("address_function") \
+                            + device_lines("device_field_place") + object_unproject_lines
                     else:
-                        proj[start + 1:start + 1] = conversions("address_function")
+                        proj[start + 1:start + 1] = conversions("address_function") + device_lines("device_field_place")
                     break
         # (the accessors after the rest, which ends with an empty line as they do)
         (out_dir / "projection.c").write_text("\n".join(proj + order_lines + [""] * bool(order_lines and order_lines[-1]))

@@ -27,8 +27,10 @@ not have every call of (the code table's, the tasks', the interrupts'), and any 
 the function's end, keep the address. A place is (device << 16) | the low half of its address."""
 from v60 import ir
 
+from . import context_constants
 from . import cprint
 from . import memory
+from . import pointers
 
 WRAPPERS = ("zext", "fits", "trunc")
 
@@ -128,15 +130,23 @@ def kept_high(node):
 
 
 def string_move(statement):
-    """True where 'statement' is a string move (MOVCU / MOVCD) upward whose destination may be a place: a fill
-    (set_halfwords_at) or a copy out of the program's data (copy_table_at, rom_copies.py), the helpers that take one."""
+    """True where 'statement' is a string move (MOVCU / MOVCD) whose destination may be a place: a fill upward
+    (set_halfwords_at), or a copy, out of the program's data (copy_table_at, copy_table_backward_at, rom_copies.py)
+    or not (move_halfwords_at), the helpers that take one."""
     if not (isinstance(statement, ir.Effect) and statement.name == "move_string"):
         return False
-    source, length1, _dest, _length2, _size, fill, downward = statement.args
-    if not (isinstance(downward, ir.Const) and not downward.value):
+    source, length1, _dest, length2, _size, fill, downward = statement.args
+    if not isinstance(downward, ir.Const):
         return False
-    filling = isinstance(fill, ir.Const) and fill.value and length1 == ir.Const(0, length1.bits)
-    return bool(filling) or isinstance(source, ir.Const) and memory.program_rom(source.value & 0xFFFFFF)
+    filling = not downward.value and isinstance(fill, ir.Const) and fill.value and length1 == ir.Const(0, length1.bits)
+    return bool(filling) or length1 == length2 \
+        or isinstance(source, ir.Const) and memory.program_rom(source.value & 0xFFFFFF)
+
+
+def upward(statement):
+    """True where the string move 'statement' goes up: the end it leaves (MOVE_END) is past its destination, in the
+    same device."""
+    return isinstance(statement.args[6], ir.Const) and not statement.args[6].value
 
 
 LOW_OPS = frozenset(("add", "sub", "mul", "and", "or", "xor", "not", "neg", "zext", "sext", "trunc", "fits"))
@@ -192,6 +202,28 @@ class Places:
             return self.writer.vars.webs.find(next(iter(definitions)))
         return None
 
+    def device_field(self, node, statement=None):
+        """The entry of memory.DEVICE_FIELDS the Load or Store 'node' (in 'statement') reads or writes: a field of the
+        state's, a member of a native record, a table's value; None for any other. One of another width stops."""
+        if not memory.DEVICE_FIELDS:
+            return None
+        fields = getattr(self.writer.emitter, "device_fields", {})
+        field = self.writer.fields.get(id(node))
+        entry = None
+        if field is not None and 2 <= len(field) <= 7 and field[0] in pointers.STRUCTS:
+            struct = field[0]
+            if struct == "object" and len(field) >= 5:
+                family = self.writer.field_family(field, statement)
+                struct = f"object.{family}" if family is not None else None
+            entry = fields.get((struct, field[1]))
+        if entry is None and isinstance(node, ir.Load) and getattr(self.writer.emitter, "device_tables", None):
+            found = self.writer.table_read(node.address, node.bits, id(node))
+            if found is not None and found[0] in self.writer.emitter.device_tables:
+                entry = found[0]
+        if entry is not None and node.bits != 32:
+            raise SystemExit(f"DEVICE_FIELDS: {self.writer.function.name}: {entry} reached {node.bits} bits at a time")
+        return entry
+
     def defined(self, statement):
         """The web root or temporary 'statement' defines with its value, or None."""
         if isinstance(statement, ir.SetTemp):
@@ -216,6 +248,8 @@ class Places:
         found = []
         if string_move(statement) and self.leaves(statement.args[2], self.candidates) is not None:
             found.append((statement, statement.args[2]))
+        if isinstance(statement, ir.Store) and self.device_field(statement, statement) is not None:
+            found.append((statement, statement.value))    # (a field that holds a place, DEVICE_FIELDS)
         if isinstance(statement, ir.Store) and id(statement) in fields and fields[id(statement)][0] == "io":
             found.append((statement, fields[id(statement)][2]))
         elif isinstance(statement, ir.Store) and self.writer.half_bus(id(statement)):
@@ -236,6 +270,8 @@ class Places:
             return [node] if self.key(node) in places else None
         if isinstance(node, ir.Const):
             return [] if device_of(node.value & 0xFFFFFFFF) is not None else None
+        if isinstance(node, ir.Load):
+            return [node] if self.device_field(node) is not None else None    # (DEVICE_FIELDS: a place)
         if not isinstance(node, ir.Op) or node.bits != 32:
             return None
         if unit(node) is not None:
@@ -324,6 +360,8 @@ class Places:
             return self.key(node) in places
         if isinstance(node, ir.Const):
             return node.bits == 32 and device_of(node.value & 0xFFFFFFFF) is not None
+        if isinstance(node, ir.Load) and self.device_field(node) is not None:
+            return True
         if isinstance(node, ir.Op) and node.name in ("trunc", "fits") and node.bits <= low_bits():
             return False    # (a place's low bits are its address's: a number)
         return any(self.carries(part, places) for part in children(node))
@@ -354,7 +392,7 @@ class Places:
                 root = variables.webs.find(definition)
                 if isinstance(statement, ir.SetReg) and statement.index == index:
                     definitions.setdefault(root, []).append(statement)
-                elif string_move(statement) and index == MOVE_END:
+                elif string_move(statement) and upward(statement) and index == MOVE_END:
                     definitions.setdefault(root, []).append(statement)    # (the end of a move into a device)
                 elif isinstance(statement, ir.Call) and (self.callee(statement), index) in results:
                     definitions.setdefault(root, [])    # (a callee's place)
@@ -420,7 +458,7 @@ class Places:
         reached = set()
         for statement in self.statements():
             for _access, address in self.accesses(statement):
-                reached |= {self.key(node) for node in self.leaves(address, places) or []}
+                reached |= {self.key(node) for node in self.leaves(address, places) or []} - {None}
         for statement_id, index in self.handed:
             reached |= {variables.webs.find(definition) for definition in variables.implicit[(statement_id, index)]}
         changed = True
@@ -429,11 +467,35 @@ class Places:
             for key in list(reached):
                 for statement in definitions.get(key, ()):
                     for node in self.leaves(self.def_value(statement), places) or []:
-                        if self.key(node) not in reached:
+                        if self.key(node) is not None and self.key(node) not in reached:
                             reached.add(self.key(node))
                             changed = True
         self.places = places & reached
         self.candidates = self.places
+
+    def check_fields(self):
+        """Stops where a value of memory.DEVICE_FIELDS is read where no place is, or a store into one of its fields
+        stores what is no place: the C keeps places there."""
+        if not memory.DEVICE_FIELDS:
+            return
+        carried = set()
+        for statement in self.statements():
+            for _access, address in self.accesses(statement):
+                carried |= {id(node) for node in self.leaves(address, self.places) or []}
+            if self.defined(statement) in self.places or self.move_end(statement):
+                carried |= {id(node) for node in self.leaves(self.def_value(statement), self.places) or []}
+        name = self.writer.function.name
+        for statement in self.statements():
+            if isinstance(statement, ir.Store) and self.device_field(statement, statement) is not None \
+                    and self.leaves(statement.value, self.places) is None:
+                raise SystemExit(f"DEVICE_FIELDS: {name} stores what is no device's place into "
+                                 f"{self.device_field(statement, statement)}")
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    if isinstance(node, ir.Load) and id(node) not in carried:
+                        entry = self.device_field(node, statement)
+                        if entry is not None:
+                            raise SystemExit(f"DEVICE_FIELDS: {name} reads {entry} where no device's place is")
 
     def callee(self, statement):
         """The entry a call or tail call goes to, or None (through a slot, a table)."""
@@ -447,19 +509,25 @@ class Places:
         return root in self.writer.vars.webs.parent and self.writer.vars.webs.find(root) in self.places
 
     def handed_place(self, statement, index):
-        """True where the read of register 'index' at the call, tail call or end 'statement' is of a place."""
+        """True where the read of register 'index' at the call, tail call or end 'statement' is of a place (the
+        global's, where it holds one: CONTEXT_PLACES)."""
+        if (self.writer.entry, id(statement), index) in getattr(self.writer.emitter, "global_place_hands", ()):
+            return True
         reaching = self.writer.vars.implicit.get((id(statement), index))
         return bool(reaching) and all(self.writer.vars.webs.find(definition) in self.places for definition in reaching)
 
     # ---- C ----
 
     def holds(self, statement):
-        """True where 'statement' defines a web or temporary that holds a place."""
+        """True where 'statement' defines a web or temporary that holds a place, or writes a place into a global
+        (CONTEXT_PLACES)."""
+        if (self.writer.entry, id(statement)) in getattr(self.writer.emitter, "global_place_writes", ()):
+            return True
         return bool(self.places) and self.defined(statement) in self.places
 
     def move_end(self, statement):
         """True where the string move 'statement' leaves the end of its destination, a place, in a web that holds one."""
-        if not (self.places and string_move(statement)):
+        if not (self.places and string_move(statement) and upward(statement)):
             return False
         definition = self.writer.vars.defined.get((id(statement), MOVE_END))
         return definition is not None and self.writer.vars.webs.find(definition) in self.places
@@ -484,8 +552,8 @@ class Places:
 
     def place(self, node):
         node = unwrap(node)
-        if isinstance(node, (ir.Reg, ir.Temp)):
-            return self.writer.printer.any(node).text
+        if isinstance(node, (ir.Reg, ir.Temp, ir.Load)):
+            return self.writer.printer.any(node).text    # (a Load: of a field that holds a place, DEVICE_FIELDS)
         if isinstance(node, ir.Const):
             address = node.value & 0xFFFFFFFF
             name = self.writer.emitter.memory.device(address & 0xFFFFFF)
@@ -533,9 +601,13 @@ def choose_all(emitter, writers, opened):
     not keep as a place, until none is left to take away. A function some caller of which the C does not have
     ('opened': the code table's, the tasks', the interrupts') takes and hands back addresses."""
     emitter.place_params, emitter.place_results = set(), set()
+    emitter.global_place_writes, emitter.global_place_hands = set(), set()
+    if memory.CONTEXT_PLACES and not (memory.DEVICE_PLACES and memory.DEVICES):
+        raise SystemExit("CONTEXT_PLACES: a global holds a device's place only with DEVICE_PLACES and DEVICES")
     if not (memory.DEVICE_PLACES and memory.DEVICES):
         return
     check_devices()
+    found = [GlobalPlaces(emitter, writers, opened, register) for register in sorted(memory.CONTEXT_PLACES)]
     calls = {}      # callee -> [(caller's writer, statement)]
     for writer in writers.values():
         for block in writer.function.blocks.values():
@@ -578,11 +650,145 @@ def choose_all(emitter, writers, opened):
                 if caller.entry not in read:
                     read[caller.entry] = caller.vars.read_definitions()
                 if definition is not None and caller.vars.webs.find(definition) not in caller.device_places.places \
-                        and definition in read[caller.entry]:
+                        and definition in read[caller.entry] \
+                        and (caller.entry, id(statement)) not in emitter.global_place_writes:
                     kept = False
             if kept and any(writer.device_places.handed_place(end, index) for end in ends):
                 results.add((entry, index))
         if params == emitter.place_params and results == emitter.place_results:
+            for writer in writers.values():
+                writer.device_places.check_fields()
+            for each in found:
+                each.check()
             return
         changed = {entry for entry, _index in (params ^ emitter.place_params) | (results ^ emitter.place_results)}
         emitter.place_params, emitter.place_results = params, results
+
+
+OTHER = "other"     # (a value no device's address: a number the code works out, a link, what comes from outside)
+
+
+class GlobalPlaces(context_constants.Values):
+    """Where a context register's global may hold a device's place (memory.CONTEXT_PLACES): forward over each function
+    as the C has it (context_constants.Values), the set of what it may hold, the numbers written into it and OTHER for
+    anything else (a set of more than eight is any value). A write of it, a number or a callee's way back, that leaves
+    devices' addresses only is a place (emitter.global_place_writes: SetReg, Call); a call that takes it where it holds
+    those only hands a place (emitter.global_place_hands). check(), once choose_all is done: every read that may see a
+    device's address is such a call to a parameter that holds a place, a call where the register is the global too, or
+    what only takes it on (the function's end, a tail call, a task's switch)."""
+    unknown = frozenset({OTHER})
+
+    @staticmethod
+    def meet(a, b):
+        if a is None:
+            return b
+        if b is None:
+            return a
+        found = a | b
+        return frozenset({OTHER}) if len(found) > 8 else found
+
+    def __init__(self, emitter, writers, opened, register):
+        if register not in emitter.context:
+            raise SystemExit(f"CONTEXT_PLACES: R{register} is no register the whole program shares")
+        super().__init__(emitter, writers, opened, register)
+        for _ in range(1000):
+            if not any([self.run(entry) for entry in writers]):
+                break
+        else:
+            raise SystemExit(f"CONTEXT_PLACES: R{register}'s values do not settle")
+        self.reads = []     # (writer, statement, node or None for the call's or the end's, what it may hold)
+        self.handbacks = []     # (writer, call) whose callee hands a place back into the global
+        for entry, writer in writers.items():
+            if register not in writer.context:
+                continue
+            for label, value in self.before.get(entry, {}).items():
+                block = writer.function.blocks[label]
+                for statement in block.statements + ([block.end] if block.end is not None else []):
+                    held = value or frozenset()
+                    if any(self.device(each) for each in held):
+                        for expression in ir.statement_expressions(statement):
+                            for node in ir.walk(expression):
+                                if isinstance(node, ir.Reg) and node.index == register and self.global_read(writer, node):
+                                    self.reads.append((writer, statement, node, held))
+                        if (id(statement), register) in writer.vars.implicit \
+                                and writer.vars.really_reads(statement, register):
+                            self.reads.append((writer, statement, None, held))
+                            if isinstance(statement, (ir.Call, ir.TailCall)) and self.places(held):
+                                emitter.global_place_hands.add((entry, id(statement), register))
+                    if statement is block.end:
+                        continue
+                    after = self.step(writer, statement, value)
+                    written = isinstance(statement, ir.SetReg) and self.global_write(writer, statement) \
+                        or isinstance(statement, ir.Call) and self.target(writer, statement) is not None \
+                        and ("r", register) in self.writers[self.target(writer, statement)].results
+                    if written and self.places(after):
+                        if isinstance(statement, ir.SetReg) and not isinstance(unwrap(statement.value), ir.Const):
+                            raise SystemExit(f"CONTEXT_PLACES: {writer.function.name} works out a device's place in "
+                                             f"R{register}'s global")
+                        emitter.global_place_writes.add((entry, id(statement)))
+                        if isinstance(statement, ir.Call):
+                            self.handbacks.append((writer, statement))
+                    value = after
+
+    @staticmethod
+    def device(value):
+        return isinstance(value, int) and device_of(value) is not None
+
+    def places(self, held):
+        """True where 'held' is devices' addresses only."""
+        return bool(held) and all(self.device(each) for each in held)
+
+    def step(self, writer, statement, value):
+        if isinstance(statement, ir.SetReg) and statement.index == self.register:
+            found = set()
+            for each in value or {OTHER}:
+                number = context_constants.evaluate(statement.value, self.register,
+                                                    each if isinstance(each, int) else None)
+                found.add(number if number is not None else OTHER)
+            return self.meet(frozenset(found), frozenset())
+        if isinstance(statement, ir.Call):
+            return self.after_call(writer, statement, value)
+        if isinstance(statement, ir.Effect) and self.register in writer.vars.statement_defs(statement):
+            return frozenset({OTHER})
+        return value
+
+    def after_call(self, writer, statement, value):
+        target = self.target(writer, statement)
+        if target is None:
+            return frozenset({OTHER}) if self.register in writer.context else value
+        if target not in self.changing:
+            return value
+        return self.exit.get(target)
+
+    def start(self, entry):
+        if entry in self.opened or not self.callers.get(entry):
+            return frozenset({OTHER})
+        found = None
+        for caller, statement in self.callers[entry]:
+            found = self.meet(found, self.passed.get((caller, id(statement))))
+        return found
+
+    def check(self):
+        """Stops where a read of the global that may see a device's place is none that takes one."""
+        for writer, statement in self.handbacks:
+            target = self.target(writer, statement)
+            if (target, self.register) not in self.emitter.place_results:
+                raise SystemExit(f"CONTEXT_PLACES: {writer.function.name}: {self.writers[target].function.name} "
+                                 f"hands back into R{self.register}'s global a device's address it keeps as no place")
+        for writer, statement, node, held in self.reads:
+            name = writer.function.name
+            if node is not None:
+                raise SystemExit(f"CONTEXT_PLACES: {name} reads R{self.register}'s global where it may hold a "
+                                 "device's place")
+            if not isinstance(statement, (ir.Call, ir.TailCall)):
+                continue    # (the function's end, an effect: the register taken on)
+            target = self.target(writer, statement)
+            if target is None:
+                raise SystemExit(f"CONTEXT_PLACES: {name} calls through a slot where R{self.register}'s global may "
+                                 "hold a device's place")
+            callee = self.writers[target]
+            if self.register in callee.context:
+                continue    # (the global there too: its reads are checked there)
+            if not self.places(held) or (target, self.register) not in self.emitter.place_params:
+                raise SystemExit(f"CONTEXT_PLACES: {name} hands R{self.register}'s global, which may hold a device's "
+                                 f"place, to {callee.function.name}, which takes no place there")

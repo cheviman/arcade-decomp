@@ -120,6 +120,21 @@ DEVICES = ()
 DEVICE_UNITS = {}
 DEVICE_PLACE_ENUM, DEVICE_PLACE_NONE, DEVICE_WINDOWS = "board_device", "NO_DEVICE", "board_device_windows"
 DEVICE_REGISTER_PLACE, DEVICE_READ_AT, DEVICE_WRITE_AT = "register_place", "device_read", "device_write"
+# what holds a device's place in the C where the original holds the address (DEVICE_PLACES): "struct.member" of a
+# record of the state (screen.mixer) or "object.family.member" (object.route_map.sea_colour_address), a 32-bit field
+# whose bytes the generated projection makes the address for the state's hash (device_field_address) and back;
+# "struct.member" of a kind of ROM_LINK_RECORDS (screen_hardware.mixer), a member the loader makes the place
+# (ROM_MEMBER_DEVICE); or the name of a table of 32-bit values (route_map_sea_colour_addresses), an array the loader
+# makes of the places (game_device_tables). 0 is none, as it is. Each read of one is a place where the C keeps one
+# (device_places.py), each store into a field one; anything else stops the decompile. Empty: none
+DEVICE_FIELDS = frozenset()
+# context registers whose global variable holds a device's place where the original holds its address
+# (DEVICE_PLACES): a write of a device's address into it, or a callee's place handed back into it, is the place, where
+# every way from it reaches no read of the global but a call's argument a place goes to (device_places.GlobalPlaces:
+# OutRunners' EEPROM port, which eeprom_begin hands back into R12, and the network check's link board); the end of a
+# function, a task's switch, and a function where the register is the global too only take it on. Any other read
+# it may reach stops the decompile. Empty: none
+CONTEXT_PLACES = frozenset()
 # context registers whose global variable's reads are the number of the board's it holds where every way to the read,
 # as the C has it, brings one (context_constants.py: the network check's R12, the link board at 0x800000, which it and
 # the functions it calls reach their places from). Empty: off
@@ -1590,6 +1605,13 @@ def table_registry(tables, digits, prefix="game"):
         lines += ["};", "", f"const size_t {prefix}_link_table_count = {len(links)};"]
     if pointers.LINK_RECORDS:
         lines += record_kinds(links, tables, prefix)
+    places = [name for _, name in tables if name in DEVICE_FIELDS]
+    if prefix == "game" and DEVICE_FIELDS:
+        lines += ["", "/* those of them that hold the addresses of the board's devices, which the loader makes arrays of",
+                  "   their places of (memory.DEVICE_FIELDS: DEVICE_PLACE, 0 as it is) */",
+                  f"const void **const {prefix}_device_tables[] =", "{"]
+        lines += [f"\t&{name}_data," for name in places] or ["\tNULL,"]
+        lines += ["};", "", f"const size_t {prefix}_device_table_count = {len(places)};"]
     return lines
 
 
@@ -1620,6 +1642,10 @@ def record_kinds(links, tables, prefix):
             place = f"offsetof(struct {kind}, {name})" if kind not in pointers.ELEMENTS else "0u"
             if what == "function":
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_FUNCTION, 4u, 1u, ROM_RECORD_NONE }},")
+                continue
+            if what == "device":
+                # (a device's address: the loader puts its place there, DEVICE_FIELDS)
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_DEVICE, 4u, 1u, ROM_RECORD_NONE }},")
                 continue
             if what == "records":
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_RECORDS_AFTER, 4u, 0u, {kind_name(detail)} }},")

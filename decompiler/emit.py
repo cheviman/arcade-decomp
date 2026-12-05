@@ -6521,6 +6521,8 @@ class FunctionWriter:
             if shorter is not None:
                 helper = re.match(r"(\w+)\(", shorter)
                 return [shorter] + (self.call_syncs(helper.group(1), shorter) if helper else [])
+            if self.device_places.places and self.device_places.text(args[2]) is not None:
+                raise EmitError(f"{self.function.name}: a move into a device's place that no helper makes")
             source, length1, dest, length2, size, fill, downward = (self.exact(arg) for arg in args)
             # (R26, the fill, only where the move fills)
             fill_value = "0u" if isinstance(args[5], ir.Const) and not args[5].value else self.fill_register()
@@ -6566,6 +6568,9 @@ class FunctionWriter:
                     return typed
             # the same count both ways: a copy (MOVCD from the last element down, for overlapping moves)
             backward = "_backward" if downward.value else ""
+            place = self.device_places.move_place(dest)
+            if place is not None:    # (into a device's places, device_places.py)
+                return f"move_{unit}{backward}_at({place}, {self.address_argument(source)}, {self.exact(length1)});"
             return f"move_{unit}{backward}({self.address_argument(dest)}, {self.address_argument(source)}, " \
                    f"{self.exact(length1)});"
         if fill.value and not downward.value and length1 == ir.Const(0, length1.bits):

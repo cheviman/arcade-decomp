@@ -19,6 +19,7 @@ the block moves print as calls of that header, the ports by the names sound_symb
 """
 from decompiler import cprint
 from decompiler import emit
+from decompiler import memory
 from v60 import ir
 
 SHARED_RAM = (0xE000, 0x10000)
@@ -90,6 +91,9 @@ class SoundNames(emit.Names):
         found = super().memory(load)
         if found is not None:
             return found
+        device = self.writer.named_device(load.address)
+        if device is not None:
+            return f"{memory.DEVICE_READ}{load.bits}({device})", False    # (a register by its number: DEVICE_NUMBERS)
         # a computed address: over the board's bus
         return f"z80_read{load.bits}({self.writer.address(load.address)})", False
 
@@ -141,6 +145,10 @@ class SoundWriter(emit.FunctionWriter):
                 return [assigned]
             if target is not None:
                 raise emit.EmitError(f"{self.function.name}: writes the program ROM")
+            device = self.named_device(statement.address)
+            if device is not None:
+                # (a register by its number: DEVICE_NUMBERS)
+                return [f"{memory.DEVICE_WRITE}{statement.bits}({device}, {self.stored(statement.value, statement.bits)});"]
             return [f"z80_write{statement.bits}({self.address(statement.address)}, {self.stored(statement.value, statement.bits)});"]
         return super().statement(statement)
 

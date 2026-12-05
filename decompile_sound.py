@@ -49,6 +49,7 @@ from decompile import source_files  # noqa: E402
 from decompile import write_sources  # noqa: E402
 from decompile import write_variables  # noqa: E402
 from decompiler import cleanup  # noqa: E402
+from decompiler import context_constants  # noqa: E402
 from decompiler.gotos import GotoError  # noqa: E402
 from decompiler import cprint  # noqa: E402
 from decompiler import memory  # noqa: E402
@@ -150,7 +151,12 @@ def configure():
     memory.LANE_AREAS = frozenset()
     memory.HALF_AREAS = frozenset()
     memory.ARRAY_NAMES = frozenset()
-    memory.DEVICE_NUMBERS = False
+    # the sound board's registers by their numbers (game_profile.SOUND_DEVICE_NUMBERS: the MultiPCM's), with names
+    # of their own beside the game's, as one program holds both: their addresses in tables.c alone
+    memory.DEVICE_NUMBERS = getattr(game_profile, "SOUND_DEVICE_NUMBERS", False)
+    memory.DEVICE_ENUM, memory.DEVICE_NONE, memory.DEVICE_TABLE, memory.DEVICE_ADDRESS = \
+        "sound_register", "NO_SOUND_REGISTER", "sound_register_addresses", "sound_register_address"
+    memory.DEVICE_READ, memory.DEVICE_WRITE = "sound_device_read", "sound_device_write"
     memory.DEVICE_PLACES = False
     memory.DEVICES = ()
     memory.DEVICE_UNITS = {}
@@ -418,6 +424,15 @@ def write_c(program, out_dir, variables_path=None):
         structure.split_loop_entries(function, notes)
     writers = {entry: emit.SoundWriter(emitter, function, live_after[entry], fields[entry], live_at_start[entry])
                for entry, function in built.items()}
+    if memory.DEVICE_NUMBERS:
+        # a local that holds a register's address and is read only where that address is: the register, by its
+        # number (context_constants.spread); the function is written from that code
+        for entry, writer in list(writers.items()):
+            if context_constants.spread(writer, 16, lambda value: named.device(value) is not None):
+                if entry in joined:
+                    raise SystemExit(f"DEVICE_NUMBERS: {built[entry].name} has other ways, which are not spread")
+                writers[entry] = emit.SoundWriter(emitter, built[entry], live_after[entry], fields[entry],
+                                                  live_at_start[entry])
     texts = {}
     problems = []
     for entry, writer in writers.items():
@@ -476,10 +491,14 @@ def write_c(program, out_dir, variables_path=None):
         + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
     write_sources(out_dir, files, texts, "sound.h", header=file_header)
     loaded = named.loaded_tables()
-    if loaded:
+    if loaded or memory.DEVICE_NUMBERS:
+        # (and with DEVICE_NUMBERS where each register of the sound board is on the Z80's bus)
         (out_dir / "tables.c").write_text(
-            file_header("tables.c", "the tables the sound program reads by name, which the board sets")
-            + "#include \"sound.h\"\n\n" + "\n".join(memory.table_registry(loaded, 4, "sound")) + "\n",
+            file_header("tables.c", "the tables the sound program reads by name, which the board sets"
+                        + (", and where its registers are" if memory.DEVICE_NUMBERS else ""))
+            + "#include \"sound.h\"\n\n"
+            + ("\n".join(memory.table_registry(loaded, 4, "sound")) + "\n" if loaded else "")
+            + ("\n" + "\n".join(named.device_table()) if memory.DEVICE_NUMBERS else ""),
             encoding="ascii")
     left = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     gotos = sum(text.count("goto ") for text in texts.values())
