@@ -1315,6 +1315,202 @@ def spare_lines(rom_fields):
     return lines + ["}", ""]
 
 
+def state_signatures(emitter, writers, hints):
+    """The parameters and results that are C pointers into the state (memory.STATE) or the program ROM's
+    records, from each function's own code and its callers' ('hints': entry -> {register: kind}, what the
+    symbols' param lines say), before any call to them is written; then each function's pointers again, its
+    parameters among them. The game's decompile and the sound program's (decompile_sound.py) call it."""
+    # the parameters and results that are C pointers, from each function's own code, before any call to
+    # it is written; then each function's pointers again, its parameters among them
+    emitter.param_structs, emitter.result_structs, emitter.param_offsets = {}, {}, {}
+    for entry, writer in writers.items():
+        params, result = writer.signature_pointers()
+        if params:
+            emitter.param_structs[entry] = params
+        if result is not None:
+            emitter.result_structs[entry] = result
+    for name in sorted(memory.ROM_NEXT_RECORDS):
+        entry = next((entry for entry in writers if emitter.names.get(entry) == name), None)
+        if entry is None or writers[entry].returned is None or writers[entry].returned[0] != "r":
+            raise SystemExit(f"ROM_NEXT_RECORDS: {name} is no function that hands back one value")
+        emitter.result_structs[entry] = emit.NEXT_RECORD
+    # a parameter a `param FUNCTION RN NAME STRUCT` line gives a kind memory.ROM_PARAM_KINDS names, where the function
+    # neither reads through it nor passes it on (start_palette_fade stores its two palettes into ROM fields, which the
+    # closure below does not reach): that pointer
+    for entry, kinds in hints.items():
+        for index, kind in kinds.items():
+            if entry not in writers or kind[0] not in memory.ROM_PARAM_KINDS or kind[0] not in pointers.ROM_STRUCTS \
+                    or len(kind) != 2 or kind[1] or ("r", index) not in writers[entry].params \
+                    or index in emitter.param_structs.get(entry, {}):
+                continue
+            writer = writers[entry]
+            name = writer.vars.entry_name(index)
+            if name is None:
+                continue
+            # (one the function moves, or reads through, is for the function's own reads to type, or a number:
+            # print_text_layer walks its record into the characters after it)
+            if any(writer.vars.def_name(statement, index) == name
+                   for block in writer.function.blocks.values() for statement in block.statements
+                   if isinstance(statement, ir.SetReg) and statement.index == index) \
+                    or any(isinstance(field, tuple) and len(field) > 2 and isinstance(field[2], ir.Reg)
+                           and field[2].index == index and writer.vars.use_name(field[2]) == name
+                           for field in writer.fields.values()):
+                continue
+            emitter.param_structs.setdefault(entry, {})[index] = kind[0]
+
+    if memory.TYPED_POINTERS:
+        def state_pointer(kind):
+            return kind in pointers.STRUCTS and kind not in pointers.ROM_STRUCTS \
+                and kind not in pointers.BOARD_STRUCTS
+
+        def rom_param(kind):
+            # (a link of the program's data of a kind memory.ROM_PARAM_KINDS names: the ROM parameters)
+            return kind in memory.ROM_PARAM_KINDS and kind in pointers.ROM_STRUCTS or kind in memory.array_kinds()
+
+        def rom_held(caller, statement, index):
+            # what the caller gives the parameter 'index' at 'statement', with its own variables typed again
+            # (the ROM parameters' closure types the variables it passes to such a parameter)
+            kinds = caller.pointer_locals()
+            previous = caller.current
+            caller.current = statement
+            try:
+                caller_name = caller.implicit_value(index)
+                held = kinds.get(caller_name)
+                if held is None:
+                    held = caller.kept_pointer(index)
+                if held is None and caller_name is not None and caller_name == caller.vars.entry_name(index):
+                    held = emitter.param_structs.get(caller.entry, {}).get(index)
+            finally:
+                caller.current = previous
+            return held
+
+        callers = {}
+        for caller in writers.values():
+            for block in caller.function.blocks.values():
+                for statement in block.statements + ([block.end] if block.end is not None else []):
+                    if not isinstance(statement, (ir.Call, ir.TailCall)) or statement.target is None:
+                        continue
+                    target = emitter.resolve(statement.target & 0xFFFFFF,
+                                             getattr(statement, "entry", None))[0]
+                    callers.setdefault(target, []).append((caller, statement))
+
+        while True:
+            added = False
+            for entry, writer in writers.items():
+                if emitter.names.get(entry) in emitter.replaced or emitter.second_entries.get(entry) \
+                        or entry in emitter.needs_return_address:
+                    continue
+                typed = emitter.param_structs.get(entry, {})
+                for value in writer.params:
+                    if value[0] != "r" or value[1] in typed:
+                        continue
+                    index = value[1]
+                    name = writer.vars.entry_name(index)
+                    if name is None or name != emitter.param_name(entry, value):
+                        continue
+
+                    uses = []
+                    valid = True
+                    for block in writer.function.blocks.values():
+                        for statement in block.statements + ([block.end] if block.end is not None else []):
+                            if statement is None:
+                                continue
+                            if any(writer.vars.def_name(statement, defined) == name
+                                   and not writer.rom_result_gone(statement, defined)
+                                   for defined in writer.vars.statement_defs(statement)):
+                                valid = False
+                                break
+                            if any(isinstance(node, ir.Reg) and writer.vars.use_name(node) == name
+                                   for expression in ir.statement_expressions(statement)
+                                   for node in ir.walk(expression)):
+                                valid = False
+                                break
+                            for statement_id, used_index in writer.vars.implicit:
+                                if statement_id != id(statement) \
+                                        or writer.vars.implicit_name(statement, used_index) != name:
+                                    continue
+                                if not isinstance(statement, (ir.Call, ir.TailCall)) \
+                                        or statement.target is None:
+                                    valid = False
+                                    break
+                                target = emitter.resolve(
+                                    statement.target & 0xFFFFFF,
+                                    getattr(statement, "entry", None))[0]
+                                arguments = [argument for argument in emitter.by_value(target)
+                                             if argument[0] == "r" and argument[1] == used_index]
+                                if len(arguments) != 1:
+                                    valid = False
+                                    break
+                                kind = emitter.param_structs.get(target, {}).get(arguments[0][1])
+                                if not state_pointer(kind) and not rom_param(kind):
+                                    valid = False
+                                    break
+                                uses.append(kind)
+                            if not valid:
+                                break
+                        if not valid:
+                            break
+                    if not valid or not uses or len(set(uses)) != 1:
+                        continue
+
+                    # (with no call to it the program makes known, nothing agrees: a function only a task,
+                    # an interrupt or a code slot enters keeps its numbers)
+                    entry_callers = callers.get(entry)
+                    if not entry_callers:
+                        continue
+                    kind = uses[0]
+                    if rom_param(kind):
+                        # (every caller passes a link of that kind, once its variables are typed by it)
+                        held_here = emitter.param_structs.setdefault(entry, {})
+                        held_here[index] = kind
+                        if all(rom_held(caller, statement, index) in (kind,) + tuple(memory.ROM_KIN.get(kind, ()))
+                               for caller, statement in entry_callers):
+                            added = True
+                        else:
+                            del held_here[index]
+                            if not held_here:
+                                del emitter.param_structs[entry]
+                        continue
+                    for caller, statement in entry_callers:
+                        previous = caller.current
+                        caller.current = statement
+                        try:
+                            caller_name = caller.implicit_value(index)
+                            held = caller.local_pointers.get(caller_name)
+                            if held is None:
+                                held = caller.kept_pointer(index)
+                            if held is None and caller_name is not None \
+                                    and caller_name == caller.vars.entry_name(index):
+                                # (the caller's own parameter, passed on as it came)
+                                held = emitter.param_structs.get(caller.entry, {}).get(index)
+                        finally:
+                            caller.current = previous
+                        if held != kind:
+                            valid = False
+                            break
+                    if valid:
+                        emitter.param_structs.setdefault(entry, {})[index] = kind
+                        added = True
+            if not added:
+                break
+
+    for writer in writers.values():
+        writer.retype()
+    # (a call a handback line types hands its pointer back into a variable of the caller's that has to be one
+    # of that kind: a variable the caller keeps as a number would get the pointer's bytes)
+    for writer in writers.values():
+        for block in writer.function.blocks.values():
+            for statement in block.statements + ([block.end] if block.end is not None else []):
+                for index in sorted(writer.typed_handbacks(statement)):
+                    writer.current = statement
+                    name = writer.vars.def_name(statement, index)
+                    struct = writer.handed_struct(statement, index)
+                    if name is not None and writer.local_pointers.get(name) != struct:
+                        target = emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+                        raise SystemExit(f"handback {emitter.names.get(target)} R{index}: "
+                                         f"{writer.function.name} keeps {name} as no pointer to {struct}")
+
+
 def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False, fields_path=None):
     built, failures = build_functions(program)
     if failures:
@@ -2280,195 +2476,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             writers[entry] = emit.FunctionWriter(emitter, built[entry], live_after[entry], fields[entry],
                                                  live_at_start[entry])
     if memory.STATE is not None:
-        # the parameters and results that are C pointers, from each function's own code, before any call to
-        # it is written; then each function's pointers again, its parameters among them
-        emitter.param_structs, emitter.result_structs, emitter.param_offsets = {}, {}, {}
-        for entry, writer in writers.items():
-            params, result = writer.signature_pointers()
-            if params:
-                emitter.param_structs[entry] = params
-            if result is not None:
-                emitter.result_structs[entry] = result
-        for name in sorted(memory.ROM_NEXT_RECORDS):
-            entry = next((entry for entry in writers if emitter.names.get(entry) == name), None)
-            if entry is None or writers[entry].returned is None or writers[entry].returned[0] != "r":
-                raise SystemExit(f"ROM_NEXT_RECORDS: {name} is no function that hands back one value")
-            emitter.result_structs[entry] = emit.NEXT_RECORD
-        # a parameter a `param FUNCTION RN NAME STRUCT` line gives a kind memory.ROM_PARAM_KINDS names, where the function
-        # neither reads through it nor passes it on (start_palette_fade stores its two palettes into ROM fields, which the
-        # closure below does not reach): that pointer
-        for entry, kinds in hints.items():
-            for index, kind in kinds.items():
-                if entry not in writers or kind[0] not in memory.ROM_PARAM_KINDS or kind[0] not in pointers.ROM_STRUCTS \
-                        or len(kind) != 2 or kind[1] or ("r", index) not in writers[entry].params \
-                        or index in emitter.param_structs.get(entry, {}):
-                    continue
-                writer = writers[entry]
-                name = writer.vars.entry_name(index)
-                if name is None:
-                    continue
-                # (one the function moves, or reads through, is for the function's own reads to type, or a number:
-                # print_text_layer walks its record into the characters after it)
-                if any(writer.vars.def_name(statement, index) == name
-                       for block in writer.function.blocks.values() for statement in block.statements
-                       if isinstance(statement, ir.SetReg) and statement.index == index) \
-                        or any(isinstance(field, tuple) and len(field) > 2 and isinstance(field[2], ir.Reg)
-                               and field[2].index == index and writer.vars.use_name(field[2]) == name
-                               for field in writer.fields.values()):
-                    continue
-                emitter.param_structs.setdefault(entry, {})[index] = kind[0]
-
-        if memory.TYPED_POINTERS:
-            def state_pointer(kind):
-                return kind in pointers.STRUCTS and kind not in pointers.ROM_STRUCTS \
-                    and kind not in pointers.BOARD_STRUCTS
-
-            def rom_param(kind):
-                # (a link of the program's data of a kind memory.ROM_PARAM_KINDS names: the ROM parameters)
-                return kind in memory.ROM_PARAM_KINDS and kind in pointers.ROM_STRUCTS or kind in memory.array_kinds()
-
-            def rom_held(caller, statement, index):
-                # what the caller gives the parameter 'index' at 'statement', with its own variables typed again
-                # (the ROM parameters' closure types the variables it passes to such a parameter)
-                kinds = caller.pointer_locals()
-                previous = caller.current
-                caller.current = statement
-                try:
-                    caller_name = caller.implicit_value(index)
-                    held = kinds.get(caller_name)
-                    if held is None:
-                        held = caller.kept_pointer(index)
-                    if held is None and caller_name is not None and caller_name == caller.vars.entry_name(index):
-                        held = emitter.param_structs.get(caller.entry, {}).get(index)
-                finally:
-                    caller.current = previous
-                return held
-
-            callers = {}
-            for caller in writers.values():
-                for block in caller.function.blocks.values():
-                    for statement in block.statements + ([block.end] if block.end is not None else []):
-                        if not isinstance(statement, (ir.Call, ir.TailCall)) or statement.target is None:
-                            continue
-                        target = emitter.resolve(statement.target & 0xFFFFFF,
-                                                 getattr(statement, "entry", None))[0]
-                        callers.setdefault(target, []).append((caller, statement))
-
-            while True:
-                added = False
-                for entry, writer in writers.items():
-                    if emitter.names.get(entry) in emitter.replaced or emitter.second_entries.get(entry) \
-                            or entry in emitter.needs_return_address:
-                        continue
-                    typed = emitter.param_structs.get(entry, {})
-                    for value in writer.params:
-                        if value[0] != "r" or value[1] in typed:
-                            continue
-                        index = value[1]
-                        name = writer.vars.entry_name(index)
-                        if name is None or name != emitter.param_name(entry, value):
-                            continue
-
-                        uses = []
-                        valid = True
-                        for block in writer.function.blocks.values():
-                            for statement in block.statements + ([block.end] if block.end is not None else []):
-                                if statement is None:
-                                    continue
-                                if any(writer.vars.def_name(statement, defined) == name
-                                       and not writer.rom_result_gone(statement, defined)
-                                       for defined in writer.vars.statement_defs(statement)):
-                                    valid = False
-                                    break
-                                if any(isinstance(node, ir.Reg) and writer.vars.use_name(node) == name
-                                       for expression in ir.statement_expressions(statement)
-                                       for node in ir.walk(expression)):
-                                    valid = False
-                                    break
-                                for statement_id, used_index in writer.vars.implicit:
-                                    if statement_id != id(statement) \
-                                            or writer.vars.implicit_name(statement, used_index) != name:
-                                        continue
-                                    if not isinstance(statement, (ir.Call, ir.TailCall)) \
-                                            or statement.target is None:
-                                        valid = False
-                                        break
-                                    target = emitter.resolve(
-                                        statement.target & 0xFFFFFF,
-                                        getattr(statement, "entry", None))[0]
-                                    arguments = [argument for argument in emitter.by_value(target)
-                                                 if argument[0] == "r" and argument[1] == used_index]
-                                    if len(arguments) != 1:
-                                        valid = False
-                                        break
-                                    kind = emitter.param_structs.get(target, {}).get(arguments[0][1])
-                                    if not state_pointer(kind) and not rom_param(kind):
-                                        valid = False
-                                        break
-                                    uses.append(kind)
-                                if not valid:
-                                    break
-                            if not valid:
-                                break
-                        if not valid or not uses or len(set(uses)) != 1:
-                            continue
-
-                        # (with no call to it the program makes known, nothing agrees: a function only a task,
-                        # an interrupt or a code slot enters keeps its numbers)
-                        entry_callers = callers.get(entry)
-                        if not entry_callers:
-                            continue
-                        kind = uses[0]
-                        if rom_param(kind):
-                            # (every caller passes a link of that kind, once its variables are typed by it)
-                            held_here = emitter.param_structs.setdefault(entry, {})
-                            held_here[index] = kind
-                            if all(rom_held(caller, statement, index) in (kind,) + tuple(memory.ROM_KIN.get(kind, ()))
-                                   for caller, statement in entry_callers):
-                                added = True
-                            else:
-                                del held_here[index]
-                                if not held_here:
-                                    del emitter.param_structs[entry]
-                            continue
-                        for caller, statement in entry_callers:
-                            previous = caller.current
-                            caller.current = statement
-                            try:
-                                caller_name = caller.implicit_value(index)
-                                held = caller.local_pointers.get(caller_name)
-                                if held is None:
-                                    held = caller.kept_pointer(index)
-                                if held is None and caller_name is not None \
-                                        and caller_name == caller.vars.entry_name(index):
-                                    # (the caller's own parameter, passed on as it came)
-                                    held = emitter.param_structs.get(caller.entry, {}).get(index)
-                            finally:
-                                caller.current = previous
-                            if held != kind:
-                                valid = False
-                                break
-                        if valid:
-                            emitter.param_structs.setdefault(entry, {})[index] = kind
-                            added = True
-                if not added:
-                    break
-
-        for writer in writers.values():
-            writer.retype()
-        # (a call a handback line types hands its pointer back into a variable of the caller's that has to be one
-        # of that kind: a variable the caller keeps as a number would get the pointer's bytes)
-        for writer in writers.values():
-            for block in writer.function.blocks.values():
-                for statement in block.statements + ([block.end] if block.end is not None else []):
-                    for index in sorted(writer.typed_handbacks(statement)):
-                        writer.current = statement
-                        name = writer.vars.def_name(statement, index)
-                        struct = writer.handed_struct(statement, index)
-                        if name is not None and writer.local_pointers.get(name) != struct:
-                            target = emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
-                            raise SystemExit(f"handback {emitter.names.get(target)} R{index}: "
-                                             f"{writer.function.name} keeps {name} as no pointer to {struct}")
+        state_signatures(emitter, writers, hints)
     if memory.DEVICE_PLACES:
         # the places of the board's devices the C keeps, the parameters and results among them (device_places.py): a
         # function some caller of which the C does not have takes and hands back addresses

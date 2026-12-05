@@ -53,7 +53,13 @@ def use_memory_map(names, arrays):
     memory.BUS_ONLY = []
     memory.BYTE_INDEXES = True
     memory.NAMED_BASES = {}
-    memory.STATE, memory.STATE_BLOCKS = None, ()    # (its RAM is the sound board's, which the V70 shares)
+    # the RAM it shares with the V70 as its state, one structure the C reaches through a pointer of the profile's
+    # name (game_profile.SOUND_STATE: sound->voice_modulation), its arrays of structures the structure's blocks
+    # (sound->voices[n]); None: each variable a macro over its address (SOUND_RAM8(NAME_ADDRESS))
+    memory.STATE = getattr(game_profile, "SOUND_STATE", None)
+    memory.STATE_MEMORY = "the RAM it shares"
+    memory.STATE_BLOCKS = tuple(sorted((first, f"{struct}s", struct, count) for struct, (first, count) in arrays.items())) \
+        if memory.STATE is not None else ()
     memory.NOTES = dict(game_profile.SOUND_NOTES)
     pointers.STRUCTS = dict(names.structs)
     pointers.PLAYERS = (0, 0, 0)

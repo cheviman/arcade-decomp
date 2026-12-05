@@ -140,6 +140,8 @@ SOUND_KINDS = {
     "sound_ram_addresses": "addresses of the shared RAM used as values (NAME_ADDRESS, VOICE_ADDRESS(n), 0xE100u)",
     "sound_table_addresses": "tables of the sound program's ROM reached through their address (instruments_ADDRESS)",
     "sound_page_links": "places worked out within a page of the shared RAM (IN_PAGE)",
+    "sound_pointer_conversions": "pointers the C keeps turned back into the address the original holds, or made "
+                                 "from one (address_of(voice), pointer_to(address), rom_pointer(address))",
 }
 if SOUND_MODEL:
     KINDS.update({kind: (what, None) for kind, what in SOUND_KINDS.items()})
@@ -395,6 +397,7 @@ def sound_model(source):
         "sound_ram_addresses": words(ram_names),
         "sound_table_addresses": words(table_names),
         "sound_page_links": re.compile(r"\b(?:LINKED|PAGE_ADD|IN_PAGE)\("),
+        "sound_pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at)\("),
     }
     patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
     numbers = re.compile(r"(?<!& )\b0x([0-9A-F]{4})u\b")

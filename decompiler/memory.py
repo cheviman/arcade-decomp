@@ -88,6 +88,8 @@ NAMED_BASES = {}
 STATE = None
 # (address, member, structure or None, count of structures or bytes) of the blocks of STATE's structure
 STATE_BLOCKS = ()
+# what STATE's structure is, as its static asserts say it (the sound program's: the RAM it shares)
+STATE_MEMORY = "the work RAM"
 # The board's plain memories (PLAIN_HARDWARE) as areas of the game's native video and sound layer, each one
 # structure the C reaches through a pointer, as STATE is the work RAM: {area of HARDWARE: (pointer, structure,
 # the C of the board's bytes it lays over)}, e.g. {"VIDEO": ("video", "video_ram", "s32_board.video_ram")}. Its
@@ -1461,9 +1463,9 @@ class Memory:
             raise SystemExit("the game's state has two places of one name: " +
                              ", ".join(sorted({name for name in names if names.count(name) > 1})))
         lines = laid_out(STATE, start, end, members)
-        lines += [f"_Static_assert(sizeof(struct {STATE}) == 0x{end - start:X}, \"struct {STATE} is the work RAM\");"]
+        lines += [f"_Static_assert(sizeof(struct {STATE}) == 0x{end - start:X}, \"struct {STATE} is {STATE_MEMORY}\");"]
         lines += [f"_Static_assert(offsetof(struct {STATE}, {member}) == 0x{address - start:X}, "
-                  f"\"{member} at its place in the work RAM\");" for address, _, _, member in blocks]
+                  f"\"{member} at its place in {STATE_MEMORY}\");" for address, _, _, member in blocks]
         return lines + [f"extern struct {STATE} *{STATE};"] + below_functions()
 
     def area_declarations(self):

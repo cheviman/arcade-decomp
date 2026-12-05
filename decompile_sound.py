@@ -46,6 +46,7 @@ from decompile import fewer_controls  # noqa: E402
 from decompile import fewer_write_backs  # noqa: E402
 from decompile import twin  # noqa: E402
 from decompile import source_files  # noqa: E402
+from decompile import state_signatures  # noqa: E402
 from decompile import write_sources  # noqa: E402
 from decompile import write_variables  # noqa: E402
 from decompiler import cleanup  # noqa: E402
@@ -433,6 +434,9 @@ def write_c(program, out_dir, variables_path=None):
                     raise SystemExit(f"DEVICE_NUMBERS: {built[entry].name} has other ways, which are not spread")
                 writers[entry] = emit.SoundWriter(emitter, built[entry], live_after[entry], fields[entry],
                                                   live_at_start[entry])
+    if memory.STATE is not None:
+        # the parameters and results that are pointers into the state, as the game's (decompile.py)
+        state_signatures(emitter, writers, hints)
     texts = {}
     problems = []
     for entry, writer in writers.items():
@@ -488,6 +492,7 @@ def write_c(program, out_dir, variables_path=None):
         + "\n".join(f"#define {name}_ADDRESS 0x{address:04X}u" for address, name in sorted(emitter.data_labels.items()))
         + "\n\n/* the sound program's structures in the shared RAM */\n"
         + "\n".join(emitter.layouts.declarations()) + "\n\n"
+        + ("\n".join(memory.NOTES.get("state", []) + named.state_declaration()) + "\n\n" if memory.STATE else "")
         + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
     write_sources(out_dir, files, texts, "sound.h", header=file_header)
     loaded = named.loaded_tables()
