@@ -52,6 +52,7 @@ from decompiler import context_masks  # noqa: E402
 from decompiler import constants  # noqa: E402
 from decompiler import counted_places  # noqa: E402
 from decompiler import dataflow  # noqa: E402
+from decompiler import device_places  # noqa: E402
 from decompiler import emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import jump_indexes  # noqa: E402
@@ -2338,6 +2339,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             target = emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
                             raise SystemExit(f"handback {emitter.names.get(target)} R{index}: "
                                              f"{writer.function.name} keeps {name} as no pointer to {struct}")
+    if memory.DEVICE_PLACES:
+        # the places of the board's devices the C keeps, the parameters and results among them (device_places.py): a
+        # function some caller of which the C does not have takes and hands back addresses
+        device_places.choose_all(emitter, writers, set(code_table(program, flow)) | set(signatures.OPEN)
+                                 | set(program.second_entries) | {RESET_ADDRESS})
     emitter.check_any_parameters()
     for entry, writer in writers.items():
         try:
@@ -2883,6 +2889,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             proj += named.area_definitions() + [""]
         if memory.DEVICE_NUMBERS:
             proj += named.device_table()
+        if memory.DEVICE_PLACES and memory.DEVICES:
+            proj += named.device_windows()
         if memory.HOST:
             def conversions(function):
                 """C lines converting each code field of the state's records through 'function'."""

@@ -38,6 +38,7 @@ from . import block_numbers
 from . import cpu
 from . import cprint
 from . import dataflow
+from . import device_places
 from . import floats
 from . import memory
 from . import pointers
@@ -1093,6 +1094,7 @@ class FunctionWriter:
             emitter.low_parts_used.add(self.entry)
         self.widths = self.vars.declarations()
         self.local_pointers = self.pointer_locals()
+        self.device_places = device_places.Places(self)
         self.pointer_names = self.typed_bases()
         # (and the parameters symbols.txt says point at a structure, though the function only puts an address
         # together from them: start_sequence's player, a field of which is IN_PAGE(player, 0x1Bu))
@@ -1413,6 +1415,9 @@ class FunctionWriter:
         value is a variable of its own, not the one the register held changed (variables.Variables)."""
         if state_tables.new_record(self, statement):
             return True    # (a number, then the state's record it picks: memory.STATE_SHIFTED_NUMBERS)
+        if memory.DEVICE_PLACES and isinstance(statement, ir.SetReg) \
+                and device_places.unit(statement.value) is not None:
+            return True    # (a number, then the place in the device it picks: memory.DEVICE_UNITS)
         if not (self.emitter.link_records or pointers.RECORD_VALUES or memory.ROM_QUEUES
                 or memory.ROM_OWN_POINTERS) or not isinstance(statement, ir.SetReg):
             return False
@@ -4455,6 +4460,9 @@ class FunctionWriter:
             device = self.named_device(field[2])
             if device is not None:
                 return f"{self.printer.names.device_reader}{bits}({device})", False, False
+            place = self.device_places.text(field[2]) if memory.DEVICE_PLACES else None
+            if place is not None:
+                return f"{memory.DEVICE_READ_AT}{bits}_at({place})", False, False    # (at a place of a device)
             return f"io_read{bits}({self.printer.any(field[2]).text})", False, False
         if field is not None and field[0] in pointers.REGIONS:
             # through a pointer into the ROM: a table with a name, or the data read straight
@@ -5712,6 +5720,9 @@ class FunctionWriter:
             kind = self.temp_kind(statement.temp) if memory.ROM_TEMPS else None
             if kind is not None:
                 return [f"{self.temp_name(statement.temp)} = {self.pointer_value(statement.value, kind)};"]
+            place = self.device_places.text(statement.value) if self.device_places.holds(statement) else None
+            if place is not None:
+                return [f"{self.temp_name(statement.temp)} = {place};"]    # (a place of a device)
             value = self.exact(statement.value) if statement.temp.bits == 1 else \
                 self.stored(statement.value, statement.temp.bits)
             return [f"{self.temp_name(statement.temp)} = {value};"]
@@ -5723,6 +5734,16 @@ class FunctionWriter:
             if low is not None:
                 # (a low part: what it writes, into a local; the global variable keeps the rest as it was)
                 return [f"{name} = {self.narrowed(low[1], self.widths.get(name, 32))};"]
+            if self.device_places.holds(statement):
+                # (a place of a device: moved by a number in place, or worked out)
+                changed = self.changed_in_place(statement, name)
+                value = device_places.unwrap(statement.value)
+                if changed is not None and isinstance(value, ir.Op) and value.name in ("add", "sub") \
+                        and isinstance(value.args[1], ir.Const):
+                    return [changed]
+                place = self.device_places.text(statement.value)
+                if place is not None:
+                    return [f"{name} = {place};"]
             number = block_numbers.definition(self, statement)
             if number is not None:
                 # (the number of a record of an array of the board's, which the variable holds without the shift)
@@ -5774,6 +5795,11 @@ class FunctionWriter:
                 if device is not None:
                     writer = memory.DEVICE_WRITE if memory.DEVICE_NUMBERS else "io_write"
                     return [f"{writer}{statement.bits}({device}, {self.stored(value, statement.bits)});"]
+                place = self.device_places.text(field[2]) if memory.DEVICE_PLACES else None
+                if place is not None:
+                    # (at a place of a device)
+                    return [f"{memory.DEVICE_WRITE_AT}{statement.bits}_at({place}, "
+                            f"{self.stored(value, statement.bits)});"]
                 return [f"io_write{statement.bits}({self.printer.any(field[2]).text}, "
                         f"{self.stored(value, statement.bits)});"]
             flags = self.flags_store(statement) if memory.ROM_QUEUES else None

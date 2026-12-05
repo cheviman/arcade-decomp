@@ -151,6 +151,9 @@ def configure():
     memory.HALF_AREAS = frozenset()
     memory.ARRAY_NAMES = frozenset()
     memory.DEVICE_NUMBERS = False
+    memory.DEVICE_PLACES = False
+    memory.DEVICES = ()
+    memory.DEVICE_UNITS = {}
 
 
 def build_functions(program):

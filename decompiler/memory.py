@@ -107,6 +107,18 @@ DEVICE_NUMBERS = False
 DEVICE_ENUM, DEVICE_NONE, DEVICE_TABLE, DEVICE_ADDRESS = "board_register", "NO_REGISTER", "board_register_addresses", \
     "device_address"
 DEVICE_READ, DEVICE_WRITE = "device_read", "device_write"
+# The places of the board's devices the C keeps (device_places.py): a variable that holds a place in a device holds
+# DEVICE_PLACE(DEVICE, offset), the device's number and the offset in it, and reaches it through device_read8_at(place),
+# device_write32_at(place, value)...; a register's place is register_place(NAME). DEVICES: (start, size, name) of
+# each device on the bus, in the order of their numbers (an enum DEVICE_PLACE_ENUM, from 1; the windows in
+# projection.c's DEVICE_WINDOWS); DEVICE_UNITS: (base, shift) -> the first device of a run of them that a number picks
+# as rotate(number, shift) | base (the screen's palette: (number << 19) | (number >> 13) | 0x600000), the next device
+# the next number's. Off: the bus's addresses, io_read8(address)...
+DEVICE_PLACES = False
+DEVICES = ()
+DEVICE_UNITS = {}
+DEVICE_PLACE_ENUM, DEVICE_PLACE_NONE, DEVICE_WINDOWS = "board_device", "NO_DEVICE", "board_device_windows"
+DEVICE_REGISTER_PLACE, DEVICE_READ_AT, DEVICE_WRITE_AT = "register_place", "device_read", "device_write"
 # the names the game's support header gives the board's plain memories' places (VIDEO_RAM, TEXT_LAYER): what
 # noise_report.py's board_places counts besides ram.h's
 BOARD_PLACE_NAMES = ()
@@ -1304,6 +1316,14 @@ class Memory:
         item = self.hardware.get(value)
         return item.name if item is not None else None
 
+    def device_windows(self):
+        """projection.c's lines for DEVICE_PLACES: where each device of the board is on its bus, and how many bytes."""
+        lines = [f"/* where each device of the board is on its bus and how many bytes it has, by its number (enum",
+                 f"   {DEVICE_PLACE_ENUM}): the only place it is */",
+                 f"const uint32_t {DEVICE_WINDOWS}[{DEVICE_PLACE_ENUM.upper()}_COUNT][2] =", "{", "\t{0, 0},"]
+        lines += [f"\t{{0x{start:0{ADDRESS_DIGITS}X}u, 0x{size:X}u}},    /* {name} */" for start, size, name in DEVICES]
+        return lines + ["};", f"const uint32_t {DEVICE_WINDOWS}_count = {DEVICE_PLACE_ENUM.upper()}_COUNT;", ""]
+
     def device_table(self):
         """projection.c's lines for DEVICE_NUMBERS: the address of each register of the board, by its number."""
         lines = [f"/* where each register of the board is on its bus, by its number (enum {DEVICE_ENUM}): the only",
@@ -1349,6 +1369,15 @@ class Memory:
             lines += [f"enum {DEVICE_ENUM}", "{", f"\t{DEVICE_NONE},"]
             lines += [f"\t{item.name}," for _address, item in sorted(self.hardware.items())]
             lines += [f"\t{DEVICE_ENUM.upper()}_COUNT", "};"]
+        if DEVICE_PLACES and DEVICES:
+            # (the devices by their numbers, a place in one DEVICE_PLACE(DEVICE, offset): where each is, projection.c's)
+            lines += ["",
+                      "/* the board's devices by their numbers: a place in one is DEVICE_PLACE(DEVICE, offset), read and",
+                      "   written through device_read8_at(place)...; where each is on the bus is projection.c's",
+                      f"   ({DEVICE_WINDOWS}), the only place it is */",
+                      f"enum {DEVICE_PLACE_ENUM}", "{", f"\t{DEVICE_PLACE_NONE},"]
+            lines += [f"\t{name}," for _start, _size, name in DEVICES]
+            lines += [f"\t{DEVICE_PLACE_ENUM.upper()}_COUNT", "};"]
         for address, item in sorted(self.hardware.items()) if not DEVICE_NUMBERS else ():
             lines.append(f"#define {item.name} 0x{address:0{ADDRESS_DIGITS}X}u")
         if self.board:
