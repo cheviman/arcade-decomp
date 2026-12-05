@@ -3352,6 +3352,9 @@ class FunctionWriter:
         if len(links) > 1 or held != struct:
             raise SystemExit(f"ROM_LINK_TABLES: {self.function.name}: {text}, a pointer to {held}, read as one to {struct}")
         others = [term for term in terms if term is not link]
+        moved = self.emitter.link_moves(self, text, struct, others, offset) if self.emitter.link_moves else None
+        if moved is not None:
+            return moved    # (the Z80's: a link moved by a 16-bit number of elements, z80/links.py)
         counts = [pointers.scaled_count(term, size) for term in others]
         if None in counts and offset % size == 0:
             counted = self.byte_counts(others, struct)
@@ -3807,6 +3810,10 @@ class FunctionWriter:
                 value = ir.op("add" if offset > 0 else "sub", (base, ir.Const(abs(offset), 32)), 32)
             else:
                 value = base
+        moved = self.emitter.link_moves(self, None, struct, [node], 0) if self.emitter.link_moves and not shift \
+            else None
+        if moved is not None:
+            return moved    # (the Z80's: a pointer the C keeps moved by a 16-bit number of elements, z80/links.py)
         return f"{self.pointer_from(struct)}({self.stored(value, 32)})"
 
     def ring_value(self, node, struct, shift):
@@ -7753,6 +7760,8 @@ class Emitter:
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
+        self.link_moves = None      # (writer, text, struct, terms, offset) -> the C of a link moved, or None: the
+        #                             Z80's moves by 16-bit numbers of elements (z80/links.py)
         self.link_records = {}      # kind -> [(member, offset, what, detail, count)]: the record kinds the loader
         #                             makes native records of (memory.ROM_LINK_RECORDS; pointers.LINK_RECORDS)
         self.link_mixed = {}        # (kind, link member) -> the number's name (memory.ROM_LINK_MIXED)

@@ -70,6 +70,7 @@ from z80 import analysis  # noqa: E402
 from z80 import emit  # noqa: E402
 from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
+from z80 import links  # noqa: E402
 from z80 import pairs  # noqa: E402
 from z80 import queues  # noqa: E402
 
@@ -316,6 +317,8 @@ def write_c(program, out_dir, variables_path=None):
     built, failures = build_functions(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:04X} {failures[0][1]}")
+    # (the reads of a table through a function, written in the caller: game_profile.SOUND_TABLE_READERS)
+    links.inline_reads(built, program, disassemble.load_names(SYMBOLS, REGISTERS))
     flow = analyse(program, built)
     found = signatures.compute(flow)
     if memory.STATE_QUEUE_PAIRS:
@@ -427,6 +430,7 @@ def write_c(program, out_dir, variables_path=None):
     emitter.data_labels = {address: name for address, name in data_names.items() if address not in named.tables}
     emitter.code_labels = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "code"}
     emitter.comments = dict(known.comments)
+    links.set_up(emitter, known)    # (its tables of links: game_profile.SOUND_LINK_TABLES)
     entries_by_name = {name: entry for entry, name in names.items()}
     unknown = sorted({function for function, _ in known.params if function not in entries_by_name}
                      | {function for function, spot, _ in known.locals if function not in entries_by_name})
@@ -537,6 +541,7 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit(f"STATE_SLOTS: {function} keeps no pointer to {kind} on its stack")
     if memory.STATE_ENTRY_OFFSETS and not emitter.param_offsets:
         raise SystemExit("STATE_ENTRY_OFFSETS: no parameter comes in past the start of its record")
+    links.check_used(emitter, texts)
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
     # the reports of the sound program's source go beside the build; those of another copy, with it
@@ -568,7 +573,8 @@ def write_c(program, out_dir, variables_path=None):
             file_header("tables.c", "the tables the sound program reads by name, which the board sets"
                         + (", and where its registers are" if memory.DEVICE_NUMBERS else ""))
             + "#include \"sound.h\"\n\n"
-            + ("\n".join(memory.table_registry(loaded, 4, "sound")) + "\n" if loaded else "")
+            + ("\n".join(memory.table_registry(loaded, 4, "sound") + links.registry(emitter, loaded)) + "\n"
+               if loaded else "")
             + ("\n" + "\n".join(named.device_table()) if memory.DEVICE_NUMBERS else ""),
             encoding="ascii")
     left = sum(len(block.statements) for function in built.values() for block in function.blocks.values())

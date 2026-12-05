@@ -86,6 +86,8 @@ def use_memory_map(names, arrays):
     # and its parameters that come in past their record's start (SOUND_ENTRY_OFFSETS: the voice at its chip_channel),
     # on with the walks they take that from (STATE_WALK_RECORDS)
     memory.STATE_ENTRY_OFFSETS = memory.STATE_WALK_RECORDS = getattr(game_profile, "SOUND_ENTRY_OFFSETS", False)
+    # its tables of 16-bit links as arrays of pointers (SOUND_LINK_TABLES: z80/links.py)
+    memory.ROM_LINK_TABLES = frozenset(getattr(game_profile, "SOUND_LINK_TABLES", ()))
     memory.STATE_BLOCKS = tuple(sorted((first, f"{struct}s", struct, count) for struct, (first, count) in arrays.items())) \
         if memory.STATE is not None else ()
     memory.NOTES = dict(game_profile.SOUND_NOTES)
