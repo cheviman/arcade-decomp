@@ -63,6 +63,7 @@ from decompiler import expressions  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import preserved  # noqa: E402
 from decompiler import signatures  # noqa: E402
+from decompiler import state_arrays  # noqa: E402
 from decompiler import stack  # noqa: E402
 from decompiler import structure  # noqa: E402
 from v60 import ir  # noqa: E402
@@ -395,6 +396,7 @@ def write_c(program, out_dir, variables_path=None):
         if struct not in known.structs:
             raise SystemExit(f"sound_symbols.txt: array of '{struct}', which is no struct")
     emit.use_memory_map(known, arrays)
+    state_arrays.use(known)    # (the state's arrays of values the C keeps typed pointers into)
     entries_by_name = {name: entry for entry, name in names.items()}
     hints = {}
     for (function, register), struct in known.param_structs.items():
@@ -536,6 +538,7 @@ def write_c(program, out_dir, variables_path=None):
     if memory.STATE_PAGE_SLOTS and not emitter.page_slots_used:
         raise SystemExit("STATE_PAGE_SLOTS: no stack slot keeps a pointer's page")
     emit.host_links.check(emitter)    # (each link of memory.STATE_HOST_LINKS read and stored as a pointer)
+    state_arrays.check(texts.values())    # (memory.STATE_VALUE_ARRAYS: a pointer into each of its arrays)
     for function, kind in sorted(memory.ROM_TEMPS - emitter.temps_used):
         raise SystemExit(f"SOUND_TEMPS: {function} has no temporary that is a pointer to {kind}")
     for function, kind in sorted(memory.STATE_SLOTS - emitter.slots_used):
