@@ -192,14 +192,17 @@ def from_zeros(writer, address, dest, count, largest, unit, downward, ends):
                 and found[4] + more <= found[3]:
             return [fill] + from_table(writer, memory.ZERO_BLOCK[1], ("low bytes", f"&{memory.array_place(rest, 16)}"),
                                        ir.Const(more, count.bits), more, unit, 0, ends)
-    line = f"{helper}({writer.address_argument(dest)}, " \
-           f"{writer.exact(ir.Const(zeros, count.bits) if more else count)}, 0u)"
+    # (into a device's places: the helper takes the place and gives back the place past the fill, device_places.py)
+    place = writer.device_places.move_place(dest)
+    line = (f"{helper}_at({place}, " if place is not None else f"{helper}({writer.address_argument(dest)}, ") \
+        + f"{writer.exact(ir.Const(zeros, count.bits) if more else count)}, 0u)"
     syncs = writer.call_syncs(helper, line)
     if not more:
         return [f"{line};"] + syncs
     if syncs:
         stop(writer, "a clear of a record's bytes that goes on past the block of zeros")
-    return from_table(writer, memory.ZERO_BLOCK[1], line, ir.Const(more, count.bits), more, unit, 0, ends)
+    return from_table(writer, memory.ZERO_BLOCK[1], ("place", line) if place is not None else line,
+                      ir.Const(more, count.bits), more, unit, 0, ends)
 
 
 def from_table(writer, address, dest, count, largest, unit, downward, ends):
@@ -238,11 +241,20 @@ def values(writer, text, width, dest, count, unit, downward, ends):
     """copy_table's line: the values 'width' bytes wide that 'count' units from the table 'text' are. 'dest' is an
     address, or the C of one that is even as the units are (where a fill ends), or ("low bytes", C of a pointer into
     an array of bytes of a memory of HALF_AREAS) for copy_table_low_bytes."""
-    if isinstance(dest, tuple):
+    at = ""
+    if isinstance(dest, tuple) and dest[0] == "low bytes":
         if width != 2 or unit != 2 or downward or ends:
             stop(writer, f"a copy from {text} into an array of bytes of something other than halfwords")
         return [f"copy_table_low_bytes({dest[1]}, {text}, {writer.exact(count)});"]
-    place = dest if isinstance(dest, str) else writer.address_argument(dest)
+    if isinstance(dest, tuple):    # ("place", the C of a device's place where a fill ends)
+        place, at = dest[1], "_at"
+    elif isinstance(dest, str):
+        place = dest
+    else:
+        found = writer.device_places.move_place(dest)
+        place, at = (found, "_at") if found is not None else (writer.address_argument(dest), "")
+    if at and (width != unit or downward):
+        stop(writer, f"a copy from {text} into a device's places of other values than its units, or down")
     if downward and (width != 2 or unit != 2 or ends):
         stop(writer, f"a copy down from {text} of something other than halfwords, or whose end the code reads")
     if width != unit:
@@ -253,7 +265,7 @@ def values(writer, text, width, dest, count, unit, downward, ends):
             if width < unit or base is not None or offset % 2:
                 stop(writer, f"a copy from {text}, whose values are not its units, to a place that may not take them")
         count = ir.Const(count.value * unit // width, 32)
-    helper = "copy_table_backward" if downward else "copy_table"
+    helper = ("copy_table_backward" if downward else "copy_table") + at
     line = f"{helper}({place}, {text}, {writer.exact(count)});"
     syncs = writer.call_syncs(helper, line)
     return [f"{writer.register_set(27)} = {line}" if 27 in ends else line] + syncs

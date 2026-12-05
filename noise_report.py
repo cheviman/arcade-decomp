@@ -339,7 +339,9 @@ def memory_model(source):
         # and the work RAM's addresses the C prints as numbers (the tasks' stacks, places in the blocks)
         counts["ram_addresses"] += sum(start <= int(value, 16) < end for value in numbers.findall(code))
         # and the board's memories' (a place in the video RAM)
-        counts["board_places"] += sum(memory.plain_hardware(int(value, 16)) for value in numbers.findall(code))
+        # (but projection.c's: the board's side, where the devices' windows have their addresses)
+        if path.name != "projection.c":
+            counts["board_places"] += sum(memory.plain_hardware(int(value, 16)) for value in numbers.findall(code))
     return counts, patterns
 
 

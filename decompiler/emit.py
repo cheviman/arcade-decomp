@@ -4453,6 +4453,9 @@ class FunctionWriter:
                 return (f"{item.name}[{register}]" if size == 1 else f"{item.name}[{register} / {size}u]"), item.signed, False
             field = ("rom", 0, address, 0, None)
         if self.half_bus(key):
+            place = self.device_places.text(address) if memory.DEVICE_PLACES else None
+            if place is not None:
+                return f"{memory.DEVICE_READ_AT}{bits}_at({place})", False, False    # (at a place of a device)
             return f"io_read{bits}({self.printer.any(address).text})", False, False
         if field is not None and field[0] == "io":
             # through a pointer into a device of the board: the bus, at the address the code works out (a
@@ -5739,7 +5742,7 @@ class FunctionWriter:
                 changed = self.changed_in_place(statement, name)
                 value = device_places.unwrap(statement.value)
                 if changed is not None and isinstance(value, ir.Op) and value.name in ("add", "sub") \
-                        and isinstance(value.args[1], ir.Const):
+                        and any(isinstance(arg, ir.Const) for arg in value.args[value.name == "sub":]):
                     return [changed]
                 place = self.device_places.text(statement.value)
                 if place is not None:
@@ -5785,7 +5788,12 @@ class FunctionWriter:
             value = statement.value
             field = self.fields.get(id(statement))
             if self.half_bus(id(statement)):
-                # (a memory of a byte for each halfword through an address the C keeps no pointer for: the bus)
+                # (a memory of a byte for each halfword through an address the C keeps no pointer for: the bus, at
+                # a device's place where the address is one)
+                place = self.device_places.text(statement.address) if memory.DEVICE_PLACES else None
+                if place is not None:
+                    return [f"{memory.DEVICE_WRITE_AT}{statement.bits}_at({place}, "
+                            f"{self.stored(value, statement.bits)});"]
                 return [f"io_write{statement.bits}({self.printer.any(statement.address).text}, "
                         f"{self.stored(value, statement.bits)});"]
             if field is not None and field[0] == "io":
@@ -6568,6 +6576,9 @@ class FunctionWriter:
             typed = self.typed_array_fill(dest, size.value, length2, self.fill_register())
             if typed is not None:
                 return typed
+            place = self.device_places.move_place(dest)
+            if place is not None:    # (into a device's places, device_places.py)
+                return f"set_{unit}_at({place}, {self.exact(length2)}, {self.fill_register()});"
             return f"set_{unit}({self.address_argument(dest)}, {self.exact(length2)}, {self.fill_register()});"
         return None
 
@@ -6602,7 +6613,10 @@ class FunctionWriter:
 
     def address_argument(self, node):
         """C for what a helper takes as an address: a constant one by its name, or as a place in the work
-        RAM or one of the board's memories (WORK_RAM + 0x8000u), even with low bits all zero."""
+        RAM or one of the board's memories (WORK_RAM + 0x8000u), even with low bits all zero. A variable that holds
+        a device's place is none (device_places.py: the helpers that take one are the _at ones)."""
+        if not isinstance(node, ir.Const) and self.device_places.places and self.device_places.text(node) is not None:
+            raise EmitError(f"{self.function.name}: a device's place where a helper takes an address")
         if isinstance(node, ir.Const):
             named = self.emitter.address_text(node.value)
             if named is not None:
