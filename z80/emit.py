@@ -20,6 +20,7 @@ the block moves print as calls of that header, the ports by the names sound_symb
 from decompiler import cprint
 from decompiler import emit
 from decompiler import memory
+from decompiler import pointers
 from v60 import ir
 
 SHARED_RAM = (0xE000, 0x10000)
@@ -71,6 +72,8 @@ def use_memory_map(names, arrays):
     memory.STATE_HELD_MOVES = getattr(game_profile, "SOUND_HELD_MOVES", False)
     # ... and its parameters that type each other in a cycle (SOUND_PARAM_CYCLES: start_sound, take_sound_command)
     memory.STATE_PARAM_CYCLES = getattr(game_profile, "SOUND_PARAM_CYCLES", False)
+    # ... and its fills as fill_block calls (SOUND_FILLS)
+    memory.STATE_FILLS = getattr(game_profile, "SOUND_FILLS", False)
     # its stack slots that keep a pointer to a record of the state's (SOUND_STATE_SLOTS: (function, kind), the voice
     # PUSH HL keeps across a loop's body)
     memory.STATE_SLOTS = frozenset(getattr(game_profile, "SOUND_STATE_SLOTS", ()))
@@ -171,12 +174,134 @@ class SoundPrinter(emit.Printer):
         return super().bitwise(node)
 
 
+def same_value(first, second, statements, at):
+    """True when 'first' and 'second' hold the same value at statements[at]: the same node, or a stack slot the
+    block set from the other with nothing setting either between."""
+    if first == second:
+        return True
+    for slot, other in ((first, second), (second, first)):
+        if not isinstance(slot, ir.Stack):
+            continue
+        for back in range(at - 1, -1, -1):
+            statement = statements[back]
+            if isinstance(statement, ir.SetStack) and statement.offset == slot.offset:
+                return statement.value == other and isinstance(other, (ir.Reg, ir.Const))
+            if isinstance(other, ir.Reg) and isinstance(statement, ir.SetReg) and statement.index == other.index:
+                return False
+            if isinstance(statement, (ir.Call, ir.Effect)):
+                return False
+    return False
+
+
 class SoundWriter(emit.FunctionWriter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.printer = SoundPrinter(self)
+        self.fills = {}         # id of a fill's move_block -> its fill_block (memory.STATE_FILLS)
+        self.filled = set()     # ids of the stores those fills start with
+
+    def written_statements(self, node):
+        statements = super().written_statements(node)
+        if memory.STATE_FILLS:
+            for at in range(1, len(statements)):
+                fill = self.fill(statements, at)
+                if fill is not None:
+                    self.fills[id(statements[at])] = fill
+                    self.filled.add(id(statements[at - 1]))
+        return statements
+
+    def fill(self, statements, at):
+        """The fill_block for statements[at - 1:at + 1] when they are a fill: a store of a byte, then a move_block that
+        starts at it and writes up from the byte after, of a constant count; or None."""
+        store, move = statements[at - 1], statements[at]
+        if not isinstance(store, ir.Store) or store.bits != 8 \
+                or not (isinstance(move, ir.Effect) and move.name == "move_block"):
+            return None
+        source, destination, count, upward = move.args
+        if not isinstance(count, ir.Const) or not count.value or upward != ir.Const(1, 1) \
+                or not same_value(source, store.address, statements, at):
+            return None
+        if isinstance(source, ir.Const):
+            if destination != ir.Const(source.value + 1, source.bits):
+                return None
+        elif not (isinstance(destination, ir.Op) and destination.name == "add"
+                  and destination.args[1] == ir.Const(1, destination.bits)
+                  and same_value(destination.args[0], source, statements, at)):
+            return None
+        length = count.value + 1
+        text = self.typed_fill_text(source, length, self.stored(store.value, 8))
+        if text is not None:
+            self.emitter.fills_used.append(self.function.name)
+            slot = destination.args[0] if isinstance(destination, ir.Op) else None
+            if isinstance(slot, ir.Stack):
+                # (the slot that only held the start for the move: PUSH HL, POP DE in clear_player)
+                kept = [statement for statement in statements[:at] if isinstance(statement, ir.SetStack)
+                        and statement.offset == slot.offset]
+                read = any(isinstance(node, ir.Stack) and node.offset == slot.offset
+                           for block in self.function.blocks.values() for statement in block.statements
+                           if statement is not move
+                           for expression in ir.statement_expressions(statement) for node in ir.walk(expression))
+                if kept and not read:
+                    self.filled.add(id(kept[-1]))
+        return text
+
+    def place_at(self, source, offset):
+        """The node of 'source' moved on by 'offset' bytes."""
+        if isinstance(source, ir.Const):
+            return ir.Const((source.value + offset) & 0xFFFF, source.bits)
+        return ir.Op("add", (source, ir.Const(offset, source.bits)), source.bits) if offset else source
+
+    def typed_fill_text(self, source, length, value):
+        """fill_block of 'length' bytes from 'source' with 'value', as what it covers (or None)."""
+        whole = self.typed_lvalue(source, length)
+        if whole is not None:
+            place, _, is_array = whole
+            return f"fill_block({place if is_array else '&' + place}, {value}, sizeof {place});"
+        records = sorted({size for size in pointers.STRUCTS.values() if size}, reverse=True)
+        for size in records:
+            # whole elements of an array
+            if length % size or length == size:
+                continue
+            first, last = self.typed_lvalue(source, size), self.typed_lvalue(self.place_at(source, length - size), size)
+            if first is None or last is None or first[1] != last[1] or first[1][0] != "struct":
+                continue
+            head, _, index = first[0].rpartition("[")
+            tail, _, end = last[0].rpartition("[")
+            if not head or head != tail or not index.endswith("]") or not end.endswith("]"):
+                continue
+            try:
+                if int(end[:-1], 0) - int(index[:-1], 0) + 1 != length // size:
+                    continue
+            except ValueError:
+                continue
+            return f"fill_block(&{first[0]}, {value}, {length // size}u * sizeof {first[0]});"
+        for size in records:
+            # a record's bytes from its start through a member
+            if size <= length:
+                continue
+            record = self.typed_lvalue(source, size)
+            if record is None or record[1][0] != "struct":
+                continue
+            pointer, prefix = (record[0][1:], record[0][1:] + "->") if record[0].startswith("*") \
+                else ("&" + record[0], record[0] + ".")
+            for width in (1, 2):
+                member = self.typed_lvalue(self.place_at(source, length - width), width)
+                if member is not None and member[0].startswith(prefix):
+                    path = member[0][len(prefix):]
+                    return f"fill_block({pointer}, {value}, offsetof(struct {record[1][1]}, {path}) + sizeof {member[0]});"
+            # (bytes past its last member too: clear_player's 31, through playlist_high and 15 the program never uses)
+            return f"fill_block({pointer}, {value}, 0x{length:X}u);"
+        if isinstance(source, ir.Const) and memory.STATE is not None and source.value == memory.WORK_RAM[0] \
+                and length < memory.WORK_RAM[1] - memory.WORK_RAM[0]:
+            # the state's bytes from its start
+            return f"fill_block({memory.STATE}, {value}, 0x{length:X}u);"
+        return None
 
     def statement(self, statement):
+        if id(statement) in self.filled:
+            return []
+        if id(statement) in self.fills:
+            return [self.fills[id(statement)]]
         if isinstance(statement, ir.Store):
             target = self.memory(statement.address, statement.bits, id(statement))
             if target is not None and target[2]:
@@ -243,6 +368,7 @@ class SoundEmitter(emit.Emitter):
         self.ports = dict(ports)
         self.saved_locals = True
         self.reroll = True    # copy_sample_page's 256 LDI in a row
+        self.fills_used = []    # functions with a fill as a fill_block (memory.STATE_FILLS)
         self.flow = None
 
     def restores_current(self, entry):

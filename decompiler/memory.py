@@ -482,6 +482,11 @@ STATE_HELD_MOVES = False
 # such once the closure of decompile.state_signatures is done and any whose uses or callers do not hold up dropped,
 # until the rest hold. False: the closure's alone, which only grows
 STATE_PARAM_CYCLES = False
+# True: the Z80's fills of the state (a store of a byte, then a move_block from it to the byte after: LD (HL),0
+# and LDIR with DE = HL + 1) are one fill_block of what they cover, typed: the thing they fill whole, whole elements of
+# an array, a record's bytes from its start through a member, the state's from its start (the sound program's
+# sound_reset, clear_player). False: the store and move_block(source, destination, count, 1)
+STATE_FILLS = False
 # the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
 # entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
 # race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",
