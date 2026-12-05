@@ -490,6 +490,11 @@ STATE_FILLS = False
 # True: a stack slot of memory.STATE_SLOTS that keeps a pointer's page (p & FF00, p into a paged record: ld l,0 then
 # PUSH HL) keeps the record's start, a pointer to it (the sound program's step_player). False: the number
 STATE_PAGE_SLOTS = False
+# (function, pair): a register pair the function takes that holds a 256-byte queue of the state's (its page: a paged
+# record) and the index of a place in it (its low byte), that the function and its callers hand on: the queue and
+# the index apart, a pointer and a byte (z80/queues.py: the sound program's MIDI queues, DE). Empty: the pair
+# whole, a number
+STATE_QUEUE_PAIRS = frozenset()
 # the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
 # entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
 # race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",

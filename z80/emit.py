@@ -22,6 +22,7 @@ from decompiler import emit
 from decompiler import memory
 from decompiler import pointers
 from v60 import ir
+from z80 import queues
 
 SHARED_RAM = (0xE000, 0x10000)
 PROGRAM_ROM = (0x0000, 0xA000)
@@ -138,6 +139,9 @@ def page_step_pairs(names, arrays):
 
 class SoundNames(emit.Names):
     def memory(self, load):
+        found = queues.place(self.writer, load)    # (a MIDI queue's byte: memory.STATE_QUEUE_PAIRS)
+        if found is not None:
+            return found
         found = super().memory(load)
         if found is not None:
             return found
@@ -162,6 +166,12 @@ class SoundPrinter(emit.Printer):
         super().__init__(writer)
         self.names = SoundNames(writer)
         self.addressing = False    # printing the address of a memory access (SoundWriter.address)
+
+    def emit(self, node):
+        found = queues.compared(self.writer, node)    # (a MIDI queue compared with one: memory.STATE_QUEUE_PAIRS)
+        if found is not None:
+            return cprint.Value(found, cprint.EQUALITY, True, "int")
+        return super().emit(node)
 
     def bitwise(self, node):
         name, args, bits = node.name, node.args, node.bits

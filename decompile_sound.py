@@ -71,6 +71,7 @@ from z80 import emit  # noqa: E402
 from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
 from z80 import pairs  # noqa: E402
+from z80 import queues  # noqa: E402
 
 SYMBOLS = ROOT / "sound_symbols.txt"
 ROM_SET = ROOT / "rom"
@@ -167,6 +168,12 @@ def configure():
     pairs.SLOT_WEBS = frozenset(getattr(game_profile, "SOUND_SLOT_WEBS", ()))
     # and the split bytes that hold the pair's on every way into a block not put back there (SOUND_PAIRS_ACROSS_BLOCKS)
     pairs.SAME_ACROSS_BLOCKS = getattr(game_profile, "SOUND_PAIRS_ACROSS_BLOCKS", False)
+    # the pairs that hold a queue of the state's and the place in it (SOUND_QUEUE_PAIRS: z80/queues.py), whose queue
+    # is a register of its own
+    memory.STATE_QUEUE_PAIRS = frozenset(getattr(game_profile, "SOUND_QUEUE_PAIRS", ()))
+    if memory.STATE_QUEUE_PAIRS:
+        cpu.use(queues.profile(cpu.Z80))
+        REGISTERS[queues.NAME] = queues.QUEUE
 
 
 def build_functions(program):
@@ -311,6 +318,13 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:04X} {failures[0][1]}")
     flow = analyse(program, built)
     found = signatures.compute(flow)
+    if memory.STATE_QUEUE_PAIRS:
+        # the queue and the index apart (z80/queues.py), and the data flow solved again over what that leaves
+        queues.split(built, flow, dict(program.names), memory.STATE_QUEUE_PAIRS)
+        recovered = flow.conditions_recovered
+        flow = analyse(program, built)
+        flow.conditions_recovered += recovered
+        found = signatures.compute(flow)
     names = dict(program.names)
     for entry, function_name in names.items():
         if not IDENTIFIER.match(function_name):
@@ -318,6 +332,8 @@ def write_c(program, out_dir, variables_path=None):
     # a pair the function writes a byte at a time: its bytes as variables of their own (but a pointer to a paged
     # record a param line types, with SOUND_PAGE_STEPS)
     whole = emit.page_step_pairs(disassemble.load_names(SYMBOLS, REGISTERS), load_arrays(SYMBOLS))
+    for function_name in queues.TRANSFORMED:
+        whole[function_name] = set(whole.get(function_name, ())) | {queues.PAIR}
     for entry, function in built.items():
         pairs.split(function, flow, found[entry], whole.get(names[entry], ()))
     if pairs.SAME_ACROSS_BLOCKS and not pairs.SAME_USED:
@@ -356,6 +372,8 @@ def write_c(program, out_dir, variables_path=None):
         knownbits.simplify(function, found[entry], signatures.CONTEXT, results_of_calls)
         expressions.simplify_function(function)
         pairs.tidy_bytes(function, after)
+        if memory.STATE_QUEUE_PAIRS:
+            queues.tidy(function)
         live_after[entry] = after
         live_at_start[entry] = start
 
@@ -398,7 +416,7 @@ def write_c(program, out_dir, variables_path=None):
                if hit[0] == "global"]
     data_names = {address: symbol.name for address, symbol in program.symbols.items()
                   if symbol.kind in ("data", "jumps")}
-    named = memory.Memory(known, memory.accesses_of(built.values()) + through, data_names)
+    named = memory.Memory(known, queues.outside(memory.accesses_of(built.values())) + through, data_names)
     cprint.PORT_NAMES = dict(known.ports)
 
     always = {entry: set(summary.always) for entry, summary in flow.summaries.items()}
@@ -455,6 +473,9 @@ def write_c(program, out_dir, variables_path=None):
     if memory.STATE is not None:
         # the parameters and results that are pointers into the state, as the game's (decompile.py)
         state_signatures(emitter, writers, hints)
+        if memory.STATE_QUEUE_PAIRS:
+            # (a queue a function only compares with one, which its callers hand as pointers: z80/queues.py)
+            queues.type_params(emitter, writers)
     texts = {}
     problems = []
     for entry, writer in writers.items():
