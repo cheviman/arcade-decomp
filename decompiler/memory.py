@@ -122,6 +122,18 @@ ARRAY_INDEXES = {}
 # with BOARD_POINTERS, the helpers of the C over a pointer into an array of BOARD_BLOCKS: a fill of its halfwords as
 # fill_halfwords(cell, count, value), the low half of its address as LINK_OF(video->text_layer, cell)
 BOARD_ARRAY_HELPERS = False
+# of the areas of BOARD_AREAS, those whose memory keeps one byte for each halfword of address, on its low lane (the
+# link board's, 800000-800FFF, is s32_board.comm_ram[0x800]): an address's place in the area's bytes is half its
+# offset. An array of BOARD_BLOCKS there is of bytes (an "elements" kind of 8 bits), a value every two addresses: a
+# 16-bit write there keeps the value's low byte (link->bytes[n] = (uint8_t)value), a 16-bit read gives 0xFF00 and
+# the byte ((0xFF00u | link->bytes[n])), and an odd address is no value of it (the bus reads FF there and drops a
+# write: a name of symbols.txt there stays a register of the board)
+HALF_AREAS = frozenset()
+# the arrays of BOARD_BLOCKS (their members) whose values symbols.txt names: each name is the number of its value, in
+# an enum of the array's (link->bytes[LINK_BOARD_ERROR]); without it a name inside an array stops the decompile
+ARRAY_NAMES = frozenset()
+# address -> name of the values of the arrays of ARRAY_NAMES that symbols.txt names (Memory fills it)
+array_names = {}
 
 
 def board_arrays():
@@ -129,9 +141,20 @@ def board_arrays():
     return tuple(block for block in BOARD_BLOCKS if block[2] in pointers.ELEMENTS)
 
 
+def half_kind(kind):
+    """True for an "elements" kind of the arrays of a memory of HALF_AREAS (a byte every two addresses)."""
+    return any(block[2] == kind and hardware_area(block[0]) in HALF_AREAS for block in board_arrays())
+
+
+def half_kinds():
+    return frozenset(kind for kind in pointers.ELEMENTS if half_kind(kind))
+
+
 def element_bytes(kind):
-    """The bytes of a value of the "elements" kind 'kind' (pointers.ELEMENTS: u16, s32...)."""
-    return int(re.search(r"[0-9]+", pointers.ELEMENTS[kind]).group()) // 8
+    """The bytes of the original's addresses a value of the "elements" kind 'kind' takes (pointers.ELEMENTS: u16,
+    s32...): its own, and twice those in a memory of HALF_AREAS, where its byte is on the low lane of a halfword."""
+    own = int(re.search(r"[0-9]+", pointers.ELEMENTS[kind]).group()) // 8
+    return own * 2 if half_kind(kind) else own
 
 
 def array_access(address, bits):
@@ -157,10 +180,19 @@ def array_value(address, bits=None):
     when given; None where no value of one starts there."""
     for start, member, kind, count in board_arrays():
         size = element_bytes(kind)
+        # (a byte of a memory of HALF_AREAS: read or written as its halfword too)
+        widths = (8, 16) if half_kind(kind) else (size * 8,)
         if start <= address < start + size * count and not (address - start) % size \
-                and (bits is None or bits == size * 8):
+                and (bits is None or bits in widths):
             return start, member, kind, count, (address - start) // size
     return None
+
+
+def half_access(address, bits):
+    """True for an access of 16 bits at the constant 'address' of a value of an array of a memory of HALF_AREAS (its
+    byte, as the bus has it: the low byte written, 0xFF00 and the byte read)."""
+    found = array_value(address, bits)
+    return found is not None and bits == 16 and half_kind(found[2])
 
 
 def array_place(address, bits=None):
@@ -169,7 +201,8 @@ def array_place(address, bits=None):
     if found is None:
         return None
     start, member, _kind, _count, number = found
-    index = ARRAY_INDEXES[member](number) if member in ARRAY_INDEXES else f"0x{number:X}" if number > 9 else str(number)
+    index = ARRAY_INDEXES[member](number) if member in ARRAY_INDEXES else array_names[address] \
+        if address in array_names else f"0x{number:X}" if number > 9 else str(number)
     return f"{block_owner(start)}->{member}[{index}]"
 
 
@@ -934,8 +967,15 @@ class Memory:
         self.add_unnamed(self.hardware, widths["hardware"],
                          lambda address: f"{hardware_area(address)}_{address:0{ADDRESS_DIGITS}X}")
         # the board's plain memories: variables of the board, not registers
+        # (an odd address of a memory of HALF_AREAS holds no byte of it: a name there stays a register)
         self.board = {address: self.hardware.pop(address) for address in list(self.hardware)
-                      if plain_hardware(address)}
+                      if plain_hardware(address) and not (hardware_area(address) in HALF_AREAS and address & 1)}
+        # the values of an array of ARRAY_NAMES that symbols.txt names: the numbers of the array's values
+        array_names.clear()
+        for address in sorted(self.board):
+            found = array_value(address)
+            if found is not None and found[1] in ARRAY_NAMES:
+                array_names[address] = self.board.pop(address).name
         for address in board_indexed & set(self.board):
             self.board[address].indexed = True
         for address, item in self.board.items():
@@ -1397,6 +1437,12 @@ class Memory:
                     if inside:
                         raise SystemExit(f"BOARD_BLOCKS: the array {member} has names of symbols.txt inside it: " +
                                          ", ".join(inside))
+                    named = sorted((place, name) for place, name in array_names.items()
+                                   if address <= place < address + size * count)
+                    if named:
+                        # (the values symbols.txt names: their numbers, which the C indexes the array by)
+                        lines += [f"enum {struct}_{member} {{"] + \
+                            [f"\t{name} = 0x{(place - address) // size:X}," for place, name in named] + ["};", ""]
                     ctype = pointers.element_ctype(block_struct, self.layouts.TYPES)
                     blocks.append((address, size * count, f"{ctype} {member}[0x{count:X}];", member))
                     continue
@@ -1406,6 +1452,15 @@ class Memory:
                                      f"(LANE_AREAS)")
                 blocks.append((address, pointers.STRUCTS[block_struct] * count,
                                f"struct {block_struct} {member}" + (f"[{count}]" if count > 1 else "") + ";", member))
+            if area in HALF_AREAS:
+                # (a byte for each halfword of address: the arrays of bytes there are all it keeps, each laid out at
+                # half its offset, its bytes as many as its values)
+                if items:
+                    raise SystemExit(f"HALF_AREAS: {', '.join(item.name for item in items)} of {pointer} outside its "
+                                     "arrays of bytes (BOARD_BLOCKS)")
+                blocks = [(start + (address - start) // 2, size // 2, text, member)
+                          for address, size, text, member in blocks]
+                end = start + (end - start) // 2
             members = item_members(items, blocks, end)
             if area in LANE_AREAS:
                 members = byte_lanes(members, items)

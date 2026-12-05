@@ -1333,6 +1333,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     pointers.BOARD_STRUCTS = set(known.board_structs)
     # the program ROM's arrays of plain values a pointer walks, and its tables of records by name
     pointers.ELEMENTS = dict(known.arrays)
+    # (a byte of an array of a memory that keeps one for each halfword of address, memory.HALF_AREAS: two of the
+    # original's addresses a value, its byte at the first)
+    for kind in memory.half_kinds():
+        pointers.STRUCTS[kind] = memory.element_bytes(kind)
     pointers.UNALIGNED = set(known.unaligned)    # (of those, the ones at addresses not a multiple of their width)
     pointers.RECORD_TABLES = dict(known.record_tables)
     pointers.STATE_RECORDS = rom_copies.state_records(program.symbols, known)
@@ -1513,6 +1517,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     pointers.BOARD_ARRAY_PLACES = tuple(
         (start, start + memory.element_bytes(kind) * count, kind, memory.element_bytes(kind))
         for start, _member, kind, count in memory.board_arrays()) if memory.BOARD_POINTERS else ()
+    pointers.HALF_KINDS = memory.half_kinds() if memory.BOARD_POINTERS else frozenset()
     typing = pointers.Program(built, flow, found,
                               {entry: call_results(function, found, flow) for entry, function in built.items()},
                               signatures.CONTEXT, known.targets, hints, site_hints, scoped_targets, families,
@@ -1586,6 +1591,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"BOARD_AREAS: {area} is no plain memory of the board (PLAIN_HARDWARE)")
     for area in sorted(memory.LANE_AREAS - set(memory.BOARD_AREAS)):
         raise SystemExit(f"LANE_AREAS: {area} is no area of BOARD_AREAS")
+    for area in sorted(memory.HALF_AREAS - set(memory.BOARD_AREAS)):
+        raise SystemExit(f"HALF_AREAS: {area} is no area of BOARD_AREAS")
+    for area in sorted(memory.HALF_AREAS & memory.LANE_AREAS):
+        raise SystemExit(f"HALF_AREAS: {area} is in LANE_AREAS too")
     for address, member, struct, count in memory.BOARD_BLOCKS:
         area = memory.hardware_area(address)
         if area not in memory.BOARD_AREAS:
@@ -1597,13 +1606,26 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             # (an array of plain values in a memory of lanes: each its word, so of 16 bits)
             raise SystemExit(f"BOARD_BLOCKS: {member} is an array of values of {size * 8} bits in a memory of 16-bit "
                              "words in the host's order (LANE_AREAS)")
+        if area in memory.HALF_AREAS and (struct not in pointers.ELEMENTS or size != 2):
+            # (a byte for each halfword of address: only arrays of bytes, a value every two addresses)
+            raise SystemExit(f"BOARD_BLOCKS: {member} is no array of bytes, in a memory of a byte for each halfword "
+                             "(HALF_AREAS)")
         if address + size * count > next(end for start, end, name in memory.HARDWARE if name == area):
             raise SystemExit(f"BOARD_BLOCKS: {member} runs past the end of {area}")
     for member in sorted(set(memory.ARRAY_INDEXES) - {block[1] for block in memory.board_arrays()}):
         raise SystemExit(f"ARRAY_INDEXES: {member} is no array of BOARD_BLOCKS")
+    for member in sorted(memory.ARRAY_NAMES - {block[1] for block in memory.board_arrays()}):
+        raise SystemExit(f"ARRAY_NAMES: {member} is no array of BOARD_BLOCKS")
+    for member in sorted(memory.ARRAY_NAMES & set(memory.ARRAY_INDEXES)):
+        raise SystemExit(f"ARRAY_NAMES: {member} has its numbers from ARRAY_INDEXES already")
     if memory.DEVICE_NUMBERS and not memory.CODE_FIELDS:
         raise SystemExit("DEVICE_NUMBERS: projection.c keeps the registers' addresses, and only CODE_FIELDS writes it")
     emitter.ram_fields = set()
+    # (the variables symbols.txt gives a kind of the arrays of a memory of a byte for each halfword, memory.HALF_AREAS:
+    # the only pointers into one the C keeps; any other place there stays on the bus, as the memory test's bytes)
+    emitter.half_pointers = {(function, known.params.get((function, register))) for (function, register), struct
+                             in known.param_structs.items() if struct in pointers.HALF_KINDS} \
+        | {(key[0], known.locals[key]) for key, struct in known.local_structs.items() if struct in pointers.HALF_KINDS}
 
     def state_target(kind):
         # (a link into the state: to the start of one of its structures, or of an object of a family, whose

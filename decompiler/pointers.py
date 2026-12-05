@@ -120,6 +120,9 @@ BASE_KINDS = {}
 # the arrays of values of the board's areas the C keeps typed pointers into (memory.BOARD_POINTERS): (start, end,
 # kind, bytes a value); an address of a value there is a pointer of that kind, where it starts (decompile.py)
 BOARD_ARRAY_PLACES = ()
+# of those, the kinds of a memory that keeps a byte for each halfword of address (memory.HALF_AREAS): a pointer of
+# one moved off its value (past it, or back to the odd address before it) is a place on the bus there, a device's
+HALF_KINDS = frozenset()
 # what the page of a structure's address plus a 16-bit link points at, where it is not the same structure:
 # the objects of a screen are in the page of its block (0x200400-0x207FFF, 0x210400-0x217FFF)
 PAGE_LINK_KINDS = {}
@@ -527,6 +530,10 @@ def merge(a, b):
                 found[index] = structure
         elif other is not None and all(rom_records_kind(either) or either == ("rom", 0) for either in (kind, other)):
             found[index] = ("rom", 0)    # into the program ROM either way: two kinds of record, or one and other data
+        elif other is not None and HALF_KINDS and {kind[0], other[0]} - HALF_KINDS == {"io"}:
+            # (a value of a memory of a byte for each halfword on one, the bus on the other: the bus, as the network
+            # check's R12 reaches the link board's memory)
+            found[index] = ("io", 0)
     return found
 
 
@@ -548,6 +555,8 @@ def gather(a, b):
             found[index] = CONFLICT if other[0] == "global" else other
         elif old[:2] == kind[:2] and old[0] in STRUCTS:
             found[index] = old[:2]    # one structure, of two families: of none
+        elif HALF_KINDS and {old[0], kind[0]} - HALF_KINDS == {"io"}:
+            found[index] = ("io", 0)    # (a value of a memory of a byte for each halfword, and the bus: the bus)
         else:
             found[index] = CONFLICT
     return found
@@ -960,6 +969,8 @@ def access(address, state, zeros=None):
     if kind is None or kind[0] in ("global", "const", "to", "rel") or kind[0] in REGIONS or kind == OFFSET:
         return None
     offset = signed(kind[1] + displacement)
+    if kind[0] in HALF_KINDS and not 0 <= offset < STRUCTS[kind[0]]:
+        return "io", 0, address, 0, None    # (off a value of a memory of a byte for each halfword: the bus)
     if 0 <= offset < STRUCTS[kind[0]]:
         return in_field_array(kind[0], offset, base, kind[1], family_of(kind))
     found = below(kind[0], offset)

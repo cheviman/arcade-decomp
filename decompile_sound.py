@@ -148,6 +148,8 @@ def configure():
     # (the main program's board: its memories as areas and its registers by number; the sound board's are its own)
     memory.BOARD_AREAS = {}
     memory.LANE_AREAS = frozenset()
+    memory.HALF_AREAS = frozenset()
+    memory.ARRAY_NAMES = frozenset()
     memory.DEVICE_NUMBERS = False
 
 

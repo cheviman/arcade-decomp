@@ -554,6 +554,8 @@ class Names:
             composed = self.writer.composed_read(load.address, load.bits, id(load))
             if composed is not None:
                 return composed, False
+        if found is not None and self.writer.half_access(load.address, load.bits, id(load)):
+            return f"(0xFF00u | {found[0]})", False    # (a byte of a memory of HALF_AREAS read as its halfword)
         return found[:2] if found is not None else None
 
     def board_register(self, address):
@@ -673,6 +675,15 @@ class Printer(cprint.Printer):
                 if near is not None:
                     return cprint.Value(f"{near[0]}_ADDRESS + 0x{near[1]:X}u", cprint.ADD, True, "u32")
                 self.writer.emitter.raw_addresses.setdefault(node.value, set()).add(self.writer.function.name)
+        if memory.HALF_AREAS and isinstance(node, ir.Op) and node.name == "trunc" and node.bits <= 8:
+            load = node.args[0]
+            while isinstance(load, ir.Op) and load.name in ("zext", "fits"):
+                load = load.args[0]
+            if isinstance(load, ir.Load) and self.writer.half_access(load.address, load.bits, id(load)):
+                # (only the low byte of a halfword of a memory of HALF_AREAS: its byte)
+                found = self.writer.memory(load.address, load.bits, id(load))
+                if found is not None:
+                    return cprint.Value(found[0], cprint.PRIMARY, node.bits == 8, "int")
         if memory.BOARD_ARRAY_HELPERS and memory.array_kinds():
             if isinstance(node, ir.Op) and node.name == "trunc" and node.bits == 16:
                 arg = node.args[0]
@@ -1670,7 +1681,8 @@ class FunctionWriter:
                     found.setdefault(name, set()).add(field[0])
         self.current = writing
         kinds = {name: next(iter(structs)) for name, structs in found.items()
-                 if len(structs) == 1 and name not in mixed and name not in excluded and name is not None}
+                 if len(structs) == 1 and name not in mixed and name not in excluded and name is not None
+                 and not self.half_unnamed(name, next(iter(structs)))}
         if memory.TYPED_POINTERS:
             definitions, other_definitions = {}, set()
             pointed = {}    # name -> where each of its definitions leaves it pointing, by pointers.py's notes
@@ -1721,6 +1733,8 @@ class FunctionWriter:
                         or not held <= memory.array_kinds() or all(steps):
                     continue
                 kind = held.pop()
+                if self.half_unnamed(name, kind):
+                    continue
                 size = memory.element_bytes(kind)
                 if all(value.args[1].value % size == 0 if step else place[1] % size == 0
                        for value, place, step in zip(values, places, steps)):
@@ -1734,7 +1748,7 @@ class FunctionWriter:
                 for value in self.params:
                     name = self.vars.entry_name(value[1]) if value[0] == "r" else None
                     place = entering.get(value[1]) if name is not None else None
-                    if place is None or place[0] not in memory.array_kinds() \
+                    if place is None or place[0] not in memory.array_kinds() or self.half_unnamed(name, place[0]) \
                             or place[1] % memory.element_bytes(place[0]) or name != self.emitter.param_name(
                                 self.entry, value) or name in kinds or name in mixed or name in excluded \
                             or name in other_definitions:
@@ -4333,6 +4347,37 @@ class FunctionWriter:
             return found
         return f"{memory.ROM_MACRO}{bits}({self.exact(address)})", False, False
 
+    def half_access(self, address, bits, key):
+        """True for an access of 16 bits to a value of an array of a memory that keeps a byte for each halfword of
+        address (memory.HALF_AREAS), at its constant address or through a pointer into the array: memory() gives the
+        byte's place, which a write keeps the value's low byte in and a read gives as 0xFF00 and the byte."""
+        if bits != 16 or not memory.HALF_AREAS:
+            return False
+        value = memory.constant_address(address)
+        field = self.fields.get(key)
+        if value is None and field is not None and field[0] == "global":
+            value = memory.constant_address(field[1])
+        if value is not None:
+            return memory.half_access(value, bits)
+        return field is not None and field[0] in pointers.ELEMENTS and memory.half_kind(field[0]) \
+            and not self.half_bus(key)
+
+    def half_bus(self, key):
+        """True for an access to a value of an array of a memory of a byte for each halfword (memory.HALF_AREAS)
+        through an address that is no pointer the C keeps into it (the link board's memory through the network
+        check's R12, the memory test's bytes): the bus, as the original reaches it (io_read8...)."""
+        field = self.fields.get(key) if memory.HALF_AREAS else None
+        if field is None or field[0] not in pointers.ELEMENTS or not memory.half_kind(field[0]) \
+                or isinstance(field[2], ir.Const):
+            return False
+        kept = self.kept_node(field[2])
+        return kept is None or kept[1] != field[0]
+
+    def half_unnamed(self, name, kind):
+        """True for a variable a pointer of the kind of a memory of a byte for each halfword (memory.HALF_AREAS) would
+        type, where symbols.txt gives it none: the address the original holds, the bus's."""
+        return memory.half_kind(kind) and (self.function.name, name) not in self.emitter.half_pointers
+
     def table_read(self, address, bits, key):
         """For a read of a table the game loads: (its name, how many bytes of it from its start the read can
         reach at most or None where nothing bounds it, its length or None where symbols.txt gives none, why it
@@ -4402,6 +4447,8 @@ class FunctionWriter:
                 register = self.printer.any(read).text
                 return (f"{item.name}[{register}]" if size == 1 else f"{item.name}[{register} / {size}u]"), item.signed, False
             field = ("rom", 0, address, 0, None)
+        if self.half_bus(key):
+            return f"io_read{bits}({self.printer.any(address).text})", False, False
         if field is not None and field[0] == "io":
             # through a pointer into a device of the board: the bus, at the address the code works out (a
             # register by its name where that address is one)
@@ -5128,6 +5175,8 @@ class FunctionWriter:
         """(C, signed) for an access of 'bits' to a field: by the name of the family's own field when the
         function's object is accessed, or the structure's; a name that holds exactly those bytes first."""
         struct, offset, base, base_offset, _ = field[:5]
+        if bits == 16 and memory.HALF_AREAS and struct in pointers.ELEMENTS and memory.half_kind(struct):
+            bits = 8    # (the halfword of a byte of a memory of HALF_AREAS: the byte, as memory() has it)
         index = field[5] if len(field) > 5 else None
         element_number = field[6] if len(field) > 6 else None    # (an element of a field that is an array)
         after = field[7] if len(field) > 7 else None    # ((struct, member): the records that follow a record of it)
@@ -5714,6 +5763,10 @@ class FunctionWriter:
         if isinstance(statement, ir.Store):
             value = statement.value
             field = self.fields.get(id(statement))
+            if self.half_bus(id(statement)):
+                # (a memory of a byte for each halfword through an address the C keeps no pointer for: the bus)
+                return [f"io_write{statement.bits}({self.printer.any(statement.address).text}, "
+                        f"{self.stored(value, statement.bits)});"]
             if field is not None and field[0] == "io":
                 # (through a pointer into a device of the board: the bus, at the address the code works out, or
                 # a register by its name where that address is one)
@@ -5728,6 +5781,9 @@ class FunctionWriter:
                 return flags    # (a queue's link and the bits beside it)
             target = self.memory(statement.address, statement.bits, id(statement))
             address = memory.constant_address(statement.address)
+            if target is not None and self.half_access(statement.address, statement.bits, id(statement)):
+                # (a halfword written to a byte of a memory of HALF_AREAS: the byte keeps its low one)
+                return [f"{target[0]} = {self.stored(statement.value, 8)};"]
             if target is not None and target[2] and (address is None or not memory.bus_only(address, statement.bits)):
                 if self.code_field(id(statement), statement.address):
                     # a code field holds a function's number: a constant is its name, anything else its number
@@ -6049,7 +6105,9 @@ class FunctionWriter:
                                           or inner.index in self.scratch_context):
             width = self.widths.get(self.register_read(inner)[0], 32)
         elif isinstance(inner, ir.Load):
-            width = inner.bits
+            # (the halfword of a byte of a memory of HALF_AREAS cut to its low byte: the byte itself)
+            width = 8 if self.half_access(inner.address, inner.bits, id(inner)) and value is not inner \
+                else inner.bits
         else:
             width = 32
         if bits < width < 32:
@@ -7476,6 +7534,9 @@ class Emitter:
         return self.register_names.get(index, register_name(index))
 
     param_structs = {}     # entry -> {register: structure}: the parameters that are C pointers
+    # (function, variable) of the ones symbols.txt gives a kind of a memory of a byte for each halfword
+    # (memory.HALF_AREAS): the only pointers into one the C keeps
+    half_pointers = set()
     param_offsets = {}     # entry -> {register: offset}: of those, the ones the V70 passes that far into the record
     result_structs = {}    # entry -> structure: the result that is a C pointer
 
