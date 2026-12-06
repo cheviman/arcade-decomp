@@ -72,6 +72,7 @@ from z80 import emit  # noqa: E402
 from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
 from z80 import links  # noqa: E402
+from z80 import pair_accesses  # noqa: E402
 from z80 import pairs  # noqa: E402
 from z80 import queues  # noqa: E402
 
@@ -176,6 +177,9 @@ def configure():
     # the pairs that hold a queue of the state's and the place in it (SOUND_QUEUE_PAIRS: z80/queues.py), whose queue
     # is a register of its own
     memory.STATE_QUEUE_PAIRS = frozenset(getattr(game_profile, "SOUND_QUEUE_PAIRS", ()))
+    # the 16-bit places it reads and writes a byte at a time through a pair, as one access (SOUND_PAIR_ACCESSES:
+    # z80/pair_accesses.py)
+    memory.STATE_PAIR_ACCESSES = frozenset(getattr(game_profile, "SOUND_PAIR_ACCESSES", ()))
     if memory.STATE_QUEUE_PAIRS:
         cpu.use(queues.profile(cpu.Z80))
         REGISTERS[queues.NAME] = queues.QUEUE
@@ -323,6 +327,8 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:04X} {failures[0][1]}")
     # (the reads of a table through a function, written in the caller: game_profile.SOUND_TABLE_READERS)
     links.inline_reads(built, program, disassemble.load_names(SYMBOLS, REGISTERS))
+    # ... and the two byte accesses of a 16-bit place through a pair as one (memory.STATE_PAIR_ACCESSES)
+    joined = pair_accesses.apply(built, disassemble.load_names(SYMBOLS, REGISTERS))
     flow = analyse(program, built)
     found = signatures.compute(flow)
     if memory.STATE_QUEUE_PAIRS:
@@ -341,6 +347,9 @@ def write_c(program, out_dir, variables_path=None):
     whole = emit.page_step_pairs(disassemble.load_names(SYMBOLS, REGISTERS), load_arrays(SYMBOLS))
     for function_name in queues.TRANSFORMED:
         whole[function_name] = set(whole.get(function_name, ())) | {queues.PAIR}
+    # ... and the pair a joined access reaches a page's record through (memory.STATE_PAIR_ACCESSES): a pointer
+    for entry, pair in pair_accesses.page_pairs(joined):
+        whole[names[entry]] = set(whole.get(names[entry], ())) | {pair}
     for entry, function in built.items():
         pairs.split(function, flow, found[entry], whole.get(names[entry], ()))
     if pairs.SAME_ACROSS_BLOCKS and not pairs.SAME_USED:

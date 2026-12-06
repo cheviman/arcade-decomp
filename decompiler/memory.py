@@ -515,6 +515,10 @@ STATE_BYTE_WALKS = False
 # as a pointer of the line's kind, inside the function too (the sound program's load_fm_patch: register_list,
 # patch_data). False: a handback line is of a register the function both takes and hands back
 RESULT_HANDBACKS = False
+# the sound program's 16-bit places (a variable's name, or STRUCT.FIELD) the Z80 reads and writes a byte at a time
+# through a register pair with nothing between, as one 16-bit access of the pair (z80/pair_accesses.py:
+# engine_sweep_position, a sequence player's position and playlist). Empty: two byte accesses
+STATE_PAIR_ACCESSES = frozenset()
 # a register set to a constant reads as that constant where a block after its block reads or writes memory at it
 # (the register alone the address), when every way into that block holds the same one (expressions.
 # propagate_constants: the sound program's skip_midi_data_screen_N, whose HL holds &screen_N_midi_read for both
