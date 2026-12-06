@@ -507,6 +507,10 @@ STATE_HOST_LINK_OFFSETS = False
 # the sound program's LDIRs from its ROM's data (bytes a pointer the C keeps points at: a sound set of part_templates)
 # into the start of a record of the state's arrays, as copies (z80/rom_moves.py: move_from_rom). False: move_block
 STATE_ROM_MOVES = False
+# the sound program's variables that walk bytes over an array of 16-bit values of the state (a constant address
+# in the array, then one added at a time, read only as the address of a store of a byte: CC 50's bend_byte) as
+# a byte offset into the array, their stores set_halfword_byte (z80/byte_walks.py). False: addresses
+STATE_BYTE_WALKS = False
 # a register set to a constant reads as that constant where a block after its block reads or writes memory at it
 # (the register alone the address), when every way into that block holds the same one (expressions.
 # propagate_constants: the sound program's skip_midi_data_screen_N, whose HL holds &screen_N_midi_read for both

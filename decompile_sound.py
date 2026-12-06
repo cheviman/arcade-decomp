@@ -547,6 +547,7 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit("STATE_PAGE_SLOTS: no stack slot keeps a pointer's page")
     emit.host_links.check(emitter)    # (each link of memory.STATE_HOST_LINKS read and stored as a pointer)
     emit.rom_moves.check(emitter)    # (memory.STATE_ROM_MOVES: a move from the ROM's data written as a copy)
+    emit.byte_walks.check(emitter)    # (memory.STATE_BYTE_WALKS: a store into halfwords by a byte offset)
     if memory.INDEX_SWITCHES and not emitter.word_switches:
         raise SystemExit("SOUND_INDEX_SWITCHES: no switch on the index of a 16-bit jump table")
     if memory.INDEX_SWITCHES:

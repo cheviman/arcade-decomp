@@ -23,6 +23,7 @@ from decompiler import memory
 from decompiler import pointers
 from decompiler import state_arrays
 from v60 import ir
+from z80 import byte_walks
 from z80 import host_links
 from z80 import queues
 from z80 import rom_moves
@@ -86,6 +87,9 @@ def use_memory_map(names, arrays):
     memory.STATE_HOST_LINK_OFFSETS = getattr(game_profile, "SOUND_HOST_LINK_OFFSETS", False)
     # ... and its LDIRs from its ROM's data into the state as copies (SOUND_ROM_MOVES: move_from_rom)
     memory.STATE_ROM_MOVES = getattr(game_profile, "SOUND_ROM_MOVES", False)
+    # ... and its walks of bytes over an array of 16-bit values as byte offsets into it (SOUND_BYTE_WALKS:
+    # set_halfword_byte, z80/byte_walks.py)
+    memory.STATE_BYTE_WALKS = getattr(game_profile, "SOUND_BYTE_WALKS", False)
     # ... and its switches on an address read out of a jump table on the index instead (SOUND_INDEX_SWITCHES:
     # playlist_command's command, its table read by read_table_word in its place, z80/links.inline_reads)
     memory.INDEX_SWITCHES = getattr(game_profile, "SOUND_INDEX_SWITCHES", False)
@@ -338,6 +342,9 @@ class SoundWriter(emit.FunctionWriter):
             return []
         if id(statement) in self.fills:
             return [self.fills[id(statement)]] + self.fill_links.get(id(statement), [])    # (state_arrays.pair_stores: none)
+        walked = byte_walks.statement(self, statement)    # (a byte offset into halfwords: memory.STATE_BYTE_WALKS)
+        if walked is not None:
+            return walked
         linked = host_links.store(self, statement)
         if linked is not None:
             return linked
