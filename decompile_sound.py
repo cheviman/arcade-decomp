@@ -170,6 +170,9 @@ def configure():
     pairs.SLOT_WEBS = frozenset(getattr(game_profile, "SOUND_SLOT_WEBS", ()))
     # and the split bytes that hold the pair's on every way into a block not put back there (SOUND_PAIRS_ACROSS_BLOCKS)
     pairs.SAME_ACROSS_BLOCKS = getattr(game_profile, "SOUND_PAIRS_ACROSS_BLOCKS", False)
+    # a register's constant the address of memory reads and writes in the blocks after its block too
+    # (SOUND_CONSTANTS_ACROSS: memory.CONSTANTS_ACROSS)
+    memory.CONSTANTS_ACROSS = getattr(game_profile, "SOUND_CONSTANTS_ACROSS", False)
     # the pairs that hold a queue of the state's and the place in it (SOUND_QUEUE_PAIRS: z80/queues.py), whose queue
     # is a register of its own
     memory.STATE_QUEUE_PAIRS = frozenset(getattr(game_profile, "SOUND_QUEUE_PAIRS", ()))
@@ -357,6 +360,7 @@ def write_c(program, out_dir, variables_path=None):
             registers.add(returned[1])
         arguments[entry] = registers
     whole = set()
+    across = 0    # (memory reached at a constant held across blocks: memory.CONSTANTS_ACROSS)
     live_after = {}
     live_at_start = {}
     for entry, function in built.items():
@@ -374,12 +378,15 @@ def write_c(program, out_dir, variables_path=None):
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
         knownbits.simplify(function, found[entry], signatures.CONTEXT, results_of_calls)
+        across += getattr(function, "addresses_across", 0)
         expressions.simplify_function(function)
         pairs.tidy_bytes(function, after)
         if memory.STATE_QUEUE_PAIRS:
             queues.tidy(function)
         live_after[entry] = after
         live_at_start[entry] = start
+    if memory.CONSTANTS_ACROSS and not across:
+        raise SystemExit("SOUND_CONSTANTS_ACROSS: no memory reached at a constant held across blocks")
 
     # the names: variables, tables, structures and ports of sound_symbols.txt, on the Z80's memory map
     known = disassemble.load_names(SYMBOLS, REGISTERS)

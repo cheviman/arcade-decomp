@@ -905,24 +905,48 @@ def scaled(value):
 
 def propagate_constants(function, call_results, context):
     """Inside each block, a register set to a constant reads as that constant until something writes it
-    (a call that hands it back, an effect, or the global context registers after any call). Returns how
-    many reads changed."""
+    (a call that hands it back, an effect, or the global context registers after any call). With
+    memory.CONSTANTS_ACROSS, a constant the register holds at the end of every block that leads to a block
+    (blocks_in_order's order: a loop's way back says nothing is known) is the address of that block's reads and
+    writes of memory at the register alone. Returns how many reads changed."""
     changed = 0
-    for block in function.blocks.values():
+    across = memory.CONSTANTS_ACROSS
+    order, predecessors = blocks_in_order(function) if across else (list(function.blocks), {})
+    out = {}
+    for label in order:
+        block = function.blocks[label]
         known = {}
+        inherited = {}    # (the constants held on every way in: memory.CONSTANTS_ACROSS)
+        sources = predecessors.get(label, [])
+        if across and label != function.entry and sources and all(source in out for source in sources):
+            inherited = {index: value for index, value in out[sources[0]].items()
+                         if all(out[source].get(index) == value for source in sources[1:])}
 
         def change(node, known=known):
             if isinstance(node, ir.Reg) and node.index in known:
                 return known[node.index]
             return None
+
+        def at_address(node, inherited=inherited):
+            if isinstance(node, ir.Load) and isinstance(node.address, ir.Reg) and node.address.index in inherited:
+                return ir.Load(inherited[node.address.index], node.bits)
+            return None
         for statement in block.statements:
             before = repr(statement)
+            if inherited:
+                ir.map_statement(statement, at_address)
+                if isinstance(statement, ir.Store) and isinstance(statement.address, ir.Reg) \
+                        and statement.address.index in inherited:
+                    statement.address = inherited[statement.address.index]
+                if repr(statement) != before:
+                    function.addresses_across = getattr(function, "addresses_across", 0) + 1
             if known:
                 ir.map_statement(statement, change)
                 ir.map_statement(statement, simplify_node)
             if repr(statement) != before:
                 changed += 1
             if isinstance(statement, ir.SetReg):
+                inherited.pop(statement.index, None)
                 if isinstance(statement.value, ir.Const):
                     known[statement.index] = statement.value
                 else:
@@ -930,6 +954,7 @@ def propagate_constants(function, call_results, context):
             elif isinstance(statement, ir.Call):
                 for index in set(call_results.get(id(statement), ())) | set(context):
                     known.pop(index, None)
+                    inherited.pop(index, None)
             elif isinstance(statement, ir.Effect):
                 for index in (27, 28) if statement.name in ("move_string", "move_bits_down", "move_bits_up", "search_bytes") else ():
                     known.pop(index, None)
@@ -945,13 +970,38 @@ def propagate_constants(function, call_results, context):
                         known.pop(register.value + 1, None)
                 for index in context:
                     known.pop(index, None)
+                if inherited and statement.name not in ("z80_block", "z80_cycles"):
+                    inherited.clear()    # (an effect other than the Z80's time passing may write any register)
         if known:
             before = repr(block.end)
             ir.map_statement(block.end, change)
             ir.map_statement(block.end, simplify_node)
             if repr(block.end) != before:
                 changed += 1
+        out[label] = {**inherited, **known}
     return changed
+
+
+def blocks_in_order(function):
+    """(the labels of the function's blocks, each reached from its entry before the blocks it leads to but by a loop's
+    way back, reverse postorder, then those not reached; {label: the labels of the blocks that lead to it})."""
+    blocks = function.blocks
+    predecessors = {}
+    for label, block in blocks.items():
+        for successor in block.successors():
+            predecessors.setdefault(successor, []).append(label)
+    order, seen, stack = [], {function.entry}, [(function.entry, iter(blocks[function.entry].successors()))]
+    while stack:
+        label, children = stack[-1]
+        child = next(children, None)
+        if child is None:
+            order.append(label)
+            stack.pop()
+        elif child not in seen and child in blocks:
+            seen.add(child)
+            stack.append((child, iter(blocks[child].successors())))
+    order.reverse()
+    return order + [label for label in blocks if label not in seen], predecessors
 
 
 def constants_after(statement, known, call_results, context):
