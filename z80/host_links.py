@@ -3,9 +3,9 @@
 """
 Name:        host_links.py
 Description: the sound program's state variables that hold a record's address as typed pointers in a host part
-Version:     0.1.0
+Version:     0.2.0
 Created:     05-12-2026
-Modified:    05-12-2026
+Modified:    06-12-2026
 Author:      Sebastian Toyos
 
 The state is struct sound over the board's shared RAM (memory.STATE, "sound"); the C reaches its bytes as
@@ -14,7 +14,10 @@ a u16 that holds the address of a struct voice of sound->voices[30]). The C keep
 struct sound_host, reached through the pointer sound_host (sound_host->next_voice), and the bytes in struct
 sound stay the board's: sound_project / sound_unproject (src/sound/host.c) put the pointer's address into them
 and take it back. LINKS maps the address of each link to (name, struct, offset); configure fills it from
-memory.STATE_HOST_LINKS, the rest reads and writes through it.
+memory.STATE_HOST_LINKS, the rest reads and writes through it. With memory.STATE_HOST_ROM_LINKS a link may hold a
+place of a table of the program's data instead (engine_sweep_position at E784, a place of engine_sweep_revs, whose
+elements sound_symbols.txt names as its target): a const pointer into the table, &engine_sweep_revs[0x268] for its
+constant addresses; ROM maps those links' addresses to their table.
 """
 from decompiler import cprint
 from decompiler import memory
@@ -22,14 +25,19 @@ from decompiler import pointers
 from v60 import ir
 
 LINKS = {}    # address -> (name, struct, offset) of each link
+ROM = {}      # address -> (table, address, count) of each link into a table of the program's data
+TYPES = {}    # kind -> the C type of its elements, for those links' kinds
 
 
 def configure(names, arrays):
     """Fills LINKS from memory.STATE_HOST_LINKS: for each name, the one variable of that name whose target
     names.targets types as a record of an array of the state, maybe OFFSET bytes into it with
     memory.STATE_HOST_LINK_OFFSETS (the type text is uPOINTER_BITS, the target's struct is in arrays), else
-    SystemExit; LINKS[address] = (name, struct, offset)."""
+    SystemExit; LINKS[address] = (name, struct, offset). With memory.STATE_HOST_ROM_LINKS, a target that is the
+    elements of one table of the program's data with a count (rom_table) too: ROM[address] = that table, and the
+    guard: at least one such link, else SystemExit."""
     LINKS.clear()
+    ROM.clear()
     for name in sorted(memory.STATE_HOST_LINKS):
         addresses = [address for address, (variable, _) in names.variables.items() if variable == name]
         if len(addresses) != 1:
@@ -37,17 +45,45 @@ def configure(names, arrays):
         address = addresses[0]
         target = names.targets.get(("global", address))
         kind = pointers.link_kind(target[0]) if target is not None else None
+        table = rom_table(names, kind[0]) if memory.STATE_HOST_ROM_LINKS and target is not None \
+            and len(kind) == 2 and not kind[1] and kind[0] not in arrays else None
         if (names.variables[address][1] != f"u{pointers.POINTER_BITS}"
-                or target is None or len(kind) != 2 or kind[0] not in arrays):
+                or target is None or len(kind) != 2 or (kind[0] not in arrays and table is None)):
             raise SystemExit(f"SOUND_HOST_LINKS: {name} is no u{pointers.POINTER_BITS} that sound_symbols.txt "
-                             f"types as a record of an array of the state")
+                             f"types as a record of an array of the state" + (
+                                 " or as the elements of one table of the program's data with a count"
+                                 if memory.STATE_HOST_ROM_LINKS else ""))
         struct, offset = kind
+        if table is not None:
+            ROM[address] = table
+            TYPES[struct] = pointers.element_ctype(struct, pointers.Layouts.TYPES)
+            LINKS[address] = (name, struct, 0)
+            continue
         if offset and not memory.STATE_HOST_LINK_OFFSETS:
             raise SystemExit(f"SOUND_HOST_LINKS: {name} is no u{pointers.POINTER_BITS} that sound_symbols.txt "
                              f"types as a record of an array of the state")
         if not 0 <= offset < pointers.STRUCTS[struct]:
             raise SystemExit(f"SOUND_HOST_LINKS: {name} points {offset:X} bytes into a {struct}, past its end")
         LINKS[address] = (name, struct, offset)
+    if memory.STATE_HOST_ROM_LINKS and not ROM:
+        raise SystemExit("SOUND_HOST_ROM_LINKS: no link holds a place of a table of the program's data")
+
+
+def rom_table(names, kind):
+    """(name, address, count) of the one table of the program's data whose elements are 'kind' (symbols.txt: a
+    table line with that type and a count, NAME[COUNT]: names.record_tables), or None."""
+    found = [(table, address, names.counts[address]) for address, (table, element) in names.record_tables.items()
+             if element == kind and address in names.counts]
+    return found[0] if len(found) == 1 and kind in pointers.ELEMENTS else None
+
+
+def rom_place(writer, name, address, value):
+    """The C for the constant address 'value' a link into a table of the program's data (ROM[address]) is
+    stored: &table[n], or the table at its start; another address raises SystemExit."""
+    table, first, count = ROM[address]
+    if not first <= value < first + count:
+        raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: {name} stored from {value:04X}, out of {table}")
+    return table if value == first else f"&{table}[{number(value - first)}]"
 
 
 def host(name):
@@ -96,6 +132,9 @@ def store(writer, statement):
         raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: a store of {statement.bits} bits at "
                          f"{address:04X} over {found[0][1]}")
     _, name, struct, offset = found[0]
+    if address in ROM and isinstance(statement.value, ir.Const):
+        writer.emitter.host_links_used.add((name, "store"))
+        return [f"{host(name)} = {rom_place(writer, name, address, statement.value.value)};"]
     text = writer.pointer_value(statement.value, struct, -offset)
     if text.startswith(("pointer_to(", "record_in_page(", "rom_pointer(")):
         raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: {name} stored from a number ({text})")
@@ -165,7 +204,7 @@ def low_byte_test(writer, node):
         if kept is None:
             continue
         name, struct = kept
-        if struct not in {kind for _, kind, _ in LINKS.values()}:
+        if struct not in {kind for address, (_, kind, _) in LINKS.items() if address not in ROM}:
             continue
         first, count = pointers.ARRAYS[struct]
         size = pointers.STRUCTS[struct]
@@ -211,7 +250,9 @@ def declarations():
         "{",
     ]
     for address, (name, struct, offset) in sorted(LINKS.items()):
-        if offset:
+        if address in ROM:
+            lines.append(f"\tconst {TYPES[struct]} *{name};    /* {address:04X}: into {ROM[address][0]} */")
+        elif offset:
             lines.append(f"\tstruct {struct} *{name};    /* {address:04X}: {offset:X} bytes into it */")
         else:
             lines.append(f"\tstruct {struct} *{name};    /* {address:04X} */")
@@ -231,6 +272,21 @@ def number(value):
     return f"{value}u" if value < 10 else f"0x{value:X}u"
 
 
+def unproject_rom(name):
+    """sound_unproject's line for the link 'name' into a table of the program's data (the place of the table
+    whose address the state's bytes hold, by the same helper as the state's records), or None for a link into the
+    state."""
+    found = [address for address, (link, _, _) in LINKS.items() if link == name and address in ROM]
+    if not found:
+        return None
+    table, _, count = ROM[found[0]]
+    if not memory.STATE_HOST_LINK_OFFSETS:
+        return (f"\t{host(name)} = record_at({memory.STATE}->{name}, {table}, sizeof {table}[0],\n"
+                f"\t\t{number(count)});\n")
+    return (f"\t{host(name)} = link_record({memory.STATE}->{name}, 0u, {table},\n"
+            f"\t\tsizeof {table}[0], {number(count)});\n")
+
+
 def source(header):
     """The text of host.c: None without LINKS; else the header, the includes, the static first_sound_host and
     the pointer sound_host, the helpers (record_at and the two functions, or link_address and link_record with
@@ -244,11 +300,14 @@ def source(header):
     state = memory.STATE
     text += f"/* the host part, the runtime's one */\nstatic struct {state}_host first_{state}_host;\n"
     text += f"struct {state}_host *{state}_host = &first_{state}_host;\n\n"
+    # (with links into the program's data, the helper takes their tables too: 'first' const, as strchr's)
+    first = "const void *first" if ROM else "void *first"
+    data = " (the array, or a table of the program's data)" if ROM else ""
     if not memory.STATE_HOST_LINK_OFFSETS:
         text += ("/* the record of the array at 'first' ('count' records of 'size' bytes) whose start is "
-                 "'address'; none for\n")
-        text += "   any other address */\n"
-        text += "static void *record_at(uint16_t address, void *first, size_t size, size_t count)\n"
+                 f"'address'; none for\n")
+        text += f"   any other address{data} */\n"
+        text += f"static void *record_at(uint16_t address, {first}, size_t size, size_t count)\n"
         text += "{\n"
         text += "\tconst uint16_t offset = (uint16_t)(address - address_of(first));\n\n"
         text += "\tif (offset % size == 0 && offset / size < count)\n"
@@ -269,6 +328,9 @@ def source(header):
         text += f"void {state}_unproject(void)\n"
         text += "{\n"
         for name, struct, _ in sorted(LINKS.values()):
+            if unproject_rom(name) is not None:
+                text += unproject_rom(name)
+                continue
             array = f"{struct}s"
             text += f"\t{host(name)} = record_at({state}->{name}, {state}->{array}, sizeof {state}->{array}[0],\n"
             text += f"\t\tsizeof {state}->{array} / sizeof {state}->{array}[0]);\n"
@@ -283,8 +345,8 @@ def source(header):
         text += "}\n\n"
         text += ("/* the record of the array at 'first' ('count' records of 'size' bytes) whose start is 'bias' "
                  "bytes before\n")
-        text += "   'address'; none for any other address */\n"
-        text += "static void *link_record(uint16_t address, uint16_t bias, void *first, size_t size, size_t count)\n"
+        text += f"   'address'; none for any other address{data} */\n"
+        text += f"static void *link_record(uint16_t address, uint16_t bias, {first}, size_t size, size_t count)\n"
         text += "{\n"
         text += "\tconst uint16_t offset = (uint16_t)(address - bias - address_of(first));\n\n"
         text += "\tif (offset % size == 0 && offset / size < count)\n"
@@ -304,6 +366,9 @@ def source(header):
         text += f"void {state}_unproject(void)\n"
         text += "{\n"
         for name, struct, offset in sorted(LINKS.values()):
+            if unproject_rom(name) is not None:
+                text += unproject_rom(name)
+                continue
             array = f"{struct}s"
             text += f"\t{host(name)} = link_record({state}->{name}, {number(offset)}, {state}->{array},\n"
             text += f"\t\tsizeof {state}->{array}[0], sizeof {state}->{array} / sizeof {state}->{array}[0]);\n"

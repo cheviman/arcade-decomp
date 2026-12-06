@@ -85,6 +85,8 @@ def use_memory_map(names, arrays):
     memory.STATE_HOST_LINKS = frozenset(getattr(game_profile, "SOUND_HOST_LINKS", ()))
     # ... and those that hold an address past their record's start (SOUND_HOST_LINK_OFFSETS: drum_timeout_cursor)
     memory.STATE_HOST_LINK_OFFSETS = getattr(game_profile, "SOUND_HOST_LINK_OFFSETS", False)
+    # ... and those that hold a place of a table of its data (SOUND_HOST_ROM_LINKS: engine_sweep_position)
+    memory.STATE_HOST_ROM_LINKS = getattr(game_profile, "SOUND_HOST_ROM_LINKS", False)
     # ... and its LDIRs from its ROM's data into the state as copies (SOUND_ROM_MOVES: move_from_rom)
     memory.STATE_ROM_MOVES = getattr(game_profile, "SOUND_ROM_MOVES", False)
     # ... and its walks of bytes over an array of 16-bit values as byte offsets into it (SOUND_BYTE_WALKS:
