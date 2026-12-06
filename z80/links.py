@@ -148,6 +148,9 @@ def check_used(emitter, texts):
 TABLE_READER = bytes.fromhex("C5 4F 06 00 09 09 4E 23 66 69 C1 C9")
 
 
+WRITTEN_IN = set()    # the readers every call of which inline_reads wrote in its caller (their entries)
+
+
 def inline_reads(built, program, known):
     """Writes the calls of game_profile.SOUND_TABLE_READERS' functions (name -> the tables) whose table, the HL the
     caller sets to a constant before the call in the same block, is one of the function's tables as what the function
@@ -156,11 +159,13 @@ def inline_reads(built, program, known):
     HL the 16-bit entry A of the table at HL, BC kept, A as it was, the carry the second add's): in its place the
     caller gets its time (its block's z80_block: the caller's block ends after the call, so the time passes in the same
     order) and HL = the word at HL + 2 A. 'built' entry -> Function, 'program' the loaded program, 'known'
-    sound_symbols.txt's names. Stops at a function that is not that reader, and at a table of the profile no call
-    reads."""
+    sound_symbols.txt's names. A reader with no call left is noted in WRITTEN_IN: it takes what it reads, and hands
+    back what its "result" lines say, as a function nothing calls (decompile_sound.open_entries). Stops at a function
+    that is not that reader, and at a table of the profile no call reads."""
     import game_profile
     from . import lift
     readers = dict(getattr(game_profile, "SOUND_TABLE_READERS", {}))
+    WRITTEN_IN.clear()
     tables = {name: address for address, (name, _kind) in list(known.record_tables.items()) + list(known.tables.items())}
     jumps = {}
     if getattr(game_profile, "SOUND_INDEX_SWITCHES", False):
@@ -203,6 +208,10 @@ def inline_reads(built, program, known):
         left = sorted(set(wanted) - inlined)
         if left:
             raise SystemExit(f"SOUND_TABLE_READERS: no call of {reader} reads {', '.join(left)}")
+        if not any(isinstance(statement, ir.Call) and statement.target == entry
+                   for function in built.values() for block in function.blocks.values()
+                   for statement in block.statements):
+            WRITTEN_IN.add(entry)    # (every call written in: the C keeps it whole, as a function nothing calls)
 
 
 def jump_through(function, block, table, base):

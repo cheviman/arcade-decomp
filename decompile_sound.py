@@ -71,6 +71,7 @@ from z80 import analysis  # noqa: E402
 from z80 import emit  # noqa: E402
 from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
+from z80 import host_links  # noqa: E402
 from z80 import links  # noqa: E402
 from z80 import pair_accesses  # noqa: E402
 from z80 import pairs  # noqa: E402
@@ -180,6 +181,9 @@ def configure():
     # the 16-bit places it reads and writes a byte at a time through a pair, as one access (SOUND_PAIR_ACCESSES:
     # z80/pair_accesses.py)
     memory.STATE_PAIR_ACCESSES = frozenset(getattr(game_profile, "SOUND_PAIR_ACCESSES", ()))
+    # ... and the links of its data its functions read a byte at a time (memory.STATE_DATA_LINKS: z80/host_links.py)
+    memory.STATE_DATA_LINKS = dict(getattr(game_profile, "SOUND_DATA_LINKS", {}))
+    memory.STATE_BANK_WRAPS = dict(getattr(game_profile, "SOUND_BANK_WRAPS", {}))
     if memory.STATE_QUEUE_PAIRS:
         cpu.use(queues.profile(cpu.Z80))
         REGISTERS[queues.NAME] = queues.QUEUE
@@ -200,14 +204,15 @@ def build_functions(program):
 def open_entries(program, built):
     """The functions nothing in the program reaches and no other function calls or jumps to: what they
     take has no caller to say it (signatures.OPEN). A function only code nothing reaches calls takes what
-    those callers give it."""
+    those callers give it. So does a table reader every call of which is written in its caller (links.WRITTEN_IN:
+    the C keeps its code, which nothing calls any more)."""
     called = set()
     for function in built.values():
         for block in function.blocks.values():
             for statement in block.statements + [block.end]:
                 if isinstance(statement, (ir.Call, ir.TailCall)) and statement.target is not None:
                     called.add(statement.target)
-    return {entry for entry in program.unreached if entry in built and entry not in called}
+    return {entry for entry in set(program.unreached) | links.WRITTEN_IN if entry in built and entry not in called}
 
 
 def declared_results(program, open_entries):
@@ -329,6 +334,9 @@ def write_c(program, out_dir, variables_path=None):
     links.inline_reads(built, program, disassemble.load_names(SYMBOLS, REGISTERS))
     # ... and the two byte accesses of a 16-bit place through a pair as one (memory.STATE_PAIR_ACCESSES)
     joined = pair_accesses.apply(built, disassemble.load_names(SYMBOLS, REGISTERS))
+    # ... and a link the program's data holds read a byte at a time into its pair, as one (memory.STATE_DATA_LINKS)
+    host_links.join_data_links(built)
+    host_links.join_bank_wraps(built)    # (a pointer that runs on past its bank's window: memory.STATE_BANK_WRAPS)
     flow = analyse(program, built)
     found = signatures.compute(flow)
     if memory.STATE_QUEUE_PAIRS:
@@ -674,7 +682,9 @@ def write_reports(program, built, flow, names, out_dir):
     for entry in sorted(built):
         callees, reads, writes, ports = uses[entry]
         lines.append(f"{names[entry]} ({entry:04X})" + ("    never run: the reset and the interrupt do not reach it"
-                                                         if entry in program.unreached else ""))
+                                                         if entry in program.unreached else
+                                                         "    every call written in its caller (SOUND_TABLE_READERS)"
+                                                         if entry in links.WRITTEN_IN else ""))
         lines.append("  called by: " + " ".join(sorted(names[c] for c in callers.get(entry, ()))))
         lines.append("  calls:     " + " ".join(sorted(names.get(c, f"{c:04X}") for c in callees)))
         lines.append("  reads:     " + " ".join(f"{a:04X}" for a in sorted(reads)))

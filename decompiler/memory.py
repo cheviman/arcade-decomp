@@ -508,6 +508,24 @@ STATE_HOST_LINK_OFFSETS = False
 # table with a count: the sound program's engine_sweep_position in engine_sweep_revs), a const pointer into the table
 # in the host part (z80/host_links.py). False: a link only into the state's arrays
 STATE_HOST_ROM_LINKS = False
+# "struct.member" -> the member of the same record that holds the bank of the window, or None: the fields of the
+# records of an array of the state that hold a place of the program's data, its elements kind their target
+# (symbols.txt: field ... u16 ELEMENTS, the sound program's sequence_player.position and .playlist): a const pointer
+# into the data the C keeps in a host record per record (struct sequence_player_host, reached with
+# sequence_player_host(player)), which the projection puts into the record's bytes as the address the original holds
+# and takes back with the record's bank (z80/host_links.py). Empty: off
+STATE_HOST_FIELD_LINKS = {}
+# function -> "struct.member" of the function's record that holds the bank of the place a link the program's data
+# holds leads to, or None for a link into the fixed part (below the window, bank 0): the 16-bit reads through a
+# pointer into the data a field link holds that read a link of the data (a song's record's sequence, a playlist's
+# jump), sound_data_link(place, bank) in the C, the runtime's (the place the link leads to, as the loader's tables of
+# links give theirs). Needs STATE_HOST_FIELD_LINKS. Empty: none
+STATE_DATA_LINKS = {}
+# function -> "struct.member" that holds the bank: the functions that step a pointer into the data a field link holds
+# past the end of its bank's window onto the next bank (next_sequence_byte: inc hl; ld a,h; cp $C0; ... ld h,$A0):
+# the C's pointer, which runs on through the data, reaches the bank's end (position == sound_bank_end(player->bank),
+# the runtime's) and the set of the high byte to the window's start goes. Needs STATE_HOST_FIELD_LINKS. Empty: none
+STATE_BANK_WRAPS = {}
 # the sound program's LDIRs from its ROM's data (bytes a pointer the C keeps points at: a sound set of part_templates)
 # into the start of a record of the state's arrays, as copies (z80/rom_moves.py: move_from_rom). False: move_block
 STATE_ROM_MOVES = False

@@ -87,6 +87,11 @@ def use_memory_map(names, arrays):
     memory.STATE_HOST_LINK_OFFSETS = getattr(game_profile, "SOUND_HOST_LINK_OFFSETS", False)
     # ... and those that hold a place of a table of its data (SOUND_HOST_ROM_LINKS: engine_sweep_position)
     memory.STATE_HOST_ROM_LINKS = getattr(game_profile, "SOUND_HOST_ROM_LINKS", False)
+    # ... and the fields of its records that hold a place of its data (SOUND_HOST_FIELD_LINKS: the sequence players')
+    memory.STATE_HOST_FIELD_LINKS = dict(getattr(game_profile, "SOUND_HOST_FIELD_LINKS", {}))
+    # ... and the links its data holds that those functions read (SOUND_DATA_LINKS: start_sequence's and
+    # playlist_command's)
+    memory.STATE_DATA_LINKS = dict(getattr(game_profile, "SOUND_DATA_LINKS", {}))
     # ... and its LDIRs from its ROM's data into the state as copies (SOUND_ROM_MOVES: move_from_rom)
     memory.STATE_ROM_MOVES = getattr(game_profile, "SOUND_ROM_MOVES", False)
     # ... and its walks of bytes over an array of 16-bit values as byte offsets into it (SOUND_BYTE_WALKS:
@@ -198,6 +203,8 @@ class SoundPrinter(emit.Printer):
         if found is not None:
             return cprint.Value(found, cprint.EQUALITY, True, "int")
         tested = host_links.low_byte_test(self.writer, node)
+        if tested is None:
+            tested = host_links.bank_end_test(self.writer, node)    # (memory.STATE_BANK_WRAPS)
         return tested if tested is not None else super().emit(node)
 
     def bitwise(self, node):
@@ -248,7 +255,8 @@ class SoundWriter(emit.FunctionWriter):
                 if fill is not None:
                     self.fills[id(statements[at])] = fill
                     self.filled.add(id(statements[at - 1]))
-                    self.fill_links[id(statements[at])] = host_links.cleared(statements[at - 1], statements[at])
+                    self.fill_links[id(statements[at])] = host_links.cleared(statements[at - 1], statements[at]) \
+                        + host_links.fields_cleared(self, statements[at - 1], statements[at])
         if memory.STATE_VALUE_ARRAYS:
             state_arrays.inline_counts(self, statements)    # (a number of its values kept in a register)
             state_arrays.pair_stores(self, statements)    # (one of its values stored a byte at a time)
@@ -374,6 +382,40 @@ class SoundWriter(emit.FunctionWriter):
 
     def copied_sources(self, statement):
         return rom_moves.sources(self, statement)
+
+    def rom_link_kind(self, value, state, wanted, kinds=None):
+        kind = super().rom_link_kind(value, state, wanted, kinds)
+        if kind is None and host_links.FIELDS:
+            kind = host_links.element_step(self, value, wanted)    # (a field link's pointer stepped: position--)
+        if kind is None and memory.STATE_DATA_LINKS:
+            kind = host_links.data_link_kind(self, value)    # (a link the data holds: sound_data_link(...))
+        return kind
+
+    def pointer_locals(self, with_params=False):
+        kinds = super().pointer_locals(with_params)
+        if host_links.FIELDS:
+            kinds.update(host_links.param_kinds(self, kinds))    # (a parameter that only steps along the data)
+        return kinds
+
+    def slot_kind(self, offset):
+        if offset in self.slot_kinds:
+            return self.slot_kinds[offset]
+        kind = super().slot_kind(offset)
+        if kind is None and host_links.FIELDS:
+            self.slot_kinds[offset] = None    # (none while the closure it asks asks again)
+            kind = host_links.slot_kind(self, offset)    # (a pointer into the data a field link holds, kept: PUSH HL)
+            self.slot_kinds[offset] = kind
+        return kind
+
+    def walk_steps(self, name, struct, typed_parameter=False):
+        steps = super().walk_steps(name, struct, typed_parameter)
+        if steps is None and host_links.FIELDS and struct in host_links.field_kinds():
+            return {}    # (a pointer into the program's data a field link holds: it moves as a C pointer does)
+        return steps
+
+    def link_element(self, node):
+        found = host_links.field_load(self, node)    # (a field of a record that links into the data)
+        return found if found is not None else super().link_element(node)
 
     def pointer_value(self, value, struct, shift=0):
         linked = host_links.load(self, value, struct, shift)
