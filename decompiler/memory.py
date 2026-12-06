@@ -500,6 +500,10 @@ STATE_QUEUE_PAIRS = frozenset()
 # (z80/host_links.py: sound_project, sound_unproject) puts its address into the state's bytes and takes it back.
 # Empty: none
 STATE_HOST_LINKS = frozenset()
+# ... and those links that hold an address a number of bytes into their record (symbols.txt: u16 STRUCT+OFFSET, the
+# sound program's drum_timeout_cursor at a voice's drum_timeout): the C keeps the record's pointer, the projection
+# adds the offset (host.c's link_address, link_record). False: a link only to a record's start
+STATE_HOST_LINK_OFFSETS = False
 # the state's arrays of values (symbols.txt: var NAME[COUNT] TYPE) the C keeps typed pointers into: member -> its
 # "elements" kind (state_arrays.py: uint16_t *bend_entry = &sound->screen_1_pitch_bends[channel]). Empty: none
 STATE_VALUE_ARRAYS = {}

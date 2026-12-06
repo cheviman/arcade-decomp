@@ -81,6 +81,8 @@ def use_memory_map(names, arrays):
     memory.STATE_PAGE_SLOTS = getattr(game_profile, "SOUND_PAGE_SLOTS", False)
     # ... and its variables that hold a record's address as pointers in a host part (SOUND_HOST_LINKS: next_voice)
     memory.STATE_HOST_LINKS = frozenset(getattr(game_profile, "SOUND_HOST_LINKS", ()))
+    # ... and those that hold an address past their record's start (SOUND_HOST_LINK_OFFSETS: drum_timeout_cursor)
+    memory.STATE_HOST_LINK_OFFSETS = getattr(game_profile, "SOUND_HOST_LINK_OFFSETS", False)
     # ... and its arrays of values it keeps typed pointers into (SOUND_VALUE_ARRAYS: member -> elements kind)
     memory.STATE_VALUE_ARRAYS = dict(getattr(game_profile, "SOUND_VALUE_ARRAYS", {}))
     # its stack slots that keep a pointer to a record of the state's (SOUND_STATE_SLOTS: (function, kind), the voice

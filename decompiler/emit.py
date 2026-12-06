@@ -2295,7 +2295,11 @@ class FunctionWriter:
                         continue
                     if defined:
                         inner, distance = constant_parts(statement.value)
-                        held = getattr(self.fields, "held", {}).get(id(statement), {}) if memory.STATE_WALK_HELD else {}
+                        if memory.STATE_HOST_LINK_OFFSETS and pointers.POINTER_BITS < 32:
+                            # (addresses that wrap at 16 bits: + 0xFFFCu is 4 back, drum_timeout_tick's cursor -= 4)
+                            half = 1 << (pointers.POINTER_BITS - 1)
+                            distance = (distance + half) % (2 * half) - half
+                        held =getattr(self.fields, "held", {}).get(id(statement), {}) if memory.STATE_WALK_HELD else {}
                         if isinstance(inner, ir.Op) and inner.name in ("add", "sub") \
                                 and isinstance(inner.args[1], ir.Reg) and inner.args[1].index in held:
                             # (on by a register that holds a constant: the Z80's add hl,de)
