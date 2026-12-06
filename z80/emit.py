@@ -25,6 +25,7 @@ from decompiler import state_arrays
 from v60 import ir
 from z80 import host_links
 from z80 import queues
+from z80 import rom_moves
 
 SHARED_RAM = (0xE000, 0x10000)
 PROGRAM_ROM = (0x0000, 0xA000)
@@ -83,6 +84,8 @@ def use_memory_map(names, arrays):
     memory.STATE_HOST_LINKS = frozenset(getattr(game_profile, "SOUND_HOST_LINKS", ()))
     # ... and those that hold an address past their record's start (SOUND_HOST_LINK_OFFSETS: drum_timeout_cursor)
     memory.STATE_HOST_LINK_OFFSETS = getattr(game_profile, "SOUND_HOST_LINK_OFFSETS", False)
+    # ... and its LDIRs from its ROM's data into the state as copies (SOUND_ROM_MOVES: move_from_rom)
+    memory.STATE_ROM_MOVES = getattr(game_profile, "SOUND_ROM_MOVES", False)
     # ... and its arrays of values it keeps typed pointers into (SOUND_VALUE_ARRAYS: member -> elements kind)
     memory.STATE_VALUE_ARRAYS = dict(getattr(game_profile, "SOUND_VALUE_ARRAYS", {}))
     # its stack slots that keep a pointer to a record of the state's (SOUND_STATE_SLOTS: (function, kind), the voice
@@ -355,6 +358,9 @@ class SoundWriter(emit.FunctionWriter):
             return [f"z80_write{statement.bits}({self.address(statement.address)}, {self.stored(statement.value, statement.bits)});"]
         return super().statement(statement)
 
+    def copied_sources(self, statement):
+        return rom_moves.sources(self, statement)
+
     def pointer_value(self, value, struct, shift=0):
         linked = host_links.load(self, value, struct, shift)
         return linked if linked is not None else super().pointer_value(value, struct, shift)
@@ -391,6 +397,9 @@ class SoundWriter(emit.FunctionWriter):
             return [f"port_out({self.port(args[0])}, {self.exact(args[1])});"]
         if name == "move_block":
             host_links.moved(self, statement)
+            copied = rom_moves.text(self, statement)    # (from the ROM's data: memory.STATE_ROM_MOVES)
+            if copied is not None:
+                return [copied]
             source, destination, count, upward = (self.exact(arg) for arg in args)
             return [f"move_block({source}, {destination}, {count}, {upward});"]
         raise emit.EmitError(f"{self.function.name}: effect {name}")
@@ -408,6 +417,7 @@ class SoundEmitter(emit.Emitter):
         self.reroll = True    # copy_sample_page's 256 LDI in a row
         self.fills_used = []    # functions with a fill as a fill_block (memory.STATE_FILLS)
         self.host_links_used = set()    # (link, "read" or "store"), (kind, "test"): memory.STATE_HOST_LINKS
+        self.rom_moves_used = 0    # the moves from the ROM's data written as move_from_rom (memory.STATE_ROM_MOVES)
         self.flow = None
 
     def restores_current(self, entry):

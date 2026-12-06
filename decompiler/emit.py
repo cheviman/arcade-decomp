@@ -1652,6 +1652,11 @@ class FunctionWriter:
         name = self.vars.use_name(node) if hasattr(self, "vars") else None
         return (name, self.local_pointers[name]) if name in self.local_pointers else None
 
+    def copied_sources(self, statement):
+        """[(name, kind)] of the function's own variables 'statement' copies from as a pointer of that kind, which
+        pointer_locals counts as reads through them: none here (the sound program's: z80/rom_moves.py)."""
+        return []
+
     def pointer_locals(self, with_params=False):
         """{name: structure} of the function's own variables that point at the start of one structure of
         the game's state or one of the program ROM's records (not a memory of the board's) wherever the
@@ -1723,6 +1728,9 @@ class FunctionWriter:
                     if field[3] or field[0] in pointers.ELEMENTS:
                         walked.add(name)    # (into the structure past its start, or along its values: it walks it)
                     found.setdefault(name, set()).add(field[0])
+                for name, kind in self.copied_sources(statement):
+                    walked.add(name)    # (bytes of the ROM's data a copy reads: a pointer along them)
+                    found.setdefault(name, set()).add(kind)
         self.current = writing
         kinds = {name: next(iter(structs)) for name, structs in found.items()
                  if len(structs) == 1 and name not in mixed and name not in excluded and name is not None

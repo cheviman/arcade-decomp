@@ -538,6 +538,7 @@ def write_c(program, out_dir, variables_path=None):
     if memory.STATE_PAGE_SLOTS and not emitter.page_slots_used:
         raise SystemExit("STATE_PAGE_SLOTS: no stack slot keeps a pointer's page")
     emit.host_links.check(emitter)    # (each link of memory.STATE_HOST_LINKS read and stored as a pointer)
+    emit.rom_moves.check(emitter)    # (memory.STATE_ROM_MOVES: a move from the ROM's data written as a copy)
     state_arrays.check(texts.values())    # (memory.STATE_VALUE_ARRAYS: a pointer into each of its arrays)
     for function, kind in sorted(memory.ROM_TEMPS - emitter.temps_used):
         raise SystemExit(f"SOUND_TEMPS: {function} has no temporary that is a pointer to {kind}")
