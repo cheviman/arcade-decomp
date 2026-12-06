@@ -86,6 +86,9 @@ def use_memory_map(names, arrays):
     memory.STATE_HOST_LINK_OFFSETS = getattr(game_profile, "SOUND_HOST_LINK_OFFSETS", False)
     # ... and its LDIRs from its ROM's data into the state as copies (SOUND_ROM_MOVES: move_from_rom)
     memory.STATE_ROM_MOVES = getattr(game_profile, "SOUND_ROM_MOVES", False)
+    # ... and its switches on an address read out of a jump table on the index instead (SOUND_INDEX_SWITCHES:
+    # playlist_command's command, its table read by read_table_word in its place, z80/links.inline_reads)
+    memory.INDEX_SWITCHES = getattr(game_profile, "SOUND_INDEX_SWITCHES", False)
     # ... and its arrays of values it keeps typed pointers into (SOUND_VALUE_ARRAYS: member -> elements kind)
     memory.STATE_VALUE_ARRAYS = dict(getattr(game_profile, "SOUND_VALUE_ARRAYS", {}))
     # its stack slots that keep a pointer to a record of the state's (SOUND_STATE_SLOTS: (function, kind), the voice

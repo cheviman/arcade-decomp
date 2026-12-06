@@ -146,6 +146,11 @@ def inline_reads(built, program, known):
     from . import lift
     readers = dict(getattr(game_profile, "SOUND_TABLE_READERS", {}))
     tables = {name: address for address, (name, _kind) in list(known.record_tables.items()) + list(known.tables.items())}
+    jumps = {}
+    if getattr(game_profile, "SOUND_INDEX_SWITCHES", False):
+        # (and its jump tables, whose entry the JP (HL) after the call jumps to: memory.INDEX_SWITCHES)
+        jumps = {symbol.name: address for address, symbol in program.symbols.items() if symbol.kind == "jumps"}
+        tables.update(jumps)
     for reader, wanted in sorted(readers.items()):
         entry = next((entry for entry, name in program.names.items() if name == reader), None)
         body = built[entry] if entry in built else None
@@ -176,10 +181,28 @@ def inline_reads(built, program, known):
                         each.origin = statement.origin
                     block.statements[at:at + 1] = done
                     inlined.add(addresses[table.value])
+                    if addresses[table.value] in jumps:
+                        jump_through(function, block, addresses[table.value], table.value)
                     break    # (a block ends after its call)
         left = sorted(set(wanted) - inlined)
         if left:
             raise SystemExit(f"SOUND_TABLE_READERS: no call of {reader} reads {', '.join(left)}")
+
+
+def jump_through(function, block, table, base):
+    """The JP (HL) right after a read of the jump table 'table' (at 'base') jumps through the read itself, the word
+    at base + A + A (A what the read had: the jump's block, which only the read's leads to, holds nothing but its time),
+    so that the switch goes on A (emit.switch_index); HL still gets the word, for what the cases read of it."""
+    from . import lift
+    following = function.blocks.get(block.end.target) if isinstance(block.end, ir.Goto) else None
+    if following is None or not isinstance(following.end, ir.Switch) or following.end.address != ir.Reg(lift.HL, 16) \
+            or any(not (isinstance(statement, ir.Effect) and statement.name == "z80_block")
+                   for statement in following.statements) \
+            or sum(block.end.target in other.successors() for other in function.blocks.values()) != 1:
+        raise SystemExit(f"SOUND_INDEX_SWITCHES: {function.entry:04X}: {table} read with no jump through it right "
+                         "after (JP (HL), the block's only way in)")
+    index = ir.zext(ir.Reg(lift.A, 8), 16)
+    following.end.address = ir.Load(ir.op("add", (ir.op("add", (ir.Const(base, 16), index), 16), index), 16), 16)
 
 
 def read_at(time, origin):

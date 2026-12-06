@@ -150,6 +150,23 @@ def reads_return_address(function):
     return False
 
 
+def word_table(address):
+    """(base, index) where 'address' is base + index + index (the Z80's table reader: HL + A twice), else None."""
+    terms, base = [], 0
+    pending = [address]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ir.Op) and node.name == "add":
+            pending += list(node.args)
+        elif isinstance(node, ir.Const):
+            base += node.value
+        else:
+            terms.append(node)
+    if len(terms) != 2 or terms[0] != terms[1]:
+        return None
+    return base & 0xFFFF, terms[0]
+
+
 def stride_of(offset):
     """(index, stride) when 'offset' is index * stride: x + x * 2 is 3x, x + x is 2x."""
     if isinstance(offset, ir.Op):
@@ -166,10 +183,26 @@ def stride_of(offset):
     return None
 
 
-def switch_index(value, keys, read32):
+def switch_index(value, keys, read32, read16=None):
     """For a jump through a table: (the index the table is read with, {case address: [index numbers]}),
     or None. Two kinds of table: code at base + index * stride (a run of branches), and code addresses
-    read from base + index * 4 (read32 reads the program ROM)."""
+    read from base + index * 4 (read32 reads the program ROM); with memory.INDEX_SWITCHES and 'read16' (the
+    sound program's), 16-bit code addresses read from base + index * 2 too."""
+    if memory.INDEX_SWITCHES and read16 is not None and isinstance(value, ir.Load) and value.bits == 16:
+        found = word_table(value.address)
+        if found is not None:
+            # (the table's run of entries that are the switch's cases, as the 32-bit tables': the first that is not
+            # one ends it; playlist_command_table's 16, its index & 0xF)
+            base, index = found
+            numbers = {key: [] for key in keys}
+            for number in range(1024):
+                target = read16((base + number * 2) & 0xFFFF)
+                if target not in numbers:
+                    break
+                numbers[target].append(number)
+            if all(numbers.values()):
+                return index, numbers
+        return None
     if isinstance(value, ir.Op) and value.name == "add":
         left, right = value.args
         base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)
@@ -7508,8 +7541,10 @@ class FunctionWriter:
             return lines + [pad + "}"]
         if isinstance(node, structure.Switch):
             indexed = switch_index(node.value, [value for values, _ in node.cases for value in values],
-                                   self.emitter.read32)
+                                   self.emitter.read32, self.emitter.read16)
             if indexed is not None:
+                if isinstance(node.value, ir.Load) and node.value.bits == 16:
+                    self.emitter.word_switches += 1
                 index, numbers = indexed
                 lines = [pad + f"switch ({self.exact(index)})", pad + "{"]
                 for values, body in node.cases:
@@ -7739,6 +7774,8 @@ class Emitter:
         # {(function, id of the constant): (its mark, bits, value)} of the marks printed by name (MARK_NAMES)
         self.printed_marks = {}
         self.read32 = read32    # reads the program ROM (switch tables)
+        self.read16 = None    # ... its 16-bit words, the sound program's (its jump tables: memory.INDEX_SWITCHES)
+        self.word_switches = 0    # the switches on the index of a 16-bit jump table
         # (function, key of the read) -> (the function's name, the table's, the read by its name, None where it is
         # known to end inside the table, else why not): what CHECKED_TABLES found, read by its name or not
         self.table_reads = {}

@@ -429,6 +429,7 @@ def write_c(program, out_dir, variables_path=None):
     emitter.writes = {entry: set(summary.writes) for entry, summary in flow.summaries.items()}
     emitter.param_pointers = {entry: set(kinds) for entry, kinds in hints.items()}
     emitter.flow = flow
+    emitter.read16 = program.mem.r16    # (its jump tables' words: memory.INDEX_SWITCHES)
     emitter.data_labels = {address: name for address, name in data_names.items() if address not in named.tables}
     emitter.code_labels = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "code"}
     emitter.comments = dict(known.comments)
@@ -539,6 +540,16 @@ def write_c(program, out_dir, variables_path=None):
         raise SystemExit("STATE_PAGE_SLOTS: no stack slot keeps a pointer's page")
     emit.host_links.check(emitter)    # (each link of memory.STATE_HOST_LINKS read and stored as a pointer)
     emit.rom_moves.check(emitter)    # (memory.STATE_ROM_MOVES: a move from the ROM's data written as a copy)
+    if memory.INDEX_SWITCHES and not emitter.word_switches:
+        raise SystemExit("SOUND_INDEX_SWITCHES: no switch on the index of a 16-bit jump table")
+    if memory.INDEX_SWITCHES:
+        # (a jump table the C reads only for a switch's cases is no table of its: a label of the ROM's, as it was)
+        code = [re.sub(r"/\*.*?\*/", "", text, flags=re.S) for text in texts.values()]
+        for address, symbol in sorted(program.symbols.items()):
+            if symbol.kind == "jumps" and address in named.tables \
+                    and not any(re.search(rf"\b{symbol.name}\b", text) for text in code):
+                del named.tables[address]
+                emitter.data_labels[address] = symbol.name
     state_arrays.check(texts.values())    # (memory.STATE_VALUE_ARRAYS: a pointer into each of its arrays)
     for function, kind in sorted(memory.ROM_TEMPS - emitter.temps_used):
         raise SystemExit(f"SOUND_TEMPS: {function} has no temporary that is a pointer to {kind}")

@@ -650,7 +650,9 @@ ROM_BACK_LISTS = frozenset()
 # a switch (or a call) on a code address read out of a jump table by an index goes on the index, not on the
 # addresses, in two more cases than without it: the call's table is read in its block (OutRunners' road object
 # stream's command), or the switch's or the call's table is read in the block before, with nothing between that
-# writes memory or the registers the index reads (draw_object's draw mode). Off: those are on the addresses
+# writes memory or the registers the index reads (draw_object's draw mode). Off: those are on the addresses. The
+# sound program's (game_profile's SOUND_INDEX_SWITCHES): its tables of 16-bit code addresses, read by its table
+# reader, which the JP (HL) after it jumps through (z80/links.inline_reads: playlist_command's command)
 INDEX_SWITCHES = False
 # the program ROM's tables that hold only code: a named table of 32-bit elements with a count, every word the
 # entry of a function the state's code fields may hold. The C keeps them as arrays of the functions'
