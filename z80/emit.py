@@ -90,6 +90,8 @@ def use_memory_map(names, arrays):
     # ... and its walks of bytes over an array of 16-bit values as byte offsets into it (SOUND_BYTE_WALKS:
     # set_halfword_byte, z80/byte_walks.py)
     memory.STATE_BYTE_WALKS = getattr(game_profile, "SOUND_BYTE_WALKS", False)
+    # ... and its results only, typed by their handback lines (SOUND_RESULT_HANDBACKS: load_fm_patch's patch_data)
+    memory.RESULT_HANDBACKS = getattr(game_profile, "SOUND_RESULT_HANDBACKS", False)
     # ... and its switches on an address read out of a jump table on the index instead (SOUND_INDEX_SWITCHES:
     # playlist_command's command, its table read by read_table_word in its place, z80/links.inline_reads)
     memory.INDEX_SWITCHES = getattr(game_profile, "SOUND_INDEX_SWITCHES", False)

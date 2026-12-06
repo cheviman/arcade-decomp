@@ -2,7 +2,10 @@
 tables of 16-bit addresses of its data that the C reads as arrays of pointers, pcm_pitch_tables[semitone][bend], as
 the game's (decompile.py). The runtime makes each one's array when it hooks the program to the board
 (runtime/src/sound_cpu.c), from the table's words, as many as its line of sound_symbols.txt says (ADDRESS table
-NAME[COUNT] u16 TARGET): sound_link_tables and sound_link_table_counts in tables.c."""
+NAME[COUNT] u16 TARGET): sound_link_tables and sound_link_table_counts in tables.c. A table the code reads past its
+links (game_profile.SOUND_LINK_REACH: name -> how many entries its 8-bit index reaches) has that many made, each from
+the word there as the Z80 reads it: a place of the program's data, or of the RAM it shares (fm_patches[0x7F], whose
+word F80D is sequence player 15's bytes 0D on), or none."""
 import re
 
 from decompiler import cprint
@@ -11,15 +14,18 @@ from decompiler import pointers
 from v60 import ir
 
 MOVES = {}                    # (function, kind) -> "signed" or "unsigned": game_profile.SOUND_LINK_MOVES
+REACH = {}                    # name -> the entries its 8-bit index reaches: game_profile.SOUND_LINK_REACH
 USED = set()                  # ... the pairs a move took
 
 
 def set_up(emitter, known):
     """Makes the tables of memory.ROM_LINK_TABLES the emitter's tables of links: each one's kind from its line of
     sound_symbols.txt, a u16 table with a count and a target that is a record or an elements kind of the program
-    ROM's. Stops the decompile at a table that is none."""
+    ROM's; a table of game_profile.SOUND_LINK_REACH has as many as its index reaches. Stops the decompile at a table
+    that is none, and at a reach of no table of links or not past its links up to 256."""
     import game_profile
-    global MOVES
+    global MOVES, REACH
+    REACH = dict(getattr(game_profile, "SOUND_LINK_REACH", {}))
     MOVES = dict(getattr(game_profile, "SOUND_LINK_MOVES", {}))
     if any(way not in ("signed", "unsigned") for way in MOVES.values()):
         raise SystemExit("SOUND_LINK_MOVES: a move is \"signed\" or \"unsigned\"")
@@ -48,6 +54,12 @@ def set_up(emitter, known):
         pointers.LINK_TABLES[name] = emitter.pointer_ctype(kind[0])
         emitter.link_tables[name] = kind[0]
         emitter.link_counts[name] = known.counts[address]
+    for name, count in sorted(REACH.items()):
+        if name not in emitter.link_counts:
+            raise SystemExit(f"SOUND_LINK_REACH: {name} is no table of links (SOUND_LINK_TABLES)")
+        if not (isinstance(count, int) and emitter.link_counts[name] < count <= 0x100):
+            raise SystemExit(f"SOUND_LINK_REACH: {name} reaches {count!r} entries, not past its "
+                             f"{emitter.link_counts[name]} links up to the 256 of an 8-bit index")
     # (the elements kinds that only tables of links have: a pointer that walks one of those tables)
     emitter.link_elements = {
         kind: emitter.link_tables[name] for name, kind in known.record_tables.values() if name in emitter.link_tables
@@ -60,9 +72,13 @@ def registry(emitter, loaded):
     links = [name for _, name in loaded if name in getattr(emitter, "link_counts", {})]
     if not links:
         return []
-    return (["", "/* how many links each of them holds (sound_symbols.txt: NAME[COUNT]) */",
-             "const size_t sound_link_table_counts[] =", "{"]
-            + [f"\t{emitter.link_counts[name]},    /* {name} */" for name in links] + ["};"])
+    held = (["/* how many links each of them holds (sound_symbols.txt: NAME[COUNT]), or as many entries as the code's",
+             "   index reaches past them (SOUND_LINK_REACH) */"] if REACH
+            else ["/* how many links each of them holds (sound_symbols.txt: NAME[COUNT]) */"])
+    return ([""] + held + ["const size_t sound_link_table_counts[] =", "{"]
+            + [f"\t{REACH.get(name, emitter.link_counts[name])},    /* {name}"
+               + (f": its {emitter.link_counts[name]} links and past them */" if name in REACH else " */")
+               for name in links] + ["};"])
 
 
 def moved(writer, text, struct, terms, offset):

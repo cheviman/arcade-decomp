@@ -1711,7 +1711,13 @@ class FunctionWriter:
                     if value[0] == "r" and value not in self.params and value != self.returned} \
             if memory.BOARD_POINTERS and not with_params else set()
         out_only -= {self.vars.entry_name(value[1]) for value in self.params if value[0] == "r"}
-        excluded -= out_only
+        # (a result only, one the function does not take, that a handback line types: a pointer inside the function
+        # too, handed back through its pointer as one, no number the callers keep: memory.RESULT_HANDBACKS)
+        typed_out = {self.emitter.result_name(self.entry, ("r", index)) for index, found
+                     in self.emitter.handbacks.get(self.entry, {}).items()
+                     if not found[2] and ("r", index) not in self.params} if memory.RESULT_HANDBACKS else set()
+        out_only -= typed_out
+        excluded -= out_only | typed_out
         # (the parameters the function's signature makes pointers: Emitter.param_structs; all of them where
         # signature_pointers asks which ones could be)
         typed = self.emitter.param_structs.get(self.entry, {}) if not with_params else \
@@ -8270,7 +8276,8 @@ class Emitter:
         params = set(signature.params - signature.results)
         # (a register taken as one value and handed back as another: the entry value by value, handback lines; not
         # one named as its param line, one variable in and out through its pointer)
-        params |= {("r", register) for register, found in self.handbacks.get(entry, {}).items() if not found[2]}
+        params |= {("r", register) for register, found in self.handbacks.get(entry, {}).items() if not found[2]
+                   and ("r", register) in signature.params}    # (not a result only: memory.RESULT_HANDBACKS)
         returned = self.returned(entry)
         if returned is not None and (returned in signature.params or not self.always_written(entry, returned)):
             params.add(returned)

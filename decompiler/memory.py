@@ -511,6 +511,10 @@ STATE_ROM_MOVES = False
 # in the array, then one added at a time, read only as the address of a store of a byte: CC 50's bend_byte) as
 # a byte offset into the array, their stores set_halfword_byte (z80/byte_walks.py). False: addresses
 STATE_BYTE_WALKS = False
+# a handback line of a register the function does not take, only hands back through its pointer: a result typed
+# as a pointer of the line's kind, inside the function too (the sound program's load_fm_patch: register_list,
+# patch_data). False: a handback line is of a register the function both takes and hands back
+RESULT_HANDBACKS = False
 # a register set to a constant reads as that constant where a block after its block reads or writes memory at it
 # (the register alone the address), when every way into that block holds the same one (expressions.
 # propagate_constants: the sound program's skip_midi_data_screen_N, whose HL holds &screen_N_midi_read for both

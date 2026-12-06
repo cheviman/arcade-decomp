@@ -1577,13 +1577,17 @@ def load_handbacks(emitter, known, entries_by_name):
     # where it gives one; the function has to write the register whole on every way back
     emitter.handbacks = {}
     emitter.page_handbacks = set()    # (functions a handback line's pointer to a paged record leaves in its field)
+    results_only = 0    # (the lines of a result only: memory.RESULT_HANDBACKS)
     for (function, register), (name, struct) in sorted(known.handbacks.items()):
         place = emit.register_name(register).upper()    # (R13; the Z80's HL)
         if function not in entries_by_name:
             raise SystemExit(f"handback {function} {place}: no such function")
         entry = entries_by_name[function]
         signature = emitter.signatures[entry]
-        if ("r", register) not in signature.params or ("r", register) not in signature.results:
+        taken = ("r", register) in signature.params
+        if not taken and memory.RESULT_HANDBACKS and ("r", register) in signature.results:
+            results_only += 1    # (a result only, typed: memory.RESULT_HANDBACKS)
+        elif not taken or ("r", register) not in signature.results:
             raise SystemExit(f"handback {function} {place}: no value the function both takes and hands back")
         if struct is not None and struct not in pointers.STRUCTS:
             raise SystemExit(f"handback {function} {place}: {struct} is no structure")
@@ -1599,11 +1603,13 @@ def load_handbacks(emitter, known, entries_by_name):
         # as a number: one variable in and out, a pointer to STRUCT inside the function, the number the original holds
         # outside it, converted where it comes in and goes out: race_car_put_sprite's piece, walked and left for the
         # next handler to read in R12. For any other register the value comes in by value, typed, and goes out typed)
-        same = known.params.get((function, register)) == name and register in signatures.SCRATCH_CONTEXT
+        same = taken and known.params.get((function, register)) == name and register in signatures.SCRATCH_CONTEXT
         if same and struct is None:
             raise SystemExit(f"handback {function} {place}: {name} comes in and goes out as one variable: a structure "
                              "is needed")
         emitter.handbacks.setdefault(entry, {})[register] = (name, struct, same)
+    if memory.RESULT_HANDBACKS and not results_only:
+        raise SystemExit("RESULT_HANDBACKS: no handback line of a result the function does not take")
 
 
 def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False, fields_path=None):
