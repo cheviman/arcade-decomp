@@ -265,6 +265,12 @@ def values(writer, text, width, dest, count, unit, downward, ends):
             if width < unit or base is not None or offset % 2:
                 stop(writer, f"a copy from {text}, whose values are not its units, to a place that may not take them")
         count = ir.Const(count.value * unit // width, 32)
+    if memory.TYPED_TABLE_COPIES and not at and not downward and not ends and isinstance(count, ir.Const) \
+            and not isinstance(dest, (str, tuple)):
+        values_at = writer.typed_slice(dest, count.value, width)
+        if values_at is not None:
+            writer.emitter.table_copies_used.add(writer.entry)
+            return [f"memcpy({values_at}, {text}, 0x{count.value * width:X}u);"]
     helper = ("copy_table_backward" if downward else "copy_table") + at
     line = f"{helper}({place}, {text}, {writer.exact(count)});"
     syncs = writer.call_syncs(helper, line)

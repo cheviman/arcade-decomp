@@ -509,6 +509,23 @@ BOARD_ARRAY_COUNTS = False
 # of the board's areas is the values it is made of (array_parts): a word the two halfwords, the low one first, a
 # byte the low or high byte of its halfword; not mem_read32(address_of(&shared->bookkeeping[...]))
 BOARD_ARRAY_PARTS = False
+# step 7 (h): True: BOARD_ARRAY_COUNTS' number of values may be a register the code keeps it in, where every
+# assignment of it that reaches the use is a small value whose low bits show it a whole number of the array's values
+# (course_records_update's record_offset, the course times 6 bytes: &shared->bookkeeping[bookkeeping_course_records +
+# record_offset / 2u])
+BOARD_ARRAY_HELD_COUNTS = False
+# step 7 (i): register -> (union, member, ((kind, view), ...)): a register the whole program shares, which the C
+# keeps as a pointer (signatures.CONTEXT, a structure of its own), that the code also puts pointers of other kinds in
+# (OutRunners' R20: the test mode's pages keep the settings in it, game->eeprom): its global is a union of a pointer
+# of each (union current_views current: current.object, current.settings), the register's name a macro for the
+# member of its own kind (#define current_object (current.object)), and a value the C has no pointer of the
+# register's kind for, where it has one of a view's, is written through that view (current.settings =
+# &game->eeprom). Empty: none
+CONTEXT_VIEWS = {}
+# step 7 (j): True: a copy of values of the program's data whose end the code does not read, into values of an
+# array the C names (of the state's, or of the board's areas) as wide as the table's and all inside the array, is a
+# memcpy into them (memcpy(&screen->lcd_text[2], lcd_speed_label, 0xEu), not copy_table(address_of(...), ...))
+TYPED_TABLE_COPIES = False
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk

@@ -2736,6 +2736,20 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.BOARD_ARRAY_COUNTS and not emitter.array_counts_used:
         raise SystemExit("BOARD_ARRAY_COUNTS: no value of an array of the board's areas is written by its name and a "
                          "number of values the code works out")
+    if memory.BOARD_ARRAY_HELD_COUNTS and not emitter.held_counts_used:
+        raise SystemExit("BOARD_ARRAY_HELD_COUNTS: no value of an array of the board's areas is written by its name and "
+                         "a number of values the code keeps in a register")
+    for index, (union, _member, kinds) in sorted(memory.CONTEXT_VIEWS.items()):
+        if index not in signatures.CONTEXT or emitter.pointer_struct(index) is None or any(
+                kind not in pointers.STRUCTS and kind not in pointers.ELEMENTS for kind, _view in kinds):
+            raise SystemExit(f"CONTEXT_VIEWS: R{index}: not a register the C keeps a pointer in, or a view of no "
+                             "kind symbols.txt describes")
+        unused = [view for _kind, view in kinds if (index, view) not in emitter.context_views_used]
+        if unused:
+            raise SystemExit(f"CONTEXT_VIEWS: R{index}: no value is written through {union}.{unused[0]}")
+    if memory.TYPED_TABLE_COPIES and not emitter.table_copies_used:
+        raise SystemExit("TYPED_TABLE_COPIES: no copy of the program's data into values of an array the C names is "
+                         "written as a memcpy")
     if memory.BOARD_ARRAY_PARTS and not emitter.array_parts_used:
         raise SystemExit("BOARD_ARRAY_PARTS: no access of another width than its values' to an array of halfwords "
                          "of the board's areas is written as its values")
@@ -2799,11 +2813,23 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     # (a register the C keeps a pointer in is declared with its structure's type, the rest as numbers)
     numbers = [index for index in signatures.CONTEXT if emitter.pointer_struct(index) is None]
     kept = [index for index in signatures.CONTEXT if emitter.pointer_struct(index) is not None]
+    def declared(index):
+        """The declaration of a register the C keeps a pointer in, for game.h: a union of its views where it has
+        them (memory.CONTEXT_VIEWS), its name the member of its own kind."""
+        if index not in memory.CONTEXT_VIEWS:
+            return f"\nextern {emitter.context_type(index)}{emitter.context_name(index)};"
+        union, member, kinds = memory.CONTEXT_VIEWS[index]
+        members = " ".join(f"{emitter.pointer_ctype(kind)}{view};" for kind, view in kinds)
+        return (f"\nextern union {union}_views {{ {emitter.context_type(index)}{member}; {members} }} {union};"
+                f"\n#define {emitter.context_name(index)} ({union}.{member})")
+
     context = ", ".join(emitter.context_name(index) for index in numbers) + ";" + "".join(
-        f"\nextern {emitter.context_type(index)}{emitter.context_name(index)};" for index in kept)
+        declared(index) for index in kept)
     defined = ", ".join(emitter.context_name(index) + (f" = 0x{signatures.INITIAL[index]:X}u" if index in signatures.INITIAL else "")
                         for index in numbers) + ";" + "".join(
-        f"\n{emitter.context_type(index)}{emitter.context_name(index)};" for index in kept)
+        f"\nunion {memory.CONTEXT_VIEWS[index][0]}_views {memory.CONTEXT_VIEWS[index][0]};"
+        if index in memory.CONTEXT_VIEWS else f"\n{emitter.context_type(index)}{emitter.context_name(index)};"
+        for index in kept)
     context_pointers = ", ".join(f"{{ &{emitter.context_name(index)}, {int(emitter.pointer_struct(index) is not None)} }}"
                                  for index in signatures.CONTEXT)
     context_numbers = ", ".join(str(index) for index in signatures.CONTEXT)

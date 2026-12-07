@@ -3964,6 +3964,8 @@ class FunctionWriter:
         if value is None or value[2] != struct or memory.half_kind(struct):
             return None
         index = memory.element_index(count, memory.element_bytes(struct) * 8)
+        if index is None and memory.BOARD_ARRAY_HELD_COUNTS:
+            index = self.held_count(count, memory.element_bytes(struct))
         if index is None:
             return None
         place = memory.array_place(address)
@@ -3971,6 +3973,57 @@ class FunctionWriter:
         self.emitter.array_counts_used.add(self.entry)
         text = self.expr(index)
         return f"&{place[:place.index('[')]}[{text if not value[4] else first + ' + ' + text}]"
+
+    def context_view(self, statement, text):
+        """memory.CONTEXT_VIEWS: the assignment of a value to a register the whole program shares through the view
+        of its union whose kind the C has a pointer of for it, where 'text', the register's own kind's, is none
+        (pointer_to(...)): current.settings = &game->eeprom; None for any other."""
+        views = memory.CONTEXT_VIEWS.get(statement.index)
+        if views is None or self.kept_pointer(statement.index) is None \
+                or not text.startswith(("pointer_to(", "rom_pointer(")):
+            return None
+        union, _member, kinds = views
+        value = statement.value
+        while isinstance(value, ir.Op) and value.name in ("trunc", "fits", "zext") and value.bits >= 32:
+            value = value.args[0]
+        held = {self.value_kind(value)}
+        if isinstance(value, ir.Const):
+            # (a place of the state at a constant address: a structure of a view's kind that starts there)
+            address = value.value & pointers.ADDRESS_MASK
+            held |= {kind for kind, _view in kinds if kind in pointers.STRUCTS and any(
+                start <= address < start + count * pointers.STRUCTS[kind]
+                and not (address - start) % pointers.STRUCTS[kind] for start, count in self.state_arrays_of(kind))}
+        for kind, view in kinds:
+            if kind not in held:
+                continue    # (only a value of the view's own kind: not &screen->index for a byte's)
+            other = self.pointer_value(statement.value, kind)
+            if not other.startswith(("pointer_to(", "rom_pointer(", "record_in_page(")):
+                self.emitter.context_views_used.add((statement.index, view))
+                return f"{union}.{view} = {other};"
+        return None
+
+    def held_count(self, count, size):
+        """memory.BOARD_ARRAY_HELD_COUNTS: the number of values of 'size' bytes a register 'count' holds as a number
+        of bytes, where every assignment of it that reaches here is a small value whose low bits show it a whole
+        number of them (record_offset / 2u); None for any other (a register the whole program shares, one a call
+        or the function's parameters set, one a value of any other kind reaches)."""
+        if not isinstance(count, ir.Reg) or count.index in self.context or size & (size - 1) \
+                or id(count) in state_arrays.INLINED:
+            return None    # (a register inline_counts puts the number it holds in place of: indexed_place's)
+        if not hasattr(self, "_statements_by_id"):
+            self._statements_by_id = {id(statement): statement for block in self.function.blocks.values()
+                                      for statement in block.statements}
+        reaching = self.reaching(count)
+        if not reaching:
+            return None
+        for each in reaching:
+            definition = self._statements_by_id.get(each[1]) if each[0] == "def" else None
+            if not isinstance(definition, ir.SetReg) or definition.index != count.index \
+                    or not memory.small(definition.value) \
+                    or pointers.low_zeros(definition.value, {}) < size.bit_length() - 1:
+                return None
+        self.emitter.held_counts_used.add(self.entry)
+        return ir.op("udiv", (count, ir.Const(size, count.bits)), count.bits)
 
     def array_parts_store(self, statement):
         """memory.BOARD_ARRAY_PARTS: the C of a store of a constant word at a constant address of an array of 16-bit
@@ -6457,7 +6510,11 @@ class FunctionWriter:
             if walk is not None:
                 return self.walk_text(name, struct, statement, walk)
             if struct is not None:
-                return [self.pointer_moved(name, struct, self.pointer_value(statement.value, struct))]
+                text = self.pointer_value(statement.value, struct)
+                viewed = self.context_view(statement, text)
+                if viewed is not None:
+                    return [viewed]
+                return [self.pointer_moved(name, struct, text)]
             crossing = self.link_crossing(statement.value)
             if crossing is not None:
                 # (the records after the record a link leads to, into a variable that is a number: a callee takes it
@@ -7418,6 +7475,32 @@ class FunctionWriter:
             return False
         return not (s_start < d_start + length and d_start < s_start + length)
 
+    def typed_slice(self, node, count, width):
+        """memory.TYPED_TABLE_COPIES: C for a pointer to the first of 'count' values 'width' bytes wide at 'node', where
+        they are values of one array the C names, one after the other: of the game's state, or a member of a
+        structure a register points at (typed_lvalue: its first and its last value, NAME[i] and NAME[i + count - 1]),
+        or of an array of the board's areas at a constant address (memory.array_value). None for any other."""
+        if count <= 0:
+            return None
+        base, offset = constant_parts(node)
+        if isinstance(base, ir.Const):
+            address = (base.value + offset) & 0xFFFFFF
+            found = memory.array_value(address, width * 8)
+            if found is not None and memory.element_bytes(found[2]) == width and found[4] + count <= found[3]:
+                return f"&{memory.array_place(address, width * 8)}"
+        first = self.typed_lvalue(node, width)
+        if first is None or first[1][:2] != ("scalar", width * 8) or first[2]:
+            return None
+        start = re.fullmatch(r"(.+)\[(\d+)\]", first[0])
+        if start is None:
+            return None
+        if count > 1:
+            last = self.typed_lvalue(ir.op("add", (node, ir.Const((count - 1) * width, 32)), 32), width)
+            end = re.fullmatch(r"(.+)\[(\d+)\]", last[0]) if last is not None and last[1] == first[1] else None
+            if end is None or end.group(1) != start.group(1) or int(end.group(2)) != int(start.group(2)) + count - 1:
+                return None
+        return f"&{first[0]}"
+
     def typed_lvalue(self, node, length):
         """(C lvalue, a key of its C type, whether it is an array) for exactly 'length' bytes at 'node',
         or None: a state item or member of the game's state, or a member of a structure a register points at."""
@@ -8274,6 +8357,9 @@ class Emitter:
         self.field_indexes_used = set()   # the functions with an element memory.STATE_FIELD_INDEXES names
         self.array_counts_used = set()    # the functions with a value memory.BOARD_ARRAY_COUNTS names
         self.array_parts_used = set()     # the functions with an access memory.BOARD_ARRAY_PARTS splits
+        self.held_counts_used = set()     # the functions with a number memory.BOARD_ARRAY_HELD_COUNTS divides
+        self.context_views_used = set()   # the (register, view) of memory.CONTEXT_VIEWS a value was written through
+        self.table_copies_used = set()    # the functions with a copy memory.TYPED_TABLE_COPIES writes as a memcpy
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_moves = None      # (writer, text, struct, terms, offset) -> the C of a link moved, or None: the
