@@ -3,9 +3,9 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.5.0
+Version:     0.6.0
 Created:     29-10-2026
-Modified:    30-11-2026
+Modified:    07-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--stacks] [--checks] [--trace] [--out DIR]
@@ -155,6 +155,75 @@ VIRTUAL_BASE = 40
 # and those of what a function hands from routine to routine ("register a5 NAME FUNCTION": the object loop), one after
 # another from here, past the virtual registers of what the frame carries
 SEEDED_BASE = 56
+# the profile's CARRIED_PART_GLOBALS, off by default (nothing without CARRIED_REGISTERS): each part of a register that
+# the code carries (its low byte, the byte above it, its high word: decompiler/dataflow.py's PARTS) is a global of its
+# own, in place of one global for the whole register, so that a write of one part keeps nothing of the others in it
+# (Sunset Riders' "r46 = (r46 & ~0xFFFFu) | d6", D6's low word put in the global that holds its high word too, is
+# "r82 = d6"), and a part no code carries has none. True: every carried part its own global; or {register: groups of
+# its parts that share one} ({"d1": ((0, 1),)}: D1's low word, which the code reads and writes as a word, one global;
+# a byte written alone there keeps the other), the parts it does not name each its own
+CARRIED_PART_GLOBALS = getattr(game_profile, "CARRIED_PART_GLOBALS", False)
+# their virtual registers: PART_BASE + 3 times the register + the first part of the global (D6's low byte is r82, its
+# high word r84), and those of what a function hands from routine to routine one after another from SEEDED_PART_BASE
+PART_BASE = 64
+SEEDED_PART_BASE = PART_BASE + 3 * 15
+# {virtual register: (register, group, its parts)} of the part globals (carry(), with CARRIED_PART_GLOBALS)
+PART_GLOBALS = {}
+PART_BITS = {(0,): "0-7", (1,): "8-15", (2,): "16-31", (0, 1): "0-15", (1, 2): "8-31", (0, 1, 2): "0-31"}
+
+
+def part_groups(index, parts):
+    """The globals of the carried 'parts' of register 'index' (CARRIED_PART_GLOBALS): [its parts, in order]"""
+    shared = CARRIED_PART_GLOBALS.get(cpu.M68000.register_names[index], ()) \
+        if isinstance(CARRIED_PART_GLOBALS, dict) else ()
+    groups = []
+    for group in shared:
+        # (of the parts a group names, those carried: each its own where they are not next to each other)
+        found = tuple(sorted(set(group) & set(parts)))
+        groups += [found] if found in PART_BITS else [(part,) for part in found]
+    alone = sorted(set(parts) - {part for group in groups for part in group})
+    return sorted(groups + [(part,) for part in alone])
+
+
+def part_virtual(carried_groups):
+    """{(register, group, part): its virtual register} of the carried parts (CARRIED_PART_GLOBALS), and PART_GLOBALS"""
+    if isinstance(CARRIED_PART_GLOBALS, dict):
+        named = {name for index, name in cpu.M68000.register_names.items() if index < 15}
+        for name, groups in CARRIED_PART_GLOBALS.items():
+            parts = [part for group in groups for part in group]
+            if name not in named or any(part not in (0, 1, 2) for part in parts) or len(parts) != len(set(parts)) \
+                    or any(tuple(sorted(group)) not in PART_BITS for group in groups):
+                raise SystemExit(f"CARRIED_PART_GLOBALS: {name}: {groups} is no register's parts, next to each other "
+                                 "and each in one group")
+    virtual = {}
+    PART_GLOBALS.clear()
+    seeded = SEEDED_PART_BASE
+    for (index, group), parts in sorted(carried_groups.items(), key=lambda item: (item[0][1] is not None,
+                                                                                 item[0][1] or 0, item[0][0])):
+        for together in part_groups(index, parts):
+            if group is None:
+                number = PART_BASE + 3 * index + together[0]
+            else:
+                number, seeded = seeded, seeded + 1
+            PART_GLOBALS[number] = (index, group, together)
+            for part in together:
+                virtual[(index, group, part)] = number
+    return virtual
+
+
+def part_text(number):
+    """What a part global holds, for a comment by it in game.h: "d6, bits 16-31\""""
+    index, _, parts = PART_GLOBALS[number]
+    return f"{cpu.M68000.register_names[index]}, bits {PART_BITS[parts]}"
+
+
+def part_name(name, number):
+    """The name symbols.txt gives a register's global ('name', "register d6 NAME"), for the global of some of its
+    parts ('number'): with the bits it holds after it where the register has more than one ("name_16_31")"""
+    index, group, parts = PART_GLOBALS[number]
+    if sum(other[:2] == (index, group) for other in PART_GLOBALS.values()) < 2:
+        return name
+    return f"{name}_{PART_BITS[parts].replace('-', '_')}"
 
 
 def load_program(source):
@@ -462,11 +531,16 @@ def carry(program, built, flow, found):
             raise SystemExit(f"{SYMBOLS.name}: a register line for '{function_name}', which is no function")
         seeds.append((by_name[function_name], index))
     analysis = carried.Analysis(flow, built, found, by_value(found), range(15), seeds=seeds)
-    virtual = {(index, None): VIRTUAL_BASE + index for index in range(15)}
-    for number, key in enumerate(sorted(key for key in analysis.carried_groups() if key[1] is not None)):
-        virtual[key] = SEEDED_BASE + number
-    if max(virtual.values()) >= 64:
-        raise SystemExit("more carried registers than the decompiler numbers")
+    PART_GLOBALS.clear()
+    if CARRIED_PART_GLOBALS:
+        # (a global for each carried part, or for the parts the profile says share one)
+        virtual = part_virtual(analysis.carried_groups())
+    else:
+        virtual = {(index, None): VIRTUAL_BASE + index for index in range(15)}
+        for number, key in enumerate(sorted(key for key in analysis.carried_groups() if key[1] is not None)):
+            virtual[key] = SEEDED_BASE + number
+        if max(virtual.values()) >= 64:
+            raise SystemExit("more carried registers than the decompiler numbers")
     # a function that puts a register back gives its callers what they had: the virtual register too, which is a
     # global the code it calls in between may change: with CARRIED_PUT_BACK the C keeps a copy of it (keep_put_back,
     # once it is known what changes each), without it none of that may happen
@@ -506,7 +580,8 @@ def carry(program, built, flow, found):
             + "+".join(str(part) for other, part in found_parts if other == index)
             for index in sorted({index for index, _ in found_parts})) or "nothing")
               + " (0 low byte, 1 the next one, 2 high word)")
-    used = {number: key for key, number in virtual.items() if number in moved}
+    # ({virtual register: (register, group)}: a part global's key has its part too)
+    used = {number: key[:2] for key, number in virtual.items() if number in moved}
     if CARRIED_PUT_BACK:
         # (and no function.preserved has a virtual register: a caller of one that keeps a copy would hide from it
         # that its own callers read the global, and the copy would go as one nothing reads)
@@ -522,7 +597,7 @@ def carry(program, built, flow, found):
     for number, (index, seed) in used.items():
         name = known.registers.get(index) if seed is None else known.carried_seeds.get((program.names[seed], index))
         if name is not None:
-            globals_named[number] = name
+            globals_named[number] = part_name(name, number) if number in PART_GLOBALS else name
     cpu.use(dataclasses.replace(profile, registers=profile.registers + tuple(sorted(used)),
                                 register_bits={**profile.register_bits, **{number: 32 for number in used}},
                                 variable_names={**profile.variable_names, **globals_named}))
@@ -534,8 +609,9 @@ def carry(program, built, flow, found):
     flow = dataflow.Program(built, program.analysis, interrupt_handlers(program), signatures.CONTEXT)
     # (of the virtual registers, only the parts something carries: an interrupt reads those, and a copy of a local
     # into one reads no more of the register than those)
-    flow.context = frozenset(("r", virtual[key], part) for key, parts in analysis.carried_groups().items()
-                             if key in virtual and virtual[key] in used for part in parts)
+    flow.context = frozenset(("r", carried.virtual_of(virtual, *key, part), part)
+                             for key, parts in analysis.carried_groups().items() for part in parts
+                             if carried.virtual_of(virtual, *key, part) in used)
     flow.declared = declared_results(program, signatures.OPEN)
     flow.solve()
     # (what the handlers read is in the globals now: what one still read of it in a register would be 0 in its C.
@@ -819,11 +895,14 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     emitter = emit.Emitter(built, found, names, signatures.CONTEXT, set(), named, always, program.mem.r32, trace)
     # what a register carries is the global symbols.txt's register line names for it (register d7 NAME), what one
     # function hands from routine to routine the one its line names with that function (register a5 NAME FUNCTION)
+    # (with CARRIED_PART_GLOBALS, the global of some of the register's parts has the bits it holds after the name)
     emitter.register_names = {}
+    said_of = {}
     for number, (index, seed) in carrying.items():
         name = known.registers.get(index) if seed is None else known.carried_seeds.get((seed, index))
         if name is not None:
-            emitter.register_names[number] = name
+            emitter.register_names[number] = part_name(name, number) if number in PART_GLOBALS else name
+            said_of[emitter.register_names[number]] = name
     unused = sorted(name for index, name in known.registers.items() if (index, None) not in carrying.values())
     unused += sorted(name for (seed, index), name in known.carried_seeds.items() if (index, seed) not in carrying.values())
     if unused:
@@ -941,11 +1020,13 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         # it (a comment line by its name)
         carried_text = ("/* what the code leaves in its registers for later code to read, kept as the game's state "
                         "(the parts of\n   them no routine sets before it reads: decompiler/carried.py) */\n")
-        for name in globals_names:
-            said = known.comments.get(name)
+        for number, name in zip(signatures.CONTEXT, globals_names):
+            said = known.comments.get(said_of.get(name, name))
             if said:
                 carried_text += "\n".join(decompiler_emit.comment_lines(said)) + "\n"
-            carried_text += f"extern uint32_t {name};\n"
+            # (a part global, CARRIED_PART_GLOBALS, with the register and the bits it holds of it)
+            part = f"    /* {part_text(number)} */" if number in PART_GLOBALS else ""
+            carried_text += f"extern uint32_t {name};{part}\n"
         carried_text += "\n"
     (out_dir / "game.h").write_text(
         file_header("game.h", "prototypes of the game's functions and the addresses of the code it holds as values")

@@ -2,15 +2,16 @@
 Name:        carried.py
 Description: what the registers carry from one function to another for later code to read, part by part: those
              parts of the registers become global variables in C, the rest stay locals and parameters
-Version:     0.4.0
+Version:     0.5.0
 Created:     01-11-2026
-Modified:    30-11-2026
+Modified:    07-12-2026
 Author:      Sebastian Toyos
 
 A routine can leave something in a register that a later one, which no call links to it, reads before it sets it:
 TMNT's state handlers leave the high word of D7 to the next one, which adds it to a position. In C each function
 would pass it on as a parameter and a result, from the frame's start down. This module finds those values and moves
-them out of the registers into virtual ones (one per register, past the processor's own), which the decompiler keeps
+them out of the registers into virtual ones (one per register, past the processor's own, or one per part that some
+code carries: virtual_of), which the decompiler keeps
 as global variables (signatures.CONTEXT, with signatures.SCRATCH_CONTEXT saying no part of them is live where a
 function ends unless its callers read it): the game's state the frame carries, as the V60 games keep their context
 registers.
@@ -66,6 +67,14 @@ CUT_OWN_PORTS = False
 # the slots of put_back_copies: SAVED_SLOTS + 4 times the virtual register, far from any the stack's own offsets give
 # (and from the 68000's LINK_SAVES, m68000/function.py)
 SAVED_SLOTS = -0x7E000000
+
+
+def virtual_of(virtual, index, group, part):
+    """The virtual register part 'part' of register 'index' is in, in 'group' (split()'s 'virtual'): the part's own,
+    which a key (register, group, part) gives (m68000/decompile.py's CARRIED_PART_GLOBALS), or the register's, which
+    (register, group) gives"""
+    found = virtual.get((index, group, part))
+    return virtual.get((index, group)) if found is None else found
 
 
 class Union:
@@ -623,13 +632,13 @@ class Analysis:
 
     def split(self, built, virtual):
         """Moves the carried classes' webs out of their registers into the virtual ones ('virtual': {(register,
-        group): its virtual register}), in place: a read of a part those webs hold reads the virtual register, a write
-        of one writes it (and the register too, for the parts the write puts in webs that stay). A web that stays a
-        local (kinds: what the function works out itself) is copied into the virtual register where it crosses: before
-        a call or an interrupt that reads it, where the function ends. Where a port joins no classes (CUT_OWN_PORTS),
-        a copy hands the value from where the one side keeps it to where the other does: before the call, into the
-        register its parameter is or into the global; after it, from where the callee leaves its result. Returns the
-        virtual registers something moved into"""
+        group): its virtual register}, or {(register, group, part): the part's}: virtual_of), in place: a read of a
+        part those webs hold reads the virtual register, a write of one writes it (and the register too, for the parts
+        the write puts in webs that stay). A web that stays a local (kinds: what the function works out itself) is
+        copied into the virtual register where it crosses: before a call or an interrupt that reads it, where the
+        function ends. Where a port joins no classes (CUT_OWN_PORTS), a copy hands the value from where the one side
+        keeps it to where the other does: before the call, into the register its parameter is or into the global;
+        after it, from where the callee leaves its result. Returns the virtual registers something moved into"""
         global_webs, local_webs = self.kinds()
         self.global_webs, self.local_webs = global_webs, local_webs
         web = self.webs.find
@@ -638,6 +647,15 @@ class Analysis:
         for (index, group), parts in self.carried_groups().items():
             if (index, group) in virtual:
                 everywhere[virtual[(index, group)]] = parts
+            for part in parts:
+                if (index, group, part) in virtual:
+                    everywhere.setdefault(virtual[(index, group, part)], set()).add(part)
+        # (the bits of a virtual register of some parts only: nothing reads the rest of it, so a write there keeps none
+        # of the rest: split_write)
+        self.part_bits = {}
+        for key, number in virtual.items():
+            if len(key) == 3:
+                self.part_bits[number] = self.part_bits.get(number, 0) | PARTS[key[2]][1]
 
         def place(item, index):
             """The virtual register a carried web or port is in, or None (its register)"""
@@ -645,7 +663,7 @@ class Analysis:
                 return None
             if item[0] in ("def", "entry") and web(item) not in global_webs:
                 return None
-            return virtual.get((index, self.group(item)))
+            return virtual_of(virtual, index, self.group(item), item[-1])
 
         carried_bits = {}    # (id(statement), id(node)) -> {virtual register: bits read of it}
         # a read that only what the function sets itself reaches reads its own variable, which the write sets as well
@@ -682,7 +700,7 @@ class Analysis:
                     # (what the handlers read has to be in their global there, or go to it just before)
                     there = {place(("entry", handler, index, part), index) for handler in self.flow.interrupt_handlers
                              if ("r", index, part) in self.flow.summaries[handler].taken}
-                    kept = {virtual.get((index, self.group(definition))) if web(definition) in local_webs
+                    kept = {virtual_of(virtual, index, self.group(definition), part) if web(definition) in local_webs
                             else place(definition, index) for definition in reaching}
                     if len(there | kept) != 1 or None in there | kept:
                         cut_off.append(f"{entry:06X}: the interrupts' handlers read part {part} of "
@@ -694,7 +712,7 @@ class Analysis:
                     copy(before, key, index if there is None else there, index if here is None else here, part)
                     continue
                 if web(next(iter(reaching))) in local_webs:
-                    there = virtual.get((index, self.group(next(iter(reaching)))))
+                    there = virtual_of(virtual, index, self.group(next(iter(reaching))), part)
                     if there is not None:
                         copy(before, key, there, index, part)
         if cut_off:
@@ -711,7 +729,7 @@ class Analysis:
         moved = set()
         # (the bits each register has, a virtual one's those of the register it carries: a 16-bit register's copies and
         # reads have no bits past its own to keep; the 68000's and the V60's are 32 bits, FULL)
-        carries = {number: index for (index, _), number in virtual.items()}
+        carries = {number: key[0] for key, number in virtual.items()}
 
         def width_of(register):
             return dataflow.width(cpu.current.register_bits.get(carries.get(register, register), 32))
@@ -907,7 +925,7 @@ class Analysis:
         for part in written:
             definition = ("def", id(statement), index, part)
             if self.webs.find(definition) in global_webs:
-                other = virtual.get((index, self.group(definition)))
+                other = virtual_of(virtual, index, self.group(definition), part)
                 if other is not None:
                     carried[part] = other
         if not carried:
@@ -931,8 +949,9 @@ class Analysis:
         value = ir.rebuild(rest if keep or rest is not statement.value else statement.value, change)
 
         def kept(register, bits, new, masked):
-            # (the parts the write leaves as they were stay so: "R = (R & keep) | rest", "bset #7, D7")
-            if not bits:
+            # (the parts the write leaves as they were stay so: "R = (R & keep) | rest", "bset #7, D7"; a virtual
+            # register of some parts only keeps nothing where it leaves none of those)
+            if not bits & self.part_bits.get(register, FULL):
                 return new
             return ir.Op("or", (ir.Op("and", (ir.Reg(register), ir.Const(bits, 32)), 32),
                                 new if masked else ir.Op("and", (new, ir.Const(~bits & FULL, 32)), 32)), 32)

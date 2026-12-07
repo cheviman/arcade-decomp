@@ -48,7 +48,10 @@ Nothing here is a game's: no ROM, no names, no data.
   `SIGNED_CODE_TABLES`). What the registers carry between routines that no call links
   is in globals (`CARRIED_REGISTERS`); with `CARRIED_PUT_BACK`, a function that puts back a register keeps a copy of
   its global, where what it runs changes it, and with `CARRIED_HANDLER_READS` what the interrupts' handlers read of
-  the code they interrupt gets to its global too.
+  the code they interrupt gets to its global too. With `CARRIED_PART_GLOBALS` each part of a register that the code
+  carries (its low byte, the byte above, its high word) is a global of its own, or with the parts the profile says
+  share one, so that a write of one part keeps nothing of the others (r64 and up, each declared in `game.h` with the
+  register and the bits it holds).
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as

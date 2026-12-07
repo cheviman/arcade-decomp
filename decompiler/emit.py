@@ -2,9 +2,9 @@
 Name:        emit.py
 Description: writes the decompiled functions as C: one C function per V60 function, registers as C
              variables, results through pointers
-Version:     0.2.1
+Version:     0.2.2
 Created:     11-10-2026
-Modified:    30-11-2026
+Modified:    07-12-2026
 Author:      Sebastian Toyos
 
 Every function becomes "void name(parameters)", or returns the one value it hands back. Its parameters
@@ -1951,7 +1951,9 @@ class FunctionWriter:
         for block in self.function.blocks.values():
             for statement in block.statements + [block.end]:
                 statements[id(statement)] = statement
-        plain = re.compile(r"(?:p_)?(?:" + "|".join(sorted({cpu.variable_name(index) for index in range(64)}, key=len,
+        # (and the virtual registers past them: the 68000's CARRIED_PART_GLOBALS)
+        plain = re.compile(r"(?:p_)?(?:" + "|".join(sorted({cpu.variable_name(index) for index
+                                                            in set(range(64)) | set(cpu.current.registers)}, key=len,
                                                            reverse=True)) + r")(?:_\d+)?|ignored(?:\d+)?(?:_\d+)?")
         found = {}
         for (statement_id, register), reaching in variables.implicit.items():
