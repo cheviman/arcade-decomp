@@ -3948,6 +3948,49 @@ class FunctionWriter:
             return None
         return f"{kept[0]} + {self.expr(count)}"
 
+    def array_count(self, node, struct):
+        """C for a pointer to a value of an array of the board's areas (memory.array_kinds, memory.BOARD_ARRAY_COUNTS)
+        where the original adds a number of its values the code works out to the address of one of them (701F14 +
+        index * 2): &shared->bookkeeping[bookkeeping_games_a + screen->index]; None for any other value."""
+        if not memory.BOARD_ARRAY_COUNTS or struct not in memory.array_kinds() or not isinstance(node, ir.Op) \
+                or node.name != "add" or node.bits != pointers.POINTER_BITS:
+            return None
+        found = state_arrays.start_and_count(node.args)
+        if found is None:
+            return None
+        constant, count = found
+        address = constant.value & pointers.ADDRESS_MASK
+        value = memory.array_value(address)
+        if value is None or value[2] != struct or memory.half_kind(struct):
+            return None
+        index = memory.element_index(count, memory.element_bytes(struct) * 8)
+        if index is None:
+            return None
+        place = memory.array_place(address)
+        first = place[place.index("[") + 1:-1]
+        self.emitter.array_counts_used.add(self.entry)
+        text = self.expr(index)
+        return f"&{place[:place.index('[')]}[{text if not value[4] else first + ' + ' + text}]"
+
+    def array_parts_store(self, statement):
+        """memory.BOARD_ARRAY_PARTS: the C of a store of a constant word at a constant address of an array of 16-bit
+        values of the board's areas, the two halfwords it writes, the low one first (shared->bookkeeping[
+        bookkeeping_seat_1_credits] = 0u;); None for a store at no such place. Any other store there of another
+        width than the values' (a byte, a word the code works out) stops the decompile."""
+        address = memory.constant_address(statement.address) if memory.BOARD_ARRAY_PARTS else None
+        parts = memory.array_parts(address, statement.bits)
+        if parts is None:
+            return None
+        constant = statement.value
+        while isinstance(constant, ir.Op) and constant.name in ("zext", "fits", "trunc"):
+            constant = constant.args[0]
+        if len(parts) != 2 or not isinstance(constant, ir.Const):
+            raise EmitError(f"{self.function.name}: BOARD_ARRAY_PARTS: a store of {statement.bits} bits at "
+                            f"{address:06X}, in an array of halfwords of the board's areas, that is no constant word")
+        self.emitter.array_parts_used.add(self.entry)
+        return [f"{place} = {self.stored(ir.Const((constant.value >> shift) & 0xFFFF, 16), 16)};"
+                for place, shift in parts]
+
     def page_pointer(self, base, struct, distance=0, bare=False):
         """memory.STATE_PAGED_WALKS: the C pointer of the paged record 'base' is in, the page of a pointer the C
         keeps (sequence_player; (sequence_player + 1) a page on, sequence_player + 1 'bare'); None for any
@@ -3985,7 +4028,7 @@ class FunctionWriter:
             return "NULL"    # (no record: the loader makes the views, and 0 is no address of one)
         if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE and not shift:
             return table_places.pointer(self, node, struct)
-        linked = (self.array_link(node, struct) or self.array_step(node, struct)
+        linked = (self.array_link(node, struct) or self.array_step(node, struct) or self.array_count(node, struct)
                   or state_arrays.indexed_place(self, node, struct) or self.page_link_step(node, struct)) \
             if not shift else None
         if linked is not None:
@@ -5144,6 +5187,15 @@ class FunctionWriter:
                 return block_result
             if memory.array_place(value, bits) is not None:
                 return memory.array_access(value, bits)    # (a value of an array of the board's areas)
+            parts = memory.array_parts(value, bits)
+            if parts is not None:
+                # (values of an array of the board's areas of another width: the halfwords of a word, a halfword's
+                # byte)
+                self.emitter.array_parts_used.add(self.entry)
+                if bits == 8:
+                    place, shift = parts[0]
+                    return (f"(uint8_t){place}" if not shift else f"(uint8_t)({place} >> 8u)"), False, False
+                return f"({parts[0][0]} | ((uint32_t){parts[1][0]} << 16u))", False, False
         own = self.own_element(address, bits) or block_numbers.place(self, address, bits)
         if own is not None:
             return own
@@ -6462,6 +6514,9 @@ class FunctionWriter:
             flags = self.flags_store(statement) if memory.ROM_QUEUES else None
             if flags is not None:
                 return flags    # (a queue's link and the bits beside it)
+            parts = self.array_parts_store(statement)
+            if parts is not None:
+                return parts    # (a word written as the two halfwords of an array of the board's areas)
             target = self.memory(statement.address, statement.bits, id(statement))
             address = memory.constant_address(statement.address)
             if target is not None and self.half_access(statement.address, statement.bits, id(statement)):
@@ -8217,6 +8272,8 @@ class Emitter:
         self.low_parts_used = set()       # the functions with a low part made local (memory.SCRATCH_LOW_PARTS)
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.field_indexes_used = set()   # the functions with an element memory.STATE_FIELD_INDEXES names
+        self.array_counts_used = set()    # the functions with a value memory.BOARD_ARRAY_COUNTS names
+        self.array_parts_used = set()     # the functions with an access memory.BOARD_ARRAY_PARTS splits
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_moves = None      # (writer, text, struct, terms, offset) -> the C of a link moved, or None: the

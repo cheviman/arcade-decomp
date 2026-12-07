@@ -507,6 +507,72 @@ def kept_temporaries(function, register, flow):
     return changed
 
 
+def own_context_walks(program, built):
+    """The values of memory.CONTEXT_WALKS in registers of their own: every R of the function is N, and R gets N at each
+    way out. Stops the decompile where the function is not as that says (check_context_walks: what the data flow
+    shows)."""
+    for name, (register, other) in sorted(memory.CONTEXT_WALKS.items()):
+        function = next((function for entry, function in built.items() if program.names.get(entry) == name), None)
+        if function is None or register not in signatures.CONTEXT or other in signatures.CONTEXT \
+                or register in signatures.SCRATCH_CONTEXT:
+            raise SystemExit(f"CONTEXT_WALKS: {name}, R{register}, R{other}: no function, or not a context register the "
+                             "program shares (not a scratch one) and one it does not")
+        if getattr(function, "context_walk", None) is not None:
+            continue    # (analyse_after_stack runs again where it finds more code)
+
+        def renamed(node):
+            return ir.Reg(other, node.bits) if isinstance(node, ir.Reg) and node.index == register else None
+
+        for block in function.blocks.values():
+            for statement in block.statements + [block.end]:
+                if isinstance(statement, ir.SetReg) and statement.index == other or any(
+                        isinstance(node, ir.Reg) and node.index == other
+                        for expression in ir.statement_expressions(statement) for node in ir.walk(expression)):
+                    raise SystemExit(f"CONTEXT_WALKS: {name} uses R{other}")
+            if isinstance(block.end, (ir.InterruptReturn, ir.ComputedJump)):
+                raise SystemExit(f"CONTEXT_WALKS: {name} leaves by a way the walk cannot follow")
+        for block in function.blocks.values():
+            for statement in block.statements + [block.end]:
+                if isinstance(statement, ir.SetReg) and statement.index == register:
+                    statement.index = other
+                ir.map_statement(statement, renamed)
+            if isinstance(block.end, (ir.Return, ir.TailCall)):
+                left = ir.SetReg(register, ir.Reg(other, 32))
+                left.origin = next((each.origin for each in reversed(block.statements)
+                                    if getattr(each, "origin", None) is not None), None)
+                block.statements.append(left)
+        function.context_walk = register, other
+
+
+def check_context_walks(built, flow):
+    """Stops the decompile where a function of memory.CONTEXT_WALKS reads what its register holds when it starts, or
+    calls something (or lets an interrupt handler in) that reads or writes the register, as the data flow has it."""
+    for entry, function in sorted(built.items()):
+        walk = getattr(function, "context_walk", None)
+        if walk is None:
+            continue
+        register, other = walk
+        summary = flow.summaries.get(entry)
+        # (the data flow's variables: ("r", number, ...), a register's parts too)
+        if summary is None or ("r", other) in {variable[:2] for variable in summary.reads}:
+            raise SystemExit(f"CONTEXT_WALKS: {function.name} reads what R{register} holds when it starts")
+        for block in function.blocks.values():
+            for statement in block.statements:
+                if isinstance(statement, ir.Call):
+                    reads, writes, _always = flow.call_effect(statement)
+                elif isinstance(statement, ir.Effect):
+                    reads, writes, _always = flow.effect(statement)
+                else:
+                    continue
+                reads, writes = {variable[:2] for variable in reads}, {variable[:2] for variable in writes}
+                if ("r", register) in reads | writes:
+                    raise SystemExit(f"CONTEXT_WALKS: {function.name} calls something that reads or writes "
+                                     f"R{register}, or lets an interrupt handler in that does")
+                if ("r", other) in writes:
+                    raise SystemExit(f"CONTEXT_WALKS: {function.name} calls something that writes R{other}, or "
+                                     "lets an interrupt handler in that does")
+
+
 def own_walks(program, built):
     """The walks of memory.SCRATCH_WALKS in registers of their own. Stops the decompile where one is not as that says."""
     for name, (register, other, walks) in sorted(memory.SCRATCH_WALKS.items()):
@@ -563,6 +629,8 @@ def analyse_after_stack(program, built):
         own_parameters(program, built)
     if memory.SCRATCH_WALKS:
         own_walks(program, built)
+    if memory.CONTEXT_WALKS:
+        own_context_walks(program, built)
     if memory.JUMP_INDEXES:
         jump_indexes.rewrite(built, program.names)
     if memory.TABLE_PLACES:
@@ -592,6 +660,8 @@ def analyse_after_stack(program, built):
         flow.reset()
         flow.solve()
     flow.conditions_recovered = changed
+    if memory.CONTEXT_WALKS:
+        check_context_walks(built, flow)    # (once the data flow is solved)
     # the bits a test by a register's number can reach, from the values that number holds (ranges.py)
     opened = set(code_table(program, flow)) | set(signatures.OPEN) | set(program.second_entries) | {RESET_ADDRESS}
     flow.reaches = ranges.reaches(built, flow, opened, signatures.CONTEXT,
@@ -2663,6 +2733,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STATE_FIELD_INDEXES and not emitter.field_indexes_used:
         raise SystemExit("STATE_FIELD_INDEXES: no element of an array of a structure of the state's is written by "
                          "its name and index")
+    if memory.BOARD_ARRAY_COUNTS and not emitter.array_counts_used:
+        raise SystemExit("BOARD_ARRAY_COUNTS: no value of an array of the board's areas is written by its name and a "
+                         "number of values the code works out")
+    if memory.BOARD_ARRAY_PARTS and not emitter.array_parts_used:
+        raise SystemExit("BOARD_ARRAY_PARTS: no access of another width than its values' to an array of halfwords "
+                         "of the board's areas is written as its values")
     state_tables.check_used(emitter)
     if pointers.PLACE_MOVES_USED:
         emitter.step7_used.add("BOARD_PLACE_MOVES")

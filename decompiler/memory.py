@@ -229,6 +229,26 @@ def half_access(address, bits):
     return found is not None and bits == 16 and half_kind(found[2])
 
 
+def array_parts(address, bits):
+    """BOARD_ARRAY_PARTS: [(place, shift)] of the values of an array of board_arrays() of 16-bit values that an
+    access of 'bits' bits at the constant 'address' is made of: a word, the two halfwords from 'address', the low one
+    first (the V70 keeps a word so; both of the same array); a byte, the halfword it is in, its low byte at the
+    halfword's address. None for any other access, or with BOARD_ARRAY_PARTS off."""
+    if not BOARD_ARRAY_PARTS or address is None:
+        return None
+    found = array_value(address & ~1)
+    if found is None or half_kind(found[2]) or element_bytes(found[2]) != 2:
+        return None
+    if bits == 32 and not address & 1:
+        high = array_value(address + 2)
+        if high is None or high[:4] != found[:4]:
+            return None
+        return [(array_place(address), 0), (array_place(address + 2), 16)]
+    if bits == 8:
+        return [(array_place(address & ~1), (address & 1) * 8)]
+    return None
+
+
 def array_place(address, bits=None):
     """C for the value at 'address' of an array of board_arrays() (video->text_layer[TEXT_CELL(24, 12)]), or None."""
     found = array_value(address, bits)
@@ -481,6 +501,14 @@ STATE_KEPT_PLACES = False
 # constant plus a number of the array's elements it works out, is the element's address by its name and index
 # (&screen->progress.checkpoints_passed[screen->player], not pointer_to(address_of(&...[0]) + screen->player))
 STATE_FIELD_INDEXES = False
+# step 7 (g): True: a pointer to a value of an array of the board's areas (array_kinds) that the code makes as the
+# address of one of its values plus a number of values it works out is the value by the array's name and index
+# (&shared->bookkeeping[bookkeeping_games_a + screen->index], not pointer_to(address_of(&...) + index * 2u))
+BOARD_ARRAY_COUNTS = False
+# step 7 (g): True: an access of another width than its values' at a constant address of an array of 16-bit values
+# of the board's areas is the values it is made of (array_parts): a word the two halfwords, the low one first, a
+# byte the low or high byte of its halfword; not mem_read32(address_of(&shared->bookkeeping[...]))
+BOARD_ARRAY_PARTS = False
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
@@ -670,6 +698,13 @@ SCRATCH_KEPT = frozenset()
 # 'after' R gets what the original leaves in it. Nothing else may come into the walk, which calls nothing (OutRunners'
 # road_tiles_change_update, which goes through its data's bytes in R12). Empty: none
 SCRATCH_WALKS = {}
+# step 7 (g): function -> (R, N): the function holds in R, a context register the whole program shares
+# (signatures.CONTEXT: OutRunners' R20, current_object), a value of its own: it sets R before it reads it, and nothing
+# it calls, nor an interrupt handler where it lets them in, reads or writes R (the data flow's word, or the decompile
+# stops). In the C the value is in register N, which the function does not use, a variable of its own, and at each
+# way out R gets what the original leaves in it (test_mode_bookkeeping_draw_totals' pointer to the bookkeeping, not
+# current_object). Empty: none
+CONTEXT_WALKS = {}
 # (function, R) -> NAME: the function's parameter in R, a pointer to bytes (an elements kind of one byte, its param line's)
 # it reads one at a time whatever they are, is const void *NAME in the signature, which any pointer goes into as it is
 # (OutRunners' crc16: crc16(signature_text, 48), crc16(settings, length)); the function's own variable is the pointer to
