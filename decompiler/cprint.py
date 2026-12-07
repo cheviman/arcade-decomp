@@ -396,6 +396,11 @@ class Printer:
             # a floating-point test said the other way round: its outcomes left out
             return self.emit(floats.complement(args[0]) if name == "eq" else args[0])
         if name == "trunc":
+            stepped = getattr(self.names, "board_step", None)
+            stepped = stepped(args[0], bits) if stepped is not None else None
+            if stepped is not None:
+                # (a pointer into an array of the board's areas shifted, its low bits: the step it is in)
+                return Value(stepped, UNARY, True, "int")
             # the low bits are the value; exact() cuts it where that matters
             value = self.any(args[0])
             return Value(value.text, value.prec, False, value.ctype)
@@ -463,6 +468,10 @@ class Printer:
                 if tested is not None:
                     return tested
                 return Value(f"{kept} {symbol} NULL", EQUALITY, True, "int")    # (a pointer the C keeps, or none)
+            pointers_of = getattr(self.names, "board_pointers", None)
+            both = pointers_of(args[0], args[1]) if pointers_of is not None else None
+            if both is not None:
+                return Value(f"{both[0]} {symbol} {both[1]}", EQUALITY, True, "int")    # (into one array)
             left, right = self.exact(args[0]), self.exact(args[1])
             return Value(f"{self.wrap(left, RELATION)} {symbol} {self.wrap(right, RELATION)}", EQUALITY, True, "int")
         if name in ("lt", "le"):
@@ -485,6 +494,11 @@ class Printer:
                     tested = self.mixed_against_zero(kept, left_node, ir.Const(0, 32), True)
                     return tested if tested is not None else Value(f"{kept} == NULL", EQUALITY, True, "int")
                 return Value(f"{self.wrap(self.exact(left_node), RELATION)} == 0u", EQUALITY, True, "int")
+            pointers_of = getattr(self.names, "board_pointers", None)
+            both = pointers_of(left_node, right_node) if pointers_of is not None else None
+            if both is not None:
+                # (two pointers into one array of the board's areas: compared as pointers)
+                return Value(f"{both[0]} {'<' if name == 'ult' else '<='} {both[1]}", RELATION, True, "int")
             left, right = self.exact(left_node), self.exact(right_node)
             if isinstance(left_node, ir.Const) and not isinstance(right_node, ir.Const):
                 # constant first reads worse: 3 < x is x > 3

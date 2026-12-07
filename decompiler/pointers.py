@@ -142,6 +142,9 @@ BASE_KINDS = {}
 # the arrays of values of the board's areas the C keeps typed pointers into (memory.BOARD_POINTERS): (start, end,
 # kind, bytes a value); an address of a value there is a pointer of that kind, where it starts (decompile.py)
 BOARD_ARRAY_PLACES = ()
+# memory.BOARD_PLACE_MOVES: a pointer into one of them moved by a constant is one into the same array
+BOARD_PLACE_MOVES = False
+PLACE_MOVES_USED = set()    # (the kinds it moved a pointer of: decompile.py stops on the switch on and unused)
 # of the arrays of values the C keeps typed pointers into, those of the state's (memory.STATE_VALUE_ARRAYS, the same
 # form): a pointer at their start, or at one of their values, plus a number of values the code works out points at a
 # value (state_arrays.indexed_kind). Empty: none
@@ -860,6 +863,9 @@ def kind_of(node, state, zeros):
                     if start <= offset < start + size:
                         return nested, offset - start
                 return (inner[0], offset) + tuple(inner[2:])
+            if BOARD_PLACE_MOVES and any(kind == inner[0] for _start, _end, kind, _size in BOARD_ARRAY_PLACES):
+                PLACE_MOVES_USED.add(inner[0])
+                return inner[0], offset % STRUCTS[inner[0]]    # (another value of the board's array)
             found = below(inner[0], offset)
             if found is not None:
                 return found

@@ -447,6 +447,12 @@ class Names:
     def register(self, index):
         return self.writer.use(("r", index))
 
+    def board_pointers(self, left, right):
+        return self.writer.board_pointers(left, right)
+
+    def board_step(self, node, bits):
+        return self.writer.board_step(node, bits)
+
     def register_node(self, node):
         """(C name, bits of the variable) for a register an expression reads."""
         block_numbers.read(self.writer, node)    # (a variable that holds a record's number: only as the number)
@@ -1458,10 +1464,36 @@ class FunctionWriter:
     def handed_struct(self, statement, index):
         """The structure the call 'statement' hands back a pointer to in register 'index' by its callee's handback
         line (Emitter.handbacks), or None: for a call to one function."""
-        if not self.emitter.handbacks or not isinstance(statement, (ir.Call, ir.TailCall)) or statement.target is None:
+        if not self.emitter.handbacks or not isinstance(statement, (ir.Call, ir.TailCall)):
             return None
+        if statement.target is None:
+            return self.chosen_struct(statement, index) if memory.TABLE_CALL_HANDBACKS else None
         target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
         return self.emitter.handback_struct(target, index)
+
+    def chosen_struct(self, statement, index):
+        """The kind of array of the board's areas (memory.array_kinds) every function a call through a table
+        ('statement', ir.Call with choices) may call hands back in register 'index', by a handback line or as its
+        result; the ones that leave the register alone count for none. None for any other."""
+        choices = getattr(statement, "choices", ())
+        if not choices or not memory.array_kinds():
+            return None
+        found = set()
+        for choice in choices:
+            target = self.emitter.resolve(choice & 0xFFFFFF, None)[0]
+            signature = self.emitter.signatures.get(target)
+            if signature is None:
+                return None
+            if ("r", index) not in signature.results:
+                continue
+            handed = self.emitter.handback_struct(target, index)
+            if handed is None and self.emitter.returned(target) == ("r", index):
+                handed = self.emitter.result_structs.get(target)
+            found.add(handed)
+        if len(found) != 1 or not found <= memory.array_kinds():
+            return None
+        self.emitter.step7_used.add("TABLE_CALL_HANDBACKS")
+        return found.pop()
 
     def handback_name(self, statement, index):
         """The name the call 'statement' hands a value back under in register 'index' by its callee's handback line
@@ -1671,6 +1703,77 @@ class FunctionWriter:
             return True
         return node.index in self.scratch_context and hasattr(self, "vars") \
             and self.vars.use_name(node) not in (None, self.emitter.context_name(node.index))
+
+    def board_pointer(self, node):
+        """(C text, kind) when 'node' reads a pointer the C keeps into an array of the board's areas
+        (memory.array_kinds): a variable of its kind, or a record's link of one (memory.RAM_FIELDS); else None."""
+        kinds = memory.array_kinds()
+        if not kinds:
+            return None
+        kept = self.kept_node(node)
+        if kept is not None:
+            return kept if kept[1] in kinds else None
+        if isinstance(node, ir.Load) and self.emitter.board_fields:
+            found = self.memory(node.address, node.bits, id(node))
+            field = self.rom_field(found[0]) if found is not None else None
+            if field is not None and field[1] is None and field[3] in kinds \
+                    and any(member == field[2] for _struct, member in self.emitter.board_fields):
+                return self.rom_host(field[0], None, field[2]), field[3]
+        return None
+
+    def board_step(self, node, bits):
+        """C for the low 'bits' of a pointer the C keeps into an array of the board's areas (memory.array_kinds)
+        shifted right ('node' (p >> 4), or it or'ed with a constant: the sprite chip's jump word, 8000 | entry), where
+        the array starts at a multiple of the shift's step and the shifted start's low 'bits' are 0, the shifted
+        array within them: the number of the step the value is in, from the array's start
+        ((first_sprite - sprites->words) / 8u), or'ed with the constant. None for any other value."""
+        if not memory.BOARD_STEP_NUMBERS:
+            return None
+        constant = None
+        if isinstance(node, ir.Op) and node.name == "or" and isinstance(node.args[1], ir.Const):
+            node, constant = node.args[0], node.args[1].value
+        if not (isinstance(node, ir.Op) and node.name == "shr" and isinstance(node.args[1], ir.Const)) or bits > 16:
+            return None
+        found = self.board_pointer(node.args[0])
+        moved = node.args[0]
+        if found is None and isinstance(moved, ir.Op) and moved.name in ("add", "sub") \
+                and isinstance(moved.args[1], ir.Const):
+            # (the pointer moved by whole values: sprite_entry - 8)
+            kept = self.kept_node(moved.args[0])
+            if kept is not None and kept[1] in memory.array_kinds():
+                text = self.pointer_value(moved, kept[1])
+                if not text.startswith(("pointer_to(", "rom_pointer(")):
+                    found = text, kept[1]    # (left to right: sprite_entry - 8 - sprites->words)
+        if found is None:
+            return None
+        text, kind = found
+        shift = node.args[1].value
+        start, member, _kind, count = next(block for block in memory.board_arrays() if block[2] == kind)
+        size = memory.element_bytes(kind)
+        step = 1 << shift
+        mask = (1 << bits) - 1
+        if step % size or start % step or (start >> shift) & mask \
+                or ((start + size * count - 1) >> shift) - (start >> shift) > mask:
+            return None
+        if constant is not None and constant & mask & (((start + size * count - 1) >> shift) - (start >> shift)):
+            return None    # (the constant's bits are none of the number's)
+        array = f"{memory.block_owner(start)}->{member}"
+        self.emitter.step7_used.add("BOARD_STEP_NUMBERS")
+        number = f"({text} - {array}) / {step // size}u" if step != size else f"({text} - {array})"
+        if constant is None:
+            return f"(uint{16 if bits > 8 else 8}_t){number}"
+        return f"(uint{16 if bits > 8 else 8}_t)({number} | 0x{constant & mask:X}u)"
+
+    def board_pointers(self, left, right):
+        """(left's C, right's C) when both nodes read pointers into the same array of the board's areas, which
+        the C compares as they are; else None (memory.BOARD_POINTER_COMPARES)."""
+        if not memory.BOARD_POINTER_COMPARES:
+            return None
+        first, second = self.board_pointer(left), self.board_pointer(right)
+        if first is None or second is None or first[1] != second[1]:
+            return None
+        self.emitter.step7_used.add("BOARD_POINTER_COMPARES")
+        return first[0], second[0]
 
     def kept_node(self, node):
         """(C name, structure) when 'node' reads a pointer the C keeps: a register the whole program shares
@@ -2722,6 +2825,12 @@ class FunctionWriter:
             return f"{name} += {text[len(name) + 3:]};"
         if memory.STATE_HELD_MOVES and text in (f"{name} + 1", f"{name} - 1"):
             return f"{name}{'++' if text[-3] == '+' else '--'};"    # (moved by a record, held_moves)
+        if memory.POINTER_SELF_MOVES and text in (f"{name} + 1", f"{name} - 1"):
+            self.emitter.step7_used.add("POINTER_SELF_MOVES")
+            return f"{name}{'++' if text[-3] == '+' else '--'};"
+        if memory.POINTER_SELF_MOVES and text.startswith((f"{name} + ", f"{name} - ")) and re.fullmatch(r"\w+", text[len(name) + 3:]):
+            self.emitter.step7_used.add("POINTER_SELF_MOVES")
+            return f"{name} {text[len(name) + 1]}= {text[len(name) + 3:]};"    # (by a number or a variable)
         return f"{name} = {text};"
 
     def signature_pointers(self):
@@ -3705,7 +3814,8 @@ class FunctionWriter:
         if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE and not shift:
             return table_places.pointer(self, node, struct)
         linked = (self.array_link(node, struct) or self.array_step(node, struct)
-                  or state_arrays.indexed_place(self, node, struct)) if not shift else None
+                  or state_arrays.indexed_place(self, node, struct) or self.page_link_step(node, struct)) \
+            if not shift else None
         if linked is not None:
             return linked
         if isinstance(node, ir.Stack) and self.slot_kind(node.offset) == struct \
@@ -3931,6 +4041,92 @@ class FunctionWriter:
         ring = f"{context[0]}->{self.emitter.layouts.nested[owner][start][0]}"
         step = f" + {moved}" if moved > 0 else f" - {-moved}" if moved < 0 else ""
         return f"&{ring}[({name} - {ring}{step}) & 0x{count - 1:X}u]"
+
+    def page_link_step(self, node, struct):
+        """C for a pointer to a 'struct' of the state's that the original moves in its 64 KB page by a number of
+        bytes ((p & 0xFFFF0000) | (uint16_t)(p + n), LINKED(p, p + n)): the pointer the C keeps moved by whole
+        records (depth_list + 1), where n is a constant or a variable that only ever holds one (single_constant)
+        and no record of the structure in the state leaves its page by the move, to the one past the last of its
+        array; None for any other value."""
+        if struct not in pointers.STRUCTS or not isinstance(node, ir.Op) or node.name != "or" or node.bits != 32:
+            return None
+        high, low = node.args
+        if not (isinstance(high, ir.Op) and high.name == "and" and high.args[1] == ir.Const(0xFFFF0000, 32)):
+            high, low = low, high
+        if not (isinstance(high, ir.Op) and high.name == "and" and high.args[1] == ir.Const(0xFFFF0000, 32)):
+            return None
+        base = high.args[0]
+        if self.emitter.board_low:
+            # (a 16-bit link into an array of the board's areas, read into the page of a pointer the C keeps into the
+            # same array: the host's pointer)
+            link = low
+            while isinstance(link, ir.Op) and link.name in ("zext", "fits"):
+                link = link.args[0]
+            if isinstance(link, ir.Load) and link.bits == 16:
+                place = self.memory(link.address, link.bits, id(link))
+                field = self.rom_field(place[0]) if place is not None else None
+                kept = self.kept_node(base)
+                if field is not None and field[1] is None and field[3] == struct \
+                        and kept is not None and kept[1] == struct \
+                        and any(member == field[2] for _owner, member in self.emitter.board_low):
+                    return self.rom_host(field[0], None, field[2])
+        if not memory.STATE_LINK_STEPS:
+            return None
+        amount = cprint.page_offset(low, base)
+        kept = self.kept_node(base) if amount is not None else None
+        if kept is None or kept[1] != struct:
+            return None
+        while isinstance(amount, ir.Op) and amount.name in ("zext", "fits", "trunc"):
+            amount = amount.args[0]
+        if isinstance(amount, ir.Reg):
+            amount = self.single_constant(amount)
+        elif isinstance(amount, ir.Const):
+            amount = amount.value
+        else:
+            return None
+        if amount is None:
+            return None
+        amount = (amount & 0xFFFF) - 0x10000 if amount & 0x8000 else amount & 0xFFFF
+        size = pointers.STRUCTS[struct]
+        if not amount or amount % size:
+            return None
+        arrays = list(self.state_arrays_of(struct))
+        if not arrays:
+            return None
+        for start, count in arrays:
+            for number in range(count + 1):
+                place = start + number * size
+                moved = place + amount
+                if place >> 16 != moved >> 16:    # (out of its array too)
+                    return None
+        count = amount // size
+        self.emitter.step7_used.add("STATE_LINK_STEPS")
+        return f"{kept[0]} + {count}" if count > 0 else f"{kept[0]} - {-count}"
+
+    def state_arrays_of(self, struct):
+        """(address, count) of every array of 'struct' records in the state (a single record a count of 1): in its
+        blocks (memory.STATE_BLOCKS) and the structures inside them (Layouts.nested), at every record of theirs."""
+        nested = self.emitter.layouts.nested
+
+        def inside(owner, address):
+            for offset, (_name, inner, count) in sorted(nested.get(owner, {}).items()):
+                if inner is None:
+                    continue
+                records = count or 1
+                if inner == struct:
+                    yield address + offset, records
+                for number in range(records):
+                    yield from inside(inner, address + offset + number * pointers.STRUCTS.get(inner, 0))
+
+        for block, _member, block_struct, records in memory.STATE_BLOCKS:
+            if block_struct is None:
+                continue
+            if block_struct == struct:
+                yield block, records or 1
+            for number in range(records or 1):
+                yield from inside(block_struct, block + number * pointers.STRUCTS.get(block_struct, 0))
+        if memory.STATE and getattr(memory, "WORK_RAM", None):
+            yield from inside(memory.STATE, memory.WORK_RAM[0])    # (the state's own members, from the work RAM's start)
 
     def single_constant(self, register):
         """The constant every definition of the variable 'register' is read from gives it, where it has one and
@@ -7794,6 +7990,9 @@ class Emitter:
                                     # memory.CODE_FIELDS: FUNCTION_name, its number in the state)
         self.rom_fields = []        # (family, member, offset, ctype, bias) of memory.ROM_FIELDS (decompile.py)
         self.record_fields = []     # (struct, member, offset, ctype, bias) of its struct.member entries
+        self.board_fields = {}      # ram_fields' links into an array of the board's areas -> the array (C text)
+        self.board_low = {}         # of those, the 16-bit ones (memory.BOARD_LINK_PAGES) -> the holder's member
+        self.step7_used = set()     # step 7's switches some C was written by (decompile.py stops on one on and unused)
         self.ram_fields = set()     # (struct, member) of the record fields that are links into the state, and
         #                             ("object.FAMILY", member) of the objects' (memory.RAM_FIELDS)
         self.record_structs = set()  # the structures of record_fields with a host part in the state (not views)

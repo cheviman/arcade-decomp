@@ -308,6 +308,38 @@ ROM_FIELDS = frozenset()
 # decompile. A temporary that reads one whole (the V70's double indirect addressing) is a pointer of its kind too.
 # Needs ROM_FIELDS' machinery: HOST, CODE_FIELDS and at least one ROM field. Empty: off
 RAM_FIELDS = frozenset()
+# of RAM_FIELDS' "struct.member" entries, the 16-bit ones: a field that holds the low half of the address of a value of
+# an array of the board's areas (memory.board_arrays), whose page is the one of a link of the record that holds the
+# field's records into the same array: {"struct.member": the holder's member} (OutRunners' {"depth_list.tail":
+# "sprite_list_last"}: a depth layer's sprite entry, in the page of its screen's sprite list). Its records are in an
+# array inside a record of the state that has a host part (a RAM_FIELDS structure): their host parts are an array
+# in that one's. Empty: none
+BOARD_LINK_PAGES = {}
+# Step 7's ways of writing the C of the pointers into the arrays of the board's areas (BOARD_POINTERS) and of the
+# state, each off unless the game's profile turns it on:
+# two pointers into the same array compared as they are (if (host_of(screen)->sprite_list_limit <= sprite_entry)),
+# not as the addresses they stand for
+BOARD_POINTER_COMPARES = False
+# a handback line of a pointer into an array that some ways back leave as it came in (a draw routine that passes the
+# sprite entry on): the value that came in goes back there; where the function writes it, the typing of its
+# variable (every definition a pointer of the kind) keeps a half written alone out
+BOARD_PASSED_HANDBACKS = False
+# a pointer into an array moved by a constant number of bytes is a pointer into the same array, at another place of a
+# value (the entry past the screen's sprite_list_last: movea.b 10[C0[R25]], R10)
+BOARD_PLACE_MOVES = False
+# a call through a table of functions hands back in a register the kind of array every function it may call hands
+# back there, by a handback line or as its result (draw_object's draw modes)
+TABLE_CALL_HANDBACKS = False
+# a pointer to a record of the state the original moves in its 64 KB page by a number of bytes
+# ((p & 0xFFFF0000) | (uint16_t)(p + n)) that is a constant, or a variable of one, and whole records, where no
+# record of the structure in the state leaves its page so: the pointer moved by records (depth_list + 1)
+STATE_LINK_STEPS = False
+# the low 16 bits of a pointer into an array shifted right, the step it is in from the array's start, where the
+# array starts at a multiple of the step and the shifted start's low bits are 0 (the sprite chip's jump word:
+# (uint16_t)(first_sprite - sprites->words) / 8u | 0x8000u, not (address_of(first_sprite) >> 4) | 0x8000u)
+BOARD_STEP_NUMBERS = False
+# a pointer moved from itself by a number or a variable said as a move of its own (depth_list++, cell += 3)
+POINTER_SELF_MOVES = False
 # An entry "global.NAME" of ROM_FIELDS is a variable of the state (a var, or a scoped global's name for it) whose
 # target is a ROM structure or elements kind: the C keeps it as a typed pointer in struct HOST (HOST->NAME), and the
 # projection puts the address into the variable's bytes.
