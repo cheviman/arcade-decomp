@@ -526,6 +526,13 @@ CONTEXT_VIEWS = {}
 # array the C names (of the state's, or of the board's areas) as wide as the table's and all inside the array, is a
 # memcpy into them (memcpy(&screen->lcd_text[2], lcd_speed_label, 0xEu), not copy_table(address_of(...), ...))
 TYPED_TABLE_COPIES = False
+# step 7 (k): the tables of the program's data (their names) that hold the low halves of the addresses of values of
+# an array of the board's areas in one 64 KB page -> that array's member (OutRunners' test mode cursor cells:
+# "text_layer"): the loader makes each an array of pointers to the values (game_board_link_tables, board(page |
+# value)), and the C reads the pointer where the original puts the page's high half to the link
+# (test_mode_menu_cursor_cells[cursor], not ARRAY_LINK(video->text_layer, ...)); a read of one as a number stops
+# the decompile. Empty: none
+BOARD_LINK_TABLES = {}
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
@@ -1794,7 +1801,7 @@ def table_registry(tables, digits, prefix="game"):
               f"const {prefix}_table {prefix}_tables[] =", "{"]
     lines += [f"\t{{ \"{name}\", 0x{address:0{digits}X}u, &{name}_data }}," for address, name in tables]
     lines += ["};", "", f"const size_t {prefix}_table_count = {len(tables)};"]
-    links = [name for _, name in tables if name in pointers.LINK_TABLES]
+    links = [name for _, name in tables if name in pointers.LINK_TABLES and name not in BOARD_LINK_TABLES]
     if links:
         lines += ["", "/* those of them that hold links into the program's data, which the loader makes arrays of",
                   "   pointers of (memory.ROM_LINK_TABLES) */",
@@ -1803,6 +1810,17 @@ def table_registry(tables, digits, prefix="game"):
         lines += ["};", "", f"const size_t {prefix}_link_table_count = {len(links)};"]
     if pointers.LINK_RECORDS:
         lines += record_kinds(links, tables, prefix)
+    if prefix == "game" and BOARD_LINK_TABLES:
+        pages = {member: start & 0xFFFF0000 for start, member, _kind, _count in board_arrays()}
+        lines += ["", "/* those of them that hold the low halves of the addresses of values of an array of the "
+                  "board's areas, which",
+                  "   the loader makes arrays of pointers to those values of (memory.BOARD_LINK_TABLES: the page's "
+                  "high half) */",
+                  f"const game_board_link_table {prefix}_board_link_tables[] =", "{"]
+        lines += [f"\t{{ &{name}_data, 0x{pages[BOARD_LINK_TABLES[name]]:08X}u }}," for _, name in tables
+                  if name in BOARD_LINK_TABLES]
+        lines += ["};", "", f"const size_t {prefix}_board_link_table_count = "
+                  f"{sum(name in BOARD_LINK_TABLES for _, name in tables)};"]
     places = [name for _, name in tables if name in DEVICE_FIELDS]
     if prefix == "game" and DEVICE_FIELDS:
         lines += ["", "/* those of them that hold the addresses of the board's devices, which the loader makes arrays of",

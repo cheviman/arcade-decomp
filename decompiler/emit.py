@@ -598,6 +598,10 @@ class Names:
                 # (a state link read as the address the original holds: the pointer's)
                 return f"address_of({self.writer.rom_host(base_text, family, member)})", False
             raise SystemExit(f"ROM_FIELDS: {self.writer.function.name}: {found[0]} read as a number")
+        if found is not None and self.writer.emitter.board_link_tables:
+            name = re.match(r"[A-Za-z_]\w*", found[0])
+            if name is not None and name.group(0) in self.writer.emitter.board_link_tables:
+                raise SystemExit(f"BOARD_LINK_TABLES: {self.writer.function.name}: {found[0]} read as a number")
         table = self.writer.link_table_of(found[0]) if found is not None else None
         if table is not None:
             pair = (self.writer.function.name, table)
@@ -3922,6 +3926,14 @@ class FunctionWriter:
         bare = low
         while isinstance(bare, ir.Op) and bare.name in ("zext", "fits"):
             bare = bare.args[0]
+        if isinstance(bare, ir.Load) and bare.bits == 16 and self.emitter.board_link_tables:
+            # (a link of a table the loader makes pointers of, memory.BOARD_LINK_TABLES: its pointer)
+            place = self.memory(bare.address, bare.bits, id(bare))
+            name = re.match(r"[A-Za-z_]\w*", place[0]) if place is not None else None
+            if name is not None and self.emitter.board_link_tables.get(name.group(0)) == member \
+                    and re.fullmatch(r"\w+(\[[^][]*(\[[^][]*\][^][]*)*\])?", place[0]):
+                self.emitter.board_links_used.add(name.group(0))
+                return place[0]
         if not isinstance(bare, ir.Const):
             return f"ARRAY_LINK({memory.block_owner(start)}->{member}, {self.expr(low)})"
         address = (start & 0xFFFF0000) | (bare.value & 0xFFFF)
@@ -8360,6 +8372,8 @@ class Emitter:
         self.held_counts_used = set()     # the functions with a number memory.BOARD_ARRAY_HELD_COUNTS divides
         self.context_views_used = set()   # the (register, view) of memory.CONTEXT_VIEWS a value was written through
         self.table_copies_used = set()    # the functions with a copy memory.TYPED_TABLE_COPIES writes as a memcpy
+        self.board_link_tables = {}       # memory.BOARD_LINK_TABLES' tables -> their array's member (decompile.py)
+        self.board_links_used = set()     # those of them whose pointers the C reads
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_moves = None      # (writer, text, struct, terms, offset) -> the C of a link moved, or None: the

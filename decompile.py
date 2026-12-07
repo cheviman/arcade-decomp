@@ -2363,6 +2363,19 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         kind: emitter.link_tables[name] for name, kind in known.record_tables.values() if name in emitter.link_tables
         and all(other in emitter.link_tables for other, its in known.record_tables.values() if its == kind)}
     emitter.link_elements.update(pointers.CLOSED_LISTS)
+    # the tables of links into an array of the board's areas the loader makes arrays of pointers of
+    emitter.board_link_tables = {}
+    named_tables = {item.name: item for item in named.tables.values()}
+    for name, member in sorted(memory.BOARD_LINK_TABLES.items()):
+        item = named_tables.get(name)
+        arrays = [(start, kind, count) for start, each, kind, count in memory.board_arrays() if each == member]
+        if not memory.LOADED_TABLES or item is None or item.bits != 16 or name in pointers.LINK_TABLES \
+                or len(arrays) != 1 or memory.element_bytes(arrays[0][1]) != 2 or arrays[0][0] >> 16 \
+                != (arrays[0][0] + 2 * arrays[0][2] - 1) >> 16:
+            raise SystemExit(f"BOARD_LINK_TABLES: {name}: no table of 16-bit links the game loads into an array of "
+                             f"halfwords of the board's areas in one page")
+        pointers.LINK_TABLES[name] = emitter.pointer_ctype(arrays[0][1])
+        emitter.board_link_tables[name] = member
     # the record kinds whose records the loader makes as native structs (memory.ROM_LINK_RECORDS): each one's
     # members from symbols.txt's fields, a link's with the kind it leads to
     pointers.LINK_RECORDS = {}
@@ -2747,6 +2760,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         unused = [view for _kind, view in kinds if (index, view) not in emitter.context_views_used]
         if unused:
             raise SystemExit(f"CONTEXT_VIEWS: R{index}: no value is written through {union}.{unused[0]}")
+    if set(memory.BOARD_LINK_TABLES) - emitter.board_links_used:
+        raise SystemExit("BOARD_LINK_TABLES: no pointer of "
+                         f"{', '.join(sorted(set(memory.BOARD_LINK_TABLES) - emitter.board_links_used))} is read")
+    for name in sorted(memory.BOARD_LINK_TABLES):
+        # (the C reads their pointers one by one: a table's or a pointer's place taken, to walk it or to read it by
+        # another way, would read the loader's pointers as the links)
+        if any(re.search(rf"&{name}\b|\b{name}\b(?!\[)" if named_tables[name].indexed else rf"&{name}\b", text)
+               for text in texts.values()):
+            raise SystemExit(f"BOARD_LINK_TABLES: {name}: its place is taken, not its pointers read one by one")
     if memory.TYPED_TABLE_COPIES and not emitter.table_copies_used:
         raise SystemExit("TYPED_TABLE_COPIES: no copy of the program's data into values of an array the C names is "
                          "written as a memcpy")
