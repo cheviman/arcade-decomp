@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.6.1
+Version:     0.6.2
 Created:     29-10-2026
 Modified:    07-12-2026
 Author:      Sebastian Toyos
@@ -162,9 +162,9 @@ SEEDED_BASE = 56
 # "r82 = d6"), and a part no code carries has none. True: every carried part its own global; or {register: groups of
 # its parts that share one} ({"d1": ((0, 1),)}: D1's low word, which the code reads and writes as a word, one global;
 # a byte written alone there keeps the other), the parts it does not name each its own; or "auto": for each register
-# the way of sharing that leaves the C the fewest statements, uses of the globals and writes keeping part of one
-# (part_layout_cost: what each write and read of the global would be with each way, as the code has them), written in
-# build/decompile/carried_parts.txt with what each costs
+# the cut that leaves the C the fewest writes keeping part of a global or putting one value in two, and reads joining
+# two (part_layout_cost, by what each write and read of the register does with its parts): whole, 0-15 and 16-31,
+# 0-7 and 8-31, or the three parts, written in build/decompile/carried_parts.txt with what each costs
 CARRIED_PART_GLOBALS = getattr(game_profile, "CARRIED_PART_GLOBALS", False)
 if isinstance(CARRIED_PART_GLOBALS, str) and CARRIED_PART_GLOBALS != "auto":
     raise SystemExit(f"CARRIED_PART_GLOBALS: '{CARRIED_PART_GLOBALS}' is no layout: True, \"auto\" or {{register: groups}}")
@@ -208,61 +208,72 @@ def part_layouts(parts):
 
 def part_layout_cost(layout, forms, whole=False):
     """What a 'layout' of a register's globals (part_layouts) costs the C, by what the code does with them ('forms',
-    carried.Analysis.part_forms): a statement and a use of a global for each global a write puts something in, and one
-    more where the write keeps part of it ("r82 = (r82 & ~0xFFu) | x"); a use for each global a read reads, and one
-    more for each it joins to another ("(r82 & 0xFFu) | (r83 & 0xFF00u)"). 'whole': one global for the whole register,
-    as without CARRIED_PART_GLOBALS (a write keeps part of it unless it writes the whole register)"""
+    carried.Analysis.part_forms): (the writes that keep part of a global, "r82 = (r82 & ~0xFFu) | x", or put one value
+    in more than one, "r76 = d4; r77 = d4;", the reads that join more than one, "(r67 & 0xFFu) | (r68 & 0xFF00u)").
+    'whole': one global for the whole register, as without CARRIED_PART_GLOBALS (a write keeps part of it unless it
+    writes the whole register, and no read joins)"""
     writes, reads = forms
     of = {part: number for number, group in enumerate(layout) for part in group}
-    cost = 0
+    keeping = joined = 0
     for (parts, written), count in writes.items():
-        touched = {of[part] for part in parts if part in of}
         if whole:
-            cost += count * (2 if len(written) < len(dataflow.PARTS) else 1)
+            keeping += count if len(written) < len(dataflow.PARTS) else 0
             continue
-        cost += count * (len(touched) + sum(1 for number in touched if set(layout[number]) - written))
-    for parts, count in reads.items():
         touched = {of[part] for part in parts if part in of}
-        cost += count * (1 if whole else max(2 * len(touched) - 1, 0))
-    return cost
+        if len(touched) > 1 or any(set(layout[number]) - written for number in touched):
+            keeping += count
+    if not whole:
+        for parts, count in reads.items():
+            if len({of[part] for part in parts if part in of}) > 1:
+                joined += count
+    return keeping, joined
 
 
 def part_auto(analysis, carried_groups):
     """CARRIED_PART_GLOBALS "auto": {(register, group): the layout of its globals that costs the C least
-    (part_layout_cost; of those that cost the same, the one of fewer globals)}, and the report of what each costs"""
+    (part_layout_cost, its writes and reads together; of those that cost the same, the one of fewer globals)}, and the
+    report of what each costs"""
     forms = analysis.part_forms()
     chosen = {}
-    lines = ["What the code does with each carried register's global, and what each way of sharing it among the "
-             "parts' globals costs the C",
-             "(a statement and a use for each global a write puts something in, one more where it keeps part of one; "
-             "a use for each global a read reads, one more for each it joins to another):", ""]
+    lines = ["Each carried register's globals (CARRIED_PART_GLOBALS \"auto\"): its carried parts, what its writes and "
+             "reads do with them, and what each way of cutting it costs the C:",
+             "the writes that keep part of a global or put one value in more than one, the reads that join more than "
+             "one; the least is chosen, of those that cost the same the one of fewer globals.",
+             "\"today\": one global for the whole register, as without CARRIED_PART_GLOBALS.", ""]
 
     def bits(parts):
         return "+".join(PART_BITS[(part,)] for part in sorted(parts)) or "-"
+
+    def cut(layout):
+        return " ".join(PART_BITS[group] for group in layout)
     for (index, group), parts in sorted(carried_groups.items(), key=lambda item: (item[0][1] is not None,
                                                                                  item[0][1] or 0, item[0][0])):
         found = forms.get((index, group), ({}, {}))
-        costs = [(part_layout_cost(layout, found), len(layout), number, layout)
+        costs = [(sum(part_layout_cost(layout, found)), len(layout), number, layout)
                  for number, layout in enumerate(part_layouts(parts))]
-        cost, _, _, best = min(costs)
+        _, _, _, best = min(costs)
         chosen[(index, group)] = best
         name = cpu.M68000.register_names[index] + ("" if group is None else f" ({group:06X})")
         writes, reads = found
+        keeping, joined = part_layout_cost([tuple(sorted(parts))], found, whole=True)
         lines.append(f"{name}: carried {bits(parts)}; {sum(writes.values())} writes, {sum(reads.values())} reads; "
-                     f"one global for the register {part_layout_cost([tuple(sorted(parts))], found, whole=True)}")
+                     f"chosen: {cut(best)}")
+        lines.append(f"    {'today':20} {keeping + joined:6}  ({keeping} keeping writes, {joined} joined reads)")
         for each, _, _, layout in sorted(costs, key=lambda item: item[2]):
-            lines.append(f"    {' '.join(PART_BITS[group] for group in layout):20} {each}"
+            keeping, joined = part_layout_cost(layout, found)
+            lines.append(f"    {cut(layout):20} {each:6}  ({keeping} keeping writes, {joined} joined reads)"
                          + ("   <- chosen" if layout == best else ""))
-        lines.append("    writes: " + ", ".join(f"{bits(parts)} of {bits(written)} {count}" for (parts, written), count
-                                                in sorted(writes.items(), key=lambda item: -item[1])))
-        lines.append("    reads:  " + ", ".join(f"{bits(parts)} {count}" for parts, count
-                                                in sorted(reads.items(), key=lambda item: -item[1])))
+        lines.append("    writes (parts put in the global, of the parts written): " + ", ".join(
+            f"{bits(parts)} of {bits(written)} {count}" for (parts, written), count
+            in sorted(writes.items(), key=lambda item: -item[1])))
+        lines.append("    reads (parts read of the global): " + ", ".join(
+            f"{bits(parts)} {count}" for parts, count in sorted(reads.items(), key=lambda item: -item[1])))
     REPORTS.mkdir(parents=True, exist_ok=True)
     (REPORTS / PARTS_REPORT).write_text("\n".join(lines) + "\n", encoding="ascii")
     print("parts:      " + ", ".join(
-        f"{cpu.M68000.register_names[index]}{'' if group is None else f' ({group:06X})'} "
-        + " ".join(PART_BITS[together] for together in layout) for (index, group), layout in sorted(
-            chosen.items(), key=lambda item: (item[0][1] is not None, item[0][1] or 0, item[0][0])))
+        f"{cpu.M68000.register_names[index]}{'' if group is None else f' ({group:06X})'} {cut(layout)}"
+        for (index, group), layout in sorted(chosen.items(), key=lambda item: (item[0][1] is not None,
+                                                                              item[0][1] or 0, item[0][0])))
           + f" ({(REPORTS / PARTS_REPORT).relative_to(ROOT).as_posix()})")
     return chosen
 
@@ -299,9 +310,9 @@ def part_virtual(carried_groups, chosen=None):
 
 
 def part_text(number):
-    """What a part global holds, for a comment by it in game.h: "d6, bits 16-31\""""
+    """What a part global holds, for a comment by it in game.h: "d6, bits 16-31", "d4, all\""""
     index, _, parts = PART_GLOBALS[number]
-    return f"{cpu.M68000.register_names[index]}, bits {PART_BITS[parts]}"
+    return f"{cpu.M68000.register_names[index]}, " + ("all" if parts == (0, 1, 2) else f"bits {PART_BITS[parts]}")
 
 
 def part_name(name, number):

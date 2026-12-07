@@ -52,9 +52,9 @@ Nothing here is a game's: no ROM, no names, no data.
   carries (its low byte, the byte above, its high word) is a global of its own, or with the parts the profile says
   share one, so that a write of one part keeps nothing of the others (r64 and up, or the register's own number where
   one global holds all its carried parts, each declared in `game.h` with the register and the bits it holds);
-  `"auto"` picks, for each register, the way of sharing that leaves the C the fewest statements, uses of the globals
-  and writes keeping part of one, by what the code's writes and reads of the register do
-  (`build/decompile/carried_parts.txt`).
+  `"auto"` picks the cut of each register (whole, 0-15 and 16-31, 0-7 and 8-31, or the three parts) that leaves the C
+  the fewest writes keeping part of a global or putting one value in two, and reads joining two, by what the code's
+  writes, reads and copies of the register do (`build/decompile/carried_parts.txt`, with each cut's counts).
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as

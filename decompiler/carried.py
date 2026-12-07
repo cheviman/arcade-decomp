@@ -2,7 +2,7 @@
 Name:        carried.py
 Description: what the registers carry from one function to another for later code to read, part by part: those
              parts of the registers become global variables in C, the rest stay locals and parameters
-Version:     0.5.1
+Version:     0.5.2
 Created:     01-11-2026
 Modified:    07-12-2026
 Author:      Sebastian Toyos
@@ -598,8 +598,10 @@ class Analysis:
         """What the code does with the parts of each carried register's global, before split(): {(register, group):
         ({(the parts a write puts in the global, the parts it writes of the register): how many}, {the parts a read
         reads of the global: how many})}, for what each way of sharing the parts' globals costs the C
-        (CARRIED_PART_GLOBALS "auto")"""
-        global_webs, _ = self.kinds()
+        (CARRIED_PART_GLOBALS "auto"). The copies split() writes count too: a local's value put in the global where it
+        crosses, a parameter or a result handed from the global to a register or the other way where a port is cut
+        (CUT_OWN_PORTS), "d1 = (d1 & ~0xFFFFu) | (r41 & 0xFFFFu)"; each a write or a read of the parts it copies"""
+        global_webs, local_webs = self.kinds()
         seeded = self.seeded()
         web = self.webs.find
         writes, reads = {}, {}
@@ -630,9 +632,50 @@ class Analysis:
                     or item[0] in ("def", "entry") and web(item) not in global_webs:
                 continue
             read.setdefault((key, id(node)), {}).setdefault((node.index, self.group(item)), set()).add(part)
+        # (the copies, as split() makes them: by the statement they go by, the parts of one global's register each)
+        register = object()    # (what stays in its register)
+
+        def side(item):
+            if item not in self.union.parent or self.union.find(item) not in seeded                     or item[0] in ("def", "entry") and web(item) not in global_webs:
+                return register
+            return self.group(item)
+        copied = {}
+
+        def copy(key, kind, index, group, part):
+            if group is not register:
+                copied.setdefault((key, kind), {}).setdefault((index, group), set()).add(part)
+        for uses in self.uses.values():
+            for key, use, index, part, reaching in uses:
+                if not isinstance(use, tuple) or not reaching                         or use == ("interrupt",) and (index, part) not in self.handled:
+                    continue
+                item = next(iter(reaching))
+                if (key, use[1] if len(use) > 1 else None, index, part) in self.cut_uses:
+                    here, there = side(item), side(("entry", use[1], index, part))
+                    if here is not there and here != there:
+                        copy(key, "read", index, here, part)
+                        copy(key, "write", index, there, part)
+                elif web(item) in local_webs:
+                    copy(key, "write", index, self.group(item), part)
+        for _, key, index, part, definition in self.call_definitions:
+            if definition not in self.cut_definitions:
+                continue
+            here = side(definition)
+            theres = {side(("port", "out", target, index, part)) for target in self.call_targets_of.get(definition, ())}
+            there = next(iter(theres)) if len(theres) == 1 else register
+            if here is not there and here != there:
+                copy(key, "read", index, there, part)
+                copy(key, "write", index, here, part)
+        for (_, kind), found in copied.items():
+            for global_register, parts in found.items():
+                if kind == "write":
+                    counts = writes.setdefault(global_register, {})
+                    form = (frozenset(parts), frozenset(parts))
+                    counts[form] = counts.get(form, 0) + 1
+                else:
+                    read.setdefault(("copy", id(found), global_register), {})[global_register] = parts
         for found in read.values():
-            for register, parts in found.items():
-                counts = reads.setdefault(register, {})
+            for global_register, parts in found.items():
+                counts = reads.setdefault(global_register, {})
                 counts[frozenset(parts)] = counts.get(frozenset(parts), 0) + 1
         return {register: (writes.get(register, {}), reads.get(register, {}))
                 for register in set(writes) | set(reads)}
