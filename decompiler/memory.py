@@ -320,6 +320,10 @@ BOARD_LINK_PAGES = {}
 # LINKED(screen, rider_gesture.car)): the C keeps the pointer in the object's host part; the projection writes the low
 # half of its address, the way back takes the page from the object's own address. Empty: none
 STATE_LOW_LINKS = frozenset()
+# step 7 (e): the "elements" kinds of the state's RAM (symbols.txt `elements NAME TYPE ram`) a parameter may point
+# at: the C keeps it as a pointer to those values (uint8_t *text), as it keeps one to the values of an array of the
+# board's areas, and what a caller gives it as one too. Empty: none
+STATE_ELEMENT_PARAMS = frozenset()
 # Step 7's ways of writing the C of the pointers into the arrays of the board's areas (BOARD_POINTERS) and of the
 # state, each off unless the game's profile turns it on:
 # two pointers into the same array compared as they are (if (host_of(screen)->sprite_list_limit <= sprite_entry)),

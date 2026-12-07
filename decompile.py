@@ -1339,7 +1339,9 @@ def state_signatures(emitter, writers, hints):
     # closure below does not reach): that pointer
     for entry, kinds in hints.items():
         for index, kind in kinds.items():
-            if entry not in writers or kind[0] not in memory.ROM_PARAM_KINDS or kind[0] not in pointers.ROM_STRUCTS \
+            # (or one of the state's values of a kind memory.STATE_ELEMENT_PARAMS names)
+            rom_kind = kind[0] in memory.ROM_PARAM_KINDS and kind[0] in pointers.ROM_STRUCTS
+            if entry not in writers or not rom_kind and kind[0] not in memory.STATE_ELEMENT_PARAMS \
                     or len(kind) != 2 or kind[1] or ("r", index) not in writers[entry].params \
                     or index in emitter.param_structs.get(entry, {}):
                 continue
@@ -2585,6 +2587,13 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                                  live_at_start[entry])
     if memory.STATE is not None:
         state_signatures(emitter, writers, hints)
+    # (memory.STATE_ELEMENT_PARAMS: the game's program's kinds, not the sound program's)
+    for kind in sorted(memory.STATE_ELEMENT_PARAMS):
+        # (values of the state's RAM: an "elements" kind of neither the program ROM nor the board)
+        if kind not in pointers.ELEMENTS or kind in pointers.ROM_STRUCTS or kind in pointers.BOARD_STRUCTS:
+            raise SystemExit(f"STATE_ELEMENT_PARAMS: {kind} is no kind of values of the state's RAM")
+        if not any(kind in kinds.values() for kinds in emitter.param_structs.values()):
+            raise SystemExit(f"STATE_ELEMENT_PARAMS: no parameter points at values of {kind}")
     if memory.DEVICE_PLACES:
         # the places of the board's devices the C keeps, the parameters and results among them (device_places.py): a
         # function some caller of which the C does not have takes and hands back addresses

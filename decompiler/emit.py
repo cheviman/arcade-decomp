@@ -1860,7 +1860,8 @@ class FunctionWriter:
                     # (a parameter walked along values is a number, but one along the program's data's values
                     # of a kind memory.ROM_PARAM_KINDS names, or along the values of an array of the board's areas:
                     # memory.array_kinds)
-                    board_array = field[0] in memory.array_kinds()
+                    # (or along the state's values of a kind memory.STATE_ELEMENT_PARAMS names)
+                    board_array = field[0] in memory.array_kinds() or field[0] in memory.STATE_ELEMENT_PARAMS
                     if (field[0] in pointers.BOARD_STRUCTS and not board_array) \
                             or (with_params and field[0] in pointers.ELEMENTS and not board_array
                                 and field[0] != memory.CODE_LIST_ELEMENTS
@@ -2189,14 +2190,16 @@ class FunctionWriter:
                             found.setdefault(self.vars.def_name(statement, index), set()).add(struct)
                 # (a variable given to a callee's parameter that points at the program's data of a kind
                 # memory.ROM_PARAM_KINDS names: the ROM parameters' closure)
-                if not memory.ROM_PARAM_KINDS or not isinstance(statement, (ir.Call, ir.TailCall)) \
+                if not (memory.ROM_PARAM_KINDS or memory.STATE_ELEMENT_PARAMS) \
+                        or not isinstance(statement, (ir.Call, ir.TailCall)) \
                         or statement.target is None:
                     continue
                 target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
                 self.current = statement
                 for index, kind in self.emitter.param_structs.get(target, {}).items():
                     if (kind not in memory.ROM_PARAM_KINDS or kind not in pointers.ROM_STRUCTS) \
-                            and kind not in memory.array_kinds() or index in self.context:
+                            and kind not in memory.array_kinds() and kind not in memory.STATE_ELEMENT_PARAMS \
+                            or index in self.context:
                         continue
                     name = self.vars.implicit_name(statement, index)
                     if name is not None:
@@ -2640,6 +2643,14 @@ class FunctionWriter:
         walks a 'struct' points 'offset' bytes past its start, can take the address of the field there
         (walk_place): a call that takes the address (not a pointer), the function's end handing back an
         address; no instruction."""
+        if isinstance(statement, (ir.Call, ir.TailCall)) and statement.target is not None \
+                and memory.STATE_ELEMENT_PARAMS:
+            target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+            wanted = self.emitter.param_structs.get(target, {}).get(index)
+            if wanted in memory.STATE_ELEMENT_PARAMS:
+                # (one that takes a pointer to values of the state's RAM: a field of the object's family that
+                # holds such values, its address)
+                return self.walk_values(struct, offset, wanted) is not None
         if self.walk_member(struct, offset) is None:
             return False
         if isinstance(statement, (ir.Call, ir.TailCall)):
@@ -2657,6 +2668,32 @@ class FunctionWriter:
         if isinstance(statement, ir.Return):
             return self.returned != ("r", index) or self.emitter.result_structs.get(self.entry) is None
         return False
+
+    def walk_values(self, struct, offset, kind):
+        """C for the first value of the field 'offset' bytes into a 'struct' a walk points at, when 'struct' is the
+        objects' and the field is one of the function's family (or inside a structure of it) that holds values
+        of the width of the "elements" 'kind' (name_entry.time.characters[0]); else None."""
+        layouts = self.emitter.layouts
+        if struct != pointers.OBJECT or self.family is None or kind not in pointers.ELEMENTS:
+            return None
+        bits = pointers.Layouts.TYPES[pointers.ELEMENTS[kind]][0]
+        view = layouts.views.get(struct, {}).get(self.family)
+        for start, (name, inner, count) in layouts.scoped_nested.get(struct, {}).get(self.family, {}).items():
+            size = pointers.STRUCTS.get(inner, 0)
+            if not size or not start <= offset < start + size * count:
+                continue
+            found = layouts.lookup(inner, (offset - start) % size)
+            member = self.walk_member(inner, (offset - start) % size)
+            if found is None or found[1] != bits or member is None:
+                return None
+            element = f"[{(offset - start) // size}]" if count > 1 else ""
+            return f"{view}.{name}{element}.{member}"
+        found = layouts.scoped_field(struct, self.family, offset)
+        if found is None or found[2] != offset or found[3] != bits:
+            return None
+        start = min(place for place, field in layouts.scoped[struct][self.family].items() if field[0] == found[1])
+        number = layouts.scoped_array_count(struct, self.family, start)
+        return f"{found[0]}.{found[1]}" + (f"[{(offset - start) * 8 // bits}]" if number is not None else "")
 
     def walk_offset(self, index):
         """How far past the start of its record the pointer register 'index' holds points, at the statement
@@ -7378,6 +7415,11 @@ class FunctionWriter:
                                      "which is no pointer of its own")
                 # (any pointer, as it is; one that walks its record, the place it is at)
                 values.append(self.walk_place(name, value[1])[len("address_of("):-1] if name in self.walks else name)
+                continue
+            if wanted is not None and name in self.walks and wanted in memory.STATE_ELEMENT_PARAMS \
+                    and self.walk_offset(value[1]):
+                # (a walk at a field of values of the state's RAM: walk_read_here, walk_values)
+                values.append(f"&{name}->{self.walk_values(self.local_pointers[name], self.walk_offset(value[1]), wanted)}")
                 continue
             if wanted is not None:
                 # (the callee takes a pointer)
