@@ -1992,6 +1992,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("DEVICE_NUMBERS: projection.c keeps the registers' addresses, and only CODE_FIELDS writes it")
     emitter.ram_fields = set()
     emitter.board_fields = {}    # (struct, member) of ram_fields' links into an array of the board's areas -> the array
+    emitter.state_low = set()    # (family, member) of memory.STATE_LOW_LINKS
     # (the variables symbols.txt gives a kind of the arrays of a memory of a byte for each halfword, memory.HALF_AREAS:
     # the only pointers into one the C keeps; any other place there stays on the bus, as the memory test's bytes)
     emitter.half_pointers = {(function, known.params.get((function, register))) for (function, register), struct
@@ -2014,6 +2015,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         record_fields = []
         view_fields = []
         global_fields = []
+        for entry in sorted(memory.STATE_LOW_LINKS - memory.RAM_FIELDS):
+            raise SystemExit(f"STATE_LOW_LINKS: {entry} is not in RAM_FIELDS")
         for entry in sorted(memory.ROM_FIELDS | memory.RAM_FIELDS):
             parts = entry.split(".")
             state_link = entry in memory.RAM_FIELDS
@@ -2106,17 +2109,25 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     break
             if offset is None:
                 raise SystemExit(f"ROM_FIELDS: {entry} is no scoped field")
-            if offset % 4:
+            # (a 16-bit link into the object's own page: memory.STATE_LOW_LINKS)
+            low_link = entry in memory.STATE_LOW_LINKS
+            if low_link and not state_link:
+                raise SystemExit(f"STATE_LOW_LINKS: {entry} is not in RAM_FIELDS")
+            if offset % (2 if low_link else 4):
                 raise SystemExit(f"ROM_FIELDS: {entry} is no scoped field")
             target = pointers.SCOPED_TARGETS.get(("object", family, offset))
-            if target is None or target[1] != 32:
-                raise SystemExit(f"ROM_FIELDS: {entry} holds no 32-bit link")
+            if target is None or target[1] != (16 if low_link else 32):
+                raise SystemExit(f"ROM_FIELDS: {entry} holds no {16 if low_link else 32}-bit link")
             link = target[0]
             kind = pointers.link_kind(link)
             if state_link:
-                if not state_target(kind):
+                if not state_target(kind) or kind[0] in memory.array_kinds() or (low_link and kind[1]):
                     raise SystemExit(f"RAM_FIELDS: {entry} points at no structure of the state, at its start")
+                if low_link and any(f[0] == family and f[2] // 4 == offset // 4 for f in rom_fields):
+                    raise SystemExit(f"STATE_LOW_LINKS: {entry} shares its host part's slot with another field")
                 emitter.ram_fields.add((f"object.{family}", member))
+                if low_link:
+                    emitter.state_low.add((family, member))
             elif kind[0] not in pointers.ROM_STRUCTS:
                 raise SystemExit(f"ROM_FIELDS: {entry} points at no ROM structure")
             bias = kind[1]
@@ -2787,6 +2798,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         for block_struct, text, count in object_roots:
             object_places += places(block_struct, "object", text, count, [])
         spares = spare_objects(places, object_roots, object_places)
+    if memory.STATE_LOW_LINKS and not emitter.state_low_used:
+        raise SystemExit("STATE_LOW_LINKS: no read of a 16-bit link into the page of a pointer to the state")
     record_places = {}
     queue_places = {}    # (the arrays of a structure of memory.ROM_QUEUES: their C, how many records)
     held_records = {}    # (a structure whose records are an array inside another's that has a host part, as
@@ -3266,6 +3279,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 # the C that makes a ROM field's slot from the object's bytes: for one that holds a link to another kind
                 # at other times (memory.ROM_ALIASES), by its name of the moment, as the object's bytes say
                 bytes_text = f"object->{family}.{member}"
+                if (family, member) in emitter.state_low:
+                    # (the low half of an address in the object's own page; 0 is none)
+                    return [f"{indent}host->{family}.{member} = {bytes_text} != 0u ? "
+                            f"ram_link((address_of(object) & 0xFFFF0000u) | {bytes_text}) : NULL;"]
                 if (f"object.{family}", member) in emitter.ram_fields:
                     return [f"{indent}host->{family}.{member} = ram_link({bytes_text});"]
                 placed = linked_text("rom_place", object_field_kind(family, offset), bytes_text, bias)
@@ -3427,6 +3444,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             ((m, o, c, b) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1]):
                         if (family, member) in emitter.rom_overwritten:
                             continue    # (its bytes are what they should be already: host_set_FAMILY_MEMBER)
+                        if (family, member) in emitter.state_low:
+                            # (the low half of its address, the game's support's LOW_LINK, 0 for none: the object's
+                            # page is the record's)
+                            proj_block.append(f"\t\tobject->{family}.{member} = LOW_LINK(host->{family}.{member});")
+                            continue
                         if (f"object.{family}", member) in emitter.ram_fields:
                             proj_block.append(f"\t\tobject->{family}.{member} = "
                                               f"ram_link_address(host->{family}.{member}, object->{family}.{member});")

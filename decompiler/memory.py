@@ -315,6 +315,11 @@ RAM_FIELDS = frozenset()
 # array inside a record of the state that has a host part (a RAM_FIELDS structure): their host parts are an array
 # in that one's. Empty: none
 BOARD_LINK_PAGES = {}
+# step 7 (c): the 16-bit fields of an object family's (object.family.member, in RAM_FIELDS too) that hold the low half
+# of the address of a record of the state in the object's own 64 KB page (a race car's riders keep their car so:
+# LINKED(screen, rider_gesture.car)): the C keeps the pointer in the object's host part; the projection writes the low
+# half of its address, the way back takes the page from the object's own address. Empty: none
+STATE_LOW_LINKS = frozenset()
 # Step 7's ways of writing the C of the pointers into the arrays of the board's areas (BOARD_POINTERS) and of the
 # state, each off unless the game's profile turns it on:
 # two pointers into the same array compared as they are (if (host_of(screen)->sprite_list_limit <= sprite_entry)),

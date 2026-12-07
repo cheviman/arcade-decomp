@@ -4056,6 +4056,21 @@ class FunctionWriter:
         if not (isinstance(high, ir.Op) and high.name == "and" and high.args[1] == ir.Const(0xFFFF0000, 32)):
             return None
         base = high.args[0]
+        if self.emitter.state_low:
+            # (an object's 16-bit link into its own page, read into the page of a pointer the C keeps into the state:
+            # the host part's pointer)
+            link = low
+            while isinstance(link, ir.Op) and link.name in ("zext", "fits"):
+                link = link.args[0]
+            if isinstance(link, ir.Load) and link.bits == 16:
+                place = self.memory(link.address, link.bits, id(link))
+                field = self.rom_field(place[0]) if place is not None else None
+                kept = self.kept_node(base)
+                if field is not None and (field[1], field[2]) in self.emitter.state_low and field[3] == struct \
+                        and kept is not None and kept[1] in pointers.STRUCTS \
+                        and kept[1] not in pointers.ROM_STRUCTS and kept[1] not in pointers.BOARD_STRUCTS:
+                    self.emitter.state_low_used = True
+                    return self.rom_host(field[0], field[1], field[2])
         if self.emitter.board_low:
             # (a 16-bit link into an array of the board's areas, read into the page of a pointer the C keeps into the
             # same array: the host's pointer)
@@ -7992,6 +8007,8 @@ class Emitter:
         self.record_fields = []     # (struct, member, offset, ctype, bias) of its struct.member entries
         self.board_fields = {}      # ram_fields' links into an array of the board's areas -> the array (C text)
         self.board_low = {}         # of those, the 16-bit ones (memory.BOARD_LINK_PAGES) -> the holder's member
+        self.state_low = set()      # (family, member) of the objects' 16-bit links in their own page (STATE_LOW_LINKS)
+        self.state_low_used = False
         self.step7_used = set()     # step 7's switches some C was written by (decompile.py stops on one on and unused)
         self.ram_fields = set()     # (struct, member) of the record fields that are links into the state, and
         #                             ("object.FAMILY", member) of the objects' (memory.RAM_FIELDS)
