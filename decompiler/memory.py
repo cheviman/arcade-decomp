@@ -476,6 +476,11 @@ STATE_BELOW = False
 # constant, where something starts there, is the address of that place by its name (address_of(&screen->road_segments[0]),
 # not address_of(screen) + 0x2000u)
 STATE_KEPT_PLACES = False
+# step 7 (f): True: a pointer into an array of a structure of the state's (a field that is an array of values, or
+# the structures inside it by the count) that the code makes as a pointer the C keeps to the structure plus a
+# constant plus a number of the array's elements it works out, is the element's address by its name and index
+# (&screen->progress.checkpoints_passed[screen->player], not pointer_to(address_of(&...[0]) + screen->player))
+STATE_FIELD_INDEXES = False
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk

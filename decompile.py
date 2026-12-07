@@ -2660,6 +2660,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STATE_WALK_HANDBACKS and not any(name in writers[entry].walks
                                                for entry, name in emitter.walk_handbacks_used if entry in writers):
         raise SystemExit("STATE_WALK_HANDBACKS: no call sets a pointer that walks its records")
+    if memory.STATE_FIELD_INDEXES and not emitter.field_indexes_used:
+        raise SystemExit("STATE_FIELD_INDEXES: no element of an array of a structure of the state's is written by "
+                         "its name and index")
     state_tables.check_used(emitter)
     if pointers.PLACE_MOVES_USED:
         emitter.step7_used.add("BOARD_PLACE_MOVES")

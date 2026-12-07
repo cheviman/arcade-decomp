@@ -2812,6 +2812,141 @@ class FunctionWriter:
             return f"address_of(&{name}->{path})" if path is not None else None
         return None
 
+    def field_element_place(self, node, struct):
+        """C for a pointer to an element of an array of a structure of the state's (memory.STATE_FIELD_INDEXES) where
+        the original adds to a pointer the C keeps to the structure a constant and a number of elements the code
+        works out: a field that is an array of values of the kind 'struct' names (an "elements" kind of their
+        width), or structures 'struct' inside it by the count; &name->path[k + index]. None for any other value."""
+        if not memory.STATE_FIELD_INDEXES or not isinstance(node, ir.Op) or node.name != "add" \
+                or node.bits != pointers.POINTER_BITS:
+            return None
+        terms, pending = [], [node]
+        while pending:
+            term = pending.pop()
+            if isinstance(term, ir.Op) and term.name == "add" and term.bits == node.bits:
+                pending.extend(term.args)
+            else:
+                terms.append(term)
+        kept = [term for term in terms if self.kept_node(term) is not None]
+        constant = sum(term.value for term in terms if isinstance(term, ir.Const))
+        rest = [term for term in terms if not isinstance(term, ir.Const) and term not in kept]
+        if len(kept) != 1:
+            return None
+        name, owner = self.kept_node(kept[0])
+        if owner in pointers.ROM_STRUCTS or owner in pointers.BOARD_STRUCTS or owner in pointers.ELEMENTS \
+                or owner not in pointers.STRUCTS:
+            return None
+        offset = constant & pointers.ADDRESS_MASK
+        if name in self.walks:
+            offset += self.walk_offset(kept[0].index)
+        count = rest[0] if rest else None
+        for term in rest[1:]:
+            count = ir.op("add", (count, term), node.bits)
+        if owner == pointers.OBJECT:
+            return self.family_element_place(name, kept[0], offset, count, struct)
+        if count is None:
+            return None
+        path = ""
+        while True:
+            inner = None
+            for start, (member, kind, number) in self.emitter.layouts.nested.get(owner, {}).items():
+                size = pointers.STRUCTS.get(kind, 0)
+                if size and start <= offset < start + size * number:
+                    inner = start, member, kind, number, size
+            if inner is None:
+                break
+            start, member, kind, number, size = inner
+            first, inside = divmod(offset - start, size)
+            index = memory.element_index(count, size * 8) if number > 1 else None
+            if index is not None:
+                # (structures inside it by the count, the index a number of them: the one it says, or a value of
+                # the values' width in it; an index of whole structures is never one of an array inside them)
+                if not inside and kind == struct:
+                    return self.field_element_text(name, path + member, first, index)
+                if struct not in pointers.ELEMENTS:
+                    return None
+                found = pointers.array_holding(kind, inside) or self.emitter.layouts.lookup(kind, inside)
+                inner = self.walk_member(kind, inside)
+                if found is None or inner is None or found[1] != memory.element_bytes(struct) * 8:
+                    return None
+                return self.field_element_text(name, path + member, first, index) + "." + inner
+            path += member + (f"[{(offset - start) // size}]" if number > 1 else "") + "."
+            owner, offset = kind, (offset - start) % size
+        if struct not in pointers.ELEMENTS:
+            return None
+        held = pointers.array_holding(owner, offset)
+        width = memory.element_bytes(struct)
+        if held is None or held[1] != width * 8 or (offset - held[0]) % width:
+            return None
+        index = memory.element_index(count, width * 8)
+        field = self.emitter.layouts.names.get(owner, {}).get(held[0])
+        if index is None or field is None or field.startswith(("unk_", "var_")):
+            return None
+        return self.field_element_text(name, path + field, (offset - held[0]) // width, index)
+
+    def family_element_place(self, name, node, offset, count, struct):
+        """field_element_place's for the objects: 'node' the register the objects' shared pointer is in (the
+        function's family's fields: self.family), 'offset' bytes into it, plus 'count' (a number the code works out,
+        or None): an element of an array of the family's (of values of the kind 'struct' names, or structures
+        inside it by the count, or a value inside one of those), &current_object->view.path[k + index]. None for any
+        other."""
+        layouts = self.emitter.layouts
+        if self.family is None or self.kept_pointer(node.index) != pointers.OBJECT:
+            return None
+        view = layouts.views.get(pointers.OBJECT, {}).get(self.family)
+        if view is None:
+            return None
+        for start, (member, kind, number) in layouts.scoped_nested.get(pointers.OBJECT, {}).get(self.family, {}).items():
+            size = pointers.STRUCTS.get(kind, 0)
+            if not size or not start <= offset < start + size * number:
+                continue
+            first, inside = divmod(offset - start, size)
+            if count is None:
+                index = ir.Const(0, 32)
+            else:
+                index = memory.element_index(count, size * 8)
+                if index is None or number < 2:
+                    return None
+            if not inside and kind == struct:
+                inner = ""
+            elif struct in pointers.ELEMENTS:
+                # (a field of the structure, or an element of one that is an array, of the values' width)
+                found = pointers.array_holding(kind, inside) or layouts.lookup(kind, inside)
+                inner = self.walk_member(kind, inside)
+                if found is None or inner is None or found[1] != memory.element_bytes(struct) * 8:
+                    return None
+                inner = "." + inner
+            else:
+                return None
+            if number < 2:
+                self.emitter.field_indexes_used.add(self.entry)
+                return f"&{name}->{view}.{member}{inner}"
+            if first:
+                index = ir.op("add", (index, ir.Const(first, index.bits)), index.bits)
+            self.emitter.field_indexes_used.add(self.entry)
+            return f"&{name}->{view}.{member}[{self.expr(index)}]{inner}"
+        if struct not in pointers.ELEMENTS:
+            return None
+        width = memory.element_bytes(struct)
+        for start, bits, number in pointers.arrays_of(pointers.OBJECT, self.family):
+            if bits != width * 8 or not start <= offset < start + width * (number or 0) or (offset - start) % width:
+                continue
+            found = layouts.scoped_field(pointers.OBJECT, self.family, start)
+            if found is None or found[2] != start:
+                return None
+            index = ir.Const(0, 32) if count is None else memory.element_index(count, bits)
+            if index is None:
+                return None
+            return self.field_element_text(name, f"{found[0]}.{found[1]}", (offset - start) // width, index)
+        return None
+
+    def field_element_text(self, name, path, first, index):
+        """&name->path[first + index], the element field_element_place found."""
+        if first:
+            index = ir.op("add", (index, ir.Const(first, index.bits)), index.bits)
+        self.emitter.field_indexes_used.add(self.entry)
+        return f"&{name}->{path}[{self.expr(index)}]"
+
     def walk_place(self, name, index):
         """C for the address the original holds in 'name', a pointer that walks its record (walk_steps), read
         from register 'index' at the statement being written: its record's where it points at the start
@@ -4016,6 +4151,9 @@ class FunctionWriter:
             else None
         if moved is not None:
             return moved    # (the Z80's: a pointer the C keeps moved by a 16-bit number of elements, z80/links.py)
+        element = self.field_element_place(node, struct) if not shift else None
+        if element is not None:
+            return element    # (an element of an array of the structure a kept pointer points at)
         return f"{self.pointer_from(struct)}({self.stored(value, 32)})"
 
     def ring_value(self, node, struct, shift):
@@ -8078,6 +8216,7 @@ class Emitter:
         self.page_slots_used = set()    # (function, slot) that keeps a pointer's page (memory.STATE_PAGE_SLOTS)
         self.low_parts_used = set()       # the functions with a low part made local (memory.SCRATCH_LOW_PARTS)
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
+        self.field_indexes_used = set()   # the functions with an element memory.STATE_FIELD_INDEXES names
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_moves = None      # (writer, text, struct, terms, offset) -> the C of a link moved, or None: the
