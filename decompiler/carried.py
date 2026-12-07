@@ -2,7 +2,7 @@
 Name:        carried.py
 Description: what the registers carry from one function to another for later code to read, part by part: those
              parts of the registers become global variables in C, the rest stay locals and parameters
-Version:     0.5.0
+Version:     0.5.1
 Created:     01-11-2026
 Modified:    07-12-2026
 Author:      Sebastian Toyos
@@ -593,6 +593,49 @@ class Analysis:
             if item[0] == "port" and self.union.find(item) in seeded:
                 found.setdefault((item[-2], self.group(item)), set()).add(item[-1])
         return found
+
+    def part_forms(self):
+        """What the code does with the parts of each carried register's global, before split(): {(register, group):
+        ({(the parts a write puts in the global, the parts it writes of the register): how many}, {the parts a read
+        reads of the global: how many})}, for what each way of sharing the parts' globals costs the C
+        (CARRIED_PART_GLOBALS "auto")"""
+        global_webs, _ = self.kinds()
+        seeded = self.seeded()
+        web = self.webs.find
+        writes, reads = {}, {}
+        for entry, function in self.built.items():
+            keep = self.keeps[entry]
+            for block in function.blocks.values():
+                for statement in block.statements:
+                    if not isinstance(statement, ir.SetReg) or statement.index not in self.registers \
+                            or id(statement) not in keep:
+                        continue
+                    written = frozenset(self.flow.written_parts(statement))
+                    by_group = {}
+                    for part in written:
+                        definition = ("def", id(statement), statement.index, part)
+                        if web(definition) in global_webs:
+                            by_group.setdefault(self.group(definition), set()).add(part)
+                    for group, parts in by_group.items():
+                        found = writes.setdefault((statement.index, group), {})
+                        form = (frozenset(parts), written)
+                        found[form] = found.get(form, 0) + 1
+        # (the reads as split() finds them: what a read reaches of a global web or port, by the read's node)
+        read = {}
+        for key, node, part, reaching in self.node_uses:
+            if not reaching or CUT_OWN_PORTS and all(item in self.set_definitions for item in reaching):
+                continue
+            item = next(iter(reaching))
+            if item not in self.union.parent or self.union.find(item) not in seeded \
+                    or item[0] in ("def", "entry") and web(item) not in global_webs:
+                continue
+            read.setdefault((key, id(node)), {}).setdefault((node.index, self.group(item)), set()).add(part)
+        for found in read.values():
+            for register, parts in found.items():
+                counts = reads.setdefault(register, {})
+                counts[frozenset(parts)] = counts.get(frozenset(parts), 0) + 1
+        return {register: (writes.get(register, {}), reads.get(register, {}))
+                for register in set(writes) | set(reads)}
 
     def kinds(self):
         """(the webs of the carried classes the virtual registers hold, those that stay locals of their function with

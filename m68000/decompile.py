@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.6.0
+Version:     0.6.1
 Created:     29-10-2026
 Modified:    07-12-2026
 Author:      Sebastian Toyos
@@ -161,10 +161,17 @@ SEEDED_BASE = 56
 # (Sunset Riders' "r46 = (r46 & ~0xFFFFu) | d6", D6's low word put in the global that holds its high word too, is
 # "r82 = d6"), and a part no code carries has none. True: every carried part its own global; or {register: groups of
 # its parts that share one} ({"d1": ((0, 1),)}: D1's low word, which the code reads and writes as a word, one global;
-# a byte written alone there keeps the other), the parts it does not name each its own
+# a byte written alone there keeps the other), the parts it does not name each its own; or "auto": for each register
+# the way of sharing that leaves the C the fewest statements, uses of the globals and writes keeping part of one
+# (part_layout_cost: what each write and read of the global would be with each way, as the code has them), written in
+# build/decompile/carried_parts.txt with what each costs
 CARRIED_PART_GLOBALS = getattr(game_profile, "CARRIED_PART_GLOBALS", False)
+if isinstance(CARRIED_PART_GLOBALS, str) and CARRIED_PART_GLOBALS != "auto":
+    raise SystemExit(f"CARRIED_PART_GLOBALS: '{CARRIED_PART_GLOBALS}' is no layout: True, \"auto\" or {{register: groups}}")
+PARTS_REPORT = "carried_parts.txt"
 # their virtual registers: PART_BASE + 3 times the register + the first part of the global (D6's low byte is r82, its
-# high word r84), and those of what a function hands from routine to routine one after another from SEEDED_PART_BASE
+# high word r84), VIRTUAL_BASE + the register where one global holds all its carried parts, and those of what a
+# function hands from routine to routine one after another from SEEDED_PART_BASE
 PART_BASE = 64
 SEEDED_PART_BASE = PART_BASE + 3 * 15
 # {virtual register: (register, group, its parts)} of the part globals (carry(), with CARRIED_PART_GLOBALS)
@@ -185,8 +192,84 @@ def part_groups(index, parts):
     return sorted(groups + [(part,) for part in alone])
 
 
-def part_virtual(carried_groups):
-    """{(register, group, part): its virtual register} of the carried parts (CARRIED_PART_GLOBALS), and PART_GLOBALS"""
+def part_layouts(parts):
+    """The ways the carried 'parts' of a register can share globals: [[the groups, each of parts next to each
+    other]], the one global for all of them first where there is one"""
+    found = [[]]
+    for part in sorted(parts):
+        grown = []
+        for layout in found:
+            if layout and layout[-1][-1] == part - 1:
+                grown.append(layout[:-1] + [layout[-1] + (part,)])
+            grown.append(layout + [(part,)])
+        found = grown
+    return found
+
+
+def part_layout_cost(layout, forms, whole=False):
+    """What a 'layout' of a register's globals (part_layouts) costs the C, by what the code does with them ('forms',
+    carried.Analysis.part_forms): a statement and a use of a global for each global a write puts something in, and one
+    more where the write keeps part of it ("r82 = (r82 & ~0xFFu) | x"); a use for each global a read reads, and one
+    more for each it joins to another ("(r82 & 0xFFu) | (r83 & 0xFF00u)"). 'whole': one global for the whole register,
+    as without CARRIED_PART_GLOBALS (a write keeps part of it unless it writes the whole register)"""
+    writes, reads = forms
+    of = {part: number for number, group in enumerate(layout) for part in group}
+    cost = 0
+    for (parts, written), count in writes.items():
+        touched = {of[part] for part in parts if part in of}
+        if whole:
+            cost += count * (2 if len(written) < len(dataflow.PARTS) else 1)
+            continue
+        cost += count * (len(touched) + sum(1 for number in touched if set(layout[number]) - written))
+    for parts, count in reads.items():
+        touched = {of[part] for part in parts if part in of}
+        cost += count * (1 if whole else max(2 * len(touched) - 1, 0))
+    return cost
+
+
+def part_auto(analysis, carried_groups):
+    """CARRIED_PART_GLOBALS "auto": {(register, group): the layout of its globals that costs the C least
+    (part_layout_cost; of those that cost the same, the one of fewer globals)}, and the report of what each costs"""
+    forms = analysis.part_forms()
+    chosen = {}
+    lines = ["What the code does with each carried register's global, and what each way of sharing it among the "
+             "parts' globals costs the C",
+             "(a statement and a use for each global a write puts something in, one more where it keeps part of one; "
+             "a use for each global a read reads, one more for each it joins to another):", ""]
+
+    def bits(parts):
+        return "+".join(PART_BITS[(part,)] for part in sorted(parts)) or "-"
+    for (index, group), parts in sorted(carried_groups.items(), key=lambda item: (item[0][1] is not None,
+                                                                                 item[0][1] or 0, item[0][0])):
+        found = forms.get((index, group), ({}, {}))
+        costs = [(part_layout_cost(layout, found), len(layout), number, layout)
+                 for number, layout in enumerate(part_layouts(parts))]
+        cost, _, _, best = min(costs)
+        chosen[(index, group)] = best
+        name = cpu.M68000.register_names[index] + ("" if group is None else f" ({group:06X})")
+        writes, reads = found
+        lines.append(f"{name}: carried {bits(parts)}; {sum(writes.values())} writes, {sum(reads.values())} reads; "
+                     f"one global for the register {part_layout_cost([tuple(sorted(parts))], found, whole=True)}")
+        for each, _, _, layout in sorted(costs, key=lambda item: item[2]):
+            lines.append(f"    {' '.join(PART_BITS[group] for group in layout):20} {each}"
+                         + ("   <- chosen" if layout == best else ""))
+        lines.append("    writes: " + ", ".join(f"{bits(parts)} of {bits(written)} {count}" for (parts, written), count
+                                                in sorted(writes.items(), key=lambda item: -item[1])))
+        lines.append("    reads:  " + ", ".join(f"{bits(parts)} {count}" for parts, count
+                                                in sorted(reads.items(), key=lambda item: -item[1])))
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    (REPORTS / PARTS_REPORT).write_text("\n".join(lines) + "\n", encoding="ascii")
+    print("parts:      " + ", ".join(
+        f"{cpu.M68000.register_names[index]}{'' if group is None else f' ({group:06X})'} "
+        + " ".join(PART_BITS[together] for together in layout) for (index, group), layout in sorted(
+            chosen.items(), key=lambda item: (item[0][1] is not None, item[0][1] or 0, item[0][0])))
+          + f" ({(REPORTS / PARTS_REPORT).relative_to(ROOT).as_posix()})")
+    return chosen
+
+
+def part_virtual(carried_groups, chosen=None):
+    """{(register, group, part): its virtual register} of the carried parts (CARRIED_PART_GLOBALS), and PART_GLOBALS.
+    'chosen': {(register, group): its layout} (part_auto), in place of the profile's"""
     if isinstance(CARRIED_PART_GLOBALS, dict):
         named = {name for index, name in cpu.M68000.register_names.items() if index < 15}
         for name, groups in CARRIED_PART_GLOBALS.items():
@@ -200,8 +283,12 @@ def part_virtual(carried_groups):
     seeded = SEEDED_PART_BASE
     for (index, group), parts in sorted(carried_groups.items(), key=lambda item: (item[0][1] is not None,
                                                                                  item[0][1] or 0, item[0][0])):
-        for together in part_groups(index, parts):
-            if group is None:
+        layout = chosen[(index, group)] if chosen is not None else part_groups(index, parts)
+        for together in layout:
+            if group is None and len(layout) == 1:
+                # (one global for all the register's carried parts keeps the register's number, as without the option)
+                number = VIRTUAL_BASE + index
+            elif group is None:
                 number = PART_BASE + 3 * index + together[0]
             else:
                 number, seeded = seeded, seeded + 1
@@ -534,7 +621,8 @@ def carry(program, built, flow, found):
     PART_GLOBALS.clear()
     if CARRIED_PART_GLOBALS:
         # (a global for each carried part, or for the parts the profile says share one)
-        virtual = part_virtual(analysis.carried_groups())
+        groups = analysis.carried_groups()
+        virtual = part_virtual(groups, part_auto(analysis, groups) if CARRIED_PART_GLOBALS == "auto" else None)
     else:
         virtual = {(index, None): VIRTUAL_BASE + index for index in range(15)}
         for number, key in enumerate(sorted(key for key in analysis.carried_groups() if key[1] is not None)):
