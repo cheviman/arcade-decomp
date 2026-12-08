@@ -1939,7 +1939,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         kind, _dot, member = entry.partition(".")
         # (or a native one whose values closed by 0 are its last member, memory.CLOSED_RECORDS: they follow its struct
         # in the native records too)
-        if kind not in known.rom_structs or kind in known.arrays                 or kind in memory.ROM_LINK_RECORDS and kind not in memory.CLOSED_RECORDS:
+        if kind not in known.rom_structs or kind in known.arrays \
+                or kind in memory.ROM_LINK_RECORDS and kind not in memory.CLOSED_RECORDS:
             raise SystemExit(f"ROM_FOLLOWING: {kind} is no record of the program ROM's read in place")
         records = next((offset for (struct, offset), name in known.record_array_names.items()
                         if struct == kind and name == member), None)
@@ -4420,6 +4421,48 @@ def v70_order_walk(text, name, struct, place, pointer):
         if not stored else text
 
 
+def v70_order_index(text, name, struct, place, pointer, index):
+    """A walk of memory.V70_ORDER_INDEXES: from where POINTER is made from the structure's place on, the halfwords'
+    number INDEX (from 0, INDEX++ its step) where the walk keeps a pointer, its reads and stores of POINTER[0]
+    STRUCT_halfword(&PLACE, INDEX) and STRUCT_set_halfword(&PLACE, INDEX, value); POINTER's declaration goes where
+    nothing else uses it."""
+    p, i = re.escape(pointer), re.escape(index)
+    if re.search(rf"\b{i}\b", text):
+        raise SystemExit(f"{name}: V70_ORDER_INDEXES: the function has a {index} already")
+    made = list(re.finditer(rf"^(\t+){p} = pointer_to\(address_of\(&{re.escape(place)}\)\);$", text, re.M))
+    if len(made) != 1:
+        raise SystemExit(f"{name}: V70_ORDER_INDEXES: {pointer} is not made from {place}'s place once")
+    head, tail = text[:made[0].start()], text[made[0].end():]
+    if re.search(rf"\b{p}\[", head):
+        raise SystemExit(f"{name}: V70_ORDER_INDEXES: {pointer} walks the structure before it is made from its place")
+    tail, stored = re.subn(rf"^(\t+){p}\[0\] = (.+);$", lambda found: f"{found.group(1)}{struct}_set_halfword("
+                           f"&{place}, {index}, {found.group(2)});", tail, flags=re.M)
+    tail, read = re.subn(rf"\b{p}\[0\]", f"{struct}_halfword(&{place}, {index})", tail)
+    tail, steps = re.subn(rf"^(\t+){p}\+\+;$", lambda found: f"{found.group(1)}{index}++;", tail, flags=re.M)
+    if not stored + read or not steps or re.search(rf"\b{p}\b", tail):
+        raise SystemExit(f"{name}: V70_ORDER_INDEXES: {pointer} is used otherwise than {pointer}[0] and {pointer}++ "
+                         f"after it is made from {place}'s place")
+    text = f"{head}{made[0].group(1)}{index} = 0u;{tail}"
+    numbers = re.search(r"^\tuint32_t (\w+ = 0(?:, \w+ = 0)*);$", text, re.M)
+    if numbers is not None:
+        names = sorted([*numbers.group(1).split(", "), f"{index} = 0"])
+        text = text[:numbers.start(1)] + ", ".join(names) + text[numbers.end(1):]
+    else:
+        opening = text.index("\n{\n") + 3
+        text = f"{text[:opening]}\tuint32_t {index} = 0;\n{text[opening:]}"
+    opening = text.index("\n{\n") + 3
+    head, body = text[:opening], text[opening:]
+    if len(re.findall(rf"\b{p}\b", body)) == 1:
+        body, alone = re.subn(rf"^\t(?:const )?uint16_t \*{p} = NULL;\n", "", body, flags=re.M)
+        if not alone:
+            body = re.sub(rf", \*{p} = NULL\b|\*{p} = NULL, ", "", body)
+        if re.search(rf"\b{p}\b", body):
+            raise SystemExit(f"{name}: V70_ORDER_INDEXES: {pointer}'s declaration is not one this takes away")
+    else:
+        body = body.replace(f"\tuint16_t *{pointer} = NULL;", f"\tconst uint16_t *{pointer} = NULL;")
+    return head + body
+
+
 def v70_order_form(text, name, struct, pointer, count):
     """The second form of a function of memory.V70_ORDER_FORMS: FUNCTION_STRUCT(record, ...) makes the bytes POINTER
     points to in the structure, COUNT of them, as the V70 holds them (STRUCT_byte), and hands them to the function."""
@@ -4448,12 +4491,22 @@ def order_texts(texts, names):
     """memory.V70_ORDER_WALKS and V70_ORDER_FORMS over the functions' C: the walks' halfwords, the second forms
     (after the function they are a form of), and the calls to them."""
     by_name = {names.get(entry): entry for entry in texts}
+    for function in memory.V70_ORDER_INDEXES:
+        if not any(function in walks for _, walks in memory.V70_ORDER_WALKS.values()):
+            raise SystemExit(f"V70_ORDER_INDEXES: {function} is no walk of V70_ORDER_WALKS")
     for struct, (place, walks) in memory.V70_ORDER_WALKS.items():
+        indexed = [function in memory.V70_ORDER_INDEXES for function in walks]
+        if any(indexed) and not all(indexed):
+            raise SystemExit(f"V70_ORDER_INDEXES: only some of struct {struct}'s walks are by number")
         for function, pointer in walks.items():
             if function not in by_name:
                 raise SystemExit(f"V70_ORDER_WALKS: no function {function}")
             entry = by_name[function]
-            texts[entry] = v70_order_walk(texts[entry], function, struct, place, pointer)
+            if function in memory.V70_ORDER_INDEXES:
+                texts[entry] = v70_order_index(texts[entry], function, struct, place, pointer,
+                                               memory.V70_ORDER_INDEXES[function])
+            else:
+                texts[entry] = v70_order_walk(texts[entry], function, struct, place, pointer)
     for function, (struct, pointer, count, callers) in memory.V70_ORDER_FORMS.items():
         if struct not in memory.V70_ORDER_WALKS:
             raise SystemExit(f"V70_ORDER_FORMS: {function}: struct {struct} is not one of V70_ORDER_WALKS")
@@ -4586,7 +4639,23 @@ def v70_order_accessors(layouts, struct):
                "\thost_outside((const uint8_t *)record + offset);", "}", ""])
 
     emit(struct)
-    lines.extend([
+    if any(function in memory.V70_ORDER_INDEXES for function in memory.V70_ORDER_WALKS[struct][1]):
+        lines.extend([
+            f"/* the halfword 'number' of a struct {struct}, from its start, as the V70 holds it (the program moves the",
+            "   structure by halfwords by their number: memory.V70_ORDER_INDEXES), made of the fields there: on a",
+            "   little-endian processor the host's own halfword there */",
+            f"uint16_t {struct}_halfword(const struct {struct} *record, uint32_t number)", "{",
+            "	if (number >= sizeof *record / 2u)", "		host_outside(record + 1);",
+            f"	return {struct}_halfword_at(record, number * 2u);", "}", "",
+            f"/* the store of the halfword 'number' of a struct {struct}, as the V70 holds it, into the fields there */",
+            f"void {struct}_set_halfword(struct {struct} *record, uint32_t number, uint16_t value)", "{",
+            "	if (number >= sizeof *record / 2u)", "		host_outside(record + 1);",
+            f"	{struct}_set_halfword_at(record, number * 2u, value);", "}", ""])
+        by_place = []
+        prototypes = [f"uint16_t {struct}_halfword(const struct {struct} *record, uint32_t number);",
+                      f"void {struct}_set_halfword(struct {struct} *record, uint32_t number, uint16_t value);"]
+    else:
+        by_place = [
         f"/* the halfword at 'place' in a struct {struct} as the V70 holds it (the program moves the structure by",
         "   halfwords by its address: memory.V70_ORDER_WALKS), made of the fields there: on a little-endian processor",
         "   the host's own halfword there */",
@@ -4598,15 +4667,16 @@ def v70_order_accessors(layouts, struct):
         f"void {struct}_set_halfword(struct {struct} *record, const void *place, uint16_t value)", "{",
         "	const size_t offset = (size_t)((const uint8_t *)place - (const uint8_t *)record);", "",
         f"	if (offset >= sizeof *record || offset % 2u != 0u)", "		host_outside(place);",
-        f"	{struct}_set_halfword_at(record, offset, value);", "}", "",
+        f"	{struct}_set_halfword_at(record, offset, value);", "}", ""]
+        prototypes = [f"uint16_t {struct}_halfword(const struct {struct} *record, const void *place);",
+                      f"void {struct}_set_halfword(struct {struct} *record, const void *place, uint16_t value);"]
+    lines.extend(by_place + [
         f"/* the byte at 'place' in a struct {struct} as the V70 holds it */",
         f"uint8_t {struct}_byte(const struct {struct} *record, const void *place)", "{",
         "	const size_t offset = (size_t)((const uint8_t *)place - (const uint8_t *)record);", "",
         f"	if (offset >= sizeof *record)", "		host_outside(place);",
         f"	return {struct}_halfword_at(record, offset - offset % 2u) >> offset % 2u * 8u;", "}", ""])
-    prototypes = [f"uint16_t {struct}_halfword(const struct {struct} *record, const void *place);",
-                  f"void {struct}_set_halfword(struct {struct} *record, const void *place, uint16_t value);",
-                  f"uint8_t {struct}_byte(const struct {struct} *record, const void *place);"]
+    prototypes.append(f"uint8_t {struct}_byte(const struct {struct} *record, const void *place);")
     return prototypes, lines
 
 

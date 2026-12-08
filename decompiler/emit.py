@@ -4841,7 +4841,8 @@ class FunctionWriter:
         if held == NEXT_RECORD:
             # (a native record's too where the loader lays them out one after another as the data has them,
             # memory.CLOSED_RECORDS: past one's values is the next)
-            if wanted not in pointers.ROM_STRUCTS                     or wanted in self.emitter.link_records and wanted not in memory.CLOSED_RECORDS:
+            if wanted not in pointers.ROM_STRUCTS \
+                    or wanted in self.emitter.link_records and wanted not in memory.CLOSED_RECORDS:
                 raise SystemExit(f"ROM_NEXT_RECORDS: {self.function.name}: {text} taken as {wanted or 'a number'}")
             return text    # (const void *, which the caller's pointer takes)
         if wanted is None:
