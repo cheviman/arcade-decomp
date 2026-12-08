@@ -588,6 +588,20 @@ SCRATCH_THROUGH_PARAMS = False
 # character (0x6600u | now_testing[0]), not (character & ~0xFFu) | now_testing[0]. Off: only a kept part known zero
 # is folded (knownbits.py)
 KEPT_CONSTANT_BITS = False
+# step 7, context (second round): True: divux by a constant divisor leaves a remainder below it, so the bits of the
+# remainder's register above the divisor's are known zero (knownbits.py): the test mode's digits, a remainder of a
+# division by 10 plus the zero character, are a halfword (uint16_t)(digit + zero_character), not a partial write of
+# the remainder's register, and the colours the draws hand back are then known within their halfword. Off: nothing
+# is known of a division's results
+DIVISION_REMAINDERS = False
+# step 7, context (second round): True: in a function where a scratch context register is the global variable
+# (signatures.GLOBAL_USERS), a web of it whose reads in the function's own expressions only the function's own writes
+# reach (no value it held at the start, none a call or an interrupt leaves) is a local of its own, in a register the
+# function does not use, and the global variable gets its value right after each write (scratch_webs.py): what a call,
+# an effect or the function's end reads is as before, the function's own reads take the local
+# (draw_object_between_segments' next projected segment: next_segment->scale, not PROJECTED_SEGMENT(r12)->scale).
+# Off: such a web is the global variable where it reaches a call or the function's end
+SCRATCH_OWN_WEBS = False
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
