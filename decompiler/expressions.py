@@ -1066,3 +1066,68 @@ def fold_kept_constants(function, call_results, context):
             constants_after(statement, known, call_results, context)
         out[label] = known
     return changed
+
+
+STEP_FOLDS = set()    # (the functions with a register moved on from a kept pointer plus a constant: FOLDED_STEP_PLACES)
+
+
+def fold_step_places(function, context):
+    """memory.FOLDED_STEP_PLACES: in each block, a register set to a context register plus a constant (screen + 19F),
+    read only as the whole address of a load or a store, then moved on by a constant (+1) before the block ends, with
+    no call, effect or write of either register between: the reads are of the context register plus the constant,
+    and the move sets the register to the context register plus both (screen + 1A0); the first value is then read by
+    nothing, which cleanup leaves out. Returns how many moves changed."""
+    changed = 0
+    for block in function.blocks.values():
+        held = {}    # register -> (context register, constant, [the statements that read it as an address])
+        for statement in block.statements:
+            if isinstance(statement, ir.SetReg) and statement.index in held:
+                base, constant, readers = held.pop(statement.index)
+                value = statement.value
+                if isinstance(value, ir.Op) and value.name == "add" and value.bits == 32 \
+                        and value.args[0] == ir.Reg(statement.index) and isinstance(value.args[1], ir.Const):
+                    place = ir.Op("add", (ir.Reg(base), ir.Const(constant, 32)), 32)
+                    for reader in readers:
+                        if isinstance(reader, ir.Store):
+                            reader.address = place
+                        else:
+                            reader.value = ir.Load(place, reader.value.bits)
+                    statement.value = ir.Op("add", (ir.Reg(base), ir.Const(
+                        (constant + value.args[1].value) & 0xFFFFFFFF, 32)), 32)
+                    changed += 1
+                    continue
+            for index, (base, constant, readers) in list(held.items()):
+                if isinstance(statement, (ir.SetReg, ir.SetTemp)) and getattr(statement, "index", None) == base:
+                    del held[index]
+                    continue
+                if isinstance(statement, ir.Store) and statement.address == ir.Reg(index) \
+                        and ir.Reg(index) not in ir.walk(statement.value):
+                    readers.append(statement)
+                    continue
+                if isinstance(statement, ir.SetTemp) and isinstance(statement.value, ir.Load) \
+                        and statement.value.address == ir.Reg(index):
+                    readers.append(statement)
+                    continue
+                if not isinstance(statement, (ir.SetReg, ir.SetTemp, ir.SetFlag, ir.Store)) \
+                        or any(node == ir.Reg(index) for expression in ir.statement_expressions(statement)
+                               for node in ir.walk(expression)):
+                    del held[index]    # (another read, or a call or an effect that may change the registers)
+            if isinstance(statement, ir.SetReg):
+                value = statement.value
+                held.pop(statement.index, None)
+                if isinstance(value, ir.Op) and value.name == "add" and value.bits == 32 \
+                        and isinstance(value.args[0], ir.Reg) and value.args[0].index in context \
+                        and value.args[0].index != statement.index and statement.index not in context \
+                        and isinstance(value.args[1], ir.Const):
+                    held[statement.index] = (value.args[0].index, value.args[1].value & 0xFFFFFFFF, [])
+    if changed:
+        STEP_FOLDS.add(function.name)
+    return changed
+
+
+def check_step_places():
+    """Stops the decompile where a function of memory.FOLDED_STEP_PLACES has no register moved on from a context
+    register plus a constant."""
+    for name in sorted(memory.FOLDED_STEP_PLACES - STEP_FOLDS):
+        raise SystemExit(f"FOLDED_STEP_PLACES: {name}: no register set to a context register plus a constant, read only "
+                         "as an address, is moved on by a constant in a block")
