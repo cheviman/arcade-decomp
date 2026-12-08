@@ -2831,6 +2831,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if any(re.search(rf"&{name}\b|\b{name}\b(?!\[)" if named_tables[name].indexed else rf"&{name}\b", text)
                for text in texts.values()):
             raise SystemExit(f"BOARD_LINK_TABLES: {name}: its place is taken, not its pointers read one by one")
+    if memory.TYPED_ZERO_SLICES and not getattr(emitter, "zero_slices_used", None):
+        raise SystemExit("TYPED_ZERO_SLICES: no fill with 0 of values of an array the C names, or of a record it "
+                         "syncs after, is written as a memset")
+    if memory.TYPED_ARRAY_COPIES and not getattr(emitter, "array_copies_used", None):
+        raise SystemExit("TYPED_ARRAY_COPIES: no copy of the program's data into values of an array of an object's "
+                         "family is written as a memcpy")
     if memory.TYPED_TABLE_COPIES and not emitter.table_copies_used:
         raise SystemExit("TYPED_TABLE_COPIES: no copy of the program's data into values of an array the C names is "
                          "written as a memcpy")
@@ -2878,7 +2884,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         # (a pair that syncs nothing: a name misspelt, or a clear the C writes another way)
         lines = next((texts[entry] for entry in texts if emitter.names.get(entry) == function), "").splitlines()
         syncs = ("object_sync", "host_sync_at") + tuple(f"{struct}_sync(" for struct in record_structs)
-        if not any(name in line and after.strip().startswith(syncs) for line, after in zip(lines, lines[1:])):
+        # (a fill TYPED_ZERO_SLICES writes as a memset of the record, with the sync after it)
+        cleared = ("memset(",) if memory.TYPED_ZERO_SLICES and name in ("set_bytes", "set_halfwords") else ()
+        if not any((name in line or line.strip().startswith(cleared)) and after.strip().startswith(syncs)
+                   for line, after in zip(lines, lines[1:])):
             raise SystemExit(f"ROM_FIELD_SYNCS: ({function}, {name}): {function} has no {name} with a sync after it")
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
