@@ -546,6 +546,13 @@ STATE_RING_RECORDS = False
 # record by its index (&screen->road_segments[player_car->segment_offset / 0x20u]), and a mask of a stored offset
 # keeps only the bits its values can have (& 0xAFFFu after + 0x20u: & 0xFFFu, the ring's wrap). Empty: none
 STATE_RING_OFFSETS = {}
+# step 7, cells: elements kinds of 16-bit values every table of which is one of BOARD_LINK_TABLES, which the code walks
+# with a pointer (OutRunners' test_mode_cells: the bars' cells): a pointer of the kind points into the loader's array
+# of pointers (uint16_t *const *bar_cells), and a value read through it is the pointer to the board's value, where the
+# original puts the page's high half to it (cell = bar_cells[0], or range_cell_a = bar_cells[0] then cell =
+# range_cell_a; not ARRAY_LINK(video->text_layer, ...)); a value read through it as a number stops the decompile.
+# Empty: none
+BOARD_LINK_WALKS = frozenset()
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
