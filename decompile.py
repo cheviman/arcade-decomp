@@ -61,6 +61,7 @@ from decompiler import kept_bits
 from decompiler import loop_clears  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import repeated_tests  # noqa: E402
+from decompiler import task_starts  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
 from decompiler import register_halves  # noqa: E402
 from decompiler import knownbits  # noqa: E402
@@ -3222,13 +3223,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         code_section = ("/* where the code the program keeps in memory slots (objects' handlers, hooks) is, as the game's own\n"
                         "   addresses: what it stores and compares, and what call_code() runs */\n"
                         + "\n".join(addresses))
+    task_start_code, start_prototypes = task_starts.start_functions(program, emitter, named, names, rom_value) \
+        if memory.TASK_START_FRAMES else ("", [])
+    if memory.FRAME_WAIT_PLACES and not getattr(emitter, "frame_wait_places_used", None):
+        raise SystemExit("FRAME_WAIT_PLACES: no wait for a frame polls a byte of the state the C names")
     (out_dir / "game.h").write_text(
         file_header("game.h", "prototypes of the game's functions and the addresses of the code it keeps in "
                     "memory slots")
         + f"#ifndef {game_profile.GUARD}_GAME_H\n#define {game_profile.GUARD}_GAME_H\n\n"
         + "#include \"game/support.h\"\n#include \"ram.h\"\n\n"
         f"/* registers the whole program shares */\nextern uint32_t {context}\n\n"
-        + code_section + "\n\n"
+        + code_section + "\n\n" + "".join(each + "\n" for each in start_prototypes)
         + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
     labels = [f"#define {name}_ADDRESS 0x{address:06X}u" for address, name in sorted(emitter.data_labels.items())
               if address not in emitter.code_lists and address - 4 not in emitter.code_lists]
@@ -3621,7 +3626,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         "   state, where the original holds its address) */\n"
         f"const game_register game_context[] = {{ {context_pointers} }};\n"
         f"const uint8_t game_context_registers[] = {{ {context_numbers} }};\n"
-        f"const size_t game_context_count = {len(signatures.CONTEXT)};\n\n" + "\n".join(wrappers) + "\n"
+        f"const size_t game_context_count = {len(signatures.CONTEXT)};\n\n" + "\n".join(wrappers) + "\n" + task_start_code
         + code_tables + registry + host_lines + entry_text, encoding="ascii")
     if memory.CODE_FIELDS:
         # (the only file with code addresses: game_code[] for the runtime, and the projection that puts the

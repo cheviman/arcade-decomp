@@ -35,6 +35,7 @@ import re
 from v60 import ir
 
 from . import block_numbers
+from . import task_starts
 from . import cpu
 from . import cprint
 from . import dataflow
@@ -8430,6 +8431,8 @@ class FunctionWriter:
         name = statement.name
         args = statement.args
         if name == "frame_wait":
+            if memory.FRAME_WAIT_PLACES:
+                return [f"frame_wait({task_starts.frame_ready_place(self, args[0])});"]
             return [f"frame_wait({self.expr(args[0])});"]
         if name == "take_interrupts":
             return ["take_interrupts();"]

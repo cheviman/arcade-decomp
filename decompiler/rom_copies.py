@@ -37,6 +37,7 @@ import re
 from v60 import ir
 
 from . import memory
+from . import task_starts
 from . import pointers
 from . import host_clears, string_ends
 
@@ -326,6 +327,8 @@ def values(writer, text, width, dest, count, unit, downward, ends):
     """copy_table's line: the values 'width' bytes wide that 'count' units from the table 'text' are. 'dest' is an
     address, or the C of one that is even as the units are (where a fill ends), or ("low bytes", C of a pointer into
     an array of bytes of a memory of HALF_AREAS) for copy_table_low_bytes."""
+    if memory.TASK_START_FRAMES and text in memory.TASK_START_FRAMES:
+        return task_starts.copy_line(writer, text, unit, dest, count, downward, ends)
     at = ""
     if isinstance(dest, tuple) and dest[0] == "low bytes":
         if width != 2 or unit != 2 or downward or ends:

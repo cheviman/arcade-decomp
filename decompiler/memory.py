@@ -778,6 +778,16 @@ STATE_LINK_TABLES = frozenset()
 # written once for each, the test there deciding which way came (check_game_start's credit taken only without free
 # play; symbols.txt's "unread" line says the register that body read is none of the function's). Empty: none
 REPEATED_TESTS = frozenset()
+# step 7, blocks (fifth round, group 5): the tables of the program's data that are a task's first interrupt frame (R0-R28,
+# its PC and its PSW, which the original copies into a stack for the VBLANK's task swap to return into) -> the name of
+# the C function that starts the task as the frame says (decompiler/task_starts.py): the copy is task_start(NAME), the
+# runtime's, not copy_table(WORK_RAM + 0x1FF84u, second_task_start_frame, 0x1Fu); table.c's NAME sets the registers the
+# whole program shares as the frame has them and calls the function at its PC. Empty: none
+TASK_START_FRAMES = {}
+# step 7, blocks (fifth round, group 5): True: the wait for a frame polls a byte of the state the C names, and the
+# runtime's frame_wait takes its place (frame_wait(&game->frame_ready), not frame_wait(frame_ready_ADDRESS)); a poll of
+# anything else, or none, stops the decompile. False: the address
+FRAME_WAIT_PLACES = False
 # step 7, context: True: a function that only takes a scratch context register from its caller into the functions it
 # calls (never reads nor writes it itself, hands none of it back) is no global user of it by that alone
 # (decompile.global_users): the register is its parameter like any other register's, and a caller it is the global
