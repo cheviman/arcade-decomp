@@ -1082,6 +1082,31 @@ CONTROL_PATTERN = "\x01([^\x01]*)\x01"
 TESTED_CALL = "\x02call"    # the leaf that stands for the call an if tests, in its condition (condition_text)
 
 
+def ring_offset_evaluate(node, registers, reads):
+    """The number 'node' works out with the registers at 'registers' and the reads 'reads' gives (by id) at theirs;
+    None for an operation this does not know (memory.STATE_RING_OFFSETS)."""
+    if isinstance(node, ir.Load):
+        return reads.get(id(node))
+    if isinstance(node, ir.Reg):
+        return registers.get(node.index)
+    if isinstance(node, ir.Const):
+        return node.value
+    if not isinstance(node, ir.Op):
+        return None
+    values = [ring_offset_evaluate(arg, registers, reads) for arg in node.args]
+    if any(value is None for value in values):
+        return None
+    mask = (1 << node.bits) - 1
+    if node.name in ("zext", "trunc", "fits"):
+        return values[0] & ((1 << node.args[0].bits) - 1) & mask
+    operations = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "and": lambda a, b: a & b,
+                  "or": lambda a, b: a | b, "xor": lambda a, b: a ^ b, "shl": lambda a, b: a << b,
+                  "shr": lambda a, b: a >> b, "mul": lambda a, b: a * b}
+    if node.name not in operations or len(values) != 2:
+        return None
+    return operations[node.name](values[0], values[1]) & mask
+
+
 def ring_evaluate(node, index, address, constants):
     """The number 'node' works out with register 'index' at 'address' and the other registers at their
     'constants'; None for an operation this does not know."""
@@ -2342,6 +2367,8 @@ class FunctionWriter:
                         and inside % 0x100 + found[2] < 0x100:
                     self.emitter.paged_walks_used.add((self.entry, None))
                     return kind
+        if memory.STATE_RING_OFFSETS and self.ring_definition(value) is not None:
+            return self.ring_definition(value)    # (the ring's start plus a byte offset of a record of it; its handback)
         if memory.ROM_TEMPS and isinstance(value, ir.Temp) and state_structure(self.temp_kind(value)):
             return self.temp_kind(value)    # (a temporary that is a pointer of a kind: ex de,hl's)
         if pointers.SLOTS and isinstance(value, ir.Temp):
@@ -2943,6 +2970,320 @@ class FunctionWriter:
                 return None
             return self.field_element_text(name, f"{found[0]}.{found[1]}", (offset - start) // width, index)
         return None
+
+    def ring_definitions(self):
+        """{id(value): ring's element} of the values of the function's register definitions that pointers.py
+        leaves pointing at the start of a record of a ring of memory.STATE_RING_OFFSETS'."""
+        if not hasattr(self, "_ring_definitions"):
+            moves = getattr(self.fields, "moves", {})
+            elements = set(pointers.RING_OFFSETS.values())
+            self._ring_definitions = {}
+            for block in self.function.blocks.values():
+                for statement in block.statements:
+                    after = moves.get(id(statement), ({}, None))[1] if isinstance(statement, ir.SetReg) else None
+                    if after is not None and after[0] in elements and after[1] == 0 \
+                            and isinstance(statement.value, ir.Op) and statement.value.name in ("add", "or", "and"):
+                        self._ring_definitions[id(statement.value)] = after[0]
+        return self._ring_definitions
+
+    def ring_definition(self, value):
+        """The ring's record (memory.STATE_RING_OFFSETS) a register's definition by 'value' leaves it pointing at the
+        start of: the ring's start plus a byte offset of a record of it, by pointers.py's notes, or a call a handback
+        line types as handing back a pointer to one (("handback", element)); else None."""
+        if isinstance(value, tuple):
+            found = value[1] if value[0] == "handback" and value[1] in set(pointers.RING_OFFSETS.values()) else None
+        else:
+            found = self.ring_definitions().get(id(value)) if isinstance(value, ir.Op) else None
+        if found is not None:
+            self.emitter.ring_offset_definitions.add(self.entry)
+        return found
+
+    def ring_within(self, register, struct):
+        """True where every definition of 'register' that reaches here leaves it at a record of the ring of
+        'struct' itself, none past its last: the ring's start plus a byte offset of a record of it, or a call a
+        handback line types as handing back a pointer to one (memory.STATE_RING_OFFSETS)."""
+        if not memory.STATE_RING_OFFSETS or struct not in set(pointers.RING_OFFSETS.values()) \
+                or register.index in self.context:
+            return False
+        statements = {id(statement): statement for block in self.function.blocks.values()
+                      for statement in block.statements + ([block.end] if block.end is not None else [])}
+        reaching = self.reaching(register) or ()
+        for reach in reaching:
+            definition = statements.get(reach[1]) if reach[0] == "def" else None
+            if isinstance(definition, ir.SetReg) and definition.index == register.index \
+                    and self.ring_definitions().get(id(definition.value)) == struct \
+                    and any(self.ring_offset_loaded(node, struct, 2, definition) for node in ir.walk(definition.value)):
+                continue    # (the ring's start plus a field memory.STATE_RING_OFFSETS proves a byte offset of it)
+            if definition is not None and self.handed_struct(definition, register.index) == struct:
+                continue
+            return False
+        if reaching:
+            self.emitter.ring_offset_definitions.add(self.entry)
+        return bool(reaching)
+
+    def ring_offset_loaded(self, node, struct, depth, statement):
+        """True where 'node' is a read of a field memory.STATE_RING_OFFSETS proves a byte offset of a record of the
+        ring of 'struct' (widened or not), or a register of the function's own every definition of which that
+        reaches is one ('depth' deep): an offset inside the ring, none past its last. 'statement': the one 'node' is in."""
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits"):
+            node = node.args[0]
+        if isinstance(node, ir.Load):
+            before = getattr(self.fields, "moves", {}).get(id(statement), ({}, None))[0]
+            return pointers.kind_of(node, before, {}) == (pointers.RING_OFFSET, struct)
+        if not isinstance(node, ir.Reg) or not depth or node.index in self.context:
+            return False
+        statements = {id(statement): statement for block in self.function.blocks.values()
+                      for statement in block.statements}
+        reaching = self.reaching(node) or ()
+        return bool(reaching) and all(
+            reach[0] == "def" and isinstance(statements.get(reach[1]), ir.SetReg)
+            and statements[reach[1]].index == node.index
+            and self.ring_offset_loaded(statements[reach[1]].value, struct, depth - 1, statements[reach[1]])
+            for reach in reaching)
+
+    def ring_record(self, base, struct):
+        """C for the record of a ring of the state's (memory.STATE_RING_RECORDS) whose field the code reaches at
+        'base': a pointer the C keeps to the ring's owner, plus the ring's start and so many records, plus a
+        number of bytes the code works out that its low bits (the definitions of the registers in it that reach
+        here) show a whole number of records: name->ring[bytes / size + k]; None for any other place."""
+        if not memory.STATE_RING_RECORDS or struct not in pointers.RINGS or not isinstance(base, ir.Op) \
+                or base.name != "add" or base.bits != pointers.POINTER_BITS:
+            return None
+        owner, start, _count = pointers.RINGS[struct]
+        size = pointers.STRUCTS[struct]
+        terms, pending = [], [base]
+        while pending:
+            term = pending.pop()
+            if isinstance(term, ir.Op) and term.name == "add" and term.bits == base.bits:
+                pending.extend(term.args)
+            else:
+                terms.append(term)
+        kept = [term for term in terms if self.kept_node(term) is not None]
+        constant = sum(term.value for term in terms if isinstance(term, ir.Const)) & pointers.ADDRESS_MASK
+        rest = [term for term in terms if not isinstance(term, ir.Const) and term not in kept]
+        if len(kept) != 1 or len(rest) != 1 or self.kept_node(kept[0])[1] != owner or (constant - start) % size \
+                or pointers.signed(constant - start) < 0 or size & (size - 1) or self.held_zeros(rest[0], 3) < size.bit_length() - 1:
+            return None
+        index = ir.op("udiv", (rest[0], ir.Const(size, rest[0].bits)), rest[0].bits)
+        first = (constant - start) // size
+        if first:
+            index = ir.op("add", (index, ir.Const(first & 0xFFFFFFFF, index.bits)), index.bits)
+        self.emitter.ring_records_used.add(self.entry)
+        return f"{self.kept_node(kept[0])[0]}->{self.emitter.layouts.nested[owner][start][0]}[{self.expr(index)}]"
+
+    def ring_offset_held(self, node, element, depth=3):
+        """memory.STATE_RING_OFFSETS: True where 'node' is surely a byte offset of a record of the ring of 'element'
+        (pointers.RING_OFFSETS): a constant one, a field that holds one, a register every assignment of which that
+        reaches here gives one ('depth' deep at most), a value its mask and low bits show one."""
+        size, count = pointers.STRUCTS[element], pointers.RINGS[element][2]
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc") and node.bits >= 16:
+            node = node.args[0]
+        if isinstance(node, ir.Const):
+            return node.value % size == 0 and node.value <= (count - 1) * size
+        if isinstance(node, ir.Load):
+            field = self.fields.get(id(node))
+            return field is not None and field[0] in pointers.STRUCTS \
+                and pointers.RING_OFFSETS.get((field[0], field[1])) == element
+        if isinstance(node, ir.Reg):
+            if not depth or node.index in self.context:
+                return False
+            if not hasattr(self, "_statements_by_id"):
+                self._statements_by_id = {id(statement): statement for block in self.function.blocks.values()
+                                          for statement in block.statements}
+            reaching = self.reaching(node)
+            for reach in reaching or ():
+                definition = self._statements_by_id.get(reach[1]) if reach[0] == "def" else None
+                if not isinstance(definition, ir.SetReg) or definition.index != node.index \
+                        or not self.ring_offset_held(definition.value, element, depth - 1):
+                    return False
+            return bool(reaching)
+        if isinstance(node, ir.Op) and node.name == "and" and isinstance(node.args[1], ir.Const):
+            top = pointers.upper_bound(node)
+            return self.held_zeros(node, depth) >= size.bit_length() - 1 and top - top % size <= (count - 1) * size
+        return False
+
+    def ring_offset_place(self, node, struct):
+        """memory.STATE_RING_OFFSETS: C for a pointer to a record of a ring the code makes as a pointer the C keeps
+        to the structure that holds the ring plus the ring's start and whole records, plus a byte offset of a record
+        of it (ring_offset_held), added or in the pointer's 64 KB page (from the ring's own start: the ring's place
+        keeps it from wrapping, decompile.py checks): &name->ring[offset / size + k]. None for any other value."""
+        if struct not in set(pointers.RING_OFFSETS.values()) or not isinstance(node, ir.Op) \
+                or node.bits != pointers.POINTER_BITS:
+            return None
+        owner, start, _count = pointers.RINGS[struct]
+        size = pointers.STRUCTS[struct]
+        terms, paged = None, False
+        if node.name == "or":
+            for high, low in (node.args, tuple(reversed(node.args))):
+                if isinstance(high, ir.Op) and high.name == "and" and high.args[1] == ir.Const(0xFFFF0000, 32):
+                    offset = pointers.page_low(low, high.args[0])
+                    if offset is not None:
+                        terms, paged = [high.args[0], offset], True
+                        break
+        elif node.name == "add":
+            terms = [node]
+        if terms is None:
+            return None
+        flat, pending = [], list(terms)
+        while pending:
+            term = pending.pop()
+            if isinstance(term, ir.Op) and term.name == "add" and term.bits == pointers.POINTER_BITS:
+                pending.extend(term.args)
+            else:
+                flat.append(term)
+        constant = sum(term.value for term in flat if isinstance(term, ir.Const))
+        others = [term for term in flat if not isinstance(term, ir.Const)]
+        if len(others) != 2:
+            return None
+        for pointer, offset in (others, tuple(reversed(others))):
+            kept = self.kept_node(pointer)
+            if kept is None or kept[1] != owner or not self.ring_offset_held(offset, struct):
+                continue
+            place = pointers.signed(constant - start)
+            if place % size or (paged and place):
+                continue
+            while isinstance(offset, ir.Op) and offset.name in ("zext", "fits") and offset.args[0].bits >= 16:
+                offset = offset.args[0]
+            index = ir.op("udiv", (offset, ir.Const(size, offset.bits)), offset.bits)
+            if place > 0:
+                index = ir.op("add", (index, ir.Const(place // size, index.bits)), index.bits)
+            self.emitter.ring_offset_places.add(self.entry)
+            # (records before the one the offset gives: the pointer moved back, not an index less than it, which as an
+            # unsigned number would be past the array's end where a pointer is 64 bits: &screen->road_segments[i] - 1)
+            back = f" - {-place // size}" if place < 0 else ""
+            return f"&{kept[0]}->{self.emitter.layouts.nested[owner][start][0]}[{self.expr(index)}]{back}"
+        return None
+
+    def ring_offset_store(self, statement, field):
+        """memory.STATE_RING_OFFSETS: proves the store 'statement' of the field 'field' (one of pointers.RING_OFFSETS)
+        a byte offset of a record of its ring: ring_offset_held's, or every value it works out from the ones the
+        field (and any other of the ring's offsets) and the ring's records can hold is one; or, where it is not, the
+        next store of the block puts the field back to one from it (+= 0x20u, then &= 0xAFFFu). A mask of the stored
+        value keeps only the bits the value under it can have (& 0xFFFu). Any other store stops the decompile, but in
+        the functions the profile names for the field (its evidence)."""
+        element = pointers.RING_OFFSETS[(field[0], field[1])]
+        name = f"{field[0]}.{self.emitter.layouts.names[field[0]][field[1]]}"
+        size, count = pointers.STRUCTS[element], pointers.RINGS[element][2]
+        allowed = set(range(0, count * size, size))
+        value = statement.value
+        while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc") and value.bits >= 16:
+            value = value.args[0]
+        if not hasattr(self, "_ring_blocks"):
+            self._ring_blocks = {id(each): (block, number) for block in self.function.blocks.values()
+                                 for number, each in enumerate(block.statements)}
+        block, number = self._ring_blocks.get(id(statement), (None, None))
+        earlier = None
+        if block is not None and number:
+            before = block.statements[number - 1]
+            if isinstance(before, ir.Store) and before.address == statement.address:
+                earlier = before    # (the store before this one, of the same place: what this one reads back)
+        loads = allowed
+        if earlier is not None:
+            loads = self.ring_offset_values(earlier.value, element, allowed)
+        values = self.ring_offset_values(value, element, loads) if loads is not None else None
+        # (a value the field's own reads are not in, or with no store of the place right before it: as it is)
+        held = self.ring_offset_held(value, element) \
+            and (earlier is None or not any(isinstance(each, ir.Load) for each in ir.walk(value)))
+        if values is not None and values <= allowed or held:
+            self.emitter.ring_offset_stores.add(name)
+            self.ring_offset_narrow(statement, value, element, loads)
+            return
+        following = block.statements[number + 1] if block is not None and number + 1 < len(block.statements) else None
+        if isinstance(following, ir.Store) and following.address == statement.address and values is not None:
+            after = self.ring_offset_values(following.value, element, values)
+            if after is not None and after <= allowed:
+                return    # (an offset moved on, which the next store puts back into the ring)
+        evidence = memory.STATE_RING_OFFSETS.get(name, (None, ()))[1]
+        if self.function.name in evidence:
+            self.emitter.ring_offset_evidence.add((name, self.function.name))
+            return
+        raise SystemExit(f"STATE_RING_OFFSETS: {self.function.name}: a store of {name} not proved a byte offset of a "
+                        f"record of its ring")
+
+    def ring_offset_values(self, node, element, loads):
+        """The values 'node' can work out where every read of a field of the ring of 'element' in it is one of
+        'loads' (the same one), every register the C keeps as a pointer to a record of that ring points at any
+        record of it, of any block of the state that holds it, and every other register holds the one constant its
+        variable is ever given; None where it reads anything else, or more than 2 ** 16 cases."""
+        owner, start, count = pointers.RINGS[element]
+        size = pointers.STRUCTS[element]
+        before = getattr(self.fields, "moves", {}).get(id(self.current), ({}, None))[0]
+        reads, registers, outside, pending = [], {}, [], [node]
+        while pending:
+            each = pending.pop()
+            outside.append(each)
+            if isinstance(each, ir.Op):
+                pending.extend(each.args)    # (not into a read's address: the read is one value)
+        for each in outside:
+            if isinstance(each, ir.Load):
+                field = self.fields.get(id(each))
+                if field is None or field[0] not in pointers.STRUCTS \
+                        or pointers.RING_OFFSETS.get((field[0], field[1])) != element:
+                    return None
+                reads.append(each)
+            elif isinstance(each, ir.Reg) and each.index not in registers:
+                kind = before.get(each.index)
+                if kind is not None and kind[0] == element and not kind[1] % size:
+                    registers[each.index] = sorted(block + record * pointers.STRUCTS[owner] + start + number * size
+                                                   for block, _member, block_struct, records in memory.STATE_BLOCKS
+                                                   if block_struct == owner for record in range(records or 0)
+                                                   for number in range(count))
+                else:
+                    constant = self.single_constant(each)
+                    if constant is None:
+                        return None
+                    registers[each.index] = [constant]
+        cases = [{}]
+        for index, numbers in registers.items():
+            cases = [dict(case, **{str(index): number}) for case in cases for number in numbers]
+            if len(cases) > 1 << 16:
+                return None
+        found = set()
+        for case in cases:
+            for loaded in (sorted(loads) if reads else [None]):
+                result = ring_offset_evaluate(node, {int(key): number for key, number in case.items()},
+                                              {id(read): loaded for read in reads})
+                if result is None:
+                    return None
+                found.add(result)
+        return found
+
+    def ring_offset_narrow(self, statement, value, element, loads):
+        """A stored offset's mask with only the bits the value under it can have (& 0xAFFFu after + 0x20u: the
+        address's mask the code uses: & 0xFFFu, the ring's wrap), in the statement itself."""
+        if not (isinstance(value, ir.Op) and value.name == "and" and isinstance(value.args[1], ir.Const)):
+            return
+        under = self.ring_offset_values(value.args[0], element, loads)
+        if not under:
+            return
+        mask = value.args[1].value & ((1 << max(under).bit_length()) - 1)
+        if mask == value.args[1].value:
+            return
+        narrowed = ir.Op("and", (value.args[0], ir.Const(mask, value.args[1].bits)), value.bits)
+        statement.value = ir.rebuild(statement.value, lambda current: narrowed if current is value else None)
+
+    def held_zeros(self, node, depth):
+        """How many low bits of 'node' are known to be zero, with each of the function's own registers in it at the
+        least of what the assignments of it that reach here give ('depth' assignments deep at most)."""
+        zeros = {}
+        for each in ir.walk(node):
+            if not isinstance(each, ir.Reg) or each.index in zeros:
+                continue
+            zeros[each.index] = 0
+            if not depth or each.index in self.context:
+                continue
+            if not hasattr(self, "_statements_by_id"):
+                self._statements_by_id = {id(statement): statement for block in self.function.blocks.values()
+                                          for statement in block.statements}
+            found = []
+            for reach in self.reaching(each) or ():
+                definition = self._statements_by_id.get(reach[1]) if reach[0] == "def" else None
+                if not isinstance(definition, ir.SetReg) or definition.index != each.index:
+                    found = [0]
+                    break
+                found.append(self.held_zeros(definition.value, depth - 1))
+            zeros[each.index] = min(found) if found else 0
+        return pointers.low_zeros(node, zeros)
 
     def field_element_text(self, name, path, first, index):
         """&name->path[first + index], the element field_element_place found."""
@@ -4098,6 +4439,9 @@ class FunctionWriter:
             if not shift else None
         if linked is not None:
             return linked
+        ring = self.ring_offset_place(node, struct) if not shift and pointers.RING_OFFSETS else None
+        if ring is not None:
+            return ring    # (the ring's start plus a byte offset of a record of it: memory.STATE_RING_OFFSETS)
         if isinstance(node, ir.Stack) and self.slot_kind(node.offset) == struct \
                 and not shift + (self.slot_record(node.offset)[1] if pointers.SLOTS else 0):
             return self.slot_name(node)    # (a stack slot that holds a pointer of that kind)
@@ -4299,7 +4643,8 @@ class FunctionWriter:
         for base in bases:
             # (a record's start moved by whole records may be past the last, by less than the ring: the profile's
             # evidence; anywhere in a record, a record of the ring)
-            for number in range(2 * count if not inside and not shift else count):
+            for number in range(2 * count if not inside and not shift
+                                and not self.ring_within(registers[index], struct) else count):
                 result = ring_evaluate(node, index, base + number * size + inside, constants)
                 if result is None:
                     return None
@@ -4698,6 +5043,12 @@ class FunctionWriter:
             return f"{name}->{pointers.RECORD_ARRAYS[(own, offset)][0]}"    # (the records that follow it)
         if pointers.RECORD_VALUES.get((own, offset), (None, None))[1] == struct:
             return f"{name}->{pointers.RECORD_VALUES[(own, offset)][0]}"    # (an array of its values)
+        if memory.STATE_RING_RECORDS:
+            for start, (member, kind, number) in layouts.nested.get(own, {}).items():
+                if kind == struct and number and number > 1 and offset == start - pointers.STRUCTS[struct]:
+                    # (the record before an array of them, where a walk of it starts: &screen->projected_segments[-1])
+                    self.emitter.ring_records_used.add(self.entry)
+                    return f"&{name}->{member}[-1]"
         inside = layouts.member_at(own, offset, struct)
         if inside is None and own == "object" and layouts.scoped_nested.get(own):
             family = self.family_through(base, self.current)
@@ -6068,6 +6419,9 @@ class FunctionWriter:
                 # ARRAY_LINK(video->text_layer, x)[0], video->text_layer[TEXT_CELL(0, 51)])
                 linked = self.array_link(base, struct)
                 pointer = f"({linked})" if linked.startswith("&") else linked
+            elif self.ring_record(base, struct) is not None:
+                # (a record of a ring of the state's by its index: screen->road_segments[i].half_width)
+                pointer, below_member = self.ring_record(base, struct), True
             elif state_arrays.indexed_place(self, base, struct) is not None:
                 # (an array of values of the state's by a number of its values: sound->screen_1_channel_controls[i])
                 pointer = f"({state_arrays.indexed_place(self, base, struct)})"
@@ -6580,6 +6934,9 @@ class FunctionWriter:
                             f"{self.stored(value, statement.bits)});"]
                 return [f"io_write{statement.bits}({self.printer.any(field[2]).text}, "
                         f"{self.stored(value, statement.bits)});"]
+            if pointers.RING_OFFSETS and field is not None and field[0] in pointers.STRUCTS \
+                    and (field[0], field[1]) in pointers.RING_OFFSETS:
+                self.ring_offset_store(statement, field)    # (memory.STATE_RING_OFFSETS: proved, its mask the ring's)
             flags = self.flags_store(statement) if memory.ROM_QUEUES else None
             if flags is not None:
                 return flags    # (a queue's link and the bits beside it)
@@ -8373,6 +8730,12 @@ class Emitter:
         self.context_views_used = set()   # the (register, view) of memory.CONTEXT_VIEWS a value was written through
         self.table_copies_used = set()    # the functions with a copy memory.TYPED_TABLE_COPIES writes as a memcpy
         self.board_link_tables = {}       # memory.BOARD_LINK_TABLES' tables -> their array's member (decompile.py)
+        self.ring_records_used = set()    # the functions with a record of a ring memory.STATE_RING_RECORDS names
+        self.ring_offset_places = set()   # the functions with a ring's record by a byte offset (STATE_RING_OFFSETS)
+        self.ring_offset_stores = set()   # the fields of STATE_RING_OFFSETS with a store proved
+        self.ring_offset_evidence = set()  # (field, function): a store taken on the profile's evidence
+        self.ring_offset_handbacks = set()  # functions whose handback of a ring's record is left where not written
+        self.ring_offset_definitions = set()  # functions with a variable a ring's start plus an offset of it types
         self.board_links_used = set()     # those of them whose pointers the C reads
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used

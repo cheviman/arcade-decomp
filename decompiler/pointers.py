@@ -168,6 +168,9 @@ INSTANCES = {}
 # field): start -> struct
 NUMBERED_RECORDS = {}
 RINGS = {}                     # element structure -> (structure, member's offset, count): memory.STATE_RINGS
+RING_OFFSETS = {}              # (structure, field's offset) -> the element structure of the ring of RINGS whose byte
+                               # offsets the field holds (memory.STATE_RING_OFFSETS)
+RING_OFFSET = "ring_offset"    # (RING_OFFSET, element): no pointer, a byte offset of a record of that ring
 RUNS = set()                   # structures laid one after another wherever a pointer starts (no fixed base,
                                # unlike ARRAYS): a pointer moved past one points into the next
 ELEMENTS = {}                  # structure -> element type: an array of one value per element (symbols.txt
@@ -696,7 +699,7 @@ def gather(a, b):
 def outward(kind):
     """What a function tells its callees and callers about a register: a pointer into the ROM, or an offset,
     stays inside the function (a constant that happens to be a ROM address is not news to anyone)."""
-    return UNKNOWN if kind[0] == "rom" or kind == OFFSET or kind[0] == "const" else kind
+    return UNKNOWN if kind[0] == "rom" or kind == OFFSET or kind[0] in ("const", RING_OFFSET) else kind
 
 
 def held_constant(node, state):
@@ -771,6 +774,11 @@ def kind_of(node, state, zeros):
         if node.bits == POINTER_BITS:
             target = target_of(node.address, state, POINTER_BITS)
             return link_kind(target) if target is not None else None
+        if RING_OFFSETS and node.bits == 16:
+            # (a field that holds a byte offset of a record of a ring: memory.STATE_RING_OFFSETS)
+            hit = access(node.address, state)
+            if hit is not None and hit[0] in STRUCTS and (hit[0], hit[1]) in RING_OFFSETS:
+                return RING_OFFSET, RING_OFFSETS[(hit[0], hit[1])]
         # (a narrower value symbols.txt says is a byte offset to a record: STRUCT@BASE, STRUCT@)
         target = target_of(node.address, state, node.bits)
         return link_kind(target) if target is not None and "@" in target else None
@@ -780,7 +788,7 @@ def kind_of(node, state, zeros):
     if name in ("zext", "fits") and isinstance(args[0], (ir.Load, ir.Reg, ir.Op)):
         # (a byte offset to a record, read or held in a register and known to fit: still that offset)
         found = kind_of(args[0], state, zeros)
-        if found is not None and found[0] in ("to", "rel"):
+        if found is not None and found[0] in ("to", "rel", RING_OFFSET):
             return found
     if TYPED_LINKS and name in ("zext", "fits") and node.bits == POINTER_BITS and args[0].bits == 16:
         link = args[0]
@@ -794,6 +802,10 @@ def kind_of(node, state, zeros):
         found = kind_of(args[0], state, zeros)
         if records_kind(found):
             return found    # (a pointer to a record in the ROM's first 64 KB, known to fit 16 bits)
+    if RING_OFFSETS and name in ("and", "or", "add"):
+        found = ring_offset_kind(node, state, zeros)
+        if found is not None:
+            return found
     if PAGED and name in ("and", "or", "shl"):
         found = page_parts(node, state, zeros)
         if found is not None:
@@ -836,7 +848,7 @@ def kind_of(node, state, zeros):
         kinds = [kind_of(arg, state, zeros) if not isinstance(arg, ir.Const) or name == "add" else None
                  for arg in args]
         # (a byte offset to a record, read where it leads nowhere symbols.txt says: an offset like any other)
-        kinds = [OFFSET if kind is not None and kind[0] in ("to", "rel") else kind for kind in kinds]
+        kinds = [OFFSET if kind is not None and kind[0] in ("to", "rel", RING_OFFSET) else kind for kind in kinds]
         if not any(isinstance(arg, ir.Const) for arg in args):
             kinds = [("rom", 0) if rom_records_kind(kind) else kind for kind in kinds]
         elif name == "add":
@@ -941,6 +953,78 @@ def kind_of(node, state, zeros):
     return None
 
 
+def ring_offset_kind(node, state, zeros):
+    """memory.STATE_RING_OFFSETS: the kind of 'node' where it is a byte offset of a record of a ring of RING_OFFSETS',
+    a value masked within the ring's bytes whose low bits show it whole records ((RING_OFFSET, element)), or the
+    ring's start in the structure a pointer points at plus one, added or in the pointer's 64 KB page ((p &
+    0xFFFF0000) | (uint16_t)(p + offset), there from the ring's own start only: its place keeps it from wrapping,
+    decompile.py checks): a pointer to the record, (element, 0). None for any other."""
+    if node.name == "and" and isinstance(node.args[1], ir.Const):
+        here, top = low_zeros(node, zeros), upper_bound(node)
+        for element in sorted(set(RING_OFFSETS.values())):
+            size, count = STRUCTS[element], RINGS[element][2]
+            if here >= size.bit_length() - 1 and top - top % size <= (count - 1) * size:
+                return RING_OFFSET, element
+        return None
+    if node.bits != POINTER_BITS:
+        return None
+    if node.name == "or":
+        for high, low in (node.args, tuple(reversed(node.args))):
+            if isinstance(high, ir.Op) and high.name == "and" and high.args[1] == ir.Const(0xFFFF0000, 32):
+                offset = page_low(low, high.args[0])
+                if offset is not None:
+                    return ring_place([high.args[0], offset], state, zeros, True)
+        return None
+    return ring_place([node], state, zeros, False) if node.name == "add" else None
+
+
+def page_low(low, base):
+    """The offset where 'low' is the low half of 'base' plus it, worked out in 16 bits ((uint16_t)(base + offset),
+    or the sum of base's low half and it); else None."""
+    while isinstance(low, ir.Op) and low.name in ("zext", "fits"):
+        low = low.args[0]
+    if not (isinstance(low, ir.Op) and low.bits == 16):
+        return None
+    if low.name == "trunc" and isinstance(low.args[0], ir.Op) and low.args[0].name == "add" \
+            and low.args[0].args[0] == base:
+        return low.args[0].args[1]
+    if low.name == "add" and isinstance(low.args[0], ir.Op) and low.args[0].name == "trunc" \
+            and low.args[0].args[0] == base:
+        return low.args[1]
+    return None
+
+
+def ring_place(terms, state, zeros, paged):
+    """(element, 0) where 'terms' add up to a pointer into the structure that holds a ring of RING_OFFSETS', the
+    ring's start and whole records more (from the start itself where 'paged'), and a byte offset of a record of the
+    ring (its kind RING_OFFSET); else None."""
+    flat, pending = [], list(terms)
+    while pending:
+        term = pending.pop()
+        if isinstance(term, ir.Op) and term.name == "add" and term.bits == POINTER_BITS:
+            pending.extend(term.args)
+        else:
+            flat.append(term)
+    constant = sum(term.value for term in flat if isinstance(term, ir.Const))
+    others = [term for term in flat if not isinstance(term, ir.Const)]
+    if len(others) != 2:
+        return None
+    kinds = []
+    for term in others:
+        bare = term
+        while isinstance(bare, ir.Op) and bare.name in ("zext", "fits", "trunc"):
+            bare = bare.args[0]
+        kinds.append(kind_of(term, state, zeros) or kind_of(bare, state, zeros))
+    for pointer, number in (kinds, tuple(reversed(kinds))):
+        if pointer is None or number is None or number[0] != RING_OFFSET or pointer[0] not in STRUCTS:
+            continue
+        owner, start, _count = RINGS[number[1]]
+        place = signed(pointer[1] + constant - start)
+        if pointer[0] == owner and place % STRUCTS[number[1]] == 0 and not (paged and place):
+            return number[1], 0
+    return None
+
+
 def ring_low(node, index):
     """The bytes a ring's pointer in register 'index' moves by where 'node' is the low half the code puts in its
     place: the register's own, masked (0), or plus a constant (that constant); None for any other."""
@@ -988,7 +1072,7 @@ def offset_sized(node, state=None):
         return node.value < 0x10000 or node.value >= 0xFFFF0000    # a small displacement either way
     if isinstance(node, ir.Reg):
         kind = state.get(node.index) if state is not None else None
-        return kind == OFFSET or (kind is not None and kind[0] == "const")
+        return kind == OFFSET or (kind is not None and kind[0] in ("const", RING_OFFSET))
     if isinstance(node, ir.Load):
         return node.bits <= 16
     if not isinstance(node, ir.Op):
@@ -1124,7 +1208,7 @@ def access(address, state, zeros=None):
         kind = kind_of(base, state, {})    # a pointer read where it is used (22[4[R20]])
     else:
         kind = None
-    if kind is None or kind[0] in ("global", "const", "to", "rel") or kind[0] in REGIONS or kind == OFFSET:
+    if kind is None or kind[0] in ("global", "const", "to", "rel", RING_OFFSET) or kind[0] in REGIONS or kind == OFFSET:
         return None
     offset = signed(kind[1] + displacement)
     if kind[0] in HALF_KINDS and not 0 <= offset < STRUCTS[kind[0]]:

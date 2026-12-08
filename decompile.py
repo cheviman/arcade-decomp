@@ -1675,6 +1675,13 @@ def load_handbacks(emitter, known, entries_by_name):
             # a half alone is a definition of no pointer, which the typing of its variable refuses)
             whole = True
             emitter.step7_used.add("BOARD_PASSED_HANDBACKS")
+        if not whole and memory.STATE_RING_OFFSETS and struct in set(pointers.RING_OFFSETS.values()) \
+                and known.param_structs.get((function, register)) == struct \
+                and emitter.written_mask(entry, register) == 0xFFFFFFFF:
+            # (a pointer to a record of a ring that comes in as one and goes back moved on where the function moves it:
+            # where it is not written, the record that came in, a pointer of the kind too)
+            whole = True
+            emitter.ring_offset_handbacks.add(entry)
         if not whole:
             raise SystemExit(f"handback {function} {place}: not written whole on every way back")
         # (the line's name is the param line's and the register is a scratch context register, which the callers hold
@@ -1847,6 +1854,24 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                              f"of the state's, that a register the whole program shares points at, or {how} is not "
                              "\"proved\"")
         pointers.RINGS[ring_members[0][1]] = (struct, ring_members[0][0], ring_members[0][2])
+    pointers.RING_OFFSETS = {}
+    for name, (member, _functions) in sorted(memory.STATE_RING_OFFSETS.items()):
+        struct, _, field = name.partition(".")
+        offsets = [offset for (owner, offset), (found, kind) in known.fields.items()
+                   if owner == struct and found == field and kind in ("u16", "s16")]
+        rings = [element for element, (owner, _start, _count) in pointers.RINGS.items()
+                 if memory.STATE_RINGS.get((owner, member)) and known.members.get((owner, _start), ("",))[0] == member]
+        if len(offsets) != 1 or len(rings) != 1:
+            raise SystemExit(f"STATE_RING_OFFSETS: {name}: no 16-bit field of the state's, or {member} no ring of "
+                             "STATE_RINGS")
+        owner, start, count = pointers.RINGS[rings[0]]
+        blocks = [block + record * pointers.STRUCTS[owner] for block, _member, block_struct, records
+                  in memory.STATE_BLOCKS if block_struct == owner for record in range(records or 0)]
+        if not blocks or any(((block + start) & 0xFFFF) + count * pointers.STRUCTS[rings[0]] > 0x10000
+                             for block in blocks):
+            raise SystemExit(f"STATE_RING_OFFSETS: {name}: a block of {owner}'s whose ring {member} crosses its 64 KB "
+                             "page, or none")
+        pointers.RING_OFFSETS[(struct, offsets[0])] = rings[0]
     for function, kind in sorted(memory.STATE_SLOTS):
         if kind not in known.structs or kind in known.rom_structs or kind in known.board_structs \
                 or (function, kind) in memory.ROM_SLOTS:
@@ -2760,6 +2785,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         unused = [view for _kind, view in kinds if (index, view) not in emitter.context_views_used]
         if unused:
             raise SystemExit(f"CONTEXT_VIEWS: R{index}: no value is written through {union}.{unused[0]}")
+    if memory.STATE_RING_OFFSETS and not emitter.ring_offset_places:
+        raise SystemExit("STATE_RING_OFFSETS: no record of a ring is reached by a byte offset of it")
+    for name, (_member, functions) in sorted(memory.STATE_RING_OFFSETS.items()):
+        if name not in emitter.ring_offset_stores and not any(field == name for field, _function
+                                                              in emitter.ring_offset_evidence):
+            raise SystemExit(f"STATE_RING_OFFSETS: {name}: the code makes no store of it")
+        for function in sorted(set(functions) - {found for field, found in emitter.ring_offset_evidence
+                                                 if field == name}):
+            raise SystemExit(f"STATE_RING_OFFSETS: {name}: {function} makes no store of it the code does not prove")
+    if memory.STATE_RING_RECORDS and not emitter.ring_records_used:
+        raise SystemExit("STATE_RING_RECORDS: no record of a ring of the state's is reached by its index")
     if set(memory.BOARD_LINK_TABLES) - emitter.board_links_used:
         raise SystemExit("BOARD_LINK_TABLES: no pointer of "
                          f"{', '.join(sorted(set(memory.BOARD_LINK_TABLES) - emitter.board_links_used))} is read")

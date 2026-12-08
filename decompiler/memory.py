@@ -533,6 +533,19 @@ TYPED_TABLE_COPIES = False
 # (test_mode_menu_cursor_cells[cursor], not ARRAY_LINK(video->text_layer, ...)); a read of one as a number stops
 # the decompile. Empty: none
 BOARD_LINK_TABLES = {}
+# step 7, ring: True: a field of a record of a ring of the state's (STATE_RINGS) that the code reads or writes at the
+# ring's start plus a number of bytes it works out, a whole number of records (STATE_FIELD_INDEXES' element_index),
+# is the record by its index and the field by its name (screen->road_segments[(segment_offset & 0x7FFu) * 2u /
+# 0x20u].half_width, not ROAD_SEGMENT(address_of(&screen->road_segments[0]) + (segment_offset & 0x7FFu) * 2u)->...)
+STATE_RING_RECORDS = False
+# step 7, ring: "STRUCT.FIELD" -> (member, functions): a 16-bit field of the state's that holds a byte offset of a
+# record of the ring 'member' of STATE_RINGS from the ring's start (the car's segment_offset). Every store of it the
+# code makes is proved a whole number of the ring's records inside it (from constants, masks and low bits, the
+# field's own value, the ring's records), but in 'functions', whose stores the profile's evidence takes (a bound of
+# the data); a pointer the code makes as the ring's start plus one, added or in its 64 KB page (PAGE_ADD), is the
+# record by its index (&screen->road_segments[player_car->segment_offset / 0x20u]), and a mask of a stored offset
+# keeps only the bits its values can have (& 0xAFFFu after + 0x20u: & 0xFFFu, the ring's wrap). Empty: none
+STATE_RING_OFFSETS = {}
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
