@@ -58,6 +58,8 @@ from decompiler import emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import jump_indexes  # noqa: E402
 from decompiler import kept_bits
+from decompiler import loop_clears  # noqa: E402
+from decompiler import record_copies  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
@@ -3472,6 +3474,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             prototypes.append(f"{found.group(1)}{function}_{struct}(const struct {struct} *record, {found.group(2)});")
         end = ram_h.rindex("\n#endif")
         ram_h = ram_h[:end] + "\n" + "\n".join(prototypes) + "\n" + ram_h[end:]
+    if memory.STATE_RECORD_BYTES:
+        # (the readers of the records the program fills from the bytes the V70 keeps of them, in projection.c)
+        found_prototypes, found_lines = record_copies.readers(emitter.layouts)
+        order_lines += found_lines
+        end = ram_h.rindex("\n#endif")
+        ram_h = ram_h[:end] + "\n" + "\n".join(found_prototypes) + "\n" + ram_h[end:]
     (out_dir / "ram.h").write_text(ram_h, encoding="ascii")
     if memory.HOST:
         # (a variable read or written with the next ones at once, AS16(world->x), would take another's bytes in
@@ -3483,11 +3491,25 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     missing = sorted(set(memory.HOST_SYNCED_WALKS) - {names.get(entry) for entry in texts})
     if missing:
         raise SystemExit("HOST_SYNCED_WALKS: no function " + ", ".join(missing))
+    missing = sorted(set(memory.LOOP_CLEARS) - {names.get(entry) for entry in texts})
+    if missing:
+        raise SystemExit("LOOP_CLEARS: no function " + ", ".join(missing))
+    missing = sorted((set(memory.STATE_RECORD_COPIES) | set(memory.STATE_RECORD_BYTES))
+                     - {names.get(entry) for entry in texts})
+    if missing:
+        raise SystemExit("STATE_RECORD_COPIES, STATE_RECORD_BYTES: no function " + ", ".join(missing))
     for entry, text in texts.items():
         if memory.HOST and names.get(entry) in memory.HOST_SYNCED:
             texts[entry] = host_synced(text, names[entry])
         if memory.HOST and names.get(entry) in memory.HOST_SYNCED_WALKS:
             texts[entry] = host_synced_walks(texts[entry], names[entry], memory.HOST_SYNCED_WALKS[names[entry]])
+        if names.get(entry) in memory.LOOP_CLEARS:
+            texts[entry] = loop_clears.loop_clears(texts[entry], names[entry], emitter)
+        if names.get(entry) in memory.STATE_RECORD_COPIES:
+            texts[entry] = record_copies.record_copies(texts[entry], names[entry], ram_h)
+        if names.get(entry) in memory.STATE_RECORD_BYTES:
+            struct, length = memory.STATE_RECORD_BYTES[names[entry]]
+            texts[entry] = record_copies.record_bytes(texts[entry], names[entry], struct, length, emitter.layouts)
     order_texts(texts, names)
     write_sources(out_dir, files, texts, "game.h", keep=("sound",))
 
