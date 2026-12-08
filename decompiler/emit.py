@@ -558,7 +558,8 @@ class Names:
         for one, other in ((left, right), (right, left)):
             while isinstance(one, ir.Op) and one.name in ("zext", "fits"):
                 one = one.args[0]
-            found = self.writer.board_member(one) if isinstance(other, ir.Const) and other.value == 0 else None
+            found = self.writer.board_member(one) if isinstance(other, ir.Const) \
+                and other.value == self.writer.board_member_none(one) else None
             if found is not None:
                 return found[1]
         return None
@@ -4585,7 +4586,9 @@ class FunctionWriter:
                                  "handed back")
             return text
         if held == NEXT_RECORD:
-            if wanted not in pointers.ROM_STRUCTS or wanted in self.emitter.link_records:
+            # (a native record's too where the loader lays them out one after another as the data has them,
+            # memory.CLOSED_RECORDS: past one's values is the next)
+            if wanted not in pointers.ROM_STRUCTS                     or wanted in self.emitter.link_records and wanted not in memory.CLOSED_RECORDS:
                 raise SystemExit(f"ROM_NEXT_RECORDS: {self.function.name}: {text} taken as {wanted or 'a number'}")
             return text    # (const void *, which the caller's pointer takes)
         if wanted is None:
@@ -4639,7 +4642,7 @@ class FunctionWriter:
         walked = self.board_link_walked(bare, struct)
         if walked is not None:
             return walked
-        held = self.board_member(bare)
+        held = self.board_member(self.board_member_kept(bare))
         if held is not None and held[0] == member:
             return held[1]
         if not isinstance(bare, ir.Const):
@@ -4677,6 +4680,35 @@ class FunctionWriter:
                 place = self.memory(node.address, node.bits, id(node))
                 return (detail[0], place[0]) if place is not None else None
         return None
+
+    def board_member_none(self, node):
+        """The value of the member the 16-bit load 'node' reads (memory.BOARD_LINK_MEMBERS) that stands for no value:
+        its closing value (memory.BOARD_LINK_CLOSINGS), else 0."""
+        field = self.fields.get(id(node)) if isinstance(node, ir.Load) else None
+        for _name, offset, what, detail, _count in self.emitter.link_records.get(field[0] if field else None, ()):
+            if what == "board" and offset == field[1] and len(detail) > 3:
+                return detail[3]
+        return 0
+
+    def board_member_kept(self, node):
+        """The member 'node' ORs with a constant, where the member has a closing value (memory.BOARD_LINK_CLOSINGS:
+        the loader refuses a value outside its array) and every value of the array has the constant's bits (the
+        network check's 0xF000u | text_record->cell: the link itself); 'node' for any other."""
+        if not memory.BOARD_LINK_CLOSINGS or not (isinstance(node, ir.Op) and node.name == "or" and len(node.args) == 2):
+            return node
+        for constant, other in (node.args, node.args[::-1]):
+            while isinstance(other, ir.Op) and other.name in ("zext", "fits"):
+                other = other.args[0]
+            field = self.fields.get(id(other)) if isinstance(other, ir.Load) and other.bits == 16 else None
+            if not isinstance(constant, ir.Const) or field is None:
+                continue
+            for _name, offset, what, detail, _count in self.emitter.link_records.get(field[0], ()):
+                if what == "board" and offset == field[1] and len(detail) > 3:
+                    first, last = detail[4], detail[5]
+                    common = first & ~((1 << (first ^ last).bit_length()) - 1)    # (the bits all of them have)
+                    if constant.value & ~common == 0:
+                        return other
+        return node
 
     def board_step_member(self, node):
         """(the array's member, C) of the member of a native record that holds a number of values of an array of the

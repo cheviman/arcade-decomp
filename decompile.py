@@ -1750,7 +1750,33 @@ def board_link_member(emitter, kind, name, offset, bits, signed, count, target):
         raise SystemExit(f"BOARD_LINK_MEMBERS: {kind}.{name}: no single 16-bit value of a record of one size that "
                          "holds links into an array of halfwords of the board's areas in one page")
     start, each, _number = arrays[0]
+    closing = board_link_closing(kind, name, start, _number)
+    if closing is not None:
+        return name, offset, "board", (member, start & 0xFFFF0000, emitter.pointer_ctype(each), closing,
+                                       start & 0xFFFF, (start + 2 * _number - 2) & 0xFFFF), None
     return name, offset, "board", (member, start & 0xFFFF0000, emitter.pointer_ctype(each)), None
+
+
+def board_link_closing(kind, name, start, number):
+    """memory.BOARD_LINK_CLOSINGS: the value of member 'name' of 'kind' that stands for no value, or None; one that is
+    a link into its array (from 'start', 'number' halfwords), or no 16-bit value, stops the decompile."""
+    closing = memory.BOARD_LINK_CLOSINGS.get(f"{kind}.{name}")
+    if closing is not None and (not isinstance(closing, int) or not 0 < closing <= 0xFFFF
+                                or start & 0xFFFF <= closing < (start + 2 * number) & 0xFFFF):
+        raise SystemExit(f"BOARD_LINK_CLOSINGS: {kind}.{name}: {closing!r} is no 16-bit value outside its array")
+    return closing
+
+
+def closed_values_member(kind, name, offset, bits, count, last):
+    """The member of a native record of memory.CLOSED_RECORDS that 'name' of 'kind' is when it is its values closed by
+    0: (name, offset, "values", bits, 0); None for any other field. One such kind whose last field is no array with no
+    count, of 8 or 16 bits, stops the decompile."""
+    if kind not in memory.CLOSED_RECORDS or not last:
+        return None
+    if count != 0 or bits not in (8, 16) or kind in variants.RECORDS:
+        raise SystemExit(f"CLOSED_RECORDS: {kind}'s last field {name} is no array of 8 or 16 bits with no count of a "
+                         "record of one size")
+    return name, offset, "values", bits, 0
 
 
 def board_link_members_taken(emitter):
@@ -1761,6 +1787,12 @@ def board_link_members_taken(emitter):
             kind, _dot, name = entry.partition(".")
             if not any(member[0] == name and member[2] == what for member in emitter.link_records.get(kind, ())):
                 raise SystemExit(f"{option}: {entry} is no member of a kind of ROM_LINK_RECORDS")
+    for entry in sorted(memory.BOARD_LINK_CLOSINGS):
+        if entry not in memory.BOARD_LINK_MEMBERS:
+            raise SystemExit(f"BOARD_LINK_CLOSINGS: {entry} is no entry of BOARD_LINK_MEMBERS")
+    for kind in sorted(memory.CLOSED_RECORDS):
+        if not any(member[2] == "values" for member in emitter.link_records.get(kind, ())):
+            raise SystemExit(f"CLOSED_RECORDS: {kind} is no kind of ROM_LINK_RECORDS")
 
 
 def board_link_walks(emitter, known):
@@ -1902,7 +1934,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     pointers.RECORD_VALUES = {}
     for entry, following in sorted(memory.ROM_FOLLOWING.items()):
         kind, _dot, member = entry.partition(".")
-        if kind not in known.rom_structs or kind in known.arrays or kind in memory.ROM_LINK_RECORDS:
+        # (or a native one whose values closed by 0 are its last member, memory.CLOSED_RECORDS: they follow its struct
+        # in the native records too)
+        if kind not in known.rom_structs or kind in known.arrays                 or kind in memory.ROM_LINK_RECORDS and kind not in memory.CLOSED_RECORDS:
             raise SystemExit(f"ROM_FOLLOWING: {kind} is no record of the program ROM's read in place")
         records = next((offset for (struct, offset), name in known.record_array_names.items()
                         if struct == kind and name == member), None)
@@ -2568,6 +2602,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             if board is not None:
                 members.append(board)
                 continue
+            values = closed_values_member(kind, name, offset, bits, count, offset == max(emitter.layouts.names[kind]))
+            if values is not None:
+                members.append(values)
+                continue
             taken = memory.ROM_OBJECT_LINKS.get(f"{kind}.{name}")
             if taken is not None:
                 # (the link an object takes from it, as its function's family keeps it: beside the number, or alone)
@@ -2936,6 +2974,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STRING_END_POINTERS and not getattr(emitter, "string_ends_used", None):
         raise SystemExit("STRING_END_POINTERS: no move of bytes along an array of bytes of the state's is written "
                          "through the pointer the C keeps")
+    if memory.DEVICE_PAGE_PLACES and not getattr(emitter, "device_page_places_used", None):
+        raise SystemExit("DEVICE_PAGE_PLACES: no place of a device with its low byte replaced is in one page of one "
+                         "device")
     if memory.KEPT_POINTER_COPIES and not getattr(emitter, "pointer_copies_used", None):
         raise SystemExit("KEPT_POINTER_COPIES: no copy of halfwords into values of an array of the board's areas through "
                          "a pointer the C keeps is written as the loop of its values")

@@ -2452,8 +2452,13 @@ class Layouts:
             for struct in order:
                 if struct not in LINK_RECORDS or struct in ELEMENTS:
                     continue    # (a list of functions is no struct: an array of the functions' numbers)
-                lines += [f"struct {struct}", "{"]
+                closed = any(what == "values" for _n, _o, what, _d, _c in LINK_RECORDS[struct])
+                # (records of values closed by 0, one after another as the data has them: packed, memory.CLOSED_RECORDS)
+                lines += (["#pragma pack(push, 1)"] if closed else []) + [f"struct {struct}", "{"]
                 for name, offset, what, detail, count in LINK_RECORDS[struct]:
+                    if what == "values":
+                        lines.append(f"\tuint{detail}_t {name}[];")
+                        continue
                     if what == "function":
                         lines.append(f"\tuint32_t {name};")    # (a function's number, enum game_function)
                         continue
@@ -2510,7 +2515,7 @@ class Layouts:
                     bits, signed = detail
                     kind = f"int{bits}_t" if signed else f"uint{bits}_t"
                     lines.append(f"\t{kind} {name};" if count is None else f"\t{kind} {name}[0x{count:X}];")
-                lines += ["};", ""]
+                lines += ["};"] + (["#pragma pack(pop)"] if closed else []) + [""]
             lines += ["/* the kinds, by the number table.c's descriptors (game_record_kinds) and the loader (rom_view) know",
                       "   them by */",
                       "enum rom_record_kind", "{"]

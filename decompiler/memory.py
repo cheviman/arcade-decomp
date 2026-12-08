@@ -587,6 +587,29 @@ BOARD_LINK_MEMBERS = {}
 # the pointer by it (cell += digit_step->cell_step, not cell = pointer_to(address_of(cell) + digit_step->cell_step));
 # any other read of it as a number stops the decompile. Empty: none
 BOARD_STEP_MEMBERS = {}
+# step 7, cells (third round): True: a place of a device the C keeps (DEVICE_PLACES) with its low byte replaced, where
+# every place it may be is in one device and one 256-byte page of it (this function's code says so: constants, the
+# same with their low byte replaced), is the device's place at that page and the new byte (OutRunners' input test:
+# port_a = DEVICE_PLACE(IO_CHIP_1, item[0]), not IN_PAGE(port_a, item[0])): the same number. One the option takes
+# nowhere stops the decompile. Off: IN_PAGE(place, low)
+DEVICE_PAGE_PLACES = False
+# step 7, cells (third round): kinds of ROM_LINK_RECORDS whose records end with values closed by 0, their last field an
+# array with no count (OutRunners' text_layer_record: a cell, an attribute, the characters and their 0), one record
+# after another in the program's data: the loader lays the native records out one after another as the data has them,
+# the struct packed and the values with their 0 right after it (table.c: the kind's 'closed', the values' width), so
+# that the place past a record's 0 the code walks to is the next record, as in the original (print_text_layer's
+# handback, which print_text_layer_list goes on with). A stream ends at a record of a member's closing value
+# (BOARD_LINK_CLOSINGS: a list's FFFF), a partial record of that member, or where no whole record follows. Its values
+# may be a ROM_FOLLOWING entry's, as they follow the native struct too (text_record->characters). One that is
+# no such kind stops the decompile. Empty: none
+CLOSED_RECORDS = frozenset()
+# step 7, cells (third round): "KIND.MEMBER" of BOARD_LINK_MEMBERS -> the value of it that stands for no value, NULL,
+# instead of 0 (OutRunners' text_layer_record.cell: FFFF closes a list of texts): the loader puts NULL for it and the
+# pointer for any other value, 0 too, and refuses a value outside the array; the C tests the member for NULL where the
+# original tests the number for that value (text_record->cell != NULL), and an OR the code puts to the member with a
+# constant every value of the array has the bits of (the network check's 0xF000u | text_record->cell) is the member
+# itself; any other test of it stops the decompile. Empty: none (0 is none, and no value is checked)
+BOARD_LINK_CLOSINGS = {}
 # step 7, views: the arrays of records of STATE_BLOCKS (their members) a variable reaches by a record's number as
 # block_numbers.py reaches BOARD_BLOCKS': the number shifted by the record's size kept in a variable of its own,
 # or that plus a constant (a base the places add the rest of the array's address to: a screen's lamps,
@@ -1960,6 +1983,14 @@ def table_registry(tables, digits, prefix="game"):
     return lines
 
 
+def board_closing(detail):
+    """The rest of a ROM_MEMBER_BOARD row for a member with a closing value (BOARD_LINK_CLOSINGS): no unit, the
+    value, and the low halves of the addresses of the array's first and last values; nothing for one without."""
+    if len(detail) < 4:
+        return ""
+    return f", 0u, 0x{detail[3]:04X}u, 0x{detail[4]:04X}u, 0x{detail[5]:04X}u"
+
+
 def record_kinds(links, tables, prefix):
     """The C of the registry of the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS,
     pointers.LINK_RECORDS): the kind each table of links leads to, a descriptor for each kind (its members: where
@@ -2003,8 +2034,10 @@ def record_kinds(links, tables, prefix):
                 # (a link into an array of the board's areas: the loader puts the pointer there, NULL for 0, by the
                 # page's high half, BOARD_LINK_MEMBERS)
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BOARD, 2u, 1u, ROM_RECORD_NONE, 0u, "
-                            f"0x{detail[1]:08X}u }},")
+                            f"0x{detail[1]:08X}u{board_closing(detail)} }},")
                 continue
+            if what == "values":
+                continue    # (the values closed by 0 after the record: the kind's 'closed', CLOSED_RECORDS)
             if what == "step":
                 # (a number of bytes of an array's values: the loader puts the number of values there,
                 # BOARD_STEP_MEMBERS)
@@ -2044,6 +2077,10 @@ def record_kinds(links, tables, prefix):
         if kind in pointers.LINK_VARIANTS:
             size, count = pointers.LINK_VARIANTS[kind].size, len(pointers.LINK_VARIANTS[kind].head)
             cases = f", &{kind}_variants"
+        closed = next((detail for _n, _o, what, detail, _c in pointers.LINK_RECORDS[kind] if what == "values"), None)
+        if closed is not None:
+            # (records of values closed by 0, laid out one after another: the values' width, CLOSED_RECORDS)
+            cases = f"{cases or ', NULL'}, {closed // 8}u"
         lines.append(f"\t[ROM_RECORD_{kind}] = {{ \"{kind}\", 0x{size:X}u, {host_size}, "
                      f"{kind}_members, {count}u{cases} }},")
     lines += ["};", "", f"const size_t {prefix}_record_kind_count = ROM_RECORD_COUNT;"]
