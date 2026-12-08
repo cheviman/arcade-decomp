@@ -726,6 +726,18 @@ SCRATCH_UNTESTED_WALKS = False
 # written at its place as the bus writes it (the mixer's registers from the screen's mixer_values.registers), not
 # move_halfwords_at(place, address_of(&...), count). Off: such a copy reads its source by the address
 COPIES_INTO_DEVICES = False
+# step 7, context (fourth round): {(function, register)}: the webs of the register in the function that hold two
+# halfwords, written a half at a time, whose every read is its low half, its high half, a store of it with one long or
+# what a call or the way out reads, as two variables (decompiler/register_halves.py): the song title's
+# slide = slide - speed and its y, not position = (position & ~0xFFFFu) | (uint16_t)(position - speed). Each must be
+# split. Empty: such a register is one variable
+REGISTER_HALVES = frozenset()
+# step 7, context (fourth round): {function}: in the function, a long loaded into a register from a place a register
+# points at, then in the same block the register's low half written from what it read of the low half, nothing between
+# reading the register or writing memory, as one write that reads the two halfwords (player_car_check_rivals'
+# position: (segment << 16) | (uint16_t)(segment_fraction << 9), not (position & ~0xFFFFu) | ...). Each must have
+# one. Empty: the long, then the write of its low half
+LOAD_HALF_MERGES = frozenset()
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
