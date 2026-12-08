@@ -2796,6 +2796,25 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for entry in set(joined) | set(redispatched) | split:
         if entry in texts and emitter.shared_results.get(emitter.names.get(entry)):
             texts[entry] = writers[entry].write()
+    if memory.STATE_RING_WALKS:
+        # (a parameter taken as a record inside its ring: every call of the function passes one so proved)
+        passed = {}
+        for entry in texts:
+            for key, proved in writers[entry].ring_walk_calls().items():
+                passed.setdefault(key, []).extend(proved)
+        for entry, index in sorted(emitter.ring_walk_entries):
+            failed = [caller for caller, proved in passed.get((entry, index), ()) if not proved]
+            if failed or not passed.get((entry, index)):
+                raise SystemExit(f"STATE_RING_WALKS: {emitter.names.get(entry, hex(entry))}: R{index} is taken as a "
+                                 f"record inside its ring, which {failed[0] if failed else 'no call'} does not pass")
+        if not emitter.ring_walks_used:
+            raise SystemExit("STATE_RING_WALKS: no record of a ring is proved inside it by a walk of it")
+    if memory.STATE_RING_EVIDENCE_PLACES and not emitter.ring_evidence_places:
+        raise SystemExit("STATE_RING_EVIDENCE_PLACES: no pointer to a ring's first record is moved by an offset the "
+                         "function stores on the profile's evidence")
+    for name in sorted(set(memory.STATE_RING_SHIFTS) - emitter.ring_shifts_used):
+        raise SystemExit(f"STATE_RING_SHIFTS: {name}: no pointer to a ring's record moved by whole records and "
+                         "brought back by the ring's own bits")
     for option, used in (("ROM_OWN_POINTERS", emitter.own_pointers_used), ("ROM_TEMPS", emitter.temps_used)):
         for function, kind in sorted(getattr(memory, option) - used):
             raise SystemExit(f"{option}: {function} has no such pointer to {kind}")

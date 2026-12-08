@@ -546,6 +546,25 @@ STATE_RING_RECORDS = False
 # record by its index (&screen->road_segments[player_car->segment_offset / 0x20u]), and a mask of a stored offset
 # keeps only the bits its values can have (& 0xAFFFu after + 0x20u: & 0xFFFu, the ring's wrap). Empty: none
 STATE_RING_OFFSETS = {}
+# step 7, ring (second round): True: a pointer the C keeps to a record of a ring of STATE_RING_OFFSETS' is proved
+# inside the ring (no record past its last) through what it is copied from, the ring's own wrap of a record of it
+# ((p + 0x20) & ~0x5000, at every record of the ring and the one before its first), the ring's start plus a byte
+# offset masked within the ring, and a parameter the C types as a record of the ring that every call of the function
+# passes so proved; such a pointer moved and wrapped is the record by its number (&screen->road_segments[(next -
+# screen->road_segments + 1) & 0x7Fu]). False: a field's read and a handback only
+STATE_RING_WALKS = False
+# step 7, ring (second round): function -> bytes: in the function, a pointer the C keeps to a record of a ring of
+# STATE_RING_OFFSETS' moved by a register that holds a whole number of records, never more than 'bytes' either way
+# (the profile's evidence: a bound of the data), whose moved value only the register's next operations read until
+# the ring's own bits bring it back to a record of the ring (+ shift_offset, then | 0x2000 and & 0xAFFF on the low
+# half), is the record by its number where it is moved (&screen->road_segments[(segment_record -
+# screen->road_segments + shift_offset / 0x20u) & 0x7Fu]) and those operations the pointer itself. Empty: none
+STATE_RING_SHIFTS = {}
+# step 7, ring (second round): True: a pointer the C keeps to the first record of a ring of STATE_RING_OFFSETS' (the
+# ring's start on every way there) moved in its 64 KB page by a register the function stores into a field of
+# STATE_RING_OFFSETS' whose stores there the profile's evidence takes is the record by that offset
+# (&screen->road_segments[grid_segment / 0x20u], not pointer_to(LINKED(address_of(start_record), ...))). False: none
+STATE_RING_EVIDENCE_PLACES = False
 # step 7, cells: elements kinds of 16-bit values every table of which is one of BOARD_LINK_TABLES, which the code walks
 # with a pointer (OutRunners' test_mode_cells: the bars' cells): a pointer of the kind points into the loader's array
 # of pointers (uint16_t *const *bar_cells), and a value read through it is the pointer to the board's value, where the
