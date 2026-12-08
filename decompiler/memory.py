@@ -603,6 +603,23 @@ STATE_VIEW_LINKS = False
 # field's address by its path (&record->state.wheel_effect_2), as one of the structure's own fields is. False: only its
 # own fields (pointer_to(address_of(&record->state.wheel_effect_2)) for the nested one)
 STATE_NESTED_ELEMENTS = False
+# step 7, ring (fifth round): True: a field of an object family's in RAM_FIELDS may be a link into an array of the
+# board's areas (its kind an "elements" kind of an array of BOARD_BLOCKS, with BOARD_POINTERS), as a struct's field may
+# (board_fields): the object's host part keeps the pointer (host_of(object)->road_surface.line_scroll_table), the
+# projection writes its address into the object's bytes and reads it back with board_array_link. Off: RAM_FIELDS
+# refuses such a field ("points at no structure of the state")
+OBJECT_BOARD_FIELDS = False
+# step 7, ring (fifth round): True: a 32-bit member of BOARD_LINK_MEMBERS holds the whole address of a value of its
+# array, not the low half in a page (OutRunners' road_surface_layer_setup.line_scroll_table: 31C1C0): the loader puts
+# the pointer there (ROM_MEMBER_BOARD of 4 bytes; NULL for 0), and the C reads it as the pointer. Off: 16-bit ones only
+BOARD_LINK_ADDRESSES = False
+# step 7, ring (fifth round): True: a pointer the C keeps into an array of halfwords of the board's areas moved by a
+# constant number of bytes and counts of bytes, each a whole number of its values, is the pointer moved by values: a
+# fill of halfwords from one (set_halfwords) is fill_halfwords(pointer + values, ...) (OutRunners' road_surface_start:
+# the line select tables of the four pages, line_select_table - 224 ...), a place the code works out from one is the
+# pointer plus the values (car_select_skew_floor: rowscroll_address + 104 + ((near_page & 0xCu) << 7) * 2). Off:
+# set_halfwords(address_of(pointer) + bytes, ...), pointer_to(address_of(pointer) + bytes)
+BOARD_MOVED_POINTERS = False
 # step 7, cells: elements kinds of 16-bit values every table of which is one of BOARD_LINK_TABLES, which the code walks
 # with a pointer (OutRunners' test_mode_cells: the bars' cells): a pointer of the kind points into the loader's array
 # of pointers (uint16_t *const *bar_cells), and a value read through it is the pointer to the board's value, where the
@@ -2122,6 +2139,16 @@ def board_closing(detail):
     return f", 0u, 0x{detail[3]:04X}u, 0x{detail[4]:04X}u, 0x{detail[5]:04X}u"
 
 
+def board_address_row(offset, place, detail):
+    """The ROM_MEMBER_BOARD row of a 32-bit member that holds the whole address of a value of an array of the board's
+    areas (BOARD_LINK_ADDRESSES): 4 bytes, no page, and the addresses of the array's first and last values, which the
+    loader holds the member's to (0 is none)."""
+    start, _member, kind, count = next(block for block in board_arrays() if block[1] == detail[0])
+    last = start + element_bytes(kind) * (count - 1)
+    return (f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BOARD, 4u, 1u, ROM_RECORD_NONE, 0u, 0u, 0u, 0u, "
+            f"0x{start:08X}u, 0x{last:08X}u }},")
+
+
 def record_kinds(links, tables, prefix):
     """The C of the registry of the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS,
     pointers.LINK_RECORDS): the kind each table of links leads to, a descriptor for each kind (its members: where
@@ -2160,6 +2187,9 @@ def record_kinds(links, tables, prefix):
             if what == "inside":
                 rows += [f"\t{{ 0x{at:02X}u, offsetof(struct {kind}, {path}), ROM_MEMBER_VALUE, {bits // 8}u, 1u, "
                          "ROM_RECORD_NONE }," for path, at, bits in detail[1]]
+                continue
+            if what == "board" and detail[1] is None:
+                rows.append(board_address_row(offset, place, detail))
                 continue
             if what == "board":
                 # (a link into an array of the board's areas: the loader puts the pointer there, NULL for 0, by the

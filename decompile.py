@@ -1747,6 +1747,13 @@ def board_link_member(emitter, kind, name, offset, bits, signed, count, target):
             raise SystemExit(f"BOARD_STEP_MEMBERS: {kind}.{name}: no single unsigned 32-bit number of a record of one "
                              "size, of bytes of values of an array of the board's areas")
         return name, offset, "step", (step, memory.element_bytes(arrays[0][1])), None
+    if bits == 32 and memory.BOARD_LINK_ADDRESSES:
+        # (the whole address of a value of the array: memory.BOARD_LINK_ADDRESSES; no page, no closing value)
+        if signed or count is not None or kind in variants.RECORDS or len(arrays) != 1 \
+                or memory.element_bytes(arrays[0][1]) != 2 or f"{kind}.{name}" in memory.BOARD_LINK_CLOSINGS:
+            raise SystemExit(f"BOARD_LINK_ADDRESSES: {kind}.{name}: no single unsigned 32-bit value of a record of one "
+                             "size that holds links into an array of halfwords of the board's areas")
+        return name, offset, "board", (member, None, emitter.pointer_ctype(arrays[0][1])), None
     if bits != 16 or count is not None or target is not None or kind in variants.RECORDS or len(arrays) != 1 \
             or memory.element_bytes(arrays[0][1]) != 2 \
             or arrays[0][0] >> 16 != (arrays[0][0] + 2 * arrays[0][2] - 1) >> 16:
@@ -1780,6 +1787,30 @@ def closed_values_member(kind, name, offset, bits, count, last):
         raise SystemExit(f"CLOSED_RECORDS: {kind}'s last field {name} is no array of 8 or 16 bits with no count of a "
                          "record of one size")
     return name, offset, "values", bits, 0
+
+
+def object_board_field(emitter, family, member, kind):
+    """memory.OBJECT_BOARD_FIELDS: field 'member' of object family 'family' (in RAM_FIELDS), a link of 'kind' (a
+    pointers.link_kind), into an array of the board's areas: the array (its C) in emitter.board_fields, as a struct's
+    field's (the key ("object.FAMILY", member)); nothing for a link into the state."""
+    if kind[0] not in memory.array_kinds():
+        return
+    start, array, _kind, _count = next(block for block in memory.board_arrays() if block[2] == kind[0])
+    emitter.board_fields[(f"object.{family}", member)] = f"{memory.block_owner(start)}->{array}"
+
+
+def object_board_guards(emitter):
+    """Stops the decompile where memory.OBJECT_BOARD_FIELDS, BOARD_LINK_ADDRESSES or BOARD_MOVED_POINTERS is on and
+    takes nothing."""
+    if memory.OBJECT_BOARD_FIELDS and not any(owner.startswith("object.") for owner, _member in emitter.board_fields):
+        raise SystemExit("OBJECT_BOARD_FIELDS: no field of an object family's in RAM_FIELDS is a link into an array of "
+                         "the board's areas")
+    if memory.BOARD_LINK_ADDRESSES and not any(what == "board" and len(detail) == 3 and detail[1] is None
+                                               for members in emitter.link_records.values()
+                                               for _name, _offset, what, detail, _count in members):
+        raise SystemExit("BOARD_LINK_ADDRESSES: no 32-bit member of BOARD_LINK_MEMBERS holds an address of the board's")
+    if memory.BOARD_MOVED_POINTERS and not emitter.moved_fills_used:
+        raise SystemExit("BOARD_MOVED_POINTERS: no pointer into an array of the board's areas is moved by whole values")
 
 
 def board_link_members_taken(emitter):
@@ -2375,10 +2406,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             link = target[0]
             kind = pointers.link_kind(link)
             if state_link:
-                if not state_target(kind) or kind[0] in memory.array_kinds() or (low_link and kind[1]):
+                if not state_target(kind) or kind[0] in memory.array_kinds() and (low_link or not memory.OBJECT_BOARD_FIELDS) \
+                        or (low_link and kind[1]):
                     raise SystemExit(f"RAM_FIELDS: {entry} points at no structure of the state, at its start")
                 if low_link and any(f[0] == family and f[2] // 4 == offset // 4 for f in rom_fields):
                     raise SystemExit(f"STATE_LOW_LINKS: {entry} shares its host part's slot with another field")
+                object_board_field(emitter, family, member, kind)
                 emitter.ram_fields.add((f"object.{family}", member))
                 if low_link:
                     emitter.state_low.add((family, member))
@@ -2938,6 +2971,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("STATE_VIEW_LINKS: no field of a view of ROM_VIEWS is a link into the state")
     if memory.STATE_NESTED_ELEMENTS and not emitter.nested_elements_used:
         raise SystemExit("STATE_NESTED_ELEMENTS: no pointer to values of an array is a field of a nested structure's")
+    object_board_guards(emitter)
     if memory.STATE_LINKED_FIELD_INDEXES and not emitter.linked_indexes_used:
         raise SystemExit("STATE_LINKED_FIELD_INDEXES: no element of an array of an object's family is reached through a "
                          "link a field of the state holds")
@@ -3740,6 +3774,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     # (the low half of an address in the object's own page; 0 is none)
                     return [f"{indent}host->{family}.{member} = {bytes_text} != 0u ? "
                             f"ram_link((address_of(object) & 0xFFFF0000u) | {bytes_text}) : NULL;"]
+                if (f"object.{family}", member) in emitter.board_fields:
+                    array = emitter.board_fields[f"object.{family}", member]
+                    return [f"{indent}host->{family}.{member} = board_array_link({bytes_text}, {array}, sizeof {array});"]
                 if (f"object.{family}", member) in emitter.ram_fields:
                     return [f"{indent}host->{family}.{member} = ram_link({bytes_text});"]
                 placed = linked_text("rom_place", object_field_kind(family, offset), bytes_text, bias)
@@ -3907,6 +3944,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             proj_block.append(f"\t\tobject->{family}.{member} = LOW_LINK(host->{family}.{member});")
                             continue
                         if (f"object.{family}", member) in emitter.ram_fields:
+                            # (a pointer into an array of the board's areas too, memory.OBJECT_BOARD_FIELDS: no work
+                            # RAM's address is one of the board's, so for none the bytes stay what they hold)
                             proj_block.append(f"\t\tobject->{family}.{member} = "
                                               f"ram_link_address(host->{family}.{member}, object->{family}.{member});")
                             continue
