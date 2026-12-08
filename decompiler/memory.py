@@ -675,6 +675,20 @@ STRING_END_POINTERS = False
 # values, one at a time from the first up as the original copies them, whatever the two overlap (bookkeeping_copy:
 # for (uint32_t repeat = 0; repeat < 0x3Eu; repeat++) destination[repeat] = source[repeat];). Empty: none
 KEPT_POINTER_COPIES = False
+# step 7, blocks (third round): True: a fill with 0 over a constant range of the work RAM that holds variables HOST
+# keeps is the assignments of its variables, each by its own name (host_clears.py: network_check's
+# game->machine_count = 0u; world->player_count = 0u; ...), and no write to the bytes no variable names, which nothing
+# the decompiler sees reaches. Off: the helper's line over the state's bytes
+HOST_CLEARS = False
+# step 7, blocks (third round): True: values of an array of the game's state at a constant address, one after the
+# other, are the place of the first by the array's name where typed_slice() asks for them (state_slices.py:
+# init_video's memcpy(&game->video_registers[1], video_register_defaults, 0x8Eu)). Off: none
+STATE_ARRAY_SLICES = False
+# step 7, blocks (third round): True: a fill with 0 over members of a structure of the state's that a pointer the C
+# keeps points at or is above is the assignments of its members, each by its own name, and no write to the bytes no
+# name of the structure holds (host_clears.members: clear_objects' memset of the slots and the spare object's first
+# four fields). Off: the helper's line
+MEMBER_CLEARS = False
 # step 7, context: True: a function that only takes a scratch context register from its caller into the functions it
 # calls (never reads nor writes it itself, hands none of it back) is no global user of it by that alone
 # (decompile.global_users): the register is its parameter like any other register's, and a caller it is the global
@@ -1364,6 +1378,7 @@ class Memory:
             widths[where].setdefault(value, Counter())[bits] += 1
             if parts is not None:
                 indexed.add(value)
+        self.reached = widths["variables"]    # address -> Counter of the bits read or written there (HOST_CLEARS)
         self.add_unnamed(self.variables, widths["variables"], lambda address: f"unk_{address:0{ADDRESS_DIGITS}X}")
         data_names = data_names or {}
         self.add_unnamed(self.tables, widths["tables"],

@@ -2997,6 +2997,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.KEPT_POINTER_COPIES and not getattr(emitter, "pointer_copies_used", None):
         raise SystemExit("KEPT_POINTER_COPIES: no copy of halfwords into values of an array of the board's areas through "
                          "a pointer the C keeps is written as the loop of its values")
+    if memory.STATE_ARRAY_SLICES and not getattr(emitter, "state_slices_used", None):
+        raise SystemExit("STATE_ARRAY_SLICES: no values of an array of the state's at a constant address are written "
+                         "through the array's name")
+    if memory.MEMBER_CLEARS and not getattr(emitter, "member_clears_used", None):
+        raise SystemExit("MEMBER_CLEARS: no fill with 0 over members of a structure of the state's is written as its "
+                         "members")
+    if memory.HOST_CLEARS and not getattr(emitter, "host_clears_used", None):
+        raise SystemExit("HOST_CLEARS: no fill with 0 over variables the host keeps is written as the assignments of "
+                         "its variables")
     if memory.TYPED_TABLE_COPIES and not emitter.table_copies_used:
         raise SystemExit("TYPED_TABLE_COPIES: no copy of the program's data into values of an array the C names is "
                          "written as a memcpy")

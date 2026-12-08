@@ -48,7 +48,7 @@ from . import signatures
 from . import state_arrays
 from . import state_places
 from . import state_tables
-from . import string_ends
+from . import state_slices, string_ends
 from . import structure
 from . import table_places
 from . import tested_calls
@@ -8547,6 +8547,9 @@ class FunctionWriter:
             found = memory.array_value(address, width * 8)
             if found is not None and memory.element_bytes(found[2]) == width and found[4] + count <= found[3]:
                 return f"&{memory.array_place(address, width * 8)}"
+            sliced = state_slices.element(self, address, count, width) if memory.STATE_ARRAY_SLICES else None
+            if sliced is not None:
+                return sliced
         first = self.typed_lvalue(node, width)
         if first is None or first[1][:2] != ("scalar", width * 8) or first[2]:
             return None
