@@ -620,6 +620,25 @@ BOARD_LINK_ADDRESSES = False
 # pointer plus the values (car_select_skew_floor: rowscroll_address + 104 + ((near_page & 0xCu) << 7) * 2). Off:
 # set_halfwords(address_of(pointer) + bytes, ...), pointer_to(address_of(pointer) + bytes)
 BOARD_MOVED_POINTERS = False
+# step 7, ring (fifth round, item 2): True: with BOARD_ARRAY_PARTS, a store of a byte at a constant address of an array
+# of 16-bit values of the board's areas writes that byte of its halfword and keeps the other (OutRunners'
+# vblank_update_scrolls: video->registers[video_line_control] = (video->registers[video_line_control] & 0xFFu) |
+# (control_byte << 8u), the line control register's high byte). Off: such a store stops the decompile
+BOARD_BYTE_STORES = False
+# step 7, ring (fifth round, item 2): True: an access at a value of an array of BOARD_BLOCKS (not of HALF_AREAS) plus a
+# number of its values the code works out is that value of the array, by the number of the first and the count
+# (video->registers[nbg0_scroll_x + running_layer * 2u]); a wider store there, of the board's, its values from it on
+# (element_run: a layer's 16.16 scroll into two halfword registers). Off: by the address (mem_write32(address_of(
+# &video->registers[nbg0_scroll_x]) + running_layer * 4u, ...))
+BOARD_INDEXED_VALUES = False
+# step 7, ring (fifth round, item 2): True: a forward copy of halfwords or bytes between values of an array of
+# BOARD_BLOCKS at a constant address and values of one array of the state's or the program's data (typed_slice: no
+# memory of the board's, so the two never overlap) is memcpy of the two slices (int_vector_40: memcpy(
+# &video->registers[nbg2_scroll_x], &game->video_registers[0x10], 0x10u), the scrolls the vertical blank sends). Off:
+# move_halfwords(address_of(&video->registers[nbg2_scroll_x]), ...)
+BOARD_SLICE_MOVES = False
+# the arrays of BOARD_BLOCKS an access BOARD_INDEXED_VALUES writes reached (Memory.access fills it)
+indexed_values_used = set()
 # step 7, cells: elements kinds of 16-bit values every table of which is one of BOARD_LINK_TABLES, which the code walks
 # with a pointer (OutRunners' test_mode_cells: the bars' cells): a pointer of the kind points into the loader's array
 # of pointers (uint16_t *const *bar_cells), and a value read through it is the pointer to the board's value, where the
@@ -1763,6 +1782,9 @@ class Memory:
         centered = not indexed and not table_index(rest, bits)
         if centered and not signed_number(index):
             return None
+        indexed_value = self.indexed_value(base, rest, bits, index_text, indexed or not centered)
+        if indexed_value is not None:
+            return indexed_value
         ram = work_ram(base)
         board = plain_hardware(base) and base in self.board
         if not ram and not board and (not program_rom(base) or base + index_limit(rest) * (bits // 8) >= ROM_AREAS[0][1]):
@@ -1825,6 +1847,28 @@ class Memory:
         macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
         start = "GAME_VARIABLES" if base == VARIABLES else f"{item.name}_ADDRESS"
         return f"{macro}({start} + {added(index_text(rest))})", False, lvalue
+
+    @staticmethod
+    def indexed_value(base, rest, bits, index_text, counted):
+        """BOARD_INDEXED_VALUES: (text, signed, True) of an access of 'bits' at 'base', a value of an array of
+        BOARD_BLOCKS (not of HALF_AREAS), plus 'rest', a number of its values the code works out ('counted': an index,
+        not a displacement): video->registers[nbg0_scroll_x + running_layer * 2u]; a wider access its values from it
+        on, as one (AS32(...), which element_run splits). None for any other access."""
+        found = array_value(base) if BOARD_INDEXED_VALUES and counted else None
+        if found is None or half_kind(found[2]):
+            return None
+        size = element_bytes(found[2])
+        index = element_index(rest, size * 8)
+        if index is None or bits < size * 8 or bits % (size * 8):
+            return None
+        place = array_place(base)
+        array, first = place[:place.index("[")], place[place.index("[") + 1:-1]
+        text = f"{array}[{first + ' + ' if found[4] else ''}{added(index_text(index)) if found[4] else index_text(index)}]"
+        signed = pointers.ELEMENTS[found[2]].startswith("s")
+        indexed_values_used.add(found[1])
+        if bits == size * 8:
+            return text, signed, True
+        return cprint.part(bits, text, 0, size * 8, signed), False, True
 
     def register(self, value):
         """Name of a hardware register at 'value' (NAME_ADDRESS for a variable of the board's plain

@@ -5163,7 +5163,8 @@ class FunctionWriter:
         """memory.BOARD_ARRAY_PARTS: the C of a store of a constant word at a constant address of an array of 16-bit
         values of the board's areas, the two halfwords it writes, the low one first (shared->bookkeeping[
         bookkeeping_seat_1_credits] = 0u;); None for a store at no such place. Any other store there of another
-        width than the values' (a byte, a word the code works out) stops the decompile."""
+        width than the values' (a word the code works out; a byte, but with memory.BOARD_BYTE_STORES: its byte of the
+        halfword, the other kept) stops the decompile."""
         address = memory.constant_address(statement.address) if memory.BOARD_ARRAY_PARTS else None
         parts = memory.array_parts(address, statement.bits)
         if parts is None:
@@ -5171,6 +5172,18 @@ class FunctionWriter:
         constant = statement.value
         while isinstance(constant, ir.Op) and constant.name in ("zext", "fits", "trunc"):
             constant = constant.args[0]
+        if len(parts) == 1 and memory.BOARD_BYTE_STORES:
+            # (a byte of a halfword: the other byte kept)
+            place, shift = parts[0]
+            self.emitter.array_parts_used.add(self.entry)
+            self.emitter.byte_stores_used.add(self.entry)
+            if isinstance(constant, ir.Const):
+                byte = constant.value & 0xFF
+                return [f"{place} &= 0x{0xFF00 >> shift:X}u;" if not byte else
+                        f"{place} = ({place} & 0x{0xFF00 >> shift:X}u) | 0x{byte << shift:X}u;"]
+            byte = self.stored(statement.value, 8)
+            return [f"{place} = ({place} & 0xFF00u) | {byte};" if not shift else
+                    f"{place} = ({place} & 0xFFu) | ({byte} << 8u);"]
         if len(parts) != 2 or not isinstance(constant, ir.Const):
             raise EmitError(f"{self.function.name}: BOARD_ARRAY_PARTS: a store of {statement.bits} bits at "
                             f"{address:06X}, in an array of halfwords of the board's areas, that is no constant word")
@@ -6834,6 +6847,11 @@ class FunctionWriter:
                     first = element[1]
                 # (an array's element by its array's name and number: time_difficulty[2], time_difficulty_2)
                 first = re.sub(r"\[(\w+)\]", r"_\1", first)
+                named = re.fullmatch(r"\w+\[(\w+) \+ .*\]", first) if memory.BOARD_INDEXED_VALUES else None
+                if named is not None and named[1] in memory.array_names.values():
+                    # (a value of an array of the board's areas by a number from a named one, by that name:
+                    # registers[nbg0_scroll_x + other_layer * 2u], nbg0_scroll_x; memory.BOARD_INDEXED_VALUES)
+                    first = named[1]
                 if not re.fullmatch(r"\w+", first):
                     # (an element of a view of an address, or of an array by a worked-out number, by the view's
                     # or the array's name: SPRITE_WORDS(p)[0], sprite_words; NBG0_SCROLL_X[layer * 2u], nbg0_scroll_x)
@@ -8558,6 +8576,10 @@ class FunctionWriter:
                 sliced = self.slice_move(source, dest, length1.value, size.value)
                 if sliced is not None:
                     return sliced    # (two structures' slices: memory.TYPED_SLICE_MOVES)
+            if memory.BOARD_SLICE_MOVES and not downward.value and isinstance(length1, ir.Const):
+                sliced = self.board_slice_move(source, dest, length1.value, size.value)
+                if sliced is not None:
+                    return sliced    # (the board's values and the state's: memory.BOARD_SLICE_MOVES)
             # the same count both ways: a copy (MOVCD from the last element down, for overlapping moves)
             backward = "_backward" if downward.value else ""
             place = self.device_places.move_place(dest)
@@ -8880,6 +8902,29 @@ class FunctionWriter:
         if values_to is None or values_from is None:
             return None
         made_places.SLICE_MOVES.add(self.function.name)
+        return f"memcpy({values_to}, {values_from}, 0x{count * width:X}u);"
+
+    def board_slice_move(self, source, dest, count, width):
+        """memory.BOARD_SLICE_MOVES: memcpy for a forward copy of 'count' values 'width' bytes wide between values of
+        an array of BOARD_BLOCKS at a constant address and values of one array that is no memory of the board's (the
+        state's, the program's data: typed_slice), either way; None for any other copy."""
+        if count < 2:
+            return None
+        ends = []
+        for node in (dest, source):
+            base, offset = constant_parts(node)
+            address = (base.value + offset) & 0xFFFFFF if isinstance(base, ir.Const) else None
+            ends.append(address is not None and memory.array_value(address, width * 8) is not None)
+        if ends[0] == ends[1]:
+            return None
+        other = source if ends[0] else dest
+        base, offset = constant_parts(other)
+        if not isinstance(base, ir.Const) or memory.plain_hardware((base.value + offset) & 0xFFFFFF)                 or memory.hardware_area((base.value + offset) & 0xFFFFFF):
+            return None
+        values_to, values_from = self.typed_slice(dest, count, width), self.typed_slice(source, count, width)
+        if values_to is None or values_from is None:
+            return None
+        self.emitter.board_slices_used.add(self.entry)
         return f"memcpy({values_to}, {values_from}, 0x{count * width:X}u);"
 
     def member_device_copies(self, statement):
@@ -9785,6 +9830,8 @@ class Emitter:
         self.linked_indexes_used = set()  # functions with an element through a state link (STATE_LINKED_FIELD_INDEXES)
         self.unread_temps_used = set()    # functions a temporary's assignment is left out of (STATE_UNREAD_TEMPS)
         self.moved_fills_used = set()     # functions with a pointer into the board moved by values (BOARD_MOVED_POINTERS)
+        self.board_slices_used = set()    # functions with a memcpy between the board's values and others' (BOARD_SLICE_MOVES)
+        self.byte_stores_used = set()     # functions that store a byte into a halfword of the board's (BOARD_BYTE_STORES)
         self.view_links_used = set()      # the views' fields RAM_FIELDS makes links into the state (STATE_VIEW_LINKS)
         self.nested_elements_used = set()  # functions with a nested field's address by its path (STATE_NESTED_ELEMENTS)
         self.board_link_walks = {}        # memory.BOARD_LINK_WALKS' kinds -> the array's kind (decompile.py)

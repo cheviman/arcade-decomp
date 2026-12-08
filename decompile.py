@@ -1800,8 +1800,8 @@ def object_board_field(emitter, family, member, kind):
 
 
 def object_board_guards(emitter):
-    """Stops the decompile where memory.OBJECT_BOARD_FIELDS, BOARD_LINK_ADDRESSES or BOARD_MOVED_POINTERS is on and
-    takes nothing."""
+    """Stops the decompile where memory.OBJECT_BOARD_FIELDS, BOARD_LINK_ADDRESSES, BOARD_MOVED_POINTERS or
+    BOARD_BYTE_STORES, BOARD_INDEXED_VALUES or BOARD_SLICE_MOVES is on and takes nothing."""
     if memory.OBJECT_BOARD_FIELDS and not any(owner.startswith("object.") for owner, _member in emitter.board_fields):
         raise SystemExit("OBJECT_BOARD_FIELDS: no field of an object family's in RAM_FIELDS is a link into an array of "
                          "the board's areas")
@@ -1811,6 +1811,14 @@ def object_board_guards(emitter):
         raise SystemExit("BOARD_LINK_ADDRESSES: no 32-bit member of BOARD_LINK_MEMBERS holds an address of the board's")
     if memory.BOARD_MOVED_POINTERS and not emitter.moved_fills_used:
         raise SystemExit("BOARD_MOVED_POINTERS: no pointer into an array of the board's areas is moved by whole values")
+    if memory.BOARD_INDEXED_VALUES and not memory.indexed_values_used:
+        raise SystemExit("BOARD_INDEXED_VALUES: no access to an array of the board's areas is by a number of its "
+                         "values the code works out")
+    if memory.BOARD_SLICE_MOVES and not emitter.board_slices_used:
+        raise SystemExit("BOARD_SLICE_MOVES: no copy between values of an array of the board's areas and values of the "
+                         "state's or the program's data is a memcpy")
+    if memory.BOARD_BYTE_STORES and not emitter.byte_stores_used:
+        raise SystemExit("BOARD_BYTE_STORES: no byte is stored into a halfword of an array of the board's areas")
 
 
 def board_link_members_taken(emitter):
