@@ -58,6 +58,7 @@ from decompiler import emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import jump_indexes  # noqa: E402
 from decompiler import kept_bits
+from decompiler import link_arrays  # noqa: E402
 from decompiler import loop_clears  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
@@ -2507,6 +2508,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  + ", ".join(missing))
             emitter.rom_aliases[(family, member)] = (
                 name, kind, " || ".join(f"object->{what} == {value}" for value in values))
+        if memory.STATE_LINK_ARRAYS:
+            link_arrays.setup(emitter, rom_fields, rom_families)
     else:
         rom_fields = []
         rom_families = []
@@ -2521,6 +2524,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         emitter.rom_mixed = {}
         if memory.ROM_ALIASES or memory.ROM_OBJECT_LINKS:
             raise SystemExit("ROM_ALIASES, ROM_OBJECT_LINKS: the objects' links are the pointers of ROM_FIELDS")
+        if memory.STATE_LINK_ARRAYS:
+            raise SystemExit("STATE_LINK_ARRAYS: the arrays are kept by ROM_FIELDS' machinery, which has none here")
     if memory.ROM_SPARES and not rom_fields:
         raise SystemExit("ROM_SPARES: there are no objects with ROM fields")
     # the tables of links the loader makes arrays of pointers of: each one's kind, from its line of symbols.txt
@@ -3316,6 +3321,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                   for name, family, place in found}
         for family in rom_families:
             family_fields = sorted(((m, o, c) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1])
+            family_fields = link_arrays.host_fields(emitter, family, family_fields)
             union_lines.append("\tstruct")
             union_lines.append("\t{")
             prev_end = 0
@@ -3344,9 +3350,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     name, kind, _when = emitter.rom_aliases[(family, member)]
                     union_lines += [f"{indent}union", f"{indent}{{", f"{indent}\t{emitter.pointer_ctype(kind)}{name};",
                                     f"{indent}\t{ctype}{member};", f"{indent}}};"]
+                elif (family, member) in link_arrays.arrays(emitter):
+                    union_lines += link_arrays.host_lines(emitter, family, member, ctype, indent, rom_fields)
                 else:
                     union_lines.append(f"{indent}{ctype}{member};")
-                prev_end = slot + 1
+                prev_end = slot + link_arrays.slots(emitter, family, member)
             if shared is not None:
                 union_lines += shared[1]
             union_lines.append("\t} " + family + ";")
@@ -3514,11 +3522,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = host_synced_walks(texts[entry], names[entry], memory.HOST_SYNCED_WALKS[names[entry]])
         if names.get(entry) in memory.LOOP_CLEARS:
             texts[entry] = loop_clears.loop_clears(texts[entry], names[entry], emitter)
+        if memory.STATE_LINK_ARRAYS:
+            texts[entry] = link_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), set(link_arrays.arrays(emitter)))
         if names.get(entry) in memory.STATE_RECORD_COPIES:
             texts[entry] = record_copies.record_copies(texts[entry], names[entry], ram_h)
         if names.get(entry) in memory.STATE_RECORD_BYTES:
             struct, length = memory.STATE_RECORD_BYTES[names[entry]]
             texts[entry] = record_copies.record_bytes(texts[entry], names[entry], struct, length, emitter.layouts)
+    if memory.STATE_LINK_ARRAYS:
+        link_arrays.check_used(emitter, texts)
     order_texts(texts, names)
     write_sources(out_dir, files, texts, "game.h", keep=("sound",))
 
@@ -3736,6 +3748,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 # the C that makes a ROM field's slot from the object's bytes: for one that holds a link to another kind
                 # at other times (memory.ROM_ALIASES), by its name of the moment, as the object's bytes say
                 bytes_text = f"object->{family}.{member}"
+                if (family, member) in link_arrays.shares(emitter):
+                    return link_arrays.shared_unprojected(emitter, family, member, indent, [
+                        f"{indent}host->{family}.{member} = "
+                        f"{linked_text('rom_place', object_field_kind(family, offset), bytes_text, bias)};"])
                 if (family, member) in emitter.state_low:
                     # (the low half of an address in the object's own page; 0 is none)
                     return [f"{indent}host->{family}.{member} = {bytes_text} != 0u ? "
@@ -3917,6 +3933,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                               f"rom_address(host->{family}.{member}, {bias}u);")
                             continue
                         proj_block.append(f"\t\tobject->{family}.{member} = rom_address(host->{family}.{member}, {bias}u);")
+                    proj_block += link_arrays.projected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")
@@ -3935,6 +3952,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     for member, offset, ctype, bias in sorted(
                             ((m, o, c, b) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1]):
                         proj_block += unprojected(family, member, offset, bias, "\t\t")
+                    proj_block += link_arrays.unprojected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")
@@ -4006,6 +4024,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         proj_block.append(f"\t\tif (slot == offsetof(struct object, {family}.{member}) / 4u)")
                         lines = unprojected(family, member, offset, bias, "\t\t\t")
                         proj_block += lines if len(lines) == 1 else ["\t\t{", *lines, "\t\t}"]
+                    proj_block += link_arrays.synced(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")

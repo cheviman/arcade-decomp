@@ -716,6 +716,12 @@ MEMBER_DEVICE_COPIES = False
 # does a link of the program's data. A member no such store goes into stops the decompile. Empty: the address
 # into the bytes, then object_sync_field
 STATE_OBJECT_SETTERS = frozenset()
+# step 7, views (fifth round, group 1): arrays of an object family's links to objects, kept as pointers in its host
+# part, a slot each, as RAM_FIELDS keeps one (decompiler/link_arrays.py): "object.FAMILY.member": (slots, the
+# member that counts the slots that hold links or None, None or (the ROM_OVERWRITTEN field of the slot past the
+# array's own, (the handlers in which that slot is the array's))). The C reaches them by an index or a pointer
+# that walks them (struct object **fade_slot). Empty: none
+STATE_LINK_ARRAYS = {}
 # step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
 # names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
 # them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C
