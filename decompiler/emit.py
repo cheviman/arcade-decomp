@@ -2974,12 +2974,18 @@ class FunctionWriter:
         inside it by the count, or a value inside one of those), &current_object->view.path[k + index]. None for any
         other."""
         layouts = self.emitter.layouts
-        if self.family is None or self.kept_pointer(node.index) != pointers.OBJECT:
+        family = self.family if self.kept_pointer(node.index) == pointers.OBJECT else None
+        linked = family is None and memory.LINKED_FAMILY_PLACES and self.kept_pointer(node.index) is None
+        if linked:
+            family = self.linked_family(node)    # (an object a link of a family leads to: LINKED_FAMILY_PLACES)
+        if family is None:
             return None
-        view = layouts.views.get(pointers.OBJECT, {}).get(self.family)
+        view = layouts.views.get(pointers.OBJECT, {}).get(family)
         if view is None:
             return None
-        for start, (member, kind, number) in layouts.scoped_nested.get(pointers.OBJECT, {}).get(self.family, {}).items():
+        if linked:
+            made_places.LINKED_FAMILIES.add(self.function.name)
+        for start, (member, kind, number) in layouts.scoped_nested.get(pointers.OBJECT, {}).get(family, {}).items():
             size = pointers.STRUCTS.get(kind, 0)
             if not size or not start <= offset < start + size * number:
                 continue
@@ -5735,6 +5741,12 @@ class FunctionWriter:
                 found = found[0] + "[0]", found[1]
         elif scoped is None:
             found = element_place(own, offset, struct, layouts)
+        if found is None and scoped is None and self.function.name in memory.FOLDED_STEP_PLACES:
+            # (inside a structure that is a member of it: &screen->mixer_values.colour_offsets[0], where a register
+            # moved on from a kept pointer plus a constant is, memory.FOLDED_STEP_PLACES)
+            path, inner, inner_offset = layouts.member_target(own, offset)
+            deeper = element_place(inner, inner_offset, struct, layouts) if path else None
+            found = (f"{path}.{deeper[0]}", deeper[1]) if deeper is not None else None
         if found is None:
             return None
         cast = f"({self.emitter.pointer_ctype(struct)})" if found[1] != signed else ""
@@ -8355,6 +8367,9 @@ class FunctionWriter:
             ended = string_ends.emit(self, statement) if memory.STRING_END_POINTERS else None
             if ended is not None:
                 return ended
+            members = self.member_device_copies(statement) if memory.MEMBER_DEVICE_COPIES else None
+            if members is not None:
+                return members    # (members of a structure into a device's places: memory.MEMBER_DEVICE_COPIES)
             shorter = self.string_move(statement)
             if shorter is not None:
                 helper = re.match(r"(\w+)\(", shorter)
@@ -8407,6 +8422,10 @@ class FunctionWriter:
                 typed = self.typed_move(source, dest, length1.value * size.value)
                 if typed is not None:
                     return typed
+            if memory.TYPED_SLICE_MOVES and not downward.value and isinstance(length1, ir.Const):
+                sliced = self.slice_move(source, dest, length1.value, size.value)
+                if sliced is not None:
+                    return sliced    # (two structures' slices: memory.TYPED_SLICE_MOVES)
             # the same count both ways: a copy (MOVCD from the last element down, for overlapping moves)
             backward = "_backward" if downward.value else ""
             place = self.device_places.move_place(dest)
@@ -8637,6 +8656,121 @@ class FunctionWriter:
             return self.layout_lvalue("global", address - memory.VARIABLES, length, f"{memory.STATE}->")
         return None
 
+    def linked_family(self, node):
+        """memory.LINKED_FAMILY_PLACES: the family of the objects register read 'node' (one of the function's own
+        pointers) points at the start of, where pointers.py's notes of the statement being written say it holds a
+        link of a family (symbols.txt's object.FAMILY: name_entry_lcd's name_entry); None for any other."""
+        moves = getattr(self.fields, "moves", None)
+        kind = moves.get(id(self.current), ({}, None))[0].get(node.index) if moves else None
+        if kind is None or kind[0] != pointers.OBJECT or kind[1] != 0:
+            return None
+        return pointers.family_of(kind)
+
+    def family_layout_lvalue(self, family, offset, length, prefix):
+        """memory.TYPED_SLICE_MOVES: layout_lvalue's (C lvalue, key, whether it is an array) for exactly 'length'
+        bytes at 'offset' of an object of 'family', inside a structure of the family's view
+        (prefix + name_entry.time.characters[0]); None for any other."""
+        layouts = self.emitter.layouts
+        view = layouts.views.get(pointers.OBJECT, {}).get(family)
+        if view is None:
+            return None
+        for start, (member, kind, number) in layouts.scoped_nested.get(pointers.OBJECT, {}).get(family, {}).items():
+            size = pointers.STRUCTS.get(kind, 0)
+            if not size or not start <= offset < start + size * number:
+                continue
+            first, inside = divmod(offset - start, size)
+            if inside + length > size:
+                return None
+            path = f"{prefix}{view}.{member}" + (f"[{first}]" if number > 1 else "")
+            if not inside and length == size:
+                return path, ("struct", kind), False
+            return self.layout_lvalue(kind, inside, length, path + ".")
+        return None
+
+    def slice_owner(self, node):
+        """memory.TYPED_SLICE_MOVES: the structure the place 'node' is in, by the pointer the C reaches it through (a
+        pointer it keeps, a link field's), or None."""
+        base, _offset = constant_parts(node)
+        if isinstance(base, ir.Reg):
+            held = self.kept_node(base)
+            return held[1] if held is not None else None
+        hit = self.fields.get(id(base)) if isinstance(base, ir.Load) else None
+        if hit is None:
+            return None
+        target = pointers.TARGETS.get((hit[0], hit[1]))
+        if hit[0] == pointers.OBJECT:
+            family = self.field_family(hit)
+            scoped = pointers.SCOPED_TARGETS.get((hit[0], family, hit[1])) if family is not None else None
+            target = scoped if scoped is not None else target
+        return target[0].partition(".")[0] if target is not None else None
+
+    def holds_struct(self, outer, inner):
+        """True where a structure 'outer' holds a structure 'inner' (layouts' nested structures, any deep)."""
+        pending, seen = [outer], set()
+        while pending:
+            struct = pending.pop()
+            if struct == inner:
+                return True
+            if struct in seen:
+                continue
+            seen.add(struct)
+            pending.extend(kind for _name, kind, _count in self.emitter.layouts.nested.get(struct, {}).values())
+        return False
+
+    def slice_move(self, source, dest, count, width):
+        """memory.TYPED_SLICE_MOVES: memcpy for a forward copy of 'count' values 'width' bytes wide from 'source' to
+        'dest', where each end is values of one array (typed_slice) and the two are in two different structures
+        neither of which holds the other; None for any other copy."""
+        if count < 2:
+            return None
+        first, second = self.slice_owner(dest), self.slice_owner(source)
+        if first is None or second is None or first == second or first not in pointers.STRUCTS \
+                or second not in pointers.STRUCTS or self.holds_struct(first, second) \
+                or self.holds_struct(second, first):
+            return None
+        values_to, values_from = self.typed_slice(dest, count, width), self.typed_slice(source, count, width)
+        if values_to is None or values_from is None:
+            return None
+        made_places.SLICE_MOVES.add(self.function.name)
+        return f"memcpy({values_to}, {values_from}, 0x{count * width:X}u);"
+
+    def member_device_copies(self, statement):
+        """memory.MEMBER_DEVICE_COPIES: the lines of a copy into a device's places from members of a structure one
+        after the other (each a value, or values of an array, of the copy's width), one copy_values_at for each
+        member in order, where the source is no one array's values (string_move's); None for any other move."""
+        source, length1, dest, length2, size, _fill, downward = statement.args
+        if not all(isinstance(arg, ir.Const) for arg in (length1, size, downward)) or length1 != length2 \
+                or downward.value or size.value not in (1, 2) or not memory.COPIES_INTO_DEVICES:
+            return None
+        if any(variable[0] == "r" and variable[1] in (27, 28) for variable in self.after.get(id(statement), set())):
+            return None
+        count, width = length1.value, size.value
+        if self.device_places.move_place(dest) is None or self.typed_slice(source, count, width) is not None:
+            return None
+        base, offset = constant_parts(dest)
+        lines, at = [], 0
+        while at < count:
+            node = source if not at else ir.op("add", (source, ir.Const(at * width, 32)), 32)
+            found = next(((values, number) for number in range(count - at, 1, -1)
+                          for values in (self.typed_slice(node, number, width),) if values is not None), None)
+            if found is None:
+                single = self.typed_lvalue(node, width)
+                if single is None or single[2] or single[1][:2] != ("scalar", width * 8):
+                    return None
+                found = f"&{single[0]}", 1
+            moved = offset + at * width
+            place = self.device_places.move_place(
+                base if not moved else ir.op("add", (base, ir.Const(moved & 0xFFFFFFFF, 32)), 32))
+            if place is None:
+                return None
+            lines.append(f"copy_values_at({place}, {found[0]}, {self.exact(ir.Const(found[1], 32))});")
+            at += found[1]
+        if len(lines) < 2:
+            return None
+        made_places.MEMBER_COPIES.add(self.function.name)
+        self.emitter.device_copies_used.add(self.entry)
+        return lines
+
     def typed_pointer_lvalue(self, base, offset, length):
         """typed_lvalue() for a register holding a pointer to a game structure plus a constant offset."""
         held = self.kept_node(base)
@@ -8659,9 +8793,21 @@ class FunctionWriter:
         if hit is None:
             return None
         target = pointers.TARGETS.get((hit[0], hit[1]))
+        if memory.TYPED_SLICE_MOVES and hit[0] == pointers.OBJECT:
+            # (a family's link, over the field all objects have there: name_entry_lcd's name_entry over parent)
+            family = self.field_family(hit)
+            scoped = pointers.SCOPED_TARGETS.get((hit[0], family, hit[1])) if family is not None else None
+            target = scoped if scoped is not None and "." in scoped[0] else target
         if target is None or target[1] != base.bits:
             return None
         struct = target[0]
+        if "." in struct and memory.TYPED_SLICE_MOVES:
+            # (an object of a family a link leads to: the place in the family's view, memory.TYPED_SLICE_MOVES)
+            struct, _dot, family = struct.partition(".")
+            kept = made_places.loaded_pointer(self, base, struct) if struct == pointers.OBJECT else None
+            if kept is None or offset < 0 or offset + length > pointers.STRUCTS.get(struct, 0):
+                return None
+            return self.family_layout_lvalue(family, offset, length, f"{kept}->")
         size = pointers.STRUCTS.get(struct, 0)
         if size == 0 or offset < 0 or offset + length > size:
             return None

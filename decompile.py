@@ -1861,6 +1861,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if counted_places.fold(function, counts):
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
+        if function.name in memory.FOLDED_STEP_PLACES \
+                and expressions.fold_step_places(function, signatures.CONTEXT):
+            # (a register moved on from a kept pointer plus a constant: memory.FOLDED_STEP_PLACES)
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
         results_of_calls = call_results(function, found, flow)
         if expressions.propagate_constants(function, results_of_calls, signatures.CONTEXT) \
                 | expressions.fold_kept_constants(function, results_of_calls, signatures.CONTEXT):
@@ -1874,6 +1879,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         live_after[entry] = after
         live_at_start[entry] = start
     counted_places.check(counts)
+    expressions.check_step_places()
     # the bits known zero, with what every call passes and every way back hands back (knownbits.across):
     # of the functions the C has every call of
     results_of_calls = {entry: call_results(function, found, flow) for entry, function in built.items()}
@@ -3025,6 +3031,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     made_places.check_number_places()
     made_places.check_linked_copies()
     rom_copies.check_record_copies()
+    made_places.check_linked_families()
     if pointers.PLACE_MOVES_USED:
         emitter.step7_used.add("BOARD_PLACE_MOVES")
     for option, what in (("BOARD_POINTER_COMPARES", "no two pointers into an array of the board's areas are compared"),

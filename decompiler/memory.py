@@ -653,6 +653,32 @@ STATE_LINKED_COPIES = False
 # mixer_register_defaults, sizeof screen->mixer_values)): the values keep their order and width on any processor, as
 # copy_table's do (rom_copies.record_copy). None at all stops the decompile. False: copy_table
 TYPED_RECORD_COPIES = False
+# step 7, views (round 4): functions where, in a block, a register set to a pointer the program keeps in a context
+# register plus a constant, read only as the whole address of memory, is then moved on by a constant (OutRunners'
+# step_screen_fade: screen + 19F, a byte of colour_offset_select, "mov.b #C0, [R19+]", then 1A0, the colour
+# offsets): the reads are of the pointer plus the constant, and the moved register the pointer plus the moved
+# constant, so that its first value is no variable and the moved one a place of the state's
+# (mixer_register = &screen->mixer_values.colour_offsets[0]; expressions.fold_step_places). A function named here
+# where nothing is folded stops the decompile. Empty: none
+FOLDED_STEP_PLACES = frozenset()
+# step 7, views (round 4): True: a place inside an object a local pointer holds, where pointers.py notes the
+# pointer is a link of a family at the object's start (symbols.txt's object.FAMILY: name_entry_lcd's name_entry),
+# is the place in that family's view, as the function's own object's (STATE_FIELD_INDEXES):
+# name_place = &object->name_entry.name.letters[0], not pointer_to(address_of(object) + 0xA0u). None at all stops
+# the decompile. False: the function's own family only
+LINKED_FAMILY_PLACES = False
+# step 7, views (round 4): True: a forward copy of bytes or halfwords whose two ends are values of one array each,
+# of two different structures of the state's neither of which holds the other (screen's lcd_text, an object's
+# time text: no byte of one is a byte of the other), is memcpy of the two slices, the bytes in the same order
+# (name_entry_lcd_update: memcpy(&screen->lcd_text[3], &...->name_entry.time.characters[0], 0x7u)); an object's place
+# through a link of a family (a ROM field's) is in that family's view. None at all stops the decompile. False:
+# move_bytes
+TYPED_SLICE_MOVES = False
+# step 7, views (round 4): True: a copy into a device's places (COPIES_INTO_DEVICES) from members of a structure
+# one after the other, each a value or values of an array of the copy's width, is one copy_values_at for each
+# member, in order (vblank_update_mixer: colour_offset_select, then colour_offsets: the bus writes the same values
+# at the same places in the same order). None at all stops the decompile. False: move_halfwords_at
+MEMBER_DEVICE_COPIES = False
 # step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
 # names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
 # them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C

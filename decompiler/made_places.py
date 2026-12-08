@@ -304,3 +304,22 @@ def check_linked_copies():
     if memory.STATE_LINKED_COPIES and not LINKED_COPIES:
         raise SystemExit("STATE_LINKED_COPIES: no copy or fill of a record's part goes through a link field the C "
                          "keeps as a pointer")
+
+
+LINKED_FAMILIES = set()    # (the functions with a place in a linked object's family view: LINKED_FAMILY_PLACES)
+SLICE_MOVES = set()    # (the functions with a copy between slices of two structures' arrays: TYPED_SLICE_MOVES)
+MEMBER_COPIES = set()    # (the functions with a copy of members into a device's places: MEMBER_DEVICE_COPIES)
+
+
+def check_linked_families():
+    """Stops the decompile where memory.LINKED_FAMILY_PLACES, TYPED_SLICE_MOVES or MEMBER_DEVICE_COPIES is set and
+    none of its C is written."""
+    if memory.LINKED_FAMILY_PLACES and not LINKED_FAMILIES:
+        raise SystemExit("LINKED_FAMILY_PLACES: no place inside an object a link of a family leads to is in that "
+                         "family's view")
+    if memory.TYPED_SLICE_MOVES and not SLICE_MOVES:
+        raise SystemExit("TYPED_SLICE_MOVES: no copy between values of arrays of two different structures is a memcpy "
+                         "of the slices")
+    if memory.MEMBER_DEVICE_COPIES and not MEMBER_COPIES:
+        raise SystemExit("MEMBER_DEVICE_COPIES: no copy into a device's places is one of members of a structure one "
+                         "after the other")
