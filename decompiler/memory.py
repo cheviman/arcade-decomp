@@ -307,6 +307,15 @@ V70_ORDER_WALKS = {}
 # holds them (STRUCT_byte) and hands them to the function, and those functions call that form with the
 # structure's one place first. Empty: none
 V70_ORDER_FORMS = {}
+# step 7, cells (fourth round): functions of V70_ORDER_WALKS whose walk takes the structure's halfwords by their number
+# from its start, not by a moving pointer: function -> the number's name (OutRunners' EEPROM: its 64 words read and
+# written by their number). From where the walk's pointer is made from the structure's place (POINTER =
+# pointer_to(address_of(&PLACE))) on, it is the number, from 0, its step (POINTER++) the next halfword's, and its reads
+# and stores STRUCT_halfword(&PLACE, NUMBER) and STRUCT_set_halfword(&PLACE, NUMBER, value), which take the number
+# (every walk of the structure is one of these: the accessors are by number or by place). A function that is no walk
+# of V70_ORDER_WALKS, a structure only some of whose walks are here, a pointer not made from the place once or used
+# otherwise after it, or a name the function has, stops the decompile. Empty: none (by place)
+V70_ORDER_INDEXES = {}
 # the state's fields that hold the address of code: "struct.member" for a member of a record (struct object's
 # handler), or the name of a HOST variable; the C keeps a function's number there (enum game_function, an index
 # into game_functions[]) and the generated projection (src/projection.c) puts the address in its place for the
