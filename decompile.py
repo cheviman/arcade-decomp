@@ -57,7 +57,8 @@ from decompiler import device_places  # noqa: E402
 from decompiler import emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import jump_indexes  # noqa: E402
-from decompiler import kept_bits  # noqa: E402
+from decompiler import kept_bits
+from decompiler import scratch_webs  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import pointers  # noqa: E402
@@ -680,6 +681,16 @@ def analyse_after_stack(program, built):
     return flow
 
 
+# (memory.SCRATCH_OWN_WEBS: function -> {register: (the local's register, writes, reads)})
+SCRATCH_OWN_MOVED = {}
+
+
+def own_web_names(known):
+    """'known' (load_names') with its local lines that name a write of a web memory.SCRATCH_OWN_WEBS moved naming the
+    local's register too."""
+    if SCRATCH_OWN_MOVED:
+        scratch_webs.names(SCRATCH_OWN_MOVED, known.locals, known.local_structs)
+    return known
 # (memory.SCRATCH_THROUGH_PARAMS: register -> the functions it only goes through, left out of global_users' seeds)
 THROUGH_SKIPPED = {}
 
@@ -1780,6 +1791,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("SCRATCH_LOW_PARTS: the scratch context registers' masks are not proved "
                          "(SCRATCH_MASKS_PROVED)")
     found = signatures.compute(flow)
+    if memory.SCRATCH_OWN_WEBS:
+        # (once the signatures are made: in the data flow's summaries the functions write none of the locals)
+        SCRATCH_OWN_MOVED.update(scratch_webs.split(built, flow, found, program.names))
+        if not SCRATCH_OWN_MOVED:
+            raise SystemExit("SCRATCH_OWN_WEBS: no web of a scratch context register only its function reads")
     names = c_names(program, built)
 
     before = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
@@ -1800,7 +1816,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         built, found, flow, set(signatures.OPEN) | set(program.second_entries) | {RESET_ADDRESS})
     live_after = {}
     live_at_start = {}
-    expressions.KEEP_SITES = {(spot, int(value[1:])) for (_, spot, value) in disassemble.load_names(SYMBOLS).local_structs
+    expressions.KEEP_SITES = {(spot, int(value[1:])) for (_, spot, value) in own_web_names(disassemble.load_names(SYMBOLS)).local_structs
                               if spot != "entry" and value.startswith("r")}
     counts = counted_places.places(disassemble.load_names(SYMBOLS).fields) if memory.STATE_COUNTS else {}
     for entry, function in built.items():
@@ -1831,13 +1847,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         knownbits.simplify(function, found[entry], signatures.CONTEXT, results_of_calls[entry], passed.get(entry),
                            handed)
         expressions.simplify_function(function)
+    if memory.DIVISION_REMAINDERS and not knownbits.REMAINDERS:
+        raise SystemExit("DIVISION_REMAINDERS: no division by a constant in the functions the C writes")
     if memory.KEPT_CONSTANT_BITS:
         # (and the constant written there before, read only by the part now folded, left out)
         for entry in kept_bits.fold_all(built, found, signatures.CONTEXT, results_of_calls, passed, handed):
             live_after[entry], live_at_start[entry] = cleanup.eliminate(flow, built[entry], found[entry].results,
                                                                         signatures.CONTEXT, arguments)
             expressions.tidy(built[entry], flow, live_after[entry], whole)
-    known = disassemble.load_names(SYMBOLS)
+    known = own_web_names(disassemble.load_names(SYMBOLS))
     # the native records of several sizes (memory.ROM_LINK_RECORDS with variant lines): each member of each case at a
     # place of its own, which the rewriting below gives the reads
     variants.lay_out(known, memory.ROM_LINK_RECORDS)
