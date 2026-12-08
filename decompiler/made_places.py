@@ -21,9 +21,12 @@ from v60 import ir
 
 from . import block_numbers
 from . import memory
+from . import pointers
 from . import state_tables
 
 USED = set()    # (the functions with a field written through the pointer its number was made from)
+NUMBER_PLACES = set()    # (the functions with a number that then is a place of the state's: STATE_NUMBER_PLACES)
+LINKED_COPIES = set()    # (the functions with a copy or fill through a link field's pointer: STATE_LINKED_COPIES)
 
 
 def _statements(block):
@@ -239,3 +242,65 @@ def check_used():
     if memory.STATE_MADE_PLACES and not USED:
         raise SystemExit("STATE_MADE_PLACES: no field of the state's is reached through a number made from a pointer "
                          "the C keeps")
+
+
+def number_place(writer, statement):
+    """True where 'statement' sets a register of the function's own that holds a number (pointers.py notes no place
+    it points at) to a place of the state's worked out from that number and a pointer the program keeps in a
+    register (kept_pointer: screen + 3800 + 8 * half; one pointers.py notes after it: a structure or an array of
+    values of the work RAM's, not the program ROM's, not the board's): with memory.STATE_NUMBER_PLACES, a variable
+    of its own (FunctionWriter.new_kind), the place, not the number changed; and where it moves a register at a field
+    of a structure of the state's on to the values of an array of the state's after it, another kind (screen + F84,
+    the stretches' count, then stretch_ends): the values a variable of their own."""
+    if not memory.STATE_NUMBER_PLACES or not isinstance(statement, ir.SetReg) or statement.index in writer.context:
+        return False
+    moves = getattr(writer.fields, "moves", None)
+    found = moves.get(id(statement)) if moves else None
+    if found is None or found[1] is None:
+        return False
+    kind, held = found[1][0], found[0].get(statement.index)
+    if kind not in pointers.STRUCTS or kind in pointers.ROM_STRUCTS or kind in pointers.BOARD_STRUCTS:
+        return False
+    nodes = list(ir.walk(statement.value))
+    if not any(isinstance(node, ir.Reg) and node.index == statement.index for node in nodes):
+        return False    # (a value of its own anyway)
+    if held is not None:
+        # (a field of a structure of the state's, then the values of an array of the state's after it: screen + F84,
+        # the stretches' count, then their ends)
+        if held[0] == kind or kind not in pointers.ELEMENTS or held[0] in pointers.ELEMENTS \
+                or held[0] not in pointers.STRUCTS or held[0] in pointers.ROM_STRUCTS \
+                or held[0] in pointers.BOARD_STRUCTS:
+            return False
+        NUMBER_PLACES.add(writer.function.name)
+        return True
+    if not any(isinstance(node, ir.Reg) and node.index != statement.index and writer.kept_pointer(node.index) is not None
+               for node in nodes):
+        return False    # (an address made of the number alone, a constant base: the number it is)
+    NUMBER_PLACES.add(writer.function.name)
+    return True
+
+
+def check_number_places():
+    """Stops the decompile where memory.STATE_NUMBER_PLACES is set and no number is then a place of the state's."""
+    if memory.STATE_NUMBER_PLACES and not NUMBER_PLACES:
+        raise SystemExit("STATE_NUMBER_PLACES: no register holds a number and then the place of the state's it picks")
+
+
+def loaded_pointer(writer, node, struct):
+    """With memory.STATE_LINKED_COPIES, the C of the pointer to a 'struct' that the load 'node' reads, where it reads a
+    link field the C keeps as a pointer (host_of(screen)->race), for a copy or fill of a part of its record; None
+    for any other."""
+    if not memory.STATE_LINKED_COPIES:
+        return None
+    found = _loaded(writer, node, struct)
+    if found is not None:
+        LINKED_COPIES.add(writer.function.name)
+    return found
+
+
+def check_linked_copies():
+    """Stops the decompile where memory.STATE_LINKED_COPIES is set and no copy or fill goes through a link field's
+    pointer."""
+    if memory.STATE_LINKED_COPIES and not LINKED_COPIES:
+        raise SystemExit("STATE_LINKED_COPIES: no copy or fill of a record's part goes through a link field the C "
+                         "keeps as a pointer")

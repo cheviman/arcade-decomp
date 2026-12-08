@@ -1575,6 +1575,8 @@ class FunctionWriter:
         value is a variable of its own, not the one the register held changed (variables.Variables)."""
         if state_tables.new_record(self, statement):
             return True    # (a number, then the state's record it picks: memory.STATE_SHIFTED_NUMBERS)
+        if made_places.number_place(self, statement):
+            return True    # (a number, then the state's place it picks: memory.STATE_NUMBER_PLACES)
         if memory.DEVICE_PLACES and isinstance(statement, ir.SetReg) \
                 and device_places.unit(statement.value) is not None:
             return True    # (a number, then the place in the device it picks: memory.DEVICE_UNITS)
@@ -8424,6 +8426,9 @@ class FunctionWriter:
         if size == 0 or offset < 0 or offset + length > size:
             return None
         pointer = f"{struct.upper()}({self.printer.any(base).text})"
+        kept = made_places.loaded_pointer(self, base, struct)
+        if kept is not None:
+            pointer = kept    # (the link the C keeps as a pointer: memory.STATE_LINKED_COPIES)
         if offset == 0 and size == length:
             return f"*{pointer}", ("struct", struct), False
         return self.layout_lvalue(struct, offset, length, f"{pointer}->")

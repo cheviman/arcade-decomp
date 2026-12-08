@@ -598,6 +598,22 @@ STATE_BLOCK_NUMBERS = frozenset()
 # the C keeps to it plus a constant, the pointer unchanged on the way (made_places.py), is the field through that
 # pointer (screen->accepted_players[player], not SCREEN(entry_place - 0x300u)->...). False: a view over the number
 STATE_MADE_PLACES = False
+# step 7, views (round 2): True: a register the code holds a number in (pointers.py notes no place of it) that it
+# then sets, from that number and a pointer the program keeps in a register, to a place of the state's (a
+# structure or an array of values of the work RAM's, where pointers.py notes it after: screen + 3800 + 8 * the
+# points buffer's half; not an address of the number alone, test_mode_output_test_draw's) starts a variable of its own
+# there, as STATE_SHIFTED_NUMBERS' records do (made_places.number_place): the number one variable, the place
+# another, which can be a pointer (uint16_t *points); and one at a field of a structure of the state's that the code
+# moves on to the values of an array of the state's after it (screen + F84, the stretches' count, then their ends:
+# stretch_ends), the values a variable of their own. Not a context register's (a global of the C). None at all
+# stops the decompile. False: one variable
+STATE_NUMBER_PLACES = False
+# step 7, views (round 2): True: a copy or fill of a part of a record of the state's reached through a link field
+# the C keeps as a pointer in a host part (RAM_FIELDS: screen's race) is the part through that pointer
+# (memset(&host_of(screen)->race->state, 0, sizeof host_of(screen)->race->state)), not a view over the link's number
+# (RACE(address_of(host_of(screen)->race))->state) (made_places.loaded_pointer). None at all stops the decompile.
+# False: the view
+STATE_LINKED_COPIES = False
 # step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
 # names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
 # them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C
