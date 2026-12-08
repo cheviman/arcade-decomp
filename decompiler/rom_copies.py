@@ -38,6 +38,7 @@ from v60 import ir
 
 from . import memory
 from . import pointers
+from . import string_ends
 
 SYSTEM_BASE = 5             # LDPR's number of the register that holds the table's address (SBR)
 INTERRUPT_VECTORS = 0x140   # an interrupt's vector: 40 + the byte that the board's controller gives
@@ -353,6 +354,13 @@ def values(writer, text, width, dest, count, unit, downward, ends):
         and not downward and not ends and isinstance(count, ir.Const) and not isinstance(dest, (str, tuple)) else None
     if values_at is not None:
         return [f"memcpy({values_at}, {text}, 0x{count.value * width:X}u);"]
+    ended = string_ends.table_copy(writer, text, width, dest, count, ends) \
+        if memory.STRING_END_POINTERS and not at and not downward and ends else None
+    if ended is not None:
+        return ended
+    looped = string_ends.pointer_copy(writer, text, width, dest, count, unit)         if memory.KEPT_POINTER_COPIES and not at and not downward and not ends else None
+    if looped is not None:
+        return looped
     helper = ("copy_table_backward" if downward else "copy_table") + at
     line = f"{helper}({place}, {text}, {writer.exact(count)});"
     syncs = writer.call_syncs(helper, line)

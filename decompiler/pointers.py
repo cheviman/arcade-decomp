@@ -1892,6 +1892,8 @@ class Program:
                 if index not in state:
                     zeros.pop(index, None)
         elif isinstance(statement, ir.Effect):
+            from . import string_ends    # (memory.STRING_END_POINTERS: where a move of bytes leaves its ends)
+            ends = string_ends.places(statement, state, zeros)
             written = {variable[1] for variable in self.flow.statement_writes(statement) if variable[0] == "r"}
             for index in written - set(KEPT_REGISTERS):
                 state.pop(index, None)
@@ -1901,6 +1903,10 @@ class Program:
                 hinted = self.site_hints.get((getattr(statement, "origin", None), index))
                 if hinted is not None and hinted != NO_KIND:
                     state[index] = hinted
+            state.update(ends)
+            if record is not None and string_ends.recorded(statement):
+                record[0].__dict__.setdefault("string_ends", {})[id(statement)] = \
+                    {index: state.get(index) for index in string_ends.ENDS}
         elif isinstance(statement, ir.Store) and isinstance(statement.value, ir.Const) and HANDLER_FIELD is not None:
             # an object whose handler is set to a function of a family is that family's: what start_object
             # hands back, once its handler is set, reads as the family's code reads it (not the function's own

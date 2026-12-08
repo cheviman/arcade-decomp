@@ -48,6 +48,7 @@ from . import signatures
 from . import state_arrays
 from . import state_places
 from . import state_tables
+from . import string_ends
 from . import structure
 from . import table_places
 from . import tested_calls
@@ -1936,6 +1937,9 @@ class FunctionWriter:
                             # (a call that returns a pointer into the program ROM: a definition of its kind)
                             result = self.rom_result(statement, index)
                             definitions.setdefault(name, []).append((("handback", result), {}))
+                        elif local and memory.STRING_END_POINTERS \
+                                and string_ends.end_of(self.fields, statement, index) is not None:
+                            pass    # (the end a move of bytes leaves: walk_steps says where it points)
                         elif not self.rom_result_gone(statement, index):
                             other_definitions.add(name)
             for name, places in pointed.items():
@@ -2534,7 +2538,9 @@ class FunctionWriter:
                                     or self.rom_result(statement, index) == struct for index in sets)
                         if handed and struct not in memory.array_kinds():
                             self.emitter.walk_handed_used.add((self.entry, name))
-                        if sets and not handed and not self.walk_handed_back(statement, name, struct):
+                        ended = memory.STRING_END_POINTERS and sets and all(
+                            string_ends.end_of(self.fields, statement, index) == struct for index in sets)
+                        if sets and not handed and not ended and not self.walk_handed_back(statement, name, struct):
                             return None    # (a call or an instruction that sets it)
                         continue
                     if after is None and struct in memory.array_kinds():
@@ -7722,6 +7728,9 @@ class FunctionWriter:
             copied = rom_copies.copy(self, statement) if memory.ROM_COPIES else None
             if copied is not None:
                 return copied
+            ended = string_ends.emit(self, statement) if memory.STRING_END_POINTERS else None
+            if ended is not None:
+                return ended
             shorter = self.string_move(statement)
             if shorter is not None:
                 helper = re.match(r"(\w+)\(", shorter)
@@ -7737,6 +7746,9 @@ class FunctionWriter:
             values = ", ".join(self.exact(arg) for arg in args)
             return [f"{name}({values}, &{self.register_set(27)}, &{self.register_set(28)});"]
         if name == "search_bytes":
+            searched = string_ends.search(self, statement) if memory.STRING_END_POINTERS else None
+            if searched is not None:
+                return searched
             values = ", ".join(self.exact(arg) for arg in args)
             return [f"search_bytes({values}, &{self.register_set(27)}, &{self.register_set(28)});"]
         if name == "search_bits_up":
