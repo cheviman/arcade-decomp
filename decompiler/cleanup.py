@@ -166,7 +166,7 @@ def context_live(flow, entry, context):
         if mask is None:
             live |= dataflow.register_parts(index, dataflow.FULL)
         else:
-            if entry in flow.boundaries:
+            if flow.scratch_end(entry, index):
                 live |= dataflow.register_parts(index, mask)
             # (what its callers read after calling it, which the global takes through it written or not)
             live |= {variable for variable in flow.through.get(entry, ()) if variable[1] == index}

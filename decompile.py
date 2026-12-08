@@ -62,6 +62,7 @@ from decompiler import loop_clears  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
 from decompiler import register_halves  # noqa: E402
+from decompiler import needs  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import pointers  # noqa: E402
@@ -650,6 +651,7 @@ def analyse_after_stack(program, built):
     # (the scratch context registers are live where the functions no caller runs end: dataflow.py)
     flow.scratch = dict(signatures.SCRATCH_CONTEXT)
     flow.boundaries = set(code_table(program, flow)) | set(signatures.OPEN)
+    quiet_ends(program, built, flow)
     flow.declared = declared_results(program, signatures.OPEN)
     signatures.UNREAD = declared_unread(program)
     # (from the start: what a caller would hand them there is not live at its calls)
@@ -677,11 +679,72 @@ def analyse_after_stack(program, built):
         flow.reset()
         flow.solve()
     signatures.GLOBAL_USERS = global_users(built, flow)
+    check_quiet_ends(program, built, flow)
     if memory.SCRATCH_THROUGH_PARAMS and not any(entries - signatures.GLOBAL_USERS.get(index, set())
                                                  for index, entries in THROUGH_SKIPPED.items()):
         raise SystemExit("SCRATCH_THROUGH_PARAMS: no function a scratch context register only goes through is left "
                          "no global user of it")
     return flow
+
+
+def quiet_ends(program, built, flow):
+    """What of the scratch context registers the end of a boundary function leaves to nothing (flow.quiet), and what a
+    call through a slot (flow.quiet_slots) or an interrupt (flow.quiet_interrupts) reads of them only as the code
+    there does, before the data flow is solved (check_quiet_ends proves it after): the functions the slots
+    memory.SCRATCH_SLOT_ENDS names call through hold, for the registers it gives, and the interrupt handlers for
+    memory.SCRATCH_QUIET_INTERRUPTS'."""
+    entries = {program.names.get(entry): entry for entry in built}
+    for name, registers in sorted(memory.SCRATCH_SLOT_ENDS.items()):
+        for index in sorted(set(registers) - set(flow.scratch)):
+            raise SystemExit(f"SCRATCH_SLOT_ENDS: {name}: R{index} is no scratch context register")
+        slots = set()
+        for block in built[entries[name]].blocks.values() if name in entries else ():
+            slots |= {statement.slot for statement in block.statements
+                      if isinstance(statement, ir.Call) and statement.slot is not None}
+        if not slots:
+            raise SystemExit(f"SCRATCH_SLOT_ENDS: {name} calls through no memory slot")
+        for slot in slots:
+            flow.quiet_slots[slot] = frozenset(flow.quiet_slots.get(slot, ())) | frozenset(registers)
+    for slot, registers in flow.quiet_slots.items():
+        other = set().union(*[targets for key, targets in flow.slot_targets.items() if key != slot])
+        for entry in sorted(flow.slot_targets.get(slot, set())):
+            if entry in other:
+                raise SystemExit(f"SCRATCH_SLOT_ENDS: {program.names.get(entry, hex(entry))} is held by another slot "
+                                 f"too")
+            flow.quiet[entry] = frozenset(flow.quiet.get(entry, ())) | registers
+    flow.quiet_interrupts = frozenset(memory.SCRATCH_QUIET_INTERRUPTS)
+    for index in sorted(flow.quiet_interrupts - set(flow.scratch)):
+        raise SystemExit(f"SCRATCH_QUIET_INTERRUPTS: R{index} is no scratch context register")
+    for handler in flow.interrupt_handlers if flow.quiet_interrupts else ():
+        flow.quiet[handler] = frozenset(flow.quiet.get(handler, ())) | flow.quiet_interrupts
+
+
+def check_quiet_ends(program, built, flow):
+    """Stops unless what quiet_ends took holds, once the data flow is solved: nothing of a quiet register live after
+    a call through a slot quiet for it; the interrupt handlers read none of their quiet registers where they start,
+    put each back on every way out, and are no global user of any."""
+    name = lambda entry: program.names.get(entry, f"{entry:06X}")    # noqa: E731
+    for entry in built if flow.quiet_slots else ():
+        for call, live in flow.live_after_calls(entry):
+            left = sorted({variable[1] for variable in live
+                           if variable[0] == "r" and variable[1] in flow.quiet_slots.get(call.slot, ())})
+            if left:
+                raise SystemExit(f"SCRATCH_SLOT_ENDS: {name(entry)}: R{left[0]} is live after its call through a "
+                                 f"memory slot")
+    for handler in flow.interrupt_handlers if flow.quiet_interrupts else ():
+        summary = flow.summaries[handler]
+        read = sorted({variable[1] for variable in summary.reads
+                       if variable[0] == "r" and variable[1] in flow.quiet_interrupts})
+        if read:
+            raise SystemExit(f"SCRATCH_QUIET_INTERRUPTS: {name(handler)} reads R{read[0]} where it starts")
+        for index in sorted(flow.quiet_interrupts):
+            if needs.not_put_back(built[handler], index,
+                                  lambda statement, index=index: isinstance(statement, ir.Call)
+                                  and ("r", index) in flow.call_writes(statement)):
+                raise SystemExit(f"SCRATCH_QUIET_INTERRUPTS: {name(handler)} does not put R{index} back on every way "
+                                 f"out")
+            if handler in signatures.GLOBAL_USERS.get(index, ()):
+                raise SystemExit(f"SCRATCH_QUIET_INTERRUPTS: {name(handler)} is a global user of R{index}")
 
 
 # (memory.SCRATCH_OWN_WEBS: function -> {register: (the local's register, writes, reads)})
@@ -705,24 +768,46 @@ def global_users(built, flow):
     through (taken from a caller or a callee to the next, never read nor written there: the global variable
     takes it), and every function that calls one of those. In the others it is a register like the rest:
     parameters, results, locals."""
-    seeds = set(flow.boundaries)
+    # (memory.SCRATCH_SLOT_ENDS, SCRATCH_QUIET_INTERRUPTS: an end, a call through a slot or a wait for an interrupt
+    # that is quiet for the register makes a function a seed only if the code there reads it where it starts)
+    quiet_ends, slot_calls, waits = [], [], []
+    seeds = set()
     callers = {}
+
+    def reads(entries, index):
+        return any(variable[:2] == ("r", index) for variable in flow.combine(entries)[0])
+    for entry in flow.boundaries:
+        if flow.quiet.get(entry):
+            quiet_ends.append(entry)
+        else:
+            seeds.add(entry)
     for entry, function in built.items():
         for block in function.blocks.values():
             for statement in block.statements + [block.end]:
                 if isinstance(statement, ir.Call):
                     if statement.slot is not None:
-                        seeds.add(entry)
+                        if flow.quiet_slots.get(statement.slot):
+                            slot_calls.append((entry, statement))
+                        else:
+                            seeds.add(entry)
                         continue
                     for target in flow.call_targets(statement):
                         callers.setdefault(target, set()).add(entry)
                 elif isinstance(statement, ir.TailCall):
                     callers.setdefault(statement.target, set()).add(entry)
                 elif isinstance(statement, ir.Effect) and statement.name in dataflow.INTERRUPT_EFFECTS:
-                    seeds.add(entry)
+                    if flow.quiet_interrupts:
+                        waits.append(entry)
+                    else:
+                        seeds.add(entry)
     found = {}
     for index in signatures.SCRATCH_CONTEXT:
         users = set(seeds)
+        users |= {entry for entry in quiet_ends if flow.scratch_end(entry, index) or reads([entry], index)}
+        users |= {entry for entry, call in slot_calls
+                  if index not in flow.quiet_slots[call.slot] or reads(flow.call_targets(call), index)}
+        users |= {entry for entry in waits
+                  if index not in flow.quiet_interrupts or reads(flow.interrupt_handlers, index)}
         for entry, function in built.items():
             summary = flow.summaries.get(entry)
             goes_through = summary is not None and any(variable[0] == "r" and variable[1] == index
