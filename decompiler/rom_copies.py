@@ -350,6 +350,10 @@ def values(writer, text, width, dest, count, unit, downward, ends):
         if values_at is not None:
             writer.emitter.table_copies_used.add(writer.entry)
             return [f"memcpy({values_at}, {text}, 0x{count.value * width:X}u);"]
+    record = record_copy(writer, text, width, dest, count) if memory.TYPED_RECORD_COPIES and not at \
+        and not downward and not ends and isinstance(count, ir.Const) and not isinstance(dest, (str, tuple)) else None
+    if record is not None:
+        return record    # (a structure of values as wide as the table's: memory.TYPED_RECORD_COPIES)
     values_at = array_slice(writer, dest, count.value, width) if memory.TYPED_ARRAY_COPIES and not at \
         and not downward and not ends and isinstance(count, ir.Const) and not isinstance(dest, (str, tuple)) else None
     if values_at is not None:
@@ -401,3 +405,45 @@ def load_privileged(writer, register, value):
         raise SystemExit(f"INTERRUPT_TABLE: {writer.function.name} loads another value in the system base register, "
                          f"or {memory.INTERRUPT_TABLE} is no table of code")
     return [f"set_interrupt_table({memory.INTERRUPT_TABLE});"]
+
+
+RECORD_COPIES = set()    # (the functions with a copy over a structure of values: memory.TYPED_RECORD_COPIES)
+
+
+def values_record(writer, struct, width):
+    """True where 'struct' is made only of values 'width' bytes wide (arrays of them too), one after the other from its
+    start to its end, with no gap, no part inside another or in a view, no structure inside it and no host part
+    (mixer_register_set: halfwords only)."""
+    layouts = writer.emitter.layouts
+    size = pointers.STRUCTS.get(struct)
+    if not size or layouts.nested.get(struct) or layouts.overlays.get(struct) or layouts.scoped.get(struct) \
+            or host_part(writer, struct):
+        return False
+    fields = layouts.fields.get(struct, {})
+    at = 0
+    for offset in sorted(fields):
+        count = layouts.array_count(struct, offset)
+        if offset != at or fields[offset] != width * 8 or count == 0:
+            return False
+        at += width * (count or 1)
+    return at == size
+
+
+def record_copy(writer, text, width, dest, count):
+    """memory.TYPED_RECORD_COPIES: the memcpy of 'count' values 'width' bytes wide from the table 'text' where they
+    are the whole of a structure of the state's made only of such values at 'dest' (values_record); None for any
+    other copy."""
+    found = writer.typed_lvalue(dest, count.value * width)
+    if found is None or found[1][0] != "struct" or found[2] or not values_record(writer, found[1][1], width):
+        return None
+    if pointers.STRUCTS.get(found[1][1]) != count.value * width:
+        return None    # (a part of the structure, or more than it)
+    RECORD_COPIES.add(writer.function.name)
+    return [f"memcpy(&{found[0]}, {text}, sizeof {found[0]});"]
+
+
+def check_record_copies():
+    """Stops the decompile where memory.TYPED_RECORD_COPIES is set and no copy is one of a structure of values."""
+    if memory.TYPED_RECORD_COPIES and not RECORD_COPIES:
+        raise SystemExit("TYPED_RECORD_COPIES: no copy of the program's data over the whole of a structure of the "
+                         "state's made only of values as wide as the table's")

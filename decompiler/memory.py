@@ -614,6 +614,13 @@ STATE_NUMBER_PLACES = False
 # (RACE(address_of(host_of(screen)->race))->state) (made_places.loaded_pointer). None at all stops the decompile.
 # False: the view
 STATE_LINKED_COPIES = False
+# step 7, views (round 3): True: a copy of values of the program's data whose end the code does not read over the
+# whole of a structure of the state's (or a member of one) made only of values as wide as the table's, one after the
+# other with nothing between them or inside them and no host part (init_mixer: mixer_register_defaults' halfwords
+# over mixer_values, a mixer_register_set), is a memcpy of the structure (memcpy(&screen->mixer_values,
+# mixer_register_defaults, sizeof screen->mixer_values)): the values keep their order and width on any processor, as
+# copy_table's do (rom_copies.record_copy). None at all stops the decompile. False: copy_table
+TYPED_RECORD_COPIES = False
 # step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
 # names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
 # them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C
