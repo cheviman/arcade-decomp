@@ -766,6 +766,18 @@ STATE_RECORD_COPIES = frozenset()
 # V70's order, as STRUCT_from_bytes, the reader of the record's first bytes projection.c makes from the structure's
 # layout (link_copy_records_in's race_from_bytes(race_records, board_records)). Empty: none, the bytes field by field
 STATE_RECORD_BYTES = {}
+# step 7, blocks (fifth round): the tables of the program's data (their names) that hold the 32-bit addresses of places
+# of the state, a record of a block of STATE_BLOCKS or a value of the work RAM (symbols.txt types the links: a structure
+# or an elements kind of the work RAM's; the table has a count): the loader makes each an array of pointers into the
+# state (game_link_tables, ROM_RECORD_STATE: ram()), and the C reads the pointer (seat_credits_addresses[index], not
+# pointer_to(seat_credits_addresses[index])); a read of one as a number, or a table none of whose pointers is read,
+# stops the decompile. Needs LOADED_TABLES. Empty: none
+STATE_LINK_TABLES = frozenset()
+# step 7, blocks (fifth round): the functions in which a test of a place of the state's nested in a test of the same
+# place the other way, with nothing between that writes it or calls, goes with its body: the code after two ways
+# written once for each, the test there deciding which way came (check_game_start's credit taken only without free
+# play; symbols.txt's "unread" line says the register that body read is none of the function's). Empty: none
+REPEATED_TESTS = frozenset()
 # step 7, context: True: a function that only takes a scratch context register from its caller into the functions it
 # calls (never reads nor writes it itself, hands none of it back) is no global user of it by that alone
 # (decompile.global_users): the register is its parameter like any other register's, and a caller it is the global
@@ -2131,9 +2143,12 @@ def record_kinds(links, tables, prefix):
         return f"ROM_RECORD_{kind}" if kind in pointers.LINK_RECORDS else "ROM_RECORD_NONE"
 
     lines = ["", "/* the kinds those tables lead to: the loader makes pointers to native records (game_record_kinds)",
-             "   where the kind is one, to the pieces' bytes elsewhere (ROM_RECORD_NONE) */",
+             "   where the kind is one, to the pieces' bytes elsewhere (ROM_RECORD_NONE) */" if not STATE_LINK_TABLES else
+             "   where the kind is one, to places of the state (ROM_RECORD_STATE, memory.STATE_LINK_TABLES), to the\n"
+             "   pieces' bytes elsewhere (ROM_RECORD_NONE) */",
              f"const unsigned {prefix}_link_table_kinds[] =", "{"]
-    lines += [f"\t{kind_name(pointers.LINK_TABLE_KINDS.get(name))}," for name in links]
+    lines += [f"\t{'ROM_RECORD_STATE' if name in STATE_LINK_TABLES else kind_name(pointers.LINK_TABLE_KINDS.get(name))},"
+              for name in links]
     lines += ["};", "",
               "/* the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS): each member's place",
               "   in the record as the V70 holds it and in the struct, what it is (a value, a link, the links after",

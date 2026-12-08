@@ -60,6 +60,7 @@ from decompiler import jump_indexes  # noqa: E402
 from decompiler import kept_bits
 from decompiler import loop_clears  # noqa: E402
 from decompiler import record_copies  # noqa: E402
+from decompiler import repeated_tests  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
 from decompiler import register_halves  # noqa: E402
 from decompiler import knownbits  # noqa: E402
@@ -1815,6 +1816,37 @@ def board_link_walks(emitter, known):
         emitter.board_link_walk_tables[kind] = tables
 
 
+def state_link_tables(program, emitter, named, known):
+    """memory.STATE_LINK_TABLES: each a table of the program's of 32-bit addresses of places of the state, which the
+    loader makes an array of pointers into the state of (ROM_RECORD_STATE), its links the pointers the C reads
+    (pointers.LINK_TABLES, Emitter.link_tables). A table that is no table of 32-bit values with a count, links typed
+    as no structure of the state's blocks nor elements kind of the work RAM's, or a value that is no place of that
+    kind (a record of STATE_BLOCKS of the structure; a place of the work RAM), stops the decompile."""
+    for name in sorted(memory.STATE_LINK_TABLES):
+        found = [(address, item) for address, item in named.tables.items() if item.name == name]
+        if not memory.LOADED_TABLES or len(found) != 1 or found[0][1].bits != 32 or not found[0][1].count:
+            raise SystemExit(f"STATE_LINK_TABLES: {name} is no table of 32-bit values with a count that the game "
+                             "loads (memory.LOADED_TABLES)")
+        address, item = found[0]
+        target = known.targets.get(("global", address))
+        kind = pointers.link_kind(target[0]) if target is not None and target[1] == 32 else None
+        if kind is None or len(kind) != 2 or kind[1] or kind[0] in pointers.ROM_STRUCTS \
+                or kind[0] not in pointers.STRUCTS and kind[0] not in pointers.ELEMENTS:
+            raise SystemExit(f"STATE_LINK_TABLES: {name}'s links lead to no place of the state's")
+        if kind[0] in pointers.ELEMENTS:
+            start, end = memory.WORK_RAM
+            places = range(start, end, emitter.layouts.TYPES[pointers.ELEMENTS[kind[0]]][0] // 8)    # (its values')
+        else:
+            places = {block + index * pointers.STRUCTS[kind[0]] for block, _member, struct, count
+                      in memory.STATE_BLOCKS if struct == kind[0] for index in range(count)}
+        for index in range(item.count):
+            value = rom_value(program, address + 4 * index, 32)
+            if value not in places:
+                raise SystemExit(f"STATE_LINK_TABLES: {name}[{index}] is {value:06X}, no {kind[0]} of the state's")
+        pointers.LINK_TABLES[name] = emitter.pointer_ctype(kind[0])
+        emitter.link_tables[name] = kind[0]
+
+
 def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False, fields_path=None):
     built, failures = build_functions(program)
     if failures:
@@ -2562,6 +2594,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         pointers.LINK_TABLES[name] = emitter.pointer_ctype(arrays[0][1])
         emitter.board_link_tables[name] = member
     board_link_walks(emitter, known)
+    state_link_tables(program, emitter, named, known)
     # the record kinds whose records the loader makes as native structs (memory.ROM_LINK_RECORDS): each one's
     # members from symbols.txt's fields, a link's with the kind it leads to
     pointers.LINK_RECORDS = {}
@@ -3014,6 +3047,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if set(memory.BOARD_LINK_TABLES) - emitter.board_links_used:
         raise SystemExit("BOARD_LINK_TABLES: no pointer of "
                          f"{', '.join(sorted(set(memory.BOARD_LINK_TABLES) - emitter.board_links_used))} is read")
+    for name in sorted(memory.STATE_LINK_TABLES):
+        if not any(re.search(rf"\b{name}\[", text) for text in texts.values()):
+            raise SystemExit(f"STATE_LINK_TABLES: no pointer of {name} is read")
     for name in sorted(set(memory.BOARD_LINK_TABLES) - board_link_walked(known)):
         # (the C reads their pointers one by one: a table's or a pointer's place taken, to walk it or to read it by
         # another way, would read the loader's pointers as the links)
@@ -3507,6 +3543,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                      - {names.get(entry) for entry in texts})
     if missing:
         raise SystemExit("STATE_RECORD_COPIES, STATE_RECORD_BYTES: no function " + ", ".join(missing))
+    missing = sorted(set(memory.REPEATED_TESTS) - {names.get(entry) for entry in texts})
+    if missing:
+        raise SystemExit("REPEATED_TESTS: no function " + ", ".join(missing))
     for entry, text in texts.items():
         if memory.HOST and names.get(entry) in memory.HOST_SYNCED:
             texts[entry] = host_synced(text, names[entry])
@@ -3519,6 +3558,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if names.get(entry) in memory.STATE_RECORD_BYTES:
             struct, length = memory.STATE_RECORD_BYTES[names[entry]]
             texts[entry] = record_copies.record_bytes(texts[entry], names[entry], struct, length, emitter.layouts)
+        if names.get(entry) in memory.REPEATED_TESTS:
+            texts[entry] = repeated_tests.repeated_tests(texts[entry], names[entry])
     order_texts(texts, names)
     write_sources(out_dir, files, texts, "game.h", keep=("sound",))
 
