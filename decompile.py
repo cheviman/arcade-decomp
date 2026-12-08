@@ -1796,6 +1796,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         SCRATCH_OWN_MOVED.update(scratch_webs.split(built, flow, found, program.names))
         if not SCRATCH_OWN_MOVED:
             raise SystemExit("SCRATCH_OWN_WEBS: no web of a scratch context register only its function reads")
+        if memory.SCRATCH_UNTESTED_WALKS and not scratch_webs.UNTESTED_MOVED:
+            raise SystemExit("SCRATCH_UNTESTED_WALKS: no link a walk of slots reads into a scratch context register "
+                             "moved to a local")
     names = c_names(program, built)
 
     before = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
@@ -2939,6 +2942,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.KEPT_POINTER_COPIES and not getattr(emitter, "pointer_copies_used", None):
         raise SystemExit("KEPT_POINTER_COPIES: no copy of halfwords into values of an array of the board's areas through "
                          "a pointer the C keeps is written as the loop of its values")
+    if memory.COPIES_INTO_DEVICES and not emitter.device_copies_used:
+        raise SystemExit("COPIES_INTO_DEVICES: no copy of an array the C names into a device's places is written as "
+                         "copy_values_at")
     if memory.TYPED_TABLE_COPIES and not emitter.table_copies_used:
         raise SystemExit("TYPED_TABLE_COPIES: no copy of the program's data into values of an array the C names is "
                          "written as a memcpy")

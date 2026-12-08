@@ -32,6 +32,10 @@ from . import memory
 from . import signatures
 
 OWN, FOREIGN = "own", "foreign"
+# the ids of the writes of a link read by a walk of slots nothing tests (memory.SCRATCH_UNTESTED_WALKS), and the
+# functions where such a write was moved
+UNTESTED = set()
+UNTESTED_MOVED = set()
 
 
 def registers_of(variables):
@@ -176,7 +180,16 @@ def own_webs(function, flow, register):
     # which spoils it)
     for block in function.blocks.values():
         # (a link read into the register by a register the block then moves on by one link, link = [walker],
-        # walker += 4: a walk of a list, whose end closed_lists.py finds by those two statements alone)
+        # walker += 4, which the block's branch then tests against 0: a walk of a list, whose end closed_lists.py
+        # finds by those statements alone; not a walk of slots nothing tests, road_tiles_change_update's pages)
+        tested = {register}
+        if memory.SCRATCH_UNTESTED_WALKS:
+            tested = set()
+        if memory.SCRATCH_UNTESTED_WALKS and isinstance(block.end, ir.Branch):
+            names = {node.name for node in ir.walk(block.end.condition) if isinstance(node, ir.Temp)}
+            tested = {statement.value.index for statement in block.statements if isinstance(statement, ir.SetTemp)
+                      and statement.temp.name in names and isinstance(statement.value, ir.Reg)}
+            tested |= {node.index for node in ir.walk(block.end.condition) if isinstance(node, ir.Reg)}
         walkers = {statement.index for statement in block.statements if isinstance(statement, ir.SetReg)
                    and statement.value == ir.op("add", (ir.Reg(statement.index), ir.Const(4, 32)), 32)}
         for statement in block.statements:
@@ -188,7 +201,10 @@ def own_webs(function, flow, register):
                               if isinstance(each, ir.SetTemp) and each.temp.name == value.name), value)
             address = value.address if isinstance(value, ir.Load) else None
             if isinstance(address, ir.Reg) and address.index in walkers:
-                spoiled.add(id(statement))
+                if register in tested:
+                    spoiled.add(id(statement))
+                else:
+                    UNTESTED.add(id(statement))
             if register in memory.CONTEXT_CONSTANTS and isinstance(statement.value, ir.Const):
                 spoiled.add(id(statement))
     bad = {find(item) for item in spoiled}
@@ -258,6 +274,8 @@ def split(built, flow, found, function_names=None):
                 block.statements = statements
             spots = {getattr(statement, "origin", None) for block in function.blocks.values()
                      for statement in block.statements if id(statement) in writes}
+            if writes & UNTESTED:
+                UNTESTED_MOVED.add(name)
             moved.setdefault(entry, {})[register] = (other, len(writes), len(read_keys), name, spots)
     return moved
 
