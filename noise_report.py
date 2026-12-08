@@ -39,7 +39,9 @@ Where the game's profile says so (SOUND_MODEL), the same of the sound program's 
 (SOUND_KINDS): the sound board's memory reached through the Z80's bus at an address the code works out, the
 structures it reaches by casting an address of the shared RAM, the variables src/sound/sound.h keeps at a fixed
 address, addresses of the shared RAM and of the program ROM's tables used as values, places worked out within a page;
-and how much of the sound program's C has none of them.
+and how much of the sound program's C has none of them. The bus's accesses of a routine the game's profile lists as
+written (game_profile.SOUND_BUS_ROUTINES, each with why: one nothing calls, the C reading what it reads where its
+callers would) are none, while nothing in the sound program's C calls it.
 
 Usage: python tools/noise_report.py [--save] [--src DIR] [--files]
   --save   write the counts as the new baseline (after a round that took something away)
@@ -56,6 +58,9 @@ from decompiler import memory  # noqa: E402  (the game's work RAM, which its pro
 ROOT = game_profile.ROOT
 # function -> why it works on memory by its address (the faithful measure takes its mem_access as the original's)
 MEMORY_ROUTINES = getattr(game_profile, "MEMORY_ROUTINES", {})
+# function of the sound program -> why its accesses through the Z80's bus are as written (nothing calls it); refused
+# where something calls it, or it is in no file of src/sound, or it reaches nothing through the bus
+SOUND_BUS_ROUTINES = getattr(game_profile, "SOUND_BUS_ROUTINES", {})
 BASELINE = ROOT / "tools" / "noise_baseline.txt"
 UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
 
@@ -368,6 +373,47 @@ def memory_model(source):
     return counts, patterns
 
 
+def without_routines(text, names):
+    """'text' (a C file's lines) with the bodies of the functions 'names' blanked, and {name: its body's lines}."""
+    kept, bodies, inside = [], {}, None
+    for index, line in enumerate(text):
+        found = FUNCTION.match(line)
+        if inside is None and found and found.group(1) in names and index + 1 < len(text) and text[index + 1] == "{":
+            inside = found.group(1)
+            bodies[inside] = []
+        elif inside is not None:
+            bodies[inside].append(line)
+            if line == "}":
+                inside = None
+            kept.append("")
+            continue
+        kept.append(line)
+    return kept, bodies
+
+
+def sound_bus_routines(source, bus):
+    """SOUND_BUS_ROUTINES, checked: each a function of src/sound that reaches the bus ('bus') and that nothing in the
+    sound program's C calls; exits with what is wrong otherwise."""
+    bodies, calls = {}, {name: [] for name in SOUND_BUS_ROUTINES}
+    for path in sorted((source / "sound").glob("*.c")):
+        text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="ascii", errors="replace"), flags=re.S).splitlines()
+        rest, found = without_routines(text, SOUND_BUS_ROUTINES)
+        bodies.update(found)
+        for name in SOUND_BUS_ROUTINES:
+            pattern = re.compile(rf"\b{name}\(")
+            calls[name] += [path.name for line in rest if pattern.search(line) and not FUNCTION.match(line)]
+            calls[name] += [path.name for other, body in found.items() if other != name
+                            for line in body if pattern.search(line)]
+    for name in SOUND_BUS_ROUTINES:
+        if name not in bodies:
+            sys.exit(f"SOUND_BUS_ROUTINES: {name} is no function of src/sound")
+        if calls[name]:
+            sys.exit(f"SOUND_BUS_ROUTINES: {name} is called ({', '.join(sorted(set(calls[name])))})")
+        if not any(bus.search(line) for line in bodies[name]):
+            sys.exit(f"SOUND_BUS_ROUTINES: {name} reaches nothing through the Z80's bus")
+    return frozenset(SOUND_BUS_ROUTINES)
+
+
 def sound_model(source):
     """(the SOUND_KINDS counts, [patterns counted in the code], the shared RAM's numbers) of the sound program's C
     under 'source' (src/sound), the way its sound.h defines them: variables count where sound.h puts them at their
@@ -402,26 +448,35 @@ def sound_model(source):
     }
     patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
     numbers = re.compile(r"(?<!& )\b0x([0-9A-F]{4})u\b")
+    written = sound_bus_routines(source, patterns["sound_bus"])
     for path in sorted((source / "sound").glob("*.c")):
         code = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="ascii", errors="replace"), flags=re.S)
         for kind, pattern in patterns.items():
-            counts[kind] += len(pattern.findall(code))
+            if kind == "sound_bus":
+                counts[kind] += len(pattern.findall("\n".join(without_routines(code.splitlines(), written)[0])))
+            else:
+                counts[kind] += len(pattern.findall(code))
         counts["sound_ram_addresses"] += sum(int(value, 16) >= 0xE000 for value in numbers.findall(code))
     return counts, list(patterns.values()), numbers
 
 
 def sound_model_measure(source, patterns, numbers):
     """(functions of the sound program's C with none of its memory model's 'patterns' and shared RAM's numbers,
-    functions, lines of code with none, lines of code in functions)."""
+    functions, lines of code with none, lines of code in functions); the bus's accesses of SOUND_BUS_ROUTINES are
+    none."""
     free_functions = functions = free_lines = lines = 0
+    bus = re.compile(r"\bz80_(?:read|write)(?:8|16)\(")
+    others = [pattern for pattern in patterns if pattern.pattern != bus.pattern]
     for path in sorted((source / "sound").glob("*.c")):
         text = path.read_text(encoding="ascii", errors="replace").splitlines()
         inside, touched = False, False
         for index, line in enumerate(text):
             if line.startswith(("/*", "   ", " *")):
                 continue
-            if FUNCTION.match(line) and index + 1 < len(text) and text[index + 1] == "{":
+            found = FUNCTION.match(line)
+            if found and index + 1 < len(text) and text[index + 1] == "{":
                 inside, touched = True, False
+                checked = others if found.group(1) in SOUND_BUS_ROUTINES else patterns
                 continue
             if not inside:
                 continue
@@ -433,7 +488,7 @@ def sound_model_measure(source, patterns, numbers):
             if line.strip() in ("", "{", "}"):
                 continue
             lines += 1
-            if any(pattern.search(line) for pattern in patterns) \
+            if any(pattern.search(line) for pattern in checked) \
                     or any(int(value, 16) >= 0xE000 for value in numbers.findall(line)):
                 touched = True
             else:
@@ -562,6 +617,8 @@ def main():
         print(f"out of the sound board's memory model: {free[0]} of {free[1]} functions of the sound program "
               f"({free[0] * 100 / max(free[1], 1):.1f}%), {free[2]} of {free[3]} lines of code "
               f"({free[2] * 100 / max(free[3], 1):.1f}%) with none of its {', '.join(SOUND_KINDS)}")
+        for name, why in sorted(SOUND_BUS_ROUTINES.items()):
+            print(f"  the bus as written in {name}: {why}")
     if "--files" in arguments:
         print()
         print(f"{'rom_reads':>9s} {'rom_names':>9s}")
