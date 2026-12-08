@@ -38,7 +38,7 @@ from v60 import ir
 
 from . import memory
 from . import pointers
-from . import string_ends
+from . import host_clears, string_ends
 
 SYSTEM_BASE = 5             # LDPR's number of the register that holds the table's address (SBR)
 INTERRUPT_VECTORS = 0x140   # an interrupt's vector: 40 + the byte that the board's controller gives
@@ -174,6 +174,12 @@ def from_zeros(writer, address, dest, count, largest, unit, downward, ends):
     sliced = zero_slice(writer, address, dest, count, unit) if memory.TYPED_ZERO_SLICES else None
     if sliced is not None:
         return sliced
+    cleared = host_clears.clear(writer, dest, count, unit) if memory.HOST_CLEARS else None
+    if cleared is not None:
+        return cleared
+    cleared = host_clears.members(writer, dest, count, unit) if memory.MEMBER_CLEARS else None
+    if cleared is not None:
+        return cleared
     if memory.TYPED_MOVES and isinstance(count, ir.Const):
         typed = writer.typed_move(ir.Const(address), dest, count.value * unit)
         if typed is not None:
