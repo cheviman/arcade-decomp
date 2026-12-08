@@ -122,7 +122,9 @@ KINDS = {
     "pointer_conversions": ("pointers the C keeps turned back into the address the original holds where the C "
                             "still needs it, or made from one (address_of(current_object), pointer_to(address), "
                             "rom_pointer(address); a record of a table a number of bytes into it that is not whole "
-                            "records, record_at(table, bytes))", None),
+                            "records, record_at(table, bytes); a pointer to a structure of the state's given as a "
+                            "record of the program ROM's it is kin of, (const struct sprite_text_record *)text: "
+                            "memory.ROM_STRUCT_KIN)", None),
 }
 # the kinds that keep the game's state in the board's memory model, counted in the game's C (not the sound
 # program's, whose memory is the sound board's)
@@ -347,7 +349,9 @@ def memory_model(source):
                                    + r")\(" + (r"|\b(?:" + "|".join(sorted(board_names)) + r")\b" if board_names else "")
                                    + (r"|\b" + area_address if area_address else "")),
         "pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at)\("
-                                          + (r"(?!&(?:" + "|".join(owners) + r")->)" if owners else "")),
+                                          + (r"(?!&(?:" + "|".join(owners) + r")->)" if owners else "")
+                                          + (r"|\((?:const )?struct (?:" + "|".join(sorted(memory.ROM_STRUCT_KIN))
+                                             + r") \*\)" if memory.ROM_STRUCT_KIN else "")),
         "ram_blocks": re.compile(r"\b(?:move_(?:string|bytes|halfwords|bytes_backward|halfwords_backward|bits_down|bits_up)"
                                  r"|set_(?:bytes|halfwords)|search_(?:bytes|bits_up)|copy_table(?:_backward)?)\("),
     }

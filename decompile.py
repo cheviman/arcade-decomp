@@ -2166,6 +2166,22 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     emitter = emit.Emitter(built, found, names, signatures.CONTEXT, needs_return_address(built), named, always,
                            program.mem.r32, trace)
     emitter.layouts = layouts
+    for kind, others in sorted(memory.ROM_STRUCT_KIN.items()):
+        # (memory.ROM_STRUCT_KIN: a record of the program ROM's a parameter takes, and structures of the state's
+        # with its first members: the same widths and signs at the same offsets, its array of values theirs)
+        if kind not in memory.ROM_PARAM_KINDS or kind not in pointers.ROM_STRUCTS:
+            raise SystemExit(f"ROM_STRUCT_KIN: {kind} is no record of the program ROM's of ROM_PARAM_KINDS")
+        for other in others:
+            if other not in pointers.STRUCTS or other in pointers.ROM_STRUCTS or other in pointers.BOARD_STRUCTS:
+                raise SystemExit(f"ROM_STRUCT_KIN: {other} is no structure of the state's")
+            for offset, bits in sorted(layouts.fields.get(kind, {}).items()):
+                array, theirs = pointers.FIELD_ARRAYS.get((kind, offset)), pointers.FIELD_ARRAYS.get((other, offset))
+                if layouts.fields.get(other, {}).get(offset) != bits \
+                        or layouts.signed.get(other, {}).get(offset) != layouts.signed[kind].get(offset) \
+                        or (array is None) != (theirs is None) \
+                        or array is not None and array[1] is not None and array != theirs:
+                    raise SystemExit(f"ROM_STRUCT_KIN: {other} has no member of {kind}'s at {offset:X} (the same "
+                                     "width and sign, an array of the same values)")
     emitter.reroll_statements = True    # an unrolled copy or clear as the loop it does (emit.rerolled_statements)
     emitter.register_names = dict(known.registers)
     emitter.writes = {entry: set(summary.writes) for entry, summary in flow.summaries.items()}
@@ -3069,6 +3085,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STATE_OBJECT_SETTERS and not emitter.ram_fields:
         raise SystemExit("STATE_OBJECT_SETTERS: host_set_MEMBER writes the address as the projection writes a state "
                          "link's (ram_link_address), which only RAM_FIELDS' links have")
+    for other in sorted({other for others in memory.ROM_STRUCT_KIN.values() for other in others}
+                        - emitter.struct_kin_used):
+        raise SystemExit(f"ROM_STRUCT_KIN: no variable that points at a {other} is handed to a parameter that takes "
+                         "the record it is kin of")
     for member in sorted(memory.STATE_OBJECT_SETTERS):
         # (memory.STATE_OBJECT_SETTERS: each member a link into the state goes into, through its host_set_MEMBER)
         if member in emitter.host_setters:
