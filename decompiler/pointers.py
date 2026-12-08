@@ -2454,6 +2454,12 @@ class Layouts:
                     if what == "device":
                         lines.append(f"\tuint32_t {name};")    # (a device's place, memory.DEVICE_FIELDS)
                         continue
+                    if what == "board":
+                        lines.append(f"\t{detail[2]}{name};")    # (a value of the board's, memory.BOARD_LINK_MEMBERS)
+                        continue
+                    if what == "step":
+                        lines.append(f"\tuint32_t {name};")    # (a number of values, memory.BOARD_STEP_MEMBERS)
+                        continue
                     if what == "top":
                         lines.append(f"\tuint8_t {name};")
                         continue

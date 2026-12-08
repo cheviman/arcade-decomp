@@ -462,6 +462,10 @@ class Printer:
                              for operand in operands]
                     return Value((" && " if name == "eq" else " || ").join(tests),
                                  LOGICAL_AND if name == "eq" else LOGICAL_OR, True, "int")
+            board = getattr(self.names, "board_member_zero", None)
+            held = board(args[0], args[1]) if board is not None else None
+            if held is not None:
+                return Value(f"{held} {symbol} NULL", EQUALITY, True, "int")    # (a native record's pointer, or none)
             kept = self.kept_against_zero(args[0], args[1])
             if kept is not None:
                 tested = self.mixed_against_zero(kept, args[0], args[1], name == "eq")
