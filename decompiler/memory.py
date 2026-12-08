@@ -626,6 +626,16 @@ TYPED_ZERO_SLICES = False
 # table's and all inside it, is a memcpy into them (memcpy(&current_object->road_surface.page_table[0],
 # road_surface_page_words, 0x3Cu)), as TYPED_TABLE_COPIES' into the arrays of the state. Empty: none
 TYPED_ARRAY_COPIES = False
+# step 7, blocks: True: a forward move of bytes (a copy or a fill) along an array of bytes of the state's that a pointer
+# the C keeps points into, whose ends the code reads, is memmove or memset through the pointer, each end it reads a
+# pointer of that kind too, the pointer on by the count (string_ends.py: lcd_update's memmove(text_place, text_place +
+# 1, scroll_width); text_end = text_place + scroll_width;). Empty: none
+STRING_END_POINTERS = False
+# step 7, blocks: True: a copy of a constant count of halfwords from a pointer the C keeps (or a table of the program's
+# data by its name) into values of an array of the board's areas a pointer the C keeps points at is the loop of its
+# values, one at a time from the first up as the original copies them, whatever the two overlap (bookkeeping_copy:
+# for (uint32_t repeat = 0; repeat < 0x3Eu; repeat++) destination[repeat] = source[repeat];). Empty: none
+KEPT_POINTER_COPIES = False
 # step 7, context: True: a function that only takes a scratch context register from its caller into the functions it
 # calls (never reads nor writes it itself, hands none of it back) is no global user of it by that alone
 # (decompile.global_users): the register is its parameter like any other register's, and a caller it is the global
