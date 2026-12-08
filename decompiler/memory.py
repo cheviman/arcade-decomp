@@ -533,6 +533,18 @@ TYPED_TABLE_COPIES = False
 # (test_mode_menu_cursor_cells[cursor], not ARRAY_LINK(video->text_layer, ...)); a read of one as a number stops
 # the decompile. Empty: none
 BOARD_LINK_TABLES = {}
+# step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
+# names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
+# them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C
+# makes again from its bytes after it (ROM_FIELD_SYNCS), is a memset with that sync after it (memset(player_car, 0,
+# sizeof *player_car); car_sync(player_car);). Values with a host part, or a fill the program syncs after, are
+# none: the helper puts the host parts into the work RAM around the fill and takes them back. Empty: none
+TYPED_ZERO_SLICES = False
+# step 7, blocks: True: a copy of values of the program's data whose end the code does not read, into values of an
+# array of the family of the object a pointer the C keeps points at (a scoped field that is an array), as wide as the
+# table's and all inside it, is a memcpy into them (memcpy(&current_object->road_surface.page_table[0],
+# road_surface_page_words, 0x3Cu)), as TYPED_TABLE_COPIES' into the arrays of the state. Empty: none
+TYPED_ARRAY_COPIES = False
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk

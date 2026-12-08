@@ -32,6 +32,8 @@ The program loads the address of its table of interrupts' handlers in a privileg
 INTERRUPT_TABLE, its name, the table is one of functions' numbers (memory.CODE_TABLES) and the C hands it to
 the runtime (set_interrupt_table(NAME)), which calls the handler of each vector by its number.
 """
+import re
+
 from v60 import ir
 
 from . import memory
@@ -168,6 +170,9 @@ def from_zeros(writer, address, dest, count, largest, unit, downward, ends):
     """The fills with 0 of a copy from the block of zeros, with the copy of what comes after the block."""
     if downward or ends:
         stop(writer, "a copy from the block of zeros that goes down, or whose end the code reads")
+    sliced = zero_slice(writer, address, dest, count, unit) if memory.TYPED_ZERO_SLICES else None
+    if sliced is not None:
+        return sliced
     if memory.TYPED_MOVES and isinstance(count, ir.Const):
         typed = writer.typed_move(ir.Const(address), dest, count.value * unit)
         if typed is not None:
@@ -203,6 +208,79 @@ def from_zeros(writer, address, dest, count, largest, unit, downward, ends):
         stop(writer, "a clear of a record's bytes that goes on past the block of zeros")
     return from_table(writer, memory.ZERO_BLOCK[1], ("place", line) if place is not None else line,
                       ir.Const(more, count.bits), more, unit, 0, ends)
+
+
+def host_part(writer, struct, seen=frozenset()):
+    """True when a record of 'struct' holds a field the C keeps in a host part (ROM_FIELDS, RAM_FIELDS), itself or
+    in a structure inside it: an object, a record of emitter.record_structs."""
+    if struct == "object" or struct in writer.emitter.record_structs:
+        return True
+    nested = writer.emitter.layouts.nested.get(struct, {})
+    return any(inner not in seen and host_part(writer, inner, seen | {struct}) for _, inner, _ in nested.values())
+
+
+def zero_slice(writer, address, dest, count, unit):
+    """memory.TYPED_ZERO_SLICES: the C of a fill with 0 of 'count' units at 'dest' from the block of zeros at
+    'address', where they are whole values of one array the C names, one after the other (memset(&NAME[i], 0,
+    bytes)), or one record with a host part that the C makes again after the clear (memset(name, 0, sizeof *name)
+    and its sync); None for any other, which the fill's other ways take."""
+    if not isinstance(count, ir.Const) or count.value * unit > memory.ZERO_BLOCK[1] - address:
+        return None
+    length = count.value * unit
+    helper = "set_bytes" if unit == 1 else "set_halfwords"
+    syncs = writer.call_syncs(helper, f"{helper}({writer.address_argument(dest)}, {writer.exact(count)}, 0u)") \
+        if (writer.function.name, helper) in memory.ROM_FIELD_SYNCS else []
+    used = writer.emitter.__dict__.setdefault("zero_slices_used", set())
+    whole = writer.typed_lvalue(dest, length)
+    if whole is not None and whole[1][0] == "struct" and not whole[2] and host_part(writer, whole[1][1]):
+        # (a record a pointer the C keeps points at, with the sync ROM_FIELD_SYNCS names after the clear)
+        # (typed_move would write it as a memset with no sync, and leave the host part as it was)
+        if not syncs or not re.fullmatch(r"\*\w+", whole[0]) or syncs != [f"{whole[1][1]}_sync({whole[0][1:]});"]:
+            stop(writer, f"a clear of a whole {whole[1][1]}, which has a host part, with no sync of it after it "
+                         f"(ROM_FIELD_SYNCS)")
+        used.add(writer.entry)
+        return [f"memset({whole[0][1:]}, 0, sizeof {whole[0]});"] + syncs
+    if whole is not None or syncs:
+        return None    # (one thing: typed_move's; a fill the program syncs after: the helper's)
+    for width in sorted({1, 2, 4, *pointers.STRUCTS.values()} - {0}, reverse=True):
+        if width >= length or length % width:
+            continue
+        first = writer.typed_lvalue(dest, width)
+        start = re.fullmatch(r"(.+)\[(\d+)\]", first[0]) if first is not None and not first[2] else None
+        if start is None or first[1][0] not in ("scalar", "struct"):
+            continue
+        last = writer.typed_lvalue(ir.op("add", (dest, ir.Const(length - width, 32)), 32), width)
+        end = re.fullmatch(r"(.+)\[(\d+)\]", last[0]) if last is not None and last[1] == first[1] else None
+        if end is None or end.group(1) != start.group(1) \
+                or int(end.group(2)) != int(start.group(2)) + length // width - 1:
+            continue
+        member = re.split(r"->|\.", start.group(1))[-1]
+        if first[1][0] == "struct" and host_part(writer, first[1][1]) \
+                or any(field[1] == member for field in writer.emitter.record_fields + writer.emitter.rom_fields):
+            return None
+        used.add(writer.entry)
+        return [f"memset(&{first[0]}, 0, 0x{length:X}u);"]
+    return None
+
+
+def array_slice(writer, dest, count, width):
+    """memory.TYPED_ARRAY_COPIES: C for a pointer to the first of 'count' values 'width' bytes wide at 'dest', where
+    they are values of an array of the family of the object a pointer the C keeps points at, all inside it
+    (&current_object->road_surface.page_table[0]); None for any other."""
+    base, offset = parts_of(dest)
+    held = writer.kept_node(base) if base is not None else None
+    if held is None or held[1] != pointers.OBJECT or count <= 0:
+        return None
+    family = writer.family_through(base, writer.current)
+    found = writer.emitter.layouts.scoped_field(pointers.OBJECT, family, offset) if family is not None else None
+    if found is None or found[3] != width * 8:
+        return None
+    for (struct, array_family, start), (bits, number) in pointers.SCOPED_ARRAYS.items():
+        if (struct, array_family) == (pointers.OBJECT, family) and bits == width * 8 \
+                and start <= offset and (offset - start) % width == 0 and offset + count * width <= start + width * number:
+            writer.emitter.__dict__.setdefault("array_copies_used", set()).add(writer.entry)
+            return f"&{held[0]}->{found[0]}.{found[1]}[{(offset - start) // width}]"
+    return None
 
 
 def from_table(writer, address, dest, count, largest, unit, downward, ends):
@@ -271,6 +349,10 @@ def values(writer, text, width, dest, count, unit, downward, ends):
         if values_at is not None:
             writer.emitter.table_copies_used.add(writer.entry)
             return [f"memcpy({values_at}, {text}, 0x{count.value * width:X}u);"]
+    values_at = array_slice(writer, dest, count.value, width) if memory.TYPED_ARRAY_COPIES and not at \
+        and not downward and not ends and isinstance(count, ir.Const) and not isinstance(dest, (str, tuple)) else None
+    if values_at is not None:
+        return [f"memcpy({values_at}, {text}, 0x{count.value * width:X}u);"]
     helper = ("copy_table_backward" if downward else "copy_table") + at
     line = f"{helper}({place}, {text}, {writer.exact(count)});"
     syncs = writer.call_syncs(helper, line)
