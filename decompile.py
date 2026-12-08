@@ -61,6 +61,7 @@ from decompiler import kept_bits
 from decompiler import loop_clears  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
+from decompiler import register_halves  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import pointers  # noqa: E402
@@ -1860,6 +1861,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         expressions.drop_repacks(function, flow)
         after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
         expressions.tidy(function, flow, after, whole)
+        if register_halves.run(function, flow, found[entry], program.names.get(entry)):
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
         if counted_places.fold(function, counts):
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
@@ -1882,6 +1886,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         live_at_start[entry] = start
     counted_places.check(counts)
     expressions.check_step_places()
+    for function_name, register in sorted(memory.REGISTER_HALVES - {row[:2] for row in register_halves.SPLIT}):
+        raise SystemExit(f"REGISTER_HALVES: {function_name}'s R{register} is no register of two halfwords split in two")
+    for function_name in sorted(memory.LOAD_HALF_MERGES - {row[0] for row in register_halves.MERGED}):
+        raise SystemExit(f"LOAD_HALF_MERGES: {function_name} has no long load merged into the write of its low half "
+                         "after it")
     # the bits known zero, with what every call passes and every way back hands back (knownbits.across):
     # of the functions the C has every call of
     results_of_calls = {entry: call_results(function, found, flow) for entry, function in built.items()}

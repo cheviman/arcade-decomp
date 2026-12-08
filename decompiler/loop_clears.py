@@ -16,7 +16,8 @@ from . import memory, pointers
 
 NUMBER = r"(0x[0-9A-F]+|\d+)u"
 SETUP = re.compile(r"\t(\w+) = (.+);")
-FILL_LOOP = [re.compile(r"\t\tset_halfwords\((\w+), (\w+), 0u\);"), re.compile(r"\t\t(\w+) \+= " + NUMBER + ";")]
+FILL_LOOP = [re.compile(r"\t\t(?:set|fill)_halfwords\((\w+), (\w+), 0u\);"),
+             re.compile(r"\t\t(\w+) \+= (0x[0-9A-F]+|\d+)u?;")]
 WORD_STORE = re.compile(r"\t\t(\w+)\[(\d+)\] = (\w+);")
 STEP = re.compile(r"\t\t(\w+) \+= (\d+);")
 COUNT_DOWN = re.compile(r"\t\t(\w+)--;")
@@ -71,11 +72,13 @@ def fills(lines, do, values, text):
         return None
     body = body[:-1]
     if len(body) == 2 and FILL_LOOP[0].fullmatch(body[0]) and FILL_LOOP[1].fullmatch(body[1]):
-        # (set_halfwords(block, halfwords, 0u); block += step;)
+        # (set_halfwords(block, halfwords, 0u); block += step;, or fill_halfwords and a step in elements where
+        # block is a pointer of the function's own into a block of the board's)
         block, halfwords = FILL_LOOP[0].fullmatch(body[0]).groups()
         stepped, step = FILL_LOOP[1].fullmatch(body[1]).groups()
         size = number(values.get(halfwords, "")) if halfwords in values else number(halfwords)
-        if stepped != block or block not in values or size is None or int(step, 0) != size * 2:
+        if stepped != block or block not in values or size is None \
+                or int(step, 0) * (element_bytes(text, block) or 1) != size * 2:
             return None
         used = {block, counter} | ({halfwords} if halfwords in values else set())
         return block, count * size * 2, used, end
@@ -161,6 +164,15 @@ def clears(name, start, length, emitter):
     start = inner.group(1) if inner else start
     inner = re.fullmatch(r"address_of\((.+)\)", start)
     start = inner.group(1) if inner else start
+    board = re.fullmatch(r"&(\w+)->(\w+)\[0\]", start)
+    areas = {pointer: struct for pointer, struct, _ in memory.BOARD_AREAS.values()}
+    if board is not None and board.group(1) in areas:
+        # (a block of the board's, BOARD_BLOCKS, from its start: the whole block)
+        pointer, wanted = board.groups()
+        found = [(kind, count) for _, member, kind, count in memory.BOARD_BLOCKS if member == wanted]
+        if len(found) != 1 or pointers.STRUCTS.get(found[0][0], 0) * found[0][1] != length:
+            stop(name, f"a loop of clears of 0x{length:X} bytes from {start}, which no whole places of the C's cover")
+        return [f"memset({pointer}->{wanted}, 0, sizeof {pointer}->{wanted});"], False
     address = number(start)
     member = re.fullmatch(rf"&{state}->(\w+)\[0\]|{state}->(\w+)", start)
     if member is not None:

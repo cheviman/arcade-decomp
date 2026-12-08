@@ -5829,16 +5829,17 @@ class FunctionWriter:
                 found = found[0] + "[0]", found[1]
         elif scoped is None:
             found = element_place(own, offset, struct, layouts)
-            if found is None and memory.STATE_NESTED_ELEMENTS:
-                found = nested_element_place(own, offset, struct, layouts)
-                if found is not None:
-                    self.emitter.nested_elements_used.add(self.entry)
         if found is None and scoped is None and self.function.name in memory.FOLDED_STEP_PLACES:
             # (inside a structure that is a member of it: &screen->mixer_values.colour_offsets[0], where a register
-            # moved on from a kept pointer plus a constant is, memory.FOLDED_STEP_PLACES)
+            # moved on from a kept pointer plus a constant is, memory.FOLDED_STEP_PLACES; before the nested elements'
+            # rule, which reaches such places too: the functions this one names are its own)
             path, inner, inner_offset = layouts.member_target(own, offset)
             deeper = element_place(inner, inner_offset, struct, layouts) if path else None
             found = (f"{path}.{deeper[0]}", deeper[1]) if deeper is not None else None
+        if found is None and scoped is None and memory.STATE_NESTED_ELEMENTS:
+            found = nested_element_place(own, offset, struct, layouts)
+            if found is not None:
+                self.emitter.nested_elements_used.add(self.entry)
         if found is None:
             return None
         cast = f"({self.emitter.pointer_ctype(struct)})" if found[1] != signed else ""
