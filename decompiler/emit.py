@@ -2913,6 +2913,8 @@ class FunctionWriter:
         kept = [term for term in terms if self.kept_node(term) is not None]
         constant = sum(term.value for term in terms if isinstance(term, ir.Const))
         rest = [term for term in terms if not isinstance(term, ir.Const) and term not in kept]
+        if not kept and memory.STATE_LINKED_FIELD_INDEXES:
+            return self.linked_element_place(terms, struct)    # (a link a field of the state holds)
         if len(kept) != 1:
             return None
         name, owner = self.kept_node(kept[0])
@@ -2967,19 +2969,22 @@ class FunctionWriter:
             return None
         return self.field_element_text(name, path + field, (offset - held[0]) // width, index)
 
-    def family_element_place(self, name, node, offset, count, struct):
+    def family_element_place(self, name, node, offset, count, struct, family=None):
         """field_element_place's for the objects: 'node' the register the objects' shared pointer is in (the
         function's family's fields: self.family), 'offset' bytes into it, plus 'count' (a number the code works out,
         or None): an element of an array of the family's (of values of the kind 'struct' names, or structures
         inside it by the count, or a value inside one of those), &current_object->view.path[k + index]. None for any
-        other."""
+        other; 'family' the objects' family when 'name' is a link to one (linked_element_place), not the function's
+        own."""
         layouts = self.emitter.layouts
-        if self.family is None or self.kept_pointer(node.index) != pointers.OBJECT:
-            return None
-        view = layouts.views.get(pointers.OBJECT, {}).get(self.family)
+        if family is None:
+            if self.family is None or self.kept_pointer(node.index) != pointers.OBJECT:
+                return None
+            family = self.family
+        view = layouts.views.get(pointers.OBJECT, {}).get(family)
         if view is None:
             return None
-        for start, (member, kind, number) in layouts.scoped_nested.get(pointers.OBJECT, {}).get(self.family, {}).items():
+        for start, (member, kind, number) in layouts.scoped_nested.get(pointers.OBJECT, {}).get(family, {}).items():
             size = pointers.STRUCTS.get(kind, 0)
             if not size or not start <= offset < start + size * number:
                 continue
@@ -3011,10 +3016,10 @@ class FunctionWriter:
         if struct not in pointers.ELEMENTS:
             return None
         width = memory.element_bytes(struct)
-        for start, bits, number in pointers.arrays_of(pointers.OBJECT, self.family):
+        for start, bits, number in pointers.arrays_of(pointers.OBJECT, family):
             if bits != width * 8 or not start <= offset < start + width * (number or 0) or (offset - start) % width:
                 continue
-            found = layouts.scoped_field(pointers.OBJECT, self.family, start)
+            found = layouts.scoped_field(pointers.OBJECT, family, start)
             if found is None or found[2] != start:
                 return None
             index = ir.Const(0, 32) if count is None else memory.element_index(count, bits)
@@ -3022,6 +3027,44 @@ class FunctionWriter:
                 return None
             return self.field_element_text(name, f"{found[0]}.{found[1]}", (offset - start) // width, index)
         return None
+
+    def linked_element_place(self, terms, struct):
+        """field_element_place's where the pointer the code adds to ('terms': what it adds) is no pointer the C keeps
+        but a link to an object that a field of the state holds (memory.STATE_LINKED_FIELD_INDEXES): one 32-bit read
+        of a field of RAM_FIELDS whose target is object.FAMILY, the rest constants and a number the code works out;
+        &host_of(current_object)->road_tiles_change.road->road_surface.page_table[table_half]. None for any other."""
+        loads = []
+        for term in terms:
+            inner = term
+            while isinstance(inner, ir.Op) and inner.name in ("zext", "fits") and inner.bits >= 32:
+                inner = inner.args[0]
+            if isinstance(inner, ir.Load) and inner.bits == pointers.POINTER_BITS:
+                loads.append((term, inner))
+        if len(loads) != 1 or not self.emitter.rom_fields:
+            return None
+        term, load = loads[0]
+        place = self.memory(load.address, load.bits, id(load))
+        rom = self.rom_field(place[0]) if place is not None else None
+        if rom is None or rom[1] is None or rom[1] is GLOBAL_FIELD or rom[4] \
+                or not self.emitter.state_link(rom[1], rom[2]):
+            return None
+        base_text, rom_family, member = rom[:3]
+        offsets = [each[2] for each in self.emitter.rom_fields if each[0] == rom_family and each[1] == member]
+        target = pointers.SCOPED_TARGETS.get((pointers.OBJECT, rom_family, offsets[0])) if len(offsets) == 1 else None
+        kind = pointers.link_kind(target[0]) if target is not None else None
+        family = pointers.family_of(kind)
+        if kind is None or kind[0] != pointers.OBJECT or kind[1] or family is None:
+            return None
+        constant = sum(each.value for each in terms if isinstance(each, ir.Const))
+        rest = [each for each in terms if not isinstance(each, ir.Const) and each is not term]
+        count = rest[0] if rest else None
+        for each in rest[1:]:
+            count = ir.op("add", (count, each), pointers.POINTER_BITS)
+        text = self.family_element_place(self.rom_host(base_text, rom_family, member), None,
+                                         constant & pointers.ADDRESS_MASK, count, struct, family)
+        if text is not None:
+            self.emitter.linked_indexes_used.add(self.function.name)
+        return text
 
     def ring_definitions(self):
         """{id(value): ring's element} of the values of the function's register definitions that pointers.py
@@ -7532,6 +7575,11 @@ class FunctionWriter:
                 return [f"{self.temp_name(statement.temp)} = {place};"]    # (a place of a device)
             value = self.exact(statement.value) if statement.temp.bits == 1 else \
                 self.stored(statement.value, statement.temp.bits)
+            if memory.STATE_UNREAD_TEMPS and statement.temp.bits == pointers.POINTER_BITS \
+                    and self.reads_fields_only(statement.value):
+                # (written, and taken out in write if no other line names it: memory.STATE_UNREAD_TEMPS)
+                self.unread_temp_lines.setdefault(self.temp_name(statement.temp), set()).add(
+                    f"{self.temp_name(statement.temp)} = {value};")
             return [f"{self.temp_name(statement.temp)} = {value};"]
         if isinstance(statement, ir.SetReg):
             if statement.index not in cpu.current.registers:
@@ -9248,6 +9296,8 @@ class FunctionWriter:
                     tree, self.returned_flag, self.flag_life, self.flag_end)
             self.written = self.name_controls(self.nodes(tree, 1))
         body = self.forward_results(list(self.written))
+        if memory.STATE_UNREAD_TEMPS and self.unread_temp_lines:
+            body = self.drop_unread_temps(body)
         if RETURN_BOOL and self.returned is not None and self.returned[0] == "f":
             body = returned_directly(body, value_name(self.returned))
         if body and body[-1] == "\treturn;":
@@ -9274,6 +9324,44 @@ class FunctionWriter:
         text += body
         text.append("}")
         return "\n".join(text) + "\n"
+
+    @property
+    def unread_temp_lines(self):
+        """{temporary's C name: {its assignments' lines}} of the temporaries memory.STATE_UNREAD_TEMPS may leave out."""
+        if not hasattr(self, "_unread_temp_lines"):
+            self._unread_temp_lines = {}
+        return self._unread_temp_lines
+
+    def reads_fields_only(self, value):
+        """True when 'value' reads no memory but fields of the state's structures that pointers.py places (no
+        device, no board's memory, no stack): taking it out takes out no read the machine sees."""
+        for node in ir.walk(value):
+            if isinstance(node, ir.Load):
+                field = self.fields.get(id(node))
+                if field is None or field[0] not in pointers.STRUCTS or field[0] in pointers.BOARD_STRUCTS \
+                        or field[0] in pointers.ROM_STRUCTS or self.named_device(node.address) is not None:
+                    return False
+            elif not isinstance(node, (ir.Op, ir.Const, ir.Reg, ir.Temp)):
+                return False
+        return True
+
+    def drop_unread_temps(self, body):
+        """'body' without the assignments of the temporaries no other line names (memory.STATE_UNREAD_TEMPS), where
+        the line before ends a statement or opens a block that goes on after it."""
+        body = list(body)
+        for name, assignments in sorted(self.unread_temp_lines.items()):
+            pattern = re.compile(rf"(?<![\w.>]){re.escape(name)}\b")
+            naming = [at for at, line in enumerate(body) if pattern.search(line)]
+            if not naming or any(body[at].strip() not in assignments for at in naming):
+                continue
+            if any(at == 0 or not body[at - 1].rstrip().endswith((";", "{"))
+                   or (body[at - 1].rstrip().endswith("{") and at + 1 < len(body) and body[at + 1].strip() == "}")
+                   for at in naming):
+                continue    # (a statement of its own after an if, a label or an empty block: left)
+            for at in reversed(naming):
+                del body[at]
+            self.emitter.unread_temps_used.add(self.function.name)
+        return body
 
     def declarations(self, words):
         """The function's variables; of the ones that start at 0, only those its code ('words') mentions."""
@@ -9448,6 +9536,8 @@ class Emitter:
         self.record_numbers_used = set()  # functions with a record's number in its array (memory.STATE_RECORD_NUMBERS)
         self.record_number_masks = {}     # (function, register): a parameter masking one, below this alignment
         self.pointer_compares_used = set()  # functions comparing two records as pointers (STATE_POINTER_COMPARES)
+        self.linked_indexes_used = set()  # functions with an element through a state link (STATE_LINKED_FIELD_INDEXES)
+        self.unread_temps_used = set()    # functions a temporary's assignment is left out of (STATE_UNREAD_TEMPS)
         self.board_link_walks = {}        # memory.BOARD_LINK_WALKS' kinds -> the array's kind (decompile.py)
         self.board_link_walk_tables = {}  # those kinds -> their tables
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used

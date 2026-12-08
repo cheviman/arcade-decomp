@@ -574,6 +574,16 @@ STATE_RECORD_NUMBERS = False
 # step 7, ring (third round): True: two pointers the C keeps to records of one structure of the state compared for
 # equality are compared as pointers (ahead_race != race, not address_of(ahead_race) != address_of(race)). False: none
 STATE_POINTER_COMPARES = False
+# step 7, ring (fourth round): True: STATE_FIELD_INDEXES' element also where the pointer the code adds to is no pointer
+# the C keeps but a link to an object of a known family that a field of the state holds (RAM_FIELDS, its target
+# object.FAMILY in symbols.txt): &host_of(current_object)->road_tiles_change.road->road_surface.page_table[table_half],
+# not pointer_to(address_of(host_of(current_object)->road_tiles_change.road) + 0x18u + table_half). False: none
+STATE_LINKED_FIELD_INDEXES = False
+# step 7, ring (fourth round): True: a 32-bit temporary an addressing mode makes (a double indirect: player_car_update's
+# "inc.b 60[24[R25]]") whose value reads only fields of the state's structures, and whose C name the function's C
+# reads nowhere (the accesses through it are written by the field's name), is not written: its assignment is the
+# only line that names it. False: written
+STATE_UNREAD_TEMPS = False
 # step 7, cells: elements kinds of 16-bit values every table of which is one of BOARD_LINK_TABLES, which the code walks
 # with a pointer (OutRunners' test_mode_cells: the bars' cells): a pointer of the kind points into the loader's array
 # of pointers (uint16_t *const *bar_cells), and a value read through it is the pointer to the board's value, where the

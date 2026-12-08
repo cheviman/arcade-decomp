@@ -2908,6 +2908,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  f"record inside its ring, which {failed[0] if failed else 'no call'} does not pass")
         if not emitter.ring_walks_used:
             raise SystemExit("STATE_RING_WALKS: no record of a ring is proved inside it by a walk of it")
+    if memory.STATE_LINKED_FIELD_INDEXES and not emitter.linked_indexes_used:
+        raise SystemExit("STATE_LINKED_FIELD_INDEXES: no element of an array of an object's family is reached through a "
+                         "link a field of the state holds")
+    if memory.STATE_UNREAD_TEMPS and not emitter.unread_temps_used:
+        raise SystemExit("STATE_UNREAD_TEMPS: no temporary's assignment is the only line that names it")
     if memory.STATE_POINTER_COMPARES and not emitter.pointer_compares_used:
         raise SystemExit("STATE_POINTER_COMPARES: no two pointers to records of one structure are compared")
     if memory.STATE_RECORD_NUMBERS and not emitter.record_numbers_used:
