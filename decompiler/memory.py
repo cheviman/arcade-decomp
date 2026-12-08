@@ -689,6 +689,20 @@ STATE_ARRAY_SLICES = False
 # name of the structure holds (host_clears.members: clear_objects' memset of the slots and the spare object's first
 # four fields). Off: the helper's line
 MEMBER_CLEARS = False
+# step 7, blocks (fourth round): the functions whose loops that clear memory block after block, each right after the one
+# before, are one clear of what they cover: memset of the C's places that cover those bytes, whole (loop_clears.py:
+# clear_video_ram's memset(video, 0, offsetof(struct video_ram, video_control)), the boot's memset(game->stacks, 0,
+# sizeof game->stacks)), bracketed by HOST_ram_begin and HOST_ram_end where they hold the host's. Empty: none, the loops
+LOOP_CLEARS = frozenset()
+# step 7, blocks (fourth round): the functions whose loop copies the values of a walk of the state's records to their
+# own places in another, one after the other, is one memcpy of the records on each way into it (record_copies.py:
+# link_receive_records' memcpy(game->race_copies, game->isdn_races, sizeof game->isdn_races)). Empty: none, the loop
+STATE_RECORD_COPIES = frozenset()
+# step 7, blocks (fourth round): function -> (structure, bytes): the functions whose loop fills a record of the
+# structure a pointer the C keeps points at from bytes one after the other, a byte into the field that holds it in the
+# V70's order, as STRUCT_from_bytes, the reader of the record's first bytes projection.c makes from the structure's
+# layout (link_copy_records_in's race_from_bytes(race_records, board_records)). Empty: none, the bytes field by field
+STATE_RECORD_BYTES = {}
 # step 7, context: True: a function that only takes a scratch context register from its caller into the functions it
 # calls (never reads nor writes it itself, hands none of it back) is no global user of it by that alone
 # (decompile.global_users): the register is its parameter like any other register's, and a caller it is the global
