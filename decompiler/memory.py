@@ -648,6 +648,21 @@ CLOSED_RECORDS = frozenset()
 # constant every value of the array has the bits of (the network check's 0xF000u | text_record->cell) is the member
 # itself; any other test of it stops the decompile. Empty: none (0 is none, and no value is checked)
 BOARD_LINK_CLOSINGS = {}
+# step 7, cells (fifth round): a kind of CLOSED_RECORDS -> the name of a member the loader makes in each of its native
+# records: a pointer to the record that follows it in its stream, the one past its values' 0 (NULL past the stream's
+# last). Its first member, a link of BOARD_LINK_MEMBERS, holding none (0, or its closing value) ends a stream: a record
+# of that member alone (OutRunners' test_mode_text_line: a test mode text's lines, each a cell and its characters closed
+# by 0, the text closed by a cell of 0). Only with CLOSED_RECORD_WALKS, which reads it. Empty: none
+CLOSED_RECORD_NEXTS = {}
+# step 7, cells (fifth round): a function -> a kind of CLOSED_RECORD_NEXTS whose records it walks with one register:
+# the register points at a record, reads its first members, moves on to its values (the ROM_FOLLOWING member), reads
+# them one by one to the closing 0 and goes back to where it reads the next record (test_mode_draw_texts). The core
+# proves that the walk is closed there (closed_nexts.py: the values are only read at the register and stepped by one
+# value each, and the only way back to the record is the test of the value just read for 0), so that the register is
+# then at the record that follows: the C keeps the record in the register's variable, walks the values with a
+# variable of their own (a free register of the function's, which symbols.txt names) and goes on with record->NEXT.
+# Anything else stops the decompile. Empty: none
+CLOSED_RECORD_WALKS = {}
 # step 7, views: the arrays of records of STATE_BLOCKS (their members) a variable reaches by a record's number as
 # block_numbers.py reaches BOARD_BLOCKS': the number shifted by the record's size kept in a variable of its own,
 # or that plus a constant (a base the places add the rest of the array's address to: a screen's lamps,
@@ -2169,6 +2184,10 @@ def record_kinds(links, tables, prefix):
                 continue
             if what == "values":
                 continue    # (the values closed by 0 after the record: the kind's 'closed', CLOSED_RECORDS)
+            if what == "next":
+                # (the record after it in its stream, which the loader makes: CLOSED_RECORD_NEXTS)
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_NEXT, 4u, 1u, {kind_name(detail)} }},")
+                continue
             if what == "step":
                 # (a number of bytes of an array's values: the loader puts the number of values there,
                 # BOARD_STEP_MEMBERS)

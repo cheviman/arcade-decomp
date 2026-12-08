@@ -785,6 +785,10 @@ def kind_of(node, state, zeros):
     if not isinstance(node, ir.Op):
         return None
     name, args = node.name, node.args
+    if name.startswith("record_next:"):
+        # (the record after a record of values closed by 0, the member the loader makes: memory.CLOSED_RECORD_NEXTS)
+        found = kind_of(args[0], state, zeros)
+        return (found[0], 0) if found is not None and len(found) == 2 and found[1] == 0 else None
     if name in ("zext", "fits") and isinstance(args[0], (ir.Load, ir.Reg, ir.Op)):
         # (a byte offset to a record, read or held in a register and known to fit: still that offset)
         found = kind_of(args[0], state, zeros)
@@ -2458,6 +2462,10 @@ class Layouts:
                 for name, offset, what, detail, count in LINK_RECORDS[struct]:
                     if what == "values":
                         lines.append(f"\tuint{detail}_t {name}[];")
+                        continue
+                    if what == "next":
+                        # (the record after it, which the loader makes: memory.CLOSED_RECORD_NEXTS)
+                        lines.append(f"\tconst struct {detail} *{name};")
                         continue
                     if what == "function":
                         lines.append(f"\tuint32_t {name};")    # (a function's number, enum game_function)

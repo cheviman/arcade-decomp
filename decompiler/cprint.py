@@ -544,6 +544,9 @@ class Printer:
             return Value(f"parity8({self.exact(args[0]).text})", PRIMARY, True, "u32")
         if name.startswith("helper:"):
             return self.helper(name[7:], args, bits)
+        if name.startswith("record_next:"):
+            # (the record after a record of values closed by 0: the member the loader makes, memory.CLOSED_RECORD_NEXTS)
+            return Value(f"{self.wrap(self.any(args[0]), PRIMARY)}->{name[len('record_next:'):]}", PRIMARY, True, "u32")
         raise ValueError(f"unknown operator {name}")
 
     def arithmetic(self, node):

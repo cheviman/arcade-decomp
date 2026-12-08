@@ -47,6 +47,7 @@ import disassemble  # noqa: E402
 import recompile  # noqa: E402
 from decompiler import cleanup  # noqa: E402
 from decompiler import closed_lists  # noqa: E402
+from decompiler import closed_nexts  # noqa: E402
 from decompiler import conditions  # noqa: E402
 from decompiler import context_masks  # noqa: E402
 from decompiler import constants  # noqa: E402
@@ -1782,6 +1783,47 @@ def closed_values_member(kind, name, offset, bits, count, last):
     return name, offset, "values", bits, 0
 
 
+def closed_record_walks(known, names):
+    """memory.CLOSED_RECORD_WALKS as closed_nexts.rewrite takes it: function -> (kind, the values' offset in the record,
+    their width in bytes, the name of the member the loader makes, memory.CLOSED_RECORD_NEXTS). A kind of no
+    CLOSED_RECORDS, values with no ROM_FOLLOWING entry, a kind none walks or a walk of no kind's, a function the
+    program does not have, stops the decompile."""
+    walks = {}
+    for kind, member in sorted(memory.CLOSED_RECORD_NEXTS.items()):
+        if kind not in memory.CLOSED_RECORDS or kind not in memory.ROM_LINK_RECORDS:
+            raise SystemExit(f"CLOSED_RECORD_NEXTS: {kind} is no kind of CLOSED_RECORDS")
+        if not member.isidentifier() or any(name == member for (struct, _o), (name, _t) in known.fields.items()
+                                            if struct == kind):
+            raise SystemExit(f"CLOSED_RECORD_NEXTS: {kind}.{member} is no new name for struct {kind}")
+        if kind not in memory.CLOSED_RECORD_WALKS.values():
+            raise SystemExit(f"CLOSED_RECORD_NEXTS: no function of CLOSED_RECORD_WALKS walks {kind}")
+    functions = set(names.values())
+    for function, kind in sorted(memory.CLOSED_RECORD_WALKS.items()):
+        if kind not in memory.CLOSED_RECORD_NEXTS:
+            raise SystemExit(f"CLOSED_RECORD_WALKS: {function}: {kind} is no kind of CLOSED_RECORD_NEXTS")
+        if function not in functions:
+            raise SystemExit(f"CLOSED_RECORD_WALKS: {function} is no function of the program")
+        values = [(offset, following) for (struct, offset), (_name, following) in pointers.RECORD_VALUES.items()
+                  if struct == kind]
+        if len(values) != 1:
+            raise SystemExit(f"CLOSED_RECORD_WALKS: {function}: {kind}'s values have no entry of ROM_FOLLOWING")
+        offset, following = values[0]
+        bits = int(known.arrays[following][1:])
+        registers = [register for (name, register), struct in known.param_structs.items()
+                     if name == function and struct == kind]
+        if len(registers) != 1:
+            raise SystemExit(f"CLOSED_RECORD_WALKS: {function}: no parameter of its points at a {kind} (a param line)")
+        walks[function] = (kind, offset, bits // 8, memory.CLOSED_RECORD_NEXTS[kind], registers[0])
+    return walks
+
+
+def closed_next_member(kind, members):
+    """The members of the native records of 'kind', a kind of memory.CLOSED_RECORD_NEXTS, with the one the loader makes
+    (name, the values' offset, "next", kind, None): a pointer to the record after it, right before its values."""
+    at = next(index for index, member in enumerate(members) if member[2] == "values")
+    return members[:at] + [(memory.CLOSED_RECORD_NEXTS[kind], members[at][1], "next", kind, None)] + members[at:]
+
+
 def board_link_members_taken(emitter):
     """Stops the decompile where an entry of memory.BOARD_LINK_MEMBERS or BOARD_STEP_MEMBERS is no member of a native
     record's."""
@@ -2144,6 +2186,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         variants.rewrite(built, flow, found, names, variant_hints, variant_sites, families, program.mem.r32)
     if pointers.CLOSED_LISTS:
         closed_lists.rewrite(built, names, found, site_hints)
+    if memory.CLOSED_RECORD_WALKS or memory.CLOSED_RECORD_NEXTS:
+        # (the walks of records of values closed by 0 that go on with the record after them: memory.CLOSED_RECORD_WALKS)
+        closed_nexts.rewrite(built, names, found, closed_record_walks(known, names))
     for name, register in sorted(memory.SCRATCH_KEPT):
         if not kept_temporaries(next((each for entry, each in built.items() if names[entry] == name), None), register,
                                 flow):
@@ -2707,6 +2752,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                  if any(each.place == offset for each in own)), set())
             if what == "object" and sum(m[2] == "function" and m[1] in together for m in members) != 1:
                 raise SystemExit(f"ROM_OBJECT_LINKS: {kind}'s {name} is not beside its record's one function")
+        if kind in memory.CLOSED_RECORD_NEXTS:
+            members = closed_next_member(kind, members)
         emitter.link_records[kind] = members
         pointers.LINK_RECORDS[kind] = members
     board_link_members_taken(emitter)

@@ -5189,6 +5189,13 @@ class FunctionWriter:
             return "NULL"    # (no record: the loader makes the views, and 0 is no address of one)
         if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE and not shift:
             return table_places.pointer(self, node, struct)
+        if isinstance(node, ir.Op) and node.name.startswith("record_next:") and not shift:
+            kept = self.kept_node(node.args[0])
+            if kept is None or kept[1] != struct:
+                raise SystemExit(f"CLOSED_RECORD_WALKS: {self.function.name}: the next record of "
+                                 f"{kept and kept[1]} kept as a {struct}")
+            return f"{kept[0]}->{node.name[len('record_next:'):]}"    # (the record the loader made to follow:
+            # memory.CLOSED_RECORD_NEXTS)
         if memory.STATE_RING_SHIFTS and not shift and self.ring_shift_text(node) is not None:
             return self.ring_shift_text(node)    # (a ring's record moved by whole records: memory.STATE_RING_SHIFTS)
         if memory.STATE_RING_EVIDENCE_PLACES and not shift and self.ring_evidence_place(node, struct) is not None:
@@ -7792,7 +7799,11 @@ class FunctionWriter:
                             # link none, the board's pointer set)
                             if isinstance(constant, ir.Const) and constant.value == 0:
                                 raise SystemExit(f"ROM_MIXED: {self.function.name}: {target[0]} = 0, neither pointer")
-                            text = self.pointer_value(constant, fstruct, -fbias)
+                            # (a native kind's pointer only where the value is one, memory.ROM_LINK_RECORDS: the
+                            # rest the board's)
+                            text = self.pointer_value(constant, fstruct, -fbias) \
+                                if fstruct not in self.emitter.link_records or self.value_kind(constant) == fstruct \
+                                else "pointer_to("
                             if not text.startswith(("pointer_to(", "rom_pointer(")):
                                 return [f"{host} = {text};"]
                             text = self.pointer_value(constant, linked[1])
@@ -7808,7 +7819,9 @@ class FunctionWriter:
                                 return isinstance(node, ir.Load) and node.address == statement.address or \
                                     isinstance(node, ir.Op) and any(reads_place(arg) for arg in node.args)
                             text = None if reads_place(constant) or isinstance(constant, ir.Const) and \
-                                constant.value == 0 else self.pointer_value(constant, fstruct, -fbias)
+                                constant.value == 0 else self.pointer_value(constant, fstruct, -fbias) \
+                                if fstruct not in self.emitter.link_records or self.value_kind(constant) == fstruct \
+                                else None    # (a native kind's pointer only where the value is one: the rest numbers)
                             if text is None or text.startswith(("pointer_to(", "rom_pointer(")):
                                 return [f"{host} = NULL;", self.assignment(number, statement)]
                             return [f"{host} = {text};"]
