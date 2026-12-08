@@ -731,6 +731,11 @@ ROM_STRUCT_KIN = {}
 # array's own, (the handlers in which that slot is the array's))). The C reaches them by an index or a pointer
 # that walks them (struct object **fade_slot). Empty: none
 STATE_LINK_ARRAYS = {}
+# step 7, views (fifth round, group 1): members of struct object no family owns that hold a link into the state
+# (previous_place), kept in a slot of union object_host common to every family (decompiler/object_host_slots.py):
+# read there, stored through STATE_OBJECT_SETTERS' host_set_MEMBER (the bytes at once), any other store into their
+# bytes followed by object_sync_field. Empty: none
+STATE_OBJECT_SLOTS = frozenset()
 # step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
 # names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
 # them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C

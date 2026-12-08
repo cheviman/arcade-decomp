@@ -60,6 +60,7 @@ from decompiler import jump_indexes  # noqa: E402
 from decompiler import kept_bits
 from decompiler import link_arrays  # noqa: E402
 from decompiler import loop_clears  # noqa: E402
+from decompiler import object_host_slots  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
 from decompiler import register_halves  # noqa: E402
@@ -2526,6 +2527,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 name, kind, " || ".join(f"object->{what} == {value}" for value in values))
         if memory.STATE_LINK_ARRAYS:
             link_arrays.setup(emitter, rom_fields, rom_families)
+        if memory.STATE_OBJECT_SLOTS:
+            object_host_slots.setup(emitter, rom_fields)
     else:
         rom_fields = []
         rom_families = []
@@ -2542,6 +2545,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit("ROM_ALIASES, ROM_OBJECT_LINKS: the objects' links are the pointers of ROM_FIELDS")
         if memory.STATE_LINK_ARRAYS:
             raise SystemExit("STATE_LINK_ARRAYS: the arrays are kept by ROM_FIELDS' machinery, which has none here")
+        if memory.STATE_OBJECT_SLOTS:
+            raise SystemExit("STATE_OBJECT_SLOTS: the slots are kept by ROM_FIELDS' machinery, which has none here")
     if memory.ROM_SPARES and not rom_fields:
         raise SystemExit("ROM_SPARES: there are no objects with ROM fields")
     # the tables of links the loader makes arrays of pointers of: each one's kind, from its line of symbols.txt
@@ -3386,6 +3391,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     union_lines.append(f"\t\tconst void *unused_{start // 4 + 1:X}[0x{(place - start) // 4 - 1:X}];")
                 union_lines.append(f"\t\tconst void *{name};")
             union_lines.append("\t};")
+        if memory.STATE_OBJECT_SLOTS:
+            object_host_slots.check_links(emitter, object_slots)
+            union_lines += object_host_slots.host_lines(emitter)
         union_lines.append("};")
         for text, loops in object_places:
             if len(loops) > 1:
@@ -3544,6 +3552,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = loop_clears.loop_clears(texts[entry], names[entry], emitter)
         if memory.STATE_LINK_ARRAYS:
             texts[entry] = link_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), set(link_arrays.arrays(emitter)))
+        if memory.STATE_OBJECT_SLOTS:
+            texts[entry] = object_host_slots.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
         if names.get(entry) in memory.STATE_RECORD_COPIES:
             texts[entry] = record_copies.record_copies(texts[entry], names[entry], ram_h)
         if names.get(entry) in memory.STATE_RECORD_BYTES:
@@ -3551,6 +3561,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = record_copies.record_bytes(texts[entry], names[entry], struct, length, emitter.layouts)
     if memory.STATE_LINK_ARRAYS:
         link_arrays.check_used(emitter, texts)
+    if memory.STATE_OBJECT_SLOTS:
+        object_host_slots.check_used(emitter, texts)
     order_texts(texts, names)
     write_sources(out_dir, files, texts, "game.h", keep=("sound",))
 
@@ -3965,6 +3977,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("static void object_unproject(const struct object *object, union object_host *host)")
                 proj_block.append("{")
                 proj_block.append("\tmemset(host, 0, sizeof *host);")
+                proj_block += object_host_slots.unprojected(emitter)
                 proj_block.append("\tswitch (object_family(object))")
                 proj_block.append("\t{")
                 for family in rom_families:
@@ -4032,6 +4045,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("\tunion object_host *host = object_host(object);")
                 proj_block.append("\tconst size_t slot = (size_t)((const uint8_t *)place - (const uint8_t *)object) / 4u;")
                 proj_block.append("")
+                proj_block += object_host_slots.synced(emitter)
                 if spares:
                     proj_block += [f"\tif ({' || '.join(f'object == &{text}' for text in sorted(spares))})",
                                    "\t\treturn;    /* (a spare object's slots are only the links stored there) */"]

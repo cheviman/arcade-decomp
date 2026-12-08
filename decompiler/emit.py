@@ -42,6 +42,7 @@ from . import device_places
 from . import floats
 from . import made_places
 from . import memory
+from . import object_host_slots
 from . import pointers
 from . import rom_copies
 from . import signatures
@@ -7925,6 +7926,10 @@ class FunctionWriter:
                                 and (self.function.name, parts[2]) in memory.ROM_FIELD_SYNCS:
                             return [assigned, f"object_sync({parts[0]});"]
                         synced = self.object_store_sync(statement, store_field, parts[0], target[0])
+                        if synced is None and memory.STATE_OBJECT_SLOTS:
+                            # (a store into the bytes of a slot every family has: memory.STATE_OBJECT_SLOTS)
+                            synced = object_host_slots.store_sync(self.emitter, statement, store_field, parts[0],
+                                                                  target[0])
                         if synced is not None:
                             setter = self.state_setter(assigned, parts) if memory.STATE_OBJECT_SETTERS else None
                             if setter is not None:
