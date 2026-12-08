@@ -2233,7 +2233,7 @@ class FunctionWriter:
                 for index, kind in self.emitter.param_structs.get(target, {}).items():
                     if (kind not in memory.ROM_PARAM_KINDS or kind not in pointers.ROM_STRUCTS) \
                             and kind not in memory.array_kinds() and kind not in memory.STATE_ELEMENT_PARAMS \
-                            or index in self.context and not self.context_element_local(statement, index, kind):
+                            or index in self.context:
                         continue
                     name = self.vars.implicit_name(statement, index)
                     if name is not None:
@@ -2342,19 +2342,6 @@ class FunctionWriter:
                         for term in terms):
             return None
         return table[1]
-
-    def context_element_local(self, statement, index, kind):
-        """memory.CONTEXT_ELEMENT_LOCALS: True where the context register 'index' that 'statement', a call, gives a
-        parameter of a kind of memory.STATE_ELEMENT_PARAMS is a web of the function's own there (a local, not the
-        register's global)."""
-        if not memory.CONTEXT_ELEMENT_LOCALS or kind not in memory.STATE_ELEMENT_PARAMS \
-                or index not in self.scratch_context:
-            return False
-        name = self.vars.implicit_name(statement, index)
-        if name is None or name == self.emitter.context_name(index):
-            return False
-        self.emitter.context_element_locals_used.add(self.function.name)
-        return True
 
     def typed_definition_kind(self, value, state, known):
         """The state structure kind a local definition proves it carries, or None."""
@@ -8797,14 +8784,13 @@ class Emitter:
         self.context_views_used = set()   # the (register, view) of memory.CONTEXT_VIEWS a value was written through
         self.table_copies_used = set()    # the functions with a copy memory.TYPED_TABLE_COPIES writes as a memcpy
         self.board_link_tables = {}       # memory.BOARD_LINK_TABLES' tables -> their array's member (decompile.py)
+        self.board_links_used = set()     # those of them whose pointers the C reads
         self.ring_records_used = set()    # the functions with a record of a ring memory.STATE_RING_RECORDS names
         self.ring_offset_places = set()   # the functions with a ring's record by a byte offset (STATE_RING_OFFSETS)
         self.ring_offset_stores = set()   # the fields of STATE_RING_OFFSETS with a store proved
         self.ring_offset_evidence = set()  # (field, function): a store taken on the profile's evidence
         self.ring_offset_handbacks = set()  # functions whose handback of a ring's record is left where not written
         self.ring_offset_definitions = set()  # functions with a variable a ring's start plus an offset of it types
-        self.context_element_locals_used = set()    # the functions memory.CONTEXT_ELEMENT_LOCALS types a local of
-        self.board_links_used = set()     # those of them whose pointers the C reads
         self.board_link_walks = {}        # memory.BOARD_LINK_WALKS' kinds -> the array's kind (decompile.py)
         self.board_link_walk_tables = {}  # those kinds -> their tables
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used

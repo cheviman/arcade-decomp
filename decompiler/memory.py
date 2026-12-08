@@ -560,11 +560,6 @@ BOARD_LINK_WALKS = frozenset()
 # game->checkpoint_lamps[seat].timer, not pointer_to(GAME_VARIABLES + screen->index * 4u)->checkpoint_timer. One
 # that no place reaches stops the decompile. Empty: none
 STATE_BLOCK_NUMBERS = frozenset()
-# step 7, views: True: a context register's web of the function's own (a local symbols.txt names, not the
-# register's global) given to a parameter that points at values of a kind STATE_ELEMENT_PARAMS names is a pointer
-# of that kind (update_coins' meter_bits: &game->port_d_outputs[0], not port_d_outputs_ADDRESS then
-# pointer_to(meter_bits) at each call). Empty: a context register never is one
-CONTEXT_ELEMENT_LOCALS = False
 # step 7, views: True: a field of a structure of the state's reached through a number the code made from a pointer
 # the C keeps to it plus a constant, the pointer unchanged on the way (made_places.py), is the field through that
 # pointer (screen->accepted_players[player], not SCREEN(entry_place - 0x300u)->...). False: a view over the number

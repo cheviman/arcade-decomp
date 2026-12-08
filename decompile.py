@@ -2866,9 +2866,6 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STATE_BLOCK_NUMBERS:
         block_numbers.check_used()
     made_places.check_used()
-    if memory.CONTEXT_ELEMENT_LOCALS and not emitter.context_element_locals_used:
-        raise SystemExit("CONTEXT_ELEMENT_LOCALS: no context register's own web is given to a parameter that points "
-                         "at the state's values")
     if pointers.PLACE_MOVES_USED:
         emitter.step7_used.add("BOARD_PLACE_MOVES")
     for option, what in (("BOARD_POINTER_COMPARES", "no two pointers into an array of the board's areas are compared"),
