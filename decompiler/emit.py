@@ -4700,6 +4700,26 @@ class FunctionWriter:
         self.current = writing
         return found.pop() if len(found) == 1 and None not in found else None
 
+    def state_setter(self, assigned, parts):
+        """memory.STATE_OBJECT_SETTERS: host_set_MEMBER(object, pointer) for 'assigned', the store of a pointer's
+        address (address_of(P), the whole value) into a member of struct object the profile names, which a sync
+        follows (object_store_sync); None for any other store."""
+        base_text, _arrow, member = parts
+        prefix, ending = f"{base_text}->{member} = address_of(", ");"
+        if member not in memory.STATE_OBJECT_SETTERS or not assigned.startswith(prefix) \
+                or not assigned.endswith(ending):
+            return None
+        pointer = assigned[len(prefix):-len(ending)]
+        depth = 0
+        for character in pointer:
+            depth += {"(": 1, ")": -1}.get(character, 0)
+            if depth < 0:
+                return None    # (address_of's parenthesis closes before the store's end: more than one value)
+        if depth:
+            return None
+        self.emitter.state_setters.add(member)
+        return f"host_set_{member}({base_text}, {pointer});"
+
     def object_store_sync(self, statement, field, base_text, place):
         """The sync after a store into an object's bytes (not through a ROM field's own name) that covers a slot
         of some family's ROM field: object_sync_field(base, &place), which makes that one slot of the host part
@@ -7789,6 +7809,9 @@ class FunctionWriter:
                             return [assigned, f"object_sync({parts[0]});"]
                         synced = self.object_store_sync(statement, store_field, parts[0], target[0])
                         if synced is not None:
+                            setter = self.state_setter(assigned, parts) if memory.STATE_OBJECT_SETTERS else None
+                            if setter is not None:
+                                return [setter]
                             return [assigned, synced]
                 return [assigned]
             text = self.stored(value, statement.bits)
@@ -9621,6 +9644,7 @@ class Emitter:
         self.object_link_members = {}      # and where each one's, by its kind and offset
         self.host_setters = set()   # the members of struct object a link of a native record is stored into through a
                                     # generated host_set_MEMBER (FunctionWriter.statement; decompile.py writes them)
+        self.state_setters = set()  # and those a link into the state is (memory.STATE_OBJECT_SETTERS)
         self.replaced = {}          # function name -> the macro its definition is written with (BOARD_ORIGINAL):
                                     # something else puts its own in its place (decompile.py, replaced_functions)
         self.trampolines = {}       # entry -> (function, way in) of a function that only jumps to another

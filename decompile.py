@@ -3032,6 +3032,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     made_places.check_linked_copies()
     rom_copies.check_record_copies()
     made_places.check_linked_families()
+    if memory.STATE_OBJECT_SETTERS and not emitter.ram_fields:
+        raise SystemExit("STATE_OBJECT_SETTERS: host_set_MEMBER writes the address as the projection writes a state "
+                         "link's (ram_link_address), which only RAM_FIELDS' links have")
+    for member in sorted(memory.STATE_OBJECT_SETTERS):
+        # (memory.STATE_OBJECT_SETTERS: each member a link into the state goes into, through its host_set_MEMBER)
+        if member in emitter.host_setters:
+            raise SystemExit(f"STATE_OBJECT_SETTERS: {member} takes links of the program's data too "
+                             "(ROM_LINK_RECORDS' host_set_{member})")
+        if member not in emitter.state_setters:
+            raise SystemExit(f"STATE_OBJECT_SETTERS: {member}: no link into the state is stored into it, with the "
+                             "sync of a family's slot after it")
     if pointers.PLACE_MOVES_USED:
         emitter.step7_used.add("BOARD_PLACE_MOVES")
     for option, what in (("BOARD_POINTER_COMPARES", "no two pointers into an array of the board's areas are compared"),
@@ -3334,6 +3345,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             "void object_sync_field(const struct object *object, const void *place);",
         ]
         for member in sorted(emitter.host_setters):
+            declarations.append(f"void host_set_{member}(struct object *object, const void *{member});")
+        for member in sorted(emitter.state_setters):
             declarations.append(f"void host_set_{member}(struct object *object, const void *{member});")
         for family, member, _offset, ctype, _bias in sorted(rom_fields):
             if (family, member) in emitter.rom_overwritten:
@@ -3950,6 +3963,18 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("\t}")
                 proj_block.append("}")
                 proj_block.append("")
+                for member in sorted(emitter.state_setters):
+                    # (a link into the state stored into a member every family has, of an object whose family the
+                    # code does not know: memory.STATE_OBJECT_SETTERS)
+                    proj_block.append(f"/* a link into the state (the pointer the C keeps) into an object's {member}, which every family")
+                    proj_block.append("   has: the address the original holds into the bytes, and the slot of the object's live family")
+                    proj_block.append("   from them (object_sync_field) */")
+                    proj_block.append(f"void host_set_{member}(struct object *object, const void *{member})")
+                    proj_block.append("{")
+                    proj_block.append(f"\tobject->{member} = ram_link_address({member}, 0u);")
+                    proj_block.append(f"\tobject_sync_field(object, &object->{member});")
+                    proj_block.append("}")
+                    proj_block.append("")
                 for member in sorted(emitter.host_setters):
                     # (a link a native record of the program's data holds, stored into a slot of an object whose family
                     # the code picks with it: the object list pairs' data into list_data)

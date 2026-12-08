@@ -679,6 +679,14 @@ TYPED_SLICE_MOVES = False
 # member, in order (vblank_update_mixer: colour_offset_select, then colour_offsets: the bus writes the same values
 # at the same places in the same order). None at all stops the decompile. False: move_halfwords_at
 MEMBER_DEVICE_COPIES = False
+# step 7, views (group 1): members of struct object that are no family's own (every family has them: parent), into
+# which the code stores a link into the state, with the sync of the slot of a family that keeps a link there after
+# it (an object whose family it does not know: the background's objects, started from the data). The C keeps the
+# pointer and stores it through a generated host_set_MEMBER(object, pointer), which writes its address into the
+# bytes and makes that slot of the object's live family again from them (object_sync_field), as host_set_list_data
+# does a link of the program's data. A member no such store goes into stops the decompile. Empty: the address
+# into the bytes, then object_sync_field
+STATE_OBJECT_SETTERS = frozenset()
 # step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
 # names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
 # them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C
