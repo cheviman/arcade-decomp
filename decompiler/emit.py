@@ -737,6 +737,20 @@ class Printer(cprint.Printer):
                 # NAME(ARGS), is an int
                 return cprint.Value(named, cprint.PRIMARY, True,
                                     "int" if "(" in named else "u64" if node.bits == 64 else "u32")
+        if memory.STATE_RECORD_NUMBERS and isinstance(node, ir.Op) and node.name in ("and", "shr") \
+                and id(node) in self.writer.record_numbers():
+            # (a record's address masked in its array's page: its number in the array, memory.STATE_RECORD_NUMBERS)
+            return cprint.Value(self.writer.record_numbers()[id(node)], cprint.BIT_AND, True, "u64")
+        if memory.STATE_POINTER_COMPARES and isinstance(node, ir.Op) and node.name in ("eq", "ne") \
+                and len(node.args) == 2 and all(isinstance(arg, ir.Reg) and arg.bits == pointers.POINTER_BITS
+                                                for arg in node.args):
+            kept = [self.writer.kept_node(arg) for arg in node.args]
+            if None not in kept and kept[0][1] == kept[1][1] and kept[0][1] in pointers.STRUCTS \
+                    and not any(each[0] in self.writer.walks for each in kept):
+                # (two records of one structure: the same record where the same pointer, memory.STATE_POINTER_COMPARES)
+                self.writer.emitter.pointer_compares_used.add(self.writer.function.name)
+                return cprint.Value(f"{kept[0][0]} {'==' if node.name == 'eq' else '!='} {kept[1][0]}",
+                                    cprint.EQUALITY, True, "int")
         if isinstance(node, ir.Op):
             framed = self.window(node)
             if framed is not None:
@@ -3060,6 +3074,178 @@ class FunctionWriter:
         if reaching:
             self.emitter.ring_offset_definitions.add(self.entry)
         return bool(reaching)
+
+    def record_numbers(self):
+        """memory.STATE_RECORD_NUMBERS: {id(node): C} of the record numbers of the function (record_number_text),
+        taken only as the whole value of a register's definition or a store, or one of the two terms of a sum that
+        is (zext, fits and trunc off): the assignment narrows the C's 64-bit difference to its variable."""
+        if not hasattr(self, "_record_numbers"):
+            self._record_numbers = {}
+            for statement in self.ring_statements().values():
+                if not isinstance(statement, (ir.SetReg, ir.Store)):
+                    continue
+                value = statement.value
+                while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc"):
+                    value = value.args[0]
+                candidates = [value]
+                if isinstance(value, ir.Op) and value.name == "add" and len(value.args) == 2:
+                    candidates = list(value.args)
+                for candidate in candidates:
+                    text = self.record_number_text(candidate)
+                    if text is not None:
+                        self._record_numbers[id(candidate)] = text
+            if self._record_numbers:
+                self.emitter.record_numbers_used.add(self.function.name)
+        return self._record_numbers
+
+    def record_number_text(self, node):
+        """memory.STATE_RECORD_NUMBERS: C for 'node' where it is (p + n) & m (or (p & m) >> s, s the record's size's
+        bits), p a pointer the C keeps to a record of an array of the state, n whole records, m a constant 2^k - 1
+        (a multiple of the record's size) or a parameter every call passes such a constant in (Emitter.
+        record_number_masks, checked in decompile.py), the array's address in every block of its owner a multiple
+        of m + 1, and every definition of p that reaches here the owner's shared pointer plus the array's start and
+        whole records, a ring's record of pointers.py's, or p moved by whole records (record_number_base):
+        (p - owner->array + n / size) * size & m, or (p - owner->array) & (m >> s); else None."""
+        if not isinstance(node, ir.Op):
+            return None
+        shift = 0
+        if node.name == "shr":
+            if not isinstance(node.args[1], ir.Const):
+                return None
+            shift, node = node.args[1].value, node.args[0]
+            while isinstance(node, ir.Op) and node.name in ("zext", "fits"):
+                node = node.args[0]    # (the masked value widened, or narrowed where it fits)
+        if not isinstance(node, ir.Op) or node.name != "and" or len(node.args) != 2:
+            return None
+        pointer, mask = node.args
+        narrowed = pointers.POINTER_BITS
+        while isinstance(pointer, ir.Op) and pointer.name == "trunc" and not shift:
+            narrowed, pointer = min(narrowed, pointer.bits), pointer.args[0]    # (cut above the mask: checked below)
+        while isinstance(mask, ir.Op) and mask.name in ("zext", "fits"):
+            mask = mask.args[0]
+        moved = 0
+        if isinstance(pointer, ir.Op) and pointer.name == "add" and len(pointer.args) == 2 \
+                and isinstance(pointer.args[1], ir.Const) and pointer.bits == pointers.POINTER_BITS and not shift:
+            pointer, moved = pointer.args[0], pointers.signed(pointer.args[1].value)
+        if not isinstance(pointer, ir.Reg):
+            return None
+        kept = self.kept_node(pointer)
+        if kept is None or pointer.index in self.context or kept[1] not in pointers.STRUCTS:
+            return None
+        struct, size = kept[1], pointers.STRUCTS[kept[1]]
+        if moved % size or shift and 1 << shift != size:
+            return None
+        if isinstance(mask, ir.Const):
+            if mask.value & (mask.value + 1) or (mask.value + 1) % size:
+                return None
+            mask_text, alignment = f"0x{mask.value:X}u", mask.value + 1
+        elif isinstance(mask, ir.Reg) and not shift and mask.index not in self.context \
+                and set(self.reaching(mask) or ()) == {("entry", mask.index)}:
+            mask_text, alignment = self.register_read(mask)[0], None    # (a parameter: every call's, decompile.py)
+        else:
+            return None
+        bases = self.record_number_base(pointer, struct, frozenset())
+        if not bases or len(bases) != 1:
+            return None
+        owner_index, offset = next(iter(bases))
+        owner = self.kept_pointer(owner_index)
+        if any(isinstance(statement, ir.SetReg) and statement.index == owner_index
+               for statement in self.ring_statements().values()):
+            return None    # (the owner's pointer moved in the function: which block it is at may differ)
+        blocks = [block + record * pointers.STRUCTS[owner] + offset
+                  for block, _member, block_struct, records in memory.STATE_BLOCKS if block_struct == owner
+                  for record in range(records or 0)]
+        if not blocks or (alignment or min(address & -address for address in blocks)) > 1 << narrowed:
+            return None    # (none, or a mask that may reach above the pointer's cut)
+        if alignment is None:
+            # (the largest power of two every block's array is a multiple of: every call's mask must be below it)
+            lowest = min(address & -address for address in blocks)
+            key = (self.entry, mask.index)
+            self.emitter.record_number_masks[key] = min(lowest, self.emitter.record_number_masks.get(key, lowest))
+        elif any(address % alignment for address in blocks):
+            return None
+        difference = f"{kept[0]} - {self.emitter.context_name(owner_index)}->" \
+                     f"{self.emitter.layouts.nested[owner][offset][0]}"
+        if moved:
+            difference += f" {'+' if moved > 0 else '-'} {abs(moved) // size}"
+        if shift:
+            return f"({difference}) & 0x{(mask.value >> shift):X}u"
+        return f"({difference}) * 0x{size:X}u & {mask_text}" if size != 1 else f"({difference}) & {mask_text}"
+
+    def record_number_calls(self):
+        """memory.STATE_RECORD_NUMBERS: {(callee, register): [(this function, the constant passed or None)]} for this
+        function's calls of one whose parameter in that register masks a record's number (Emitter.
+        record_number_masks): the constant every definition of the register that reaches the call sets."""
+        found = {}
+        for statement in self.ring_statements().values():
+            if not isinstance(statement, (ir.Call, ir.TailCall)) or getattr(statement, "target", None) is None:
+                continue
+            target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+            for callee, index in self.emitter.record_number_masks:
+                if callee != target:
+                    continue
+                values = set()
+                for reach in self.vars.implicit.get((id(statement), index)) or ():
+                    definition = self.ring_statements().get(reach[1]) if reach[0] == "def" else None
+                    value = definition.value if isinstance(definition, ir.SetReg) else None
+                    while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc"):
+                        value = value.args[0]
+                    values.add(value.value if isinstance(value, ir.Const) else None)
+                found.setdefault((target, index), []).append(
+                    (self.function.name, values.pop() if len(values) == 1 else None))
+        return found
+
+    def record_number_base(self, node, struct, seen):
+        """memory.STATE_RECORD_NUMBERS: {(owner's register, array's offset)} of the arrays of records of 'struct'
+        the definitions of register read 'node' that reach it leave it at: the owner's pointer the program shares
+        (a register of the context the C keeps a pointer in) plus the array's start and whole records (from the
+        one before the first to the last), a copy, or the pointer moved by whole records; one in 'seen' is being
+        proved (a loop's step: taken). None where any is another."""
+        size = pointers.STRUCTS[struct]
+        found = set()
+        for reach in self.reaching(node) or ():
+            if reach in seen:
+                continue
+            definition = self.ring_statements().get(reach[1]) if reach[0] == "def" else None
+            if not isinstance(definition, ir.SetReg) or definition.index != node.index:
+                return None
+            value = definition.value
+            while isinstance(value, ir.Op) and value.name in ("zext", "fits", "trunc") and value.bits >= 32:
+                value = value.args[0]
+            if struct in pointers.RINGS and self.ring_definitions().get(id(definition.value)) == struct:
+                # (a ring's record of pointers.py's: the ring's owner's shared pointer plus its start and an offset)
+                ring_owner, start, _count = pointers.RINGS[struct]
+                owners = {each.index for each in ir.walk(definition.value)
+                          if isinstance(each, ir.Reg) and self.kept_pointer(each.index) == ring_owner}
+                if len(owners) != 1:
+                    return None
+                found.add((owners.pop(), start))
+                continue
+            if isinstance(value, ir.Reg):
+                base, step = value, 0
+            elif isinstance(value, ir.Op) and value.name == "add" and len(value.args) == 2 \
+                    and isinstance(value.args[0], ir.Reg) and isinstance(value.args[1], ir.Const) \
+                    and value.bits == pointers.POINTER_BITS:
+                base, step = value.args[0], pointers.signed(value.args[1].value)
+            else:
+                return None
+            owner = self.kept_pointer(base.index)
+            if owner is not None and owner != struct:
+                members = [offset for offset, (_name, inner, count) in
+                           self.emitter.layouts.nested.get(owner, {}).items()
+                           if inner == struct and count and offset - size <= step < offset + count * size
+                           and (step - offset) % size == 0]
+                if len(members) != 1:
+                    return None
+                found.add((base.index, members[0]))
+                continue
+            if base.index in self.context or step % size:
+                return None
+            inner = self.record_number_base(base, struct, seen | {reach})
+            if inner is None:
+                return None
+            found |= inner
+        return found
 
     def ring_statements(self):
         """{id: statement} of the function's statements and block ends."""
@@ -9216,6 +9402,9 @@ class Emitter:
         self.ring_walk_entries = set()    # (function, register): a parameter taken as a record inside its ring
         self.ring_shifts_used = set()     # functions with a ring's record moved as memory.STATE_RING_SHIFTS has it
         self.ring_evidence_places = set()  # functions with a ring's record by an offset the evidence takes
+        self.record_numbers_used = set()  # functions with a record's number in its array (memory.STATE_RECORD_NUMBERS)
+        self.record_number_masks = {}     # (function, register): a parameter masking one, below this alignment
+        self.pointer_compares_used = set()  # functions comparing two records as pointers (STATE_POINTER_COMPARES)
         self.board_link_walks = {}        # memory.BOARD_LINK_WALKS' kinds -> the array's kind (decompile.py)
         self.board_link_walk_tables = {}  # those kinds -> their tables
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used

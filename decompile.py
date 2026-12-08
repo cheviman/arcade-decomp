@@ -2867,6 +2867,23 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  f"record inside its ring, which {failed[0] if failed else 'no call'} does not pass")
         if not emitter.ring_walks_used:
             raise SystemExit("STATE_RING_WALKS: no record of a ring is proved inside it by a walk of it")
+    if memory.STATE_POINTER_COMPARES and not emitter.pointer_compares_used:
+        raise SystemExit("STATE_POINTER_COMPARES: no two pointers to records of one structure are compared")
+    if memory.STATE_RECORD_NUMBERS and not emitter.record_numbers_used:
+        raise SystemExit("STATE_RECORD_NUMBERS: no record's address masked in a page its array starts at")
+    if memory.STATE_RECORD_NUMBERS:
+        # (a record's number masked by a parameter: every call passes a constant 2^n - 1 below the array's alignment)
+        passed = {}
+        for entry in texts:
+            for key, values in writers[entry].record_number_calls().items():
+                passed.setdefault(key, []).extend(values)
+        for (entry, index), alignment in sorted(emitter.record_number_masks.items()):
+            failed = [caller for caller, value in passed.get((entry, index), ())
+                      if value is None or value & (value + 1) or value >= alignment]
+            if failed or not passed.get((entry, index)):
+                raise SystemExit(f"STATE_RECORD_NUMBERS: {emitter.names.get(entry, hex(entry))}: R{index} masks a "
+                                 f"record's number, which {failed[0] if failed else 'no call'} does not pass as a "
+                                 f"constant 2^n - 1 below 0x{alignment:X}")
     if memory.STATE_RING_EVIDENCE_PLACES and not emitter.ring_evidence_places:
         raise SystemExit("STATE_RING_EVIDENCE_PLACES: no pointer to a ring's first record is moved by an offset the "
                          "function stores on the profile's evidence")

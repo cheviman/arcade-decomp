@@ -565,6 +565,15 @@ STATE_RING_SHIFTS = {}
 # STATE_RING_OFFSETS' whose stores there the profile's evidence takes is the record by that offset
 # (&screen->road_segments[grid_segment / 0x20u], not pointer_to(LINKED(address_of(start_record), ...))). False: none
 STATE_RING_EVIDENCE_PLACES = False
+# step 7, ring (third round): True: the address of a record of an array of the state masked within a page the array
+# starts at in every block of its owner (and that shifted right by the record's size's bits) is the record's number
+# in the array ((view_record - screen->projected_segments) * 0x10u & 0xFFFu, not address_of(view_record) & 0xFFFu),
+# where every definition of the pointer is the owner's shared pointer plus the array's start and whole records, or
+# the pointer moved by whole records; only as a register's whole value or a term of a sum that is. False: none
+STATE_RECORD_NUMBERS = False
+# step 7, ring (third round): True: two pointers the C keeps to records of one structure of the state compared for
+# equality are compared as pointers (ahead_race != race, not address_of(ahead_race) != address_of(race)). False: none
+STATE_POINTER_COMPARES = False
 # step 7, cells: elements kinds of 16-bit values every table of which is one of BOARD_LINK_TABLES, which the code walks
 # with a pointer (OutRunners' test_mode_cells: the bars' cells): a pointer of the kind points into the loader's array
 # of pointers (uint16_t *const *bar_cells), and a value read through it is the pointer to the board's value, where the
