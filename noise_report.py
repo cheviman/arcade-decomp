@@ -24,7 +24,9 @@ one access, as the original's one instruction does (AS/AT, a table read at anoth
 of a value changed in place, the rest of it kept, as a byte or halfword instruction on a wider value does
 (x = (x & ~0xFFu) | ..., or a pointer moved within its 64 KB page, (p & ~0xFFFFu) | (uint16_t)(p + d)).
 A partial write that puts a part of one value into another ((y & ~0xFFu) | x) is a leftover in both
-measures (mixed_partial_writes). Memory reached through an address the code works out is faithful only in
+measures (mixed_partial_writes). Where the game's profile says so (PARTIAL_WRITE_HALVES), partial_writes counts too
+a register's two halves the C keeps as one value: two variables joined into one (lo | (uint32_t)hi << 16) and a
+value's halves swapped in place ((x << 16) | (x >> 16)). Memory reached through an address the code works out is faithful only in
 the routines the game's profile lists as working on memory by its address, whatever is there
 (game_profile.MEMORY_ROUTINES: a memory test, a checksum, a copy), each with why. The README explains
 each of those.
@@ -61,6 +63,9 @@ MEMORY_ROUTINES = getattr(game_profile, "MEMORY_ROUTINES", {})
 # function of the sound program -> why its accesses through the Z80's bus are as written (nothing calls it); refused
 # where something calls it, or it is in no file of src/sound, or it reaches nothing through the bus
 SOUND_BUS_ROUTINES = getattr(game_profile, "SOUND_BUS_ROUTINES", {})
+# partial_writes' definition: off, the partial writes of a variable ((x & ~0xFFFFu) | ...); on, a register's two
+# halves kept as one value too (HALVES)
+PARTIAL_WRITE_HALVES = getattr(game_profile, "PARTIAL_WRITE_HALVES", False)
 BASELINE = ROOT / "tools" / "noise_baseline.txt"
 UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
 
@@ -154,7 +159,9 @@ INFORMATION = {
     "functions": "functions",
     "lines": "lines of C",
     "casts": "casts",
-    "partial_writes": "partial writes of a variable ((x & ~0xFFFFu) | ...)",
+    "partial_writes": "partial writes of a variable ((x & ~0xFFFFu) | ...)" + (
+        ", and a register's two halves kept as one value (lo | (uint32_t)hi << 16 of two variables, (x << 16) | "
+        "(x >> 16))" if PARTIAL_WRITE_HALVES else ""),
     "mixed_partial_writes": "of those, the ones that put a part of one value into another ((y & ~0xFFu) | x)",
     "board_registers": "reads and writes of a device of the board through the bus, at an address the code works "
                        "out (io_read8...), and a register's address taken (device_address)",
@@ -219,6 +226,8 @@ def count(paths):
                     counts["copy_backs"] += end - index
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
             counts["partial_writes"] += len(re.findall(r"& ~0xF+u\) \|", line))
+            if PARTIAL_WRITE_HALVES:
+                counts["partial_writes"] += len(HALVES.findall(line))
             if PARTIAL_WRITE.search(line) and not in_place(line):
                 counts["mixed_partial_writes"] += 1
             counts["board_registers"] += len(re.findall(r"\b(?:io_(?:read|write)\d+|device_address)\(", line))
@@ -226,6 +235,9 @@ def count(paths):
 
 
 PARTIAL_WRITE = re.compile(r"& ~0xF+u\) \|")
+# a register's two halves kept as one value (PARTIAL_WRITE_HALVES): two variables joined, a value's halves swapped
+HALVES = re.compile(r"(?:^|(?<=[\s(=]))\w+ \| \(\(uint32_t\)\w+ << 16u?\)(?![\w\[.-])"
+                    r"|\((\w+) << 16u?\) \| \(\1 >> 16u?\)")
 # one partial write: the value whose other parts it keeps, (VALUE & ~0xFFu) |
 PARTIAL_OCCURRENCE = re.compile(r"\(((?:[^()]|\([^()]*\))+?) & ~0xF+u\) \|")
 
