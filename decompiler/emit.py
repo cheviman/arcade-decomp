@@ -551,6 +551,17 @@ class Names:
         """The same, for cprint's signed comparisons of a link with 0 (0 < link: link != NULL)."""
         return self.link_pointer(node)
 
+    def board_member_zero(self, left, right):
+        """The C of a native record's member that holds a pointer into an array of the board's areas
+        (memory.BOARD_LINK_MEMBERS) when one side of a comparison reads it and the other is 0 (none: NULL), or None."""
+        for one, other in ((left, right), (right, left)):
+            while isinstance(one, ir.Op) and one.name in ("zext", "fits"):
+                one = one.args[0]
+            found = self.writer.board_member(one) if isinstance(other, ir.Const) and other.value == 0 else None
+            if found is not None:
+                return found[1]
+        return None
+
     def link_not_negative(self, node):
         """The same for 0 <= a link, or how far back its walk goes (FunctionWriter.back_link; none of them 0)."""
         kept = self.writer.kept_node(node) if self.writer.back_link(node) is not None else None
@@ -607,6 +618,10 @@ class Names:
                 isinstance(self.writer.current, ir.SetTemp) and self.writer.current.value is load
                 and memory.ROM_TEMPS and self.writer.temp_kind(self.writer.current.temp) is not None):
             raise SystemExit(f"BOARD_LINK_WALKS: {self.writer.function.name}: {found[0]} read as a number")
+        if found is not None and self.writer.board_member(load) is not None:
+            raise SystemExit(f"BOARD_LINK_MEMBERS: {self.writer.function.name}: {found[0]} read as a number")
+        if found is not None and self.writer.board_step_member(load) is not None:
+            raise SystemExit(f"BOARD_STEP_MEMBERS: {self.writer.function.name}: {found[0]} read as a number of bytes")
         table = self.writer.link_table_of(found[0]) if found is not None else None
         if table is not None:
             pair = (self.writer.function.name, table)
@@ -4616,6 +4631,9 @@ class FunctionWriter:
         walked = self.board_link_walked(bare, struct)
         if walked is not None:
             return walked
+        held = self.board_member(bare)
+        if held is not None and held[0] == member:
+            return held[1]
         if not isinstance(bare, ir.Const):
             return f"ARRAY_LINK({memory.block_owner(start)}->{member}, {self.expr(low)})"
         address = (start & 0xFFFF0000) | (bare.value & 0xFFFF)
@@ -4637,6 +4655,50 @@ class FunctionWriter:
         self.emitter.board_links_used.update(self.emitter.board_link_walk_tables[kind])
         return self.memory(node.address, node.bits, id(node))[0]
 
+    def board_member(self, node):
+        """(the array's member, C) of the member of a native record that holds a pointer into an array of the board's
+        areas (memory.BOARD_LINK_MEMBERS) that the 16-bit load 'node' reads whole (text_layer, output->cell); None for
+        any other node."""
+        if not memory.BOARD_LINK_MEMBERS or not isinstance(node, ir.Load) or node.bits != 16:
+            return None
+        field = self.fields.get(id(node))
+        if field is None:
+            return None
+        for _name, offset, what, detail, _count in self.emitter.link_records.get(field[0], ()):
+            if what == "board" and offset == field[1]:
+                place = self.memory(node.address, node.bits, id(node))
+                return (detail[0], place[0]) if place is not None else None
+        return None
+
+    def board_step_member(self, node):
+        """(the array's member, C) of the member of a native record that holds a number of values of an array of the
+        board's areas (memory.BOARD_STEP_MEMBERS) that the 32-bit load 'node' reads whole (text_layer,
+        digit_step->cell_step); None for any other node."""
+        if not memory.BOARD_STEP_MEMBERS or not isinstance(node, ir.Load) or node.bits != 32:
+            return None
+        field = self.fields.get(id(node))
+        if field is None:
+            return None
+        for _name, offset, what, detail, _count in self.emitter.link_records.get(field[0], ()):
+            if what == "step" and offset == field[1]:
+                place = self.memory(node.address, node.bits, id(node))
+                return (detail[0], place[0]) if place is not None else None
+        return None
+
+    def board_member_step(self, node, struct):
+        """C for a pointer the C keeps into an array of the board's areas of kind 'struct' moved by a member of a native
+        record that holds the number of its values the original moves it by in bytes (memory.BOARD_STEP_MEMBERS):
+        cell + digit_step->cell_step; None for any other value."""
+        if not memory.BOARD_STEP_MEMBERS:
+            return None
+        for left, right in (node.args, node.args[::-1]):
+            found = self.board_step_member(right)
+            kept = self.kept_node(left) if found is not None else None
+            if kept is not None and kept[1] == struct and any(
+                    member == found[0] and kind == struct for _start, member, kind, _count in memory.board_arrays()):
+                return f"{kept[0]} + {found[1]}"
+        return None
+
     def board_link_load(self, node):
         """The kind of memory.BOARD_LINK_WALKS of the pointer the 16-bit load 'node' reads through, a pointer the C keeps
         of that kind at a value's start; None for any other node."""
@@ -4657,6 +4719,9 @@ class FunctionWriter:
         if struct not in memory.array_kinds() or not isinstance(node, ir.Op) or node.name != "add" \
                 or node.bits != pointers.POINTER_BITS:
             return None
+        stepped = self.board_member_step(node, struct)
+        if stepped is not None:
+            return stepped
         size = memory.element_bytes(struct)
         left, right = node.args
         count = None

@@ -1717,6 +1717,41 @@ def board_link_walked(known):
     return {name for name, kind in known.record_tables.values() if kind in memory.BOARD_LINK_WALKS}
 
 
+def board_link_member(emitter, kind, name, offset, bits, signed, count, target):
+    """The member of a native record (memory.ROM_LINK_RECORDS) that member 'name' of 'kind' is when it is one of
+    memory.BOARD_LINK_MEMBERS: (name, offset, "board", (the array's member, its page's high half, the C type of a
+    pointer to its values), None); or one of memory.BOARD_STEP_MEMBERS: (name, offset, "step", (the array's member,
+    the bytes of one of its values), None); None for any other."""
+    member = memory.BOARD_LINK_MEMBERS.get(f"{kind}.{name}")
+    step = memory.BOARD_STEP_MEMBERS.get(f"{kind}.{name}")
+    if member is None and step is None:
+        return None
+    arrays = [(start, each, number) for start, array, each, number in memory.board_arrays() if array in (member, step)]
+    if step is not None:
+        if member is not None or bits != 32 or signed or count is not None or target is not None \
+                or kind in variants.RECORDS or len(arrays) != 1 or memory.half_kind(arrays[0][1]):
+            raise SystemExit(f"BOARD_STEP_MEMBERS: {kind}.{name}: no single unsigned 32-bit number of a record of one "
+                             "size, of bytes of values of an array of the board's areas")
+        return name, offset, "step", (step, memory.element_bytes(arrays[0][1])), None
+    if bits != 16 or count is not None or target is not None or kind in variants.RECORDS or len(arrays) != 1 \
+            or memory.element_bytes(arrays[0][1]) != 2 \
+            or arrays[0][0] >> 16 != (arrays[0][0] + 2 * arrays[0][2] - 1) >> 16:
+        raise SystemExit(f"BOARD_LINK_MEMBERS: {kind}.{name}: no single 16-bit value of a record of one size that "
+                         "holds links into an array of halfwords of the board's areas in one page")
+    start, each, _number = arrays[0]
+    return name, offset, "board", (member, start & 0xFFFF0000, emitter.pointer_ctype(each)), None
+
+
+def board_link_members_taken(emitter):
+    """Stops the decompile where an entry of memory.BOARD_LINK_MEMBERS or BOARD_STEP_MEMBERS is no member of a native
+    record's."""
+    for option, what in (("BOARD_LINK_MEMBERS", "board"), ("BOARD_STEP_MEMBERS", "step")):
+        for entry in sorted(getattr(memory, option)):
+            kind, _dot, name = entry.partition(".")
+            if not any(member[0] == name and member[2] == what for member in emitter.link_records.get(kind, ())):
+                raise SystemExit(f"{option}: {entry} is no member of a kind of ROM_LINK_RECORDS")
+
+
 def board_link_walks(emitter, known):
     """memory.BOARD_LINK_WALKS: each kind -> the kind of the board's array its tables' pointers point into
     (Emitter.board_link_walks), each kind's tables (board_link_walk_tables); a kind of other values, or with a table
@@ -2511,6 +2546,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     raise SystemExit(f"DEVICE_FIELDS: {kind}.{name} is no single 32-bit value of a record of one size")
                 members.append((name, offset, "device", None, None))
                 continue
+            board = board_link_member(emitter, kind, name, offset, bits, signed, count, target)
+            if board is not None:
+                members.append(board)
+                continue
             taken = memory.ROM_OBJECT_LINKS.get(f"{kind}.{name}")
             if taken is not None:
                 # (the link an object takes from it, as its function's family keeps it: beside the number, or alone)
@@ -2585,6 +2624,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 raise SystemExit(f"ROM_OBJECT_LINKS: {kind}'s {name} is not beside its record's one function")
         emitter.link_records[kind] = members
         pointers.LINK_RECORDS[kind] = members
+    board_link_members_taken(emitter)
     emitter.device_fields, emitter.device_tables = {}, set()
     if memory.DEVICE_FIELDS and not (memory.DEVICE_PLACES and memory.DEVICES):
         raise SystemExit("DEVICE_FIELDS: the C keeps a device's place only with DEVICE_PLACES and DEVICES")

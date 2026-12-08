@@ -572,6 +572,21 @@ STATE_RING_EVIDENCE_PLACES = False
 # range_cell_a; not ARRAY_LINK(video->text_layer, ...)); a value read through it as a number stops the decompile.
 # Empty: none
 BOARD_LINK_WALKS = frozenset()
+# step 7, cells (second round): "KIND.MEMBER" of a kind of ROM_LINK_RECORDS, a 16-bit member that holds the low half
+# of the address of a value of an array of the board's areas in one 64 KB page, or 0 for none (OutRunners'
+# output_test_output.cell: a 0 ends the output test's list) -> that array's member ("text_layer"): the loader puts the
+# pointer to the value there (board(page | value), ROM_MEMBER_BOARD; NULL for 0), the C reads it where the original
+# puts the page's high half to it (cell = output->cell, not ARRAY_LINK(video->text_layer, output->cell)) and tests it
+# for NULL where the original tests the number for 0; any other read of it as a number stops the decompile.
+# Empty: none
+BOARD_LINK_MEMBERS = {}
+# step 7, cells (second round): "KIND.MEMBER" of a kind of ROM_LINK_RECORDS, an unsigned 32-bit member that holds a
+# number of bytes the code moves a pointer into an array of the board's areas by (OutRunners' time_digit_step.cell_step:
+# the cells to a time's next digit, 2 bytes each) -> that array's member ("text_layer"): the loader puts the number of
+# values there (ROM_MEMBER_BOARD_STEP; the assets do not load where one is no whole number of values), and the C moves
+# the pointer by it (cell += digit_step->cell_step, not cell = pointer_to(address_of(cell) + digit_step->cell_step));
+# any other read of it as a number stops the decompile. Empty: none
+BOARD_STEP_MEMBERS = {}
 # step 7, views: the arrays of records of STATE_BLOCKS (their members) a variable reaches by a record's number as
 # block_numbers.py reaches BOARD_BLOCKS': the number shifted by the record's size kept in a variable of its own,
 # or that plus a constant (a base the places add the rest of the array's address to: a screen's lamps,
@@ -1943,6 +1958,18 @@ def record_kinds(links, tables, prefix):
             if what == "inside":
                 rows += [f"\t{{ 0x{at:02X}u, offsetof(struct {kind}, {path}), ROM_MEMBER_VALUE, {bits // 8}u, 1u, "
                          "ROM_RECORD_NONE }," for path, at, bits in detail[1]]
+                continue
+            if what == "board":
+                # (a link into an array of the board's areas: the loader puts the pointer there, NULL for 0, by the
+                # page's high half, BOARD_LINK_MEMBERS)
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BOARD, 2u, 1u, ROM_RECORD_NONE, 0u, "
+                            f"0x{detail[1]:08X}u }},")
+                continue
+            if what == "step":
+                # (a number of bytes of an array's values: the loader puts the number of values there,
+                # BOARD_STEP_MEMBERS)
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BOARD_STEP, 4u, 1u, ROM_RECORD_NONE, 0u, 0u, "
+                            f"{detail[1]}u }},")
                 continue
             if what in ("closed", "word", "top", "object", "self"):
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, {special_member(members, what, detail, kind_name)}"
