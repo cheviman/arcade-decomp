@@ -8,6 +8,7 @@ the record by it (shared->screen_sound_pages[sound_page].engine_revs): the defin
 shift (definition), and the places print as the record's (record, place)."""
 from v60 import ir
 
+from . import cprint
 from . import memory
 from . import pointers
 from .state_tables import sum_parts
@@ -17,7 +18,7 @@ def _blocks():
     """{record size: [(start, member, struct, count)]} of BOARD_BLOCKS' arrays (more than one record)."""
     found = {}
     for start, member, struct, count in memory.all_blocks():
-        if (start, member, struct, count) not in memory.BOARD_BLOCKS:
+        if (start, member, struct, count) not in memory.BOARD_BLOCKS and member not in memory.STATE_BLOCK_NUMBERS:
             continue
         size = pointers.STRUCTS.get(struct, 0) if struct is not None else 0
         if size and count > 1 and size & (size - 1) == 0:
@@ -32,6 +33,20 @@ def _shifted(value):
     if isinstance(value, ir.Op) and value.name == "shl" and isinstance(value.args[1], ir.Const):
         return value.args[0], value.args[1].value
     return None
+
+
+def _based(value):
+    """memory.STATE_BLOCK_NUMBERS: (the number, the shift, the constant) of a value that is a constant plus a number
+    shifted left by a constant (or multiplied by a power of two), or None."""
+    parts = sum_parts(value)
+    if parts is None:
+        return None
+    term = parts[1]
+    if isinstance(term, ir.Op) and term.name == "mul" and isinstance(term.args[1], ir.Const) \
+            and term.args[1].value & 0xFFFFFFFF and not term.args[1].value & (term.args[1].value - 1):
+        return term.args[0], (term.args[1].value & 0xFFFFFFFF).bit_length() - 1, parts[0]
+    found = _shifted(term)
+    return (found[0], found[1], parts[0]) if found is not None else None
 
 
 def _block_at(blocks, constant, shift):
@@ -60,10 +75,15 @@ def _fits(largest, shift, bits):
     return largest is not None and largest << shift < 1 << bits
 
 
+def _statements(block):
+    """A block's statements, and its end with memory.STATE_BLOCK_NUMBERS (a condition reads a record's field too)."""
+    return block.statements + ([block.end] if memory.STATE_BLOCK_NUMBERS and block.end is not None else [])
+
+
 def _addresses(function):
     """Every address the function reads or writes memory at: the loads' anywhere, the stores'."""
     for block in function.blocks.values():
-        for statement in block.statements:
+        for statement in _statements(block):
             if isinstance(statement, ir.Store):
                 yield statement.address
             for expression in ir.statement_expressions(statement):
@@ -80,7 +100,7 @@ def numbers(writer):
     if not hasattr(writer, "vars"):
         return {}, {}    # (before the function's variables are known: nothing yet, and nothing kept)
     writer._block_numbers = ({}, {})
-    blocks = _blocks() if memory.BOARD_BLOCKS else {}
+    blocks = _blocks() if memory.BOARD_BLOCKS or memory.STATE_BLOCK_NUMBERS else {}
     if not blocks:
         return writer._block_numbers
     definitions = {}
@@ -88,6 +108,9 @@ def numbers(writer):
         for statement in block.statements:
             if isinstance(statement, ir.SetReg) and statement.index not in writer.context:
                 found = _shifted(statement.value)
+                found = found + (0,) if found is not None else None
+                if found is None and memory.STATE_BLOCK_NUMBERS:
+                    found = _based(statement.value)
                 if found is not None and (1 << found[1]) in blocks:
                     definitions[id(statement)] = found
     if not definitions:
@@ -100,7 +123,7 @@ def numbers(writer):
             places[id(found[0])] = (parts[0], found[1])
     reads = {}     # id(register read) -> its definitions, for every read any of them reaches
     for block in writer.function.blocks.values():
-        for statement in block.statements:
+        for statement in _statements(block):
             for expression in ir.statement_expressions(statement):
                 for node in ir.walk(expression):
                     if isinstance(node, ir.Reg):
@@ -119,9 +142,12 @@ def numbers(writer):
     while changed:
         changed = False
         for read, (reached, only_definitions) in reads.items():
-            shifts = {good[definition][1] for definition in reached if definition in good}
+            shifts = {good[definition][1:] for definition in reached if definition in good}
             place = places.get(read)
-            array = _block_at(blocks, place[0], next(iter(shifts))) if place is not None and len(shifts) == 1 else None
+            array = _block_at(blocks, (place[0] + next(iter(shifts))[1]) & 0xFFFFFFFF, next(iter(shifts))[0]) \
+                if place is not None and len(shifts) == 1 else None
+            if array is not None and next(iter(shifts))[1] and array[1] not in memory.STATE_BLOCK_NUMBERS:
+                array = None    # (a constant added to the number: STATE_BLOCK_NUMBERS' arrays only)
             fits = place is not None and (place[1] is None or all(
                 _fits(writer.largest(good[definition][0]), good[definition][1], place[1])
                 for definition in reached if definition in good))
@@ -133,7 +159,11 @@ def numbers(writer):
     arrays = {}
     for read, (reached, _only) in reads.items():
         if reached <= set(good):
-            arrays[read] = _block_at(blocks, places[read][0], good[next(iter(reached))][1])
+            _number, shift, base = good[next(iter(reached))]
+            arrays[read] = _block_at(blocks, (places[read][0] + base) & 0xFFFFFFFF, shift)
+            arrays[read] = arrays[read] + (base,) if arrays[read] is not None else None
+            if arrays[read] is not None and arrays[read][1] in memory.STATE_BLOCK_NUMBERS:
+                USED.add(arrays[read][1])
     writer._block_numbers = (good, arrays)
     return writer._block_numbers
 
@@ -150,7 +180,7 @@ def record(writer, node, struct):
     parts = sum_parts(node)
     found = _register(parts[1]) if parts is not None else None
     array = numbers(writer)[1].get(id(found[0])) if found is not None else None
-    if array is None or array[2] != struct or parts[0] != array[0]:
+    if array is None or array[2] != struct or (parts[0] + array[4]) & 0xFFFFFFFF != array[0]:
         return None
     return f"&{memory.block_owner(array[0])}->{array[1]}[{number_text(writer, found[0])}]"
 
@@ -162,13 +192,91 @@ def place(writer, address, bits):
     found = _register(parts[1]) if parts is not None else None
     array = numbers(writer)[1].get(id(found[0])) if found is not None else None
     if array is None:
-        return None
-    start, member, struct, _count = array
+        return counted_place(writer, parts, bits) if memory.STATE_BLOCK_NUMBERS and parts is not None else None
+    start, member, struct, _count, base = array
     prefix = f"{memory.block_owner(start)}->{member}[{number_text(writer, found[0])}]."
-    found = writer.layout_lvalue(struct, parts[0] - start, bits // 8, prefix)
+    offset = ((parts[0] + base) & 0xFFFFFFFF) - start
+    found = writer.layout_lvalue(struct, offset, bits // 8, prefix)
+    if (found is None or found[1][0] != "scalar" or found[1][1] != bits) and member in memory.STATE_BLOCK_NUMBERS \
+            and tiling(writer, address, bits) is not None:
+        # (wider than the field there, over the fields after it: that field's part access, which split_store
+        # writes as each field's)
+        width = writer.emitter.layouts.fields[struct][offset]
+        first = writer.layout_lvalue(struct, offset, width // 8, prefix)
+        return cprint.part(bits, first[0], 0, width, first[1][2]), False, True
     if found is None or found[1][0] != "scalar" or found[1][1] != bits:
         return None
     return found[0], found[1][2], True
+
+
+def _low_zeros(writer, node, seen):
+    """How many low bits of 'node' are 0 by its own expression: a product by a power of two (a cut to 8 or 16 bits
+    keeps them), a register every definition of which reaching it is one."""
+    while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc"):
+        node = node.args[0]
+    if isinstance(node, ir.Op) and node.name in ("mul", "shl") and isinstance(node.args[1], ir.Const):
+        factor = node.args[1].value & 0xFFFFFFFF
+        own = (factor & -factor).bit_length() - 1 if node.name == "mul" and factor else factor
+        return own + _low_zeros(writer, node.args[0], seen)
+    if isinstance(node, ir.Reg):
+        definitions = writer.vars.uses.get(id(node))
+        if not definitions or any(definition[0] != "def" for definition in definitions):
+            return 0
+        found = []
+        for definition in definitions:
+            statement = writer.vars.statement_of(definition[1])
+            if not isinstance(statement, ir.SetReg) or definition in seen:
+                return 0
+            found.append(_low_zeros(writer, statement.value, seen | {definition}))
+        return min(found)
+    return 0
+
+
+def counted_place(writer, parts, bits):
+    """(text, signed, True) for the value of 'bits' at an array of memory.STATE_BLOCK_NUMBERS' address plus a byte
+    count the code works out that is a multiple of the record's size by its own expression ('parts': sum_parts'):
+    game->checkpoint_lamps[screen_index / 4u].state; None for any other."""
+    constant, count = parts
+    for start, member, struct, number in memory.STATE_BLOCKS:
+        size = pointers.STRUCTS.get(struct, 0) if struct is not None else 0
+        if member not in memory.STATE_BLOCK_NUMBERS or not size or not start <= constant < start + size:
+            continue
+        if _low_zeros(writer, count, frozenset()) < size.bit_length() - 1 or size & (size - 1):
+            return None
+        index = ir.op("udiv", (count, ir.Const(size, count.bits)), count.bits)
+        prefix = f"{memory.block_owner(start)}->{member}[{writer.expr(index)}]."
+        found = writer.layout_lvalue(struct, constant - start, bits // 8, prefix)
+        if found is None or found[1][0] != "scalar" or found[1][1] != bits:
+            return None
+        USED.add(member)
+        return found[0], found[1][2], True
+    return None
+
+
+def tiling(writer, address, bits):
+    """[(byte in the access, bits, C)] of the fields of a record of an array of memory.STATE_BLOCK_NUMBERS an access
+    of 'bits' at 'address' covers exactly, one after the other, where 'address' is the array's address and a place
+    in its first record plus a variable that holds a record's number (writer.tiling's); None for any other."""
+    parts = sum_parts(address)
+    found = _register(parts[1]) if parts is not None else None
+    array = numbers(writer)[1].get(id(found[0])) if found is not None else None
+    if array is None or array[1] not in memory.STATE_BLOCK_NUMBERS:
+        return None
+    start, member, struct, _count, base = array
+    prefix = f"{memory.block_owner(start)}->{member}[{number_text(writer, found[0])}]."
+    offset = ((parts[0] + base) & 0xFFFFFFFF) - start
+    pieces, position = [], offset
+    while position < offset + bits // 8:
+        width = writer.emitter.layouts.fields.get(struct, {}).get(position)
+        if width is None or position + width // 8 > offset + bits // 8:
+            return None
+        piece = writer.layout_lvalue(struct, position, width // 8, prefix)
+        if piece is None or piece[1][0] != "scalar" or piece[1][1] != width:
+            return None
+        writer.signed_pieces[piece[0]] = piece[1][2]
+        pieces.append((position - offset, width, piece[0]))
+        position += width // 8
+    return pieces if len(pieces) > 1 else None
 
 
 def number_text(writer, node):
@@ -189,3 +297,18 @@ def read(writer, node):
     if id(node) in numbers(writer)[1]:
         raise SystemExit(f"BOARD_BLOCKS: {writer.function.name}: a variable that holds a record's number is read "
                          f"as something else than a place of its records")
+
+
+USED = set()    # (the arrays of memory.STATE_BLOCK_NUMBERS a place reaches)
+
+
+def check_used():
+    """Stops where an array of memory.STATE_BLOCK_NUMBERS is no array of records of STATE_BLOCKS, or no place
+    reaches one by its number."""
+    arrays = {member for _start, member, struct, count in memory.STATE_BLOCKS
+              if struct is not None and count > 1 and struct in pointers.STRUCTS}
+    for member in sorted(memory.STATE_BLOCK_NUMBERS):
+        if member not in arrays:
+            raise SystemExit(f"STATE_BLOCK_NUMBERS: {member} is no array of records of the state's blocks")
+        if member not in USED:
+            raise SystemExit(f"STATE_BLOCK_NUMBERS: no variable reaches a record of {member} by its number")

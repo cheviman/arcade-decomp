@@ -67,6 +67,8 @@ from decompiler import ranges  # noqa: E402
 from decompiler import rom_copies  # noqa: E402
 from decompiler import signatures  # noqa: E402
 from decompiler import state_tables  # noqa: E402
+from decompiler import block_numbers  # noqa: E402
+from decompiler import made_places  # noqa: E402
 from decompiler import structure  # noqa: E402
 from decompiler import stack  # noqa: E402
 from decompiler import table_places  # noqa: E402
@@ -2776,6 +2778,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("BOARD_ARRAY_PARTS: no access of another width than its values' to an array of halfwords "
                          "of the board's areas is written as its values")
     state_tables.check_used(emitter)
+    if memory.STATE_BLOCK_NUMBERS:
+        block_numbers.check_used()
+    made_places.check_used()
+    if memory.CONTEXT_ELEMENT_LOCALS and not emitter.context_element_locals_used:
+        raise SystemExit("CONTEXT_ELEMENT_LOCALS: no context register's own web is given to a parameter that points "
+                         "at the state's values")
     if pointers.PLACE_MOVES_USED:
         emitter.step7_used.add("BOARD_PLACE_MOVES")
     for option, what in (("BOARD_POINTER_COMPARES", "no two pointers into an array of the board's areas are compared"),
