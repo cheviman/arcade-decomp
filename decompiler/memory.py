@@ -715,6 +715,17 @@ DIVISION_REMAINDERS = False
 # (draw_object_between_segments' next projected segment: next_segment->scale, not PROJECTED_SEGMENT(r12)->scale).
 # Off: such a web is the global variable where it reaches a call or the function's end
 SCRATCH_OWN_WEBS = False
+# step 7, context (third round): True (with SCRATCH_OWN_WEBS): a link read into the register by a register the block then
+# moves on by 4 is a list's walk, which the moves leave alone, only where the block's branch tests what it read (the
+# convoy's closed list); a walk of slots nothing tests is moved as any web (road_tiles_change_update's pages:
+# page = source_slot[0]; move_string(page, ...)). Off: every such read is a list's walk
+SCRATCH_UNTESTED_WALKS = False
+# step 7, context (third round): True: a copy of whole values (MOVCU, the same count both ways) into a device's places
+# (device_places.py) whose source is values of one array the C names (typed_slice: the state's, or a member of a
+# structure a register points at) is copy_values_at(place, &array[i], count): the values as the C has them, each
+# written at its place as the bus writes it (the mixer's registers from the screen's mixer_values.registers), not
+# move_halfwords_at(place, address_of(&...), count). Off: such a copy reads its source by the address
+COPIES_INTO_DEVICES = False
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk

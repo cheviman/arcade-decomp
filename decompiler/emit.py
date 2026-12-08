@@ -8410,6 +8410,13 @@ class FunctionWriter:
             # the same count both ways: a copy (MOVCD from the last element down, for overlapping moves)
             backward = "_backward" if downward.value else ""
             place = self.device_places.move_place(dest)
+            if place is not None and memory.COPIES_INTO_DEVICES and not downward.value \
+                    and isinstance(length1, ir.Const):
+                # (the values of an array the C names, as it has them: memory.COPIES_INTO_DEVICES)
+                values_at = self.typed_slice(source, length1.value, size.value)
+                if values_at is not None:
+                    self.emitter.device_copies_used.add(self.entry)
+                    return f"copy_values_at({place}, {values_at}, {self.exact(length1)});"
             if place is not None:    # (into a device's places, device_places.py)
                 return f"move_{unit}{backward}_at({place}, {self.address_argument(source)}, {self.exact(length1)});"
             return f"move_{unit}{backward}({self.address_argument(dest)}, {self.address_argument(source)}, " \
@@ -9425,6 +9432,7 @@ class Emitter:
         self.held_counts_used = set()     # the functions with a number memory.BOARD_ARRAY_HELD_COUNTS divides
         self.context_views_used = set()   # the (register, view) of memory.CONTEXT_VIEWS a value was written through
         self.table_copies_used = set()    # the functions with a copy memory.TYPED_TABLE_COPIES writes as a memcpy
+        self.device_copies_used = set()   # the functions with a copy memory.COPIES_INTO_DEVICES writes from an array
         self.board_link_tables = {}       # memory.BOARD_LINK_TABLES' tables -> their array's member (decompile.py)
         self.board_links_used = set()     # those of them whose pointers the C reads
         self.ring_records_used = set()    # the functions with a record of a ring memory.STATE_RING_RECORDS names
