@@ -917,6 +917,30 @@ def element_place(struct, offset, inner, layouts):
     return None
 
 
+def nested_element_place(struct, offset, inner, layouts):
+    """element_place's for a field of a structure nested in 'struct' at any depth (memory.STATE_NESTED_ELEMENTS): (its
+    dotted path, its values' signedness), the field whose values are as wide as those of the array of values 'inner'
+    starting at 'offset' (an element of a field that is an array too); None where none starts there, or 'offset' is in
+    none of the nested structures."""
+    path = ""
+    while True:
+        inside = None
+        for start, (name, sub_struct, count) in sorted(layouts.nested.get(struct, {}).items()):
+            size = pointers.STRUCTS.get(sub_struct, 0)
+            if size and start <= offset < start + size * count:
+                inside = name, sub_struct, count, size, start
+        if inside is None:
+            break
+        name, sub_struct, count, size, start = inside
+        number, offset = divmod(offset - start, size)
+        path += name + (f"[{number}]" if count > 1 else "") + "."
+        struct = sub_struct
+    if not path:
+        return None
+    found = element_place(struct, offset, inner, layouts)
+    return (path + found[0], found[1]) if found is not None else None
+
+
 def _nested_path(struct, offset, target, layouts):
     """Dotted path from 'struct' to the member at 'offset' (of type 'target', or any when None),
     descending into nested structs recorded in layouts.nested."""
@@ -5778,6 +5802,10 @@ class FunctionWriter:
                 found = found[0] + "[0]", found[1]
         elif scoped is None:
             found = element_place(own, offset, struct, layouts)
+            if found is None and memory.STATE_NESTED_ELEMENTS:
+                found = nested_element_place(own, offset, struct, layouts)
+                if found is not None:
+                    self.emitter.nested_elements_used.add(self.entry)
         if found is None:
             return None
         cast = f"({self.emitter.pointer_ctype(struct)})" if found[1] != signed else ""
@@ -9538,6 +9566,8 @@ class Emitter:
         self.pointer_compares_used = set()  # functions comparing two records as pointers (STATE_POINTER_COMPARES)
         self.linked_indexes_used = set()  # functions with an element through a state link (STATE_LINKED_FIELD_INDEXES)
         self.unread_temps_used = set()    # functions a temporary's assignment is left out of (STATE_UNREAD_TEMPS)
+        self.view_links_used = set()      # the views' fields RAM_FIELDS makes links into the state (STATE_VIEW_LINKS)
+        self.nested_elements_used = set()  # functions with a nested field's address by its path (STATE_NESTED_ELEMENTS)
         self.board_link_walks = {}        # memory.BOARD_LINK_WALKS' kinds -> the array's kind (decompile.py)
         self.board_link_walk_tables = {}  # those kinds -> their tables
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used

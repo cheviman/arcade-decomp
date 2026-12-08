@@ -584,6 +584,16 @@ STATE_LINKED_FIELD_INDEXES = False
 # reads nowhere (the accesses through it are written by the field's name), is not written: its assignment is the
 # only line that names it. False: written
 STATE_UNREAD_TEMPS = False
+# step 7, ring (fourth round, group 1): True: a field of a view of ROM_VIEWS may be a link into the state (RAM_FIELDS)
+# where the family's field at the same distance of every place of the view is one too, of the same kind: the view's
+# host part is the family's there, so it holds the same host pointer (race_car_spray's effect over race_car's
+# spray_2_effect and spray_1_effect). False: a view holds links into the program's data only
+STATE_VIEW_LINKS = False
+# step 7, ring (fourth round, group 1): True: a pointer to an array of values (an "elements" kind) where the original
+# holds the address of a field as wide inside a structure nested in the one a pointer the C keeps points at is the
+# field's address by its path (&record->state.wheel_effect_2), as one of the structure's own fields is. False: only its
+# own fields (pointer_to(address_of(&record->state.wheel_effect_2)) for the nested one)
+STATE_NESTED_ELEMENTS = False
 # step 7, cells: elements kinds of 16-bit values every table of which is one of BOARD_LINK_TABLES, which the code walks
 # with a pointer (OutRunners' test_mode_cells: the bars' cells): a pointer of the kind points into the loader's array
 # of pointers (uint16_t *const *bar_cells), and a value read through it is the pointer to the board's value, where the

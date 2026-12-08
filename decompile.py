@@ -2310,8 +2310,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     raise SystemExit(f"ROM_FIELDS: {entry} holds no {16 if low_link else 32}-bit link")
                 kind = pointers.link_kind(target[0])
                 if state_link:
-                    if not state_target(kind) or struct in memory.ROM_VIEWS:
+                    if not state_target(kind) or (struct in memory.ROM_VIEWS and not memory.STATE_VIEW_LINKS):
                         raise SystemExit(f"RAM_FIELDS: {entry} points at no structure of the state, at its start")
+                    if struct in memory.ROM_VIEWS:
+                        # (a view's link into the state, the family's at each of its places: memory.STATE_VIEW_LINKS;
+                        # the views' check below holds it to the family's fields there, kind and distance)
+                        if kind[0] in memory.array_kinds():
+                            raise SystemExit(f"STATE_VIEW_LINKS: {entry} is a link into an array of the board's areas")
+                        emitter.view_links_used.add(entry)
                     emitter.ram_fields.add((struct, member))
                     if kind[0] in memory.array_kinds():
                         # (a link into an array of the board's areas: a pointer to one of its values)
@@ -2386,7 +2392,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 family, place = found[0], found[2] - fields_of[0][2]
                 inside = [f for f in rom_fields if f[0] == family and place <= f[2] < place + size]
                 if len(inside) != len(fields_of) or any(
-                        (f[2] - place, f[3], f[4]) != (v[2], v[3], v[4]) for f, v in zip(inside, fields_of)):
+                        (f[2] - place, f[3], f[4]) != (v[2], v[3], v[4]) for f, v in zip(inside, fields_of)) or any(
+                        ((f"object.{f[0]}", f[1]) in emitter.ram_fields) != ((v[0], v[1]) in emitter.ram_fields)
+                        for f, v in zip(inside, fields_of)):
                     raise SystemExit(f"ROM_VIEWS: {view} {name}: {family}'s ROM fields from offset {place:X} are not "
                                      f"{view}'s ({', '.join(v[1] for v in fields_of)}) at the same distances and types")
                 view_places.setdefault(view, []).append((name, family, place))
@@ -2908,6 +2916,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  f"record inside its ring, which {failed[0] if failed else 'no call'} does not pass")
         if not emitter.ring_walks_used:
             raise SystemExit("STATE_RING_WALKS: no record of a ring is proved inside it by a walk of it")
+    if memory.STATE_VIEW_LINKS and not emitter.view_links_used:
+        raise SystemExit("STATE_VIEW_LINKS: no field of a view of ROM_VIEWS is a link into the state")
+    if memory.STATE_NESTED_ELEMENTS and not emitter.nested_elements_used:
+        raise SystemExit("STATE_NESTED_ELEMENTS: no pointer to values of an array is a field of a nested structure's")
     if memory.STATE_LINKED_FIELD_INDEXES and not emitter.linked_indexes_used:
         raise SystemExit("STATE_LINKED_FIELD_INDEXES: no element of an array of an object's family is reached through a "
                          "link a field of the state holds")
