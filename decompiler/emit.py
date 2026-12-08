@@ -602,6 +602,10 @@ class Names:
             name = re.match(r"[A-Za-z_]\w*", found[0])
             if name is not None and name.group(0) in self.writer.emitter.board_link_tables:
                 raise SystemExit(f"BOARD_LINK_TABLES: {self.writer.function.name}: {found[0]} read as a number")
+        if found is not None and self.writer.board_link_load(load) is not None and not (
+                isinstance(self.writer.current, ir.SetTemp) and self.writer.current.value is load
+                and memory.ROM_TEMPS and self.writer.temp_kind(self.writer.current.temp) is not None):
+            raise SystemExit(f"BOARD_LINK_WALKS: {self.writer.function.name}: {found[0]} read as a number")
         table = self.writer.link_table_of(found[0]) if found is not None else None
         if table is not None:
             pair = (self.writer.function.name, table)
@@ -3934,10 +3938,42 @@ class FunctionWriter:
                     and re.fullmatch(r"\w+(\[[^][]*(\[[^][]*\][^][]*)*\])?", place[0]):
                 self.emitter.board_links_used.add(name.group(0))
                 return place[0]
+        walked = self.board_link_walked(bare, struct)
+        if walked is not None:
+            return walked
         if not isinstance(bare, ir.Const):
             return f"ARRAY_LINK({memory.block_owner(start)}->{member}, {self.expr(low)})"
         address = (start & 0xFFFF0000) | (bare.value & 0xFFFF)
         return self.named_place(address, struct) if memory.array_value(address) is not None else None
+
+    def board_link_walked(self, node, struct):
+        """C for the pointer to a value of the board's array of kind 'struct' that 'node' is, where it reads a value
+        of a table through a pointer that walks it (memory.BOARD_LINK_WALKS: bar_cells[0]) or is a temporary that
+        holds one (range_cell_a); None for any other."""
+        if not self.emitter.board_link_walks:
+            return None
+        if isinstance(node, ir.Temp):
+            if node.bits != 16 or not memory.ROM_TEMPS or self.temp_kind(node) != struct:
+                return None
+            return self.temp_name(node)
+        kind = self.board_link_load(node)
+        if kind is None or self.emitter.board_link_walks[kind] != struct:
+            return None
+        self.emitter.board_links_used.update(self.emitter.board_link_walk_tables[kind])
+        return self.memory(node.address, node.bits, id(node))[0]
+
+    def board_link_load(self, node):
+        """The kind of memory.BOARD_LINK_WALKS of the pointer the 16-bit load 'node' reads through, a pointer the C keeps
+        of that kind at a value's start; None for any other node."""
+        if not self.emitter.board_link_walks or not isinstance(node, ir.Load) or node.bits != 16:
+            return None
+        field = self.fields.get(id(node))
+        if field is None or field[0] not in self.emitter.board_link_walks or field[1] % 2:
+            return None
+        held = self.kept_node(field[2])
+        if held is None or held[1] != field[0] or self.memory(node.address, node.bits, id(node)) is None:
+            return None
+        return field[0]
 
     def array_step(self, node, struct):
         """C for a pointer to a value of an array of the board's areas (memory.array_kinds) moved by a number of
@@ -4094,7 +4130,8 @@ class FunctionWriter:
         if isinstance(node, ir.Op) and node.name == ir.TABLE_PLACE and not shift:
             return table_places.pointer(self, node, struct)
         linked = (self.array_link(node, struct) or self.array_step(node, struct) or self.array_count(node, struct)
-                  or state_arrays.indexed_place(self, node, struct) or self.page_link_step(node, struct)) \
+                  or state_arrays.indexed_place(self, node, struct) or self.page_link_step(node, struct)
+                  or self.board_link_walked(node, struct)) \
             if not shift else None
         if linked is not None:
             return linked
@@ -4904,6 +4941,13 @@ class FunctionWriter:
             moves = getattr(self.fields, "moves", {})
             for block in self.function.blocks.values():
                 for statement in block.statements:
+                    if isinstance(statement, ir.SetTemp) and statement.temp.bits == 16 and self.emitter.board_link_walks:
+                        writing, self.current = self.current, statement
+                        kind = self.board_link_load(statement.value)
+                        self.current = writing
+                        if kind is not None:
+                            # (a value of a table of memory.BOARD_LINK_WALKS read through its pointer: the pointer)
+                            self._temp_kinds[statement.temp.name] = self.emitter.board_link_walks[kind]
                     if not isinstance(statement, ir.SetTemp) or statement.temp.bits != pointers.POINTER_BITS:
                         continue
                     writing, self.current = self.current, statement
@@ -8374,6 +8418,8 @@ class Emitter:
         self.table_copies_used = set()    # the functions with a copy memory.TYPED_TABLE_COPIES writes as a memcpy
         self.board_link_tables = {}       # memory.BOARD_LINK_TABLES' tables -> their array's member (decompile.py)
         self.board_links_used = set()     # those of them whose pointers the C reads
+        self.board_link_walks = {}        # memory.BOARD_LINK_WALKS' kinds -> the array's kind (decompile.py)
+        self.board_link_walk_tables = {}  # those kinds -> their tables
         self.byte_counts_used = set()     # the pairs of memory.ROM_BYTE_COUNTS a pointer's move used
         self.link_numbers_used = set()    # the pairs of memory.ROM_LINK_NUMBERS a read used
         self.link_moves = None      # (writer, text, struct, terms, offset) -> the C of a link moved, or None: the
@@ -8483,6 +8529,8 @@ class Emitter:
         table of links' (link_elements), the pointers the loader makes of them."""
         if struct == NEXT_RECORD or struct in pointers.ANY_KINDS:
             return "const void *"
+        if struct in self.board_link_walks:
+            return f"{self.pointer_ctype(self.board_link_walks[struct])}const *"    # (memory.BOARD_LINK_WALKS)
         if struct in self.link_elements:
             return f"{self.pointer_ctype(self.link_elements[struct])}const *"
         if struct in pointers.ELEMENTS:

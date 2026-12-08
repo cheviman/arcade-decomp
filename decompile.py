@@ -1690,6 +1690,28 @@ def load_handbacks(emitter, known, entries_by_name):
         raise SystemExit("RESULT_HANDBACKS: no handback line of a result the function does not take")
 
 
+def board_link_walked(known):
+    """The tables of the elements kinds of memory.BOARD_LINK_WALKS (symbols.txt's table lines of those kinds)."""
+    return {name for name, kind in known.record_tables.values() if kind in memory.BOARD_LINK_WALKS}
+
+
+def board_link_walks(emitter, known):
+    """memory.BOARD_LINK_WALKS: each kind -> the kind of the board's array its tables' pointers point into
+    (Emitter.board_link_walks), each kind's tables (board_link_walk_tables); a kind of other values, or with a table
+    that is not one of memory.BOARD_LINK_TABLES' (all into one array), stops the decompile."""
+    emitter.board_link_walks, emitter.board_link_walk_tables = {}, {}
+    for kind in sorted(memory.BOARD_LINK_WALKS):
+        tables = sorted(name for name, its in known.record_tables.values() if its == kind)
+        members = {emitter.board_link_tables.get(name) for name in tables}
+        if pointers.ELEMENTS.get(kind) != "u16" or not tables or len(members) != 1 or None in members:
+            raise SystemExit(f"BOARD_LINK_WALKS: {kind}: no kind of 16-bit values all whose tables are "
+                             "BOARD_LINK_TABLES' into one array")
+        member = members.pop()
+        emitter.board_link_walks[kind] = next(each for _start, name, each, _count in memory.board_arrays()
+                                              if name == member)
+        emitter.board_link_walk_tables[kind] = tables
+
+
 def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False, fields_path=None):
     built, failures = build_functions(program)
     if failures:
@@ -2369,13 +2391,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for name, member in sorted(memory.BOARD_LINK_TABLES.items()):
         item = named_tables.get(name)
         arrays = [(start, kind, count) for start, each, kind, count in memory.board_arrays() if each == member]
-        if not memory.LOADED_TABLES or item is None or item.bits != 16 or name in pointers.LINK_TABLES \
+        if not memory.LOADED_TABLES or (item is None or item.bits != 16) and name not in board_link_walked(known) \
+                or name in pointers.LINK_TABLES \
                 or len(arrays) != 1 or memory.element_bytes(arrays[0][1]) != 2 or arrays[0][0] >> 16 \
                 != (arrays[0][0] + 2 * arrays[0][2] - 1) >> 16:
             raise SystemExit(f"BOARD_LINK_TABLES: {name}: no table of 16-bit links the game loads into an array of "
                              f"halfwords of the board's areas in one page")
         pointers.LINK_TABLES[name] = emitter.pointer_ctype(arrays[0][1])
         emitter.board_link_tables[name] = member
+    board_link_walks(emitter, known)
     # the record kinds whose records the loader makes as native structs (memory.ROM_LINK_RECORDS): each one's
     # members from symbols.txt's fields, a link's with the kind it leads to
     pointers.LINK_RECORDS = {}
@@ -2763,7 +2787,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if set(memory.BOARD_LINK_TABLES) - emitter.board_links_used:
         raise SystemExit("BOARD_LINK_TABLES: no pointer of "
                          f"{', '.join(sorted(set(memory.BOARD_LINK_TABLES) - emitter.board_links_used))} is read")
-    for name in sorted(memory.BOARD_LINK_TABLES):
+    for name in sorted(set(memory.BOARD_LINK_TABLES) - board_link_walked(known)):
         # (the C reads their pointers one by one: a table's or a pointer's place taken, to walk it or to read it by
         # another way, would read the loader's pointers as the links)
         if any(re.search(rf"&{name}\b|\b{name}\b(?!\[)" if named_tables[name].indexed else rf"&{name}\b", text)
