@@ -585,8 +585,67 @@ class Places:
         first = unit_clear(node)
         if first is not None:
             return f"PLACE_IN({first}, {self.place(node.args[0])})"
+        paged = self.paged_place(node) if memory.DEVICE_PAGE_PLACES else None
+        if paged is not None:
+            return paged
         # (LINKED, IN_PAGE: as the C writes them, over the place)
         return self.writer.printer.any(node).text
+
+    def paged_place(self, node):
+        """memory.DEVICE_PAGE_PLACES: C for a place with its low byte replaced, (kept & ~0xFFu) | low, where every
+        place 'kept' may be is in one device and one 256-byte page of it: DEVICE_PLACE(DEVICE, page | low), the same
+        number; None for any other."""
+        if not (isinstance(node, ir.Op) and node.name == "or" and len(node.args) == 2):
+            return None
+        for kept, low in (node.args, node.args[::-1]):
+            kept = unwrap(kept)
+            if isinstance(kept, ir.Op) and kept.name == "and" and kept.args[1] == ir.Const(0xFFFFFF00, 32) \
+                    and cprint.fits8(low) and not self.carries(low, self.places):
+                pages = self.pages(kept.args[0])
+                if pages is None or len(pages) != 1:
+                    return None
+                (device, page), = pages
+                self.writer.emitter.device_page_places_used = True
+                if isinstance(unwrap(low), ir.Const):
+                    # (a constant byte: the place's address, register_place(NAME) where it is a register's)
+                    start = next(start for start, _, name in memory.DEVICES if name == device)
+                    return self.place(ir.Const((start & 0xFFFF0000) | page | unwrap(low).value, 32))
+                number = self.number(low)
+                return f"DEVICE_PLACE({device}, {cprint.literal(page, 32)} | {number})" if page else \
+                    f"DEVICE_PLACE({device}, {self.writer.printer.any(low).text})"
+        return None
+
+    def pages(self, node, seen=frozenset()):
+        """The (device, 256-byte page of its offsets) the place 'node' may be in, from this function's code: a
+        constant's, the same with its low byte replaced, a web's from all of its definitions; None where it does not
+        say (a parameter, a call's result, a sum)."""
+        node = unwrap(node)
+        if isinstance(node, ir.Const):
+            found = device_of(node.value & 0xFFFFFFFF)
+            return {(found[0], found[1] & 0xFF00)} if found is not None else None
+        if isinstance(node, (ir.Reg, ir.Temp)):
+            key = self.key(node)
+            if key not in self.places or key not in self.definitions:
+                return None
+            if key in seen:
+                return set()    # (a loop: the web's other definitions say)
+            statements = self.definitions[key]
+            if not statements or any(string_move(statement) for statement in statements):
+                return None     # (a parameter, a callee's result; a move's end)
+            found = set()
+            for statement in statements:
+                each = self.pages(statement.value, seen | {key})
+                if each is None:
+                    return None
+                found |= each
+            return found or None
+        if isinstance(node, ir.Op) and node.name == "or" and len(node.args) == 2:
+            for kept, low in (node.args, node.args[::-1]):
+                kept = unwrap(kept)
+                if isinstance(kept, ir.Op) and kept.name == "and" and kept.args[1] == ir.Const(0xFFFFFF00, 32) \
+                        and cprint.fits8(low) and not self.carries(low, self.places):
+                    return self.pages(kept.args[0], seen)
+        return None
 
     def inner(self, node):
         """The place 'node' as the left of a sum: a sum or a call as it is, anything else in parentheses."""
