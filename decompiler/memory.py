@@ -581,6 +581,18 @@ TYPED_ZERO_SLICES = False
 # table's and all inside it, is a memcpy into them (memcpy(&current_object->road_surface.page_table[0],
 # road_surface_page_words, 0x3Cu)), as TYPED_TABLE_COPIES' into the arrays of the state. Empty: none
 TYPED_ARRAY_COPIES = False
+# step 7, context: True: a function that only takes a scratch context register from its caller into the functions it
+# calls (never reads nor writes it itself, hands none of it back) is no global user of it by that alone
+# (decompile.global_users): the register is its parameter like any other register's, and a caller it is the global
+# variable of only for that is none either (update_coins' r12 = SCREEN_1 for insert_coin, which hands it to
+# show_title_on_credit). A function that calls a global user, or that is one, still is. Off: every such function
+# is one
+SCRATCH_THROUGH_PARAMS = False
+# step 7, context: True: the part a partial write of a register keeps, where it is a constant on every way to it (known
+# bit by bit, ones and zeros: kept_bits.py), is that constant: the test mode's cells written as their colour and their
+# character (0x6600u | now_testing[0]), not (character & ~0xFFu) | now_testing[0]. Off: only a kept part known zero
+# is folded (knownbits.py)
+KEPT_CONSTANT_BITS = False
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk

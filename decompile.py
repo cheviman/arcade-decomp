@@ -57,6 +57,7 @@ from decompiler import device_places  # noqa: E402
 from decompiler import emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import jump_indexes  # noqa: E402
+from decompiler import kept_bits  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import pointers  # noqa: E402
@@ -672,7 +673,15 @@ def analyse_after_stack(program, built):
         flow.reset()
         flow.solve()
     signatures.GLOBAL_USERS = global_users(built, flow)
+    if memory.SCRATCH_THROUGH_PARAMS and not any(entries - signatures.GLOBAL_USERS.get(index, set())
+                                                 for index, entries in THROUGH_SKIPPED.items()):
+        raise SystemExit("SCRATCH_THROUGH_PARAMS: no function a scratch context register only goes through is left "
+                         "no global user of it")
     return flow
+
+
+# (memory.SCRATCH_THROUGH_PARAMS: register -> the functions it only goes through, left out of global_users' seeds)
+THROUGH_SKIPPED = {}
 
 
 def global_users(built, flow):
@@ -705,6 +714,10 @@ def global_users(built, flow):
             goes_through = summary is not None and any(variable[0] == "r" and variable[1] == index
                                                        for variable in summary.reads | summary.writes)
             if goes_through and not uses_register(function, index):
+                if memory.SCRATCH_THROUGH_PARAMS \
+                        and not any(variable[:2] == ("r", index) for variable in summary.writes):
+                    THROUGH_SKIPPED.setdefault(index, set()).add(entry)
+                    continue
                 users.add(entry)
         pending = list(users)
         while pending:
@@ -1783,6 +1796,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         knownbits.simplify(function, found[entry], signatures.CONTEXT, results_of_calls[entry], passed.get(entry),
                            handed)
         expressions.simplify_function(function)
+    if memory.KEPT_CONSTANT_BITS:
+        # (and the constant written there before, read only by the part now folded, left out)
+        for entry in kept_bits.fold_all(built, found, signatures.CONTEXT, results_of_calls, passed, handed):
+            live_after[entry], live_at_start[entry] = cleanup.eliminate(flow, built[entry], found[entry].results,
+                                                                        signatures.CONTEXT, arguments)
+            expressions.tidy(built[entry], flow, live_after[entry], whole)
     known = disassemble.load_names(SYMBOLS)
     # the native records of several sizes (memory.ROM_LINK_RECORDS with variant lines): each member of each case at a
     # place of its own, which the rewriting below gives the reads
