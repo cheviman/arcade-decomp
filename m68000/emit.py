@@ -129,6 +129,10 @@ def use_memory_map(names):
     emit.NAMED_CODE_CASES = getattr(game_profile, "NAMED_CODE_CASES", False)
     # (and MASK_FILLS: a part set to all ones with the rest kept reads x | M)
     cprint.MASK_FILLS = getattr(game_profile, "MASK_FILLS", False)
+    # (the profile's CAST_BOUNDS and CAST_IMPLICIT, off by default: the casts that cut nothing, and the ones C makes by
+    # itself, are not written; cprint.py)
+    cprint.CAST_BOUNDS = getattr(game_profile, "CAST_BOUNDS", False)
+    cprint.CAST_IMPLICIT = getattr(game_profile, "CAST_IMPLICIT", False)
     # (and SIGNED_OFFSETS: a place plus a sign-extended word keeps its type, (d8,An,Dn.w) into the tile RAM)
     pointers.SIGNED_OFFSETS = getattr(game_profile, "SIGNED_OFFSETS", False)
     memory.SIGNED_INDEXES = pointers.SIGNED_OFFSETS    # (and an array of the work RAM by a signed word, by its element)    emit.INDEXES_NOT_POINTERS = pointers.SIGNED_OFFSETS    # (and the number such a record is reached by is no pointer)

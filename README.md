@@ -69,6 +69,15 @@ Nothing here is a game's: no ROM, no names, no data.
   what C was set to where nothing else reads C (`conditions.fold_copies`); and `FLAG_DIRECT_BRANCHES`, a branch on a
   flag its own block set tests what the flag was set to where that is a plain expression (`conditions.plain_definition`:
   no overflow, no helper, no carry in).
+  The casts the C prints that cut or widen nothing are fewer with two settings of the game's profile (the 68000's,
+  `m68000/emit.py`), each off by default: `CAST_BOUNDS`, every value `cprint.py` prints knows how many bits it can have
+  (`Value.bound`: a variable or field of N bits, a constant, `x & M`, `x >> n`, `b << n`, a sum or a product), so a cut to
+  a width it fits in, the `(uint32_t)` before a shift or a sum that cannot reach the int's sign bit, a sign extension of a
+  value below the sign bit and a `switch` on a sign extension whose cases are all below it (`emit.py`, `switch_value`)
+  are written as the value; and `CAST_IMPLICIT`, a value that goes into a narrower variable (`narrowed`, `stored`) or
+  parameter is not cast first, C cuts it as it goes in (MSVC says so only at /W4). `check_casts.py` tries them on made-up
+  IR: with both off every program prints as 27a7101's cprint.py and emit.py print it, and with each setting the C, compiled
+  and run on edge and random inputs, gives the same value as with them off and as the IR's own evaluator.
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as

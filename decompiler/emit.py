@@ -2515,6 +2515,11 @@ class FunctionWriter:
         else:
             width = 32
         if bits < width < 32:
+            if cprint.CAST_BOUNDS or cprint.CAST_IMPLICIT:
+                found = self.printer.any(value)
+                below = self.printer.limit(found, value)
+                if cprint.CAST_IMPLICIT or (below is not None and below <= bits):
+                    return found.text    # (C cuts it as it goes in; or it has no bits to cut)
             return f"({cprint.UNSIGNED[bits]})" + self.printer.wrap(self.printer.any(value), cprint.UNARY)
         return self.expr(value)
 
@@ -2530,11 +2535,28 @@ class FunctionWriter:
         inner = value
         while isinstance(inner, ir.Op) and inner.name in ("zext", "fits", "trunc"):
             if inner.name == "trunc" and inner.bits <= bits:
+                if cprint.CAST_IMPLICIT and inner.bits == bits:
+                    return self.expr(inner)    # (the variable of that width cuts it as it goes in)
                 return self.exact(inner)    # already cut to the variable's width or less
             inner = inner.args[0]
         if inner.bits <= bits:
             return self.expr(value)
+        if cprint.CAST_BOUNDS or cprint.CAST_IMPLICIT:
+            found = self.printer.any(value)
+            below = self.printer.limit(found, value)
+            if cprint.CAST_IMPLICIT or (below is not None and below <= bits):
+                return found.text    # (C cuts it as it goes into the variable; or it has no bits to cut)
         return f"({cprint.UNSIGNED[bits]})" + self.printer.wrap(self.printer.any(value), cprint.UNARY)
+
+    def switch_value(self, index, numbers):
+        """C for the value a switch is on: the index, exact. A sign extension from w bits whose cases all lie below
+        2 ** (w - 1) is the value it extends (a sign extension changes nothing there; a value with its sign bit set
+        matches no case either way) (CAST_BOUNDS)."""
+        if cprint.CAST_BOUNDS and isinstance(index, ir.Op) and index.name == "sext" and len(index.args) == 2                 and isinstance(index.args[1], ir.Const) and index.args[0].bits == index.args[1].value:
+            width = index.args[1].value
+            if all(isinstance(number, int) and 0 <= number < 1 << (width - 1) for number in numbers):
+                return self.exact(index.args[0])
+        return self.exact(index)
 
     def assignment(self, lvalue, statement, signed=False):
         """'lvalue = value;', or 'lvalue op= x;' when the value is the lvalue itself and something."""
@@ -2962,7 +2984,8 @@ class FunctionWriter:
             name = self.implicit_value(value[1])
             width = widths.get(value[1], 32)
             # a parameter narrower than the variable takes its low bits, and says so
-            values.append(name if self.widths.get(name, 32) <= width else f"({cprint.UNSIGNED[width]}){name}")
+            values.append(name if self.widths.get(name, 32) <= width or cprint.CAST_IMPLICIT
+                          else f"({cprint.UNSIGNED[width]}){name}")    # (CAST_IMPLICIT: the callee's parameter cuts it)
         for value in self.emitter.by_pointer(target):
             values.append("&" + (self.register_set(value[1]) if value[0] == "r" else self.use(value)))
         return ", ".join(values)
@@ -3016,7 +3039,7 @@ class FunctionWriter:
         if indexed is not None:
             # a call through a table: on the index the table is read with
             index, numbers = indexed
-            lines = [f"switch ({self.exact(index)})", "{"]
+            lines = [f"switch ({self.switch_value(index, [n for found in numbers.values() for n in found])})", "{"]
             for choice in sorted(statement.choices, key=lambda choice: min(numbers[choice])):
                 lines += [f"case {number}:" for number in sorted(numbers[choice])]
                 lines += ["\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
@@ -3155,7 +3178,8 @@ class FunctionWriter:
                                    self.emitter.read32)
             if indexed is not None:
                 index, numbers = indexed
-                lines = [pad + f"switch ({self.exact(index)})", pad + "{"]
+                lines = [pad + f"switch ({self.switch_value(index, [n for found in numbers.values() for n in found])})",
+                         pad + "{"]
                 for values, body in node.cases:
                     for number in sorted(n for value in values for n in numbers[value]):
                         lines.append(pad + f"case {number}:")
