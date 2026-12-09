@@ -91,6 +91,12 @@ from v60 import lift  # noqa: E402
 SYMBOLS = ROOT / "symbols.txt"
 REPORTS = ROOT / "build" / "decompile"    # index.txt and unnamed_addresses.txt: not part of the source
 SHARED_ENTRY_MINIMUM = 64    # instructions two functions share before one of them becomes a way into the other
+STARTED = time.perf_counter()
+
+
+def stage(name):
+    """The time since the start and the stage just done, on stderr (the C and the reports do not change)."""
+    print(f"[{time.perf_counter() - STARTED:7.1f} s] {name}", file=sys.stderr, flush=True)
 
 
 def load_program(source):
@@ -2051,13 +2057,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     built, failures = build_functions(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
+    stage("functions built")
     flow = analyse(program, built)
+    stage("data flow")
     if memory.SCRATCH_MASKS_PROVED:
         context_masks.check(built, flow)
     elif memory.SCRATCH_LOW_PARTS:
         raise SystemExit("SCRATCH_LOW_PARTS: the scratch context registers' masks are not proved "
                          "(SCRATCH_MASKS_PROVED)")
     found = signatures.compute(flow)
+    stage("signatures")
     if memory.SCRATCH_OWN_WEBS:
         # (once the signatures are made: in the data flow's summaries the functions write none of the locals)
         SCRATCH_OWN_MOVED.update(scratch_webs.split(built, flow, found, program.names))
@@ -2397,6 +2406,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     layouts = pointers.Layouts(accesses, known)
     named = memory.Memory(known, shared + through, data_names, own, layouts)
     always = {entry: set(summary.always) for entry, summary in flow.summaries.items()}
+    stage("before the emitter")
     emitter = emit.Emitter(built, found, names, signatures.CONTEXT, needs_return_address(built), named, always,
                            program.mem.r32, trace)
     emitter.layouts = layouts
@@ -3133,8 +3143,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 joined[entry].append(way)
             structure.split_small_exits(function, notes)
         structure.split_loop_entries(function, notes)
+    stage("the emitter's setup")
     writers = {entry: emit.FunctionWriter(emitter, function, live_after[entry], fields[entry], live_at_start[entry])
                for entry, function in built.items()}
+    stage("writers")
     if memory.CONTEXT_CONSTANTS:
         # a context register's reads where, as the C has it, it holds one number of the board's: that number
         # (context_constants.py); the functions it changes are written from their folded code, so that what the
@@ -3160,11 +3172,13 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         device_places.choose_all(emitter, writers, set(code_table(program, flow)) | set(signatures.OPEN)
                                  | set(program.second_entries) | {RESET_ADDRESS})
     emitter.check_any_parameters()
+    stage("the writers' setup")
     for entry, writer in writers.items():
         try:
             texts[entry] = writer.write()
         except emit.EmitError as problem:
             problems.append((entry, str(problem)))
+    stage("writes")
     # a result some call gives the same variable as another one keeps a copy of its own: written again
     emitter.shared_results = emit.shared_results(texts.values())
     for entry in texts:
@@ -3195,10 +3209,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             continue    # (a register the copy's notes do not find a variable for: not the same C)
         if controls < usual_controls or controls == usual_controls and lines < usual_lines:
             writers[entry], texts[entry] = other, text
+    stage("other ways")
     split = fewer_controls(
         texts, writers,
         lambda entry, way: emit.FunctionWriter(emitter, way, live_after[entry], fields[entry], live_at_start[entry]),
         lambda entry: (live_after[entry], fields[entry]), read)
+    stage("fewer controls")
     emitter.shared_results = emit.shared_results(texts.values())
     for entry in set(joined) | set(redispatched) | split:
         if entry in texts and emitter.shared_results.get(emitter.names.get(entry)):
@@ -5171,7 +5187,9 @@ def main():
     program = load_program(Path(arguments[0]) if arguments else ROOT / "rom")
     if checking:
         return check(program)
-    return write_c(program, out_dir, tracing, variables_path, split_webs, fields_path)
+    result = write_c(program, out_dir, tracing, variables_path, split_webs, fields_path)
+    stage("written")
+    return result
 
 
 if __name__ == "__main__":
