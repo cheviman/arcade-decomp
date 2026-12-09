@@ -285,7 +285,14 @@ class Names:
         return self.writer.temp_name(temp), temp.bits
 
     def slot(self, node):
-        return self.writer.slot_name(node), (32 if node.offset == 0 else self.writer.slot_bits(node))
+        name = self.writer.slot_name(node)
+        if node.offset in self.writer.float_slots():
+            name = f"float_to_bits({name})"     # (a float's slot read for its bits: floats.py reads it as a float)
+        return name, (32 if node.offset == 0 else self.writer.slot_bits(node))
+
+    def float_slot(self, node):
+        """The C name of a stack slot that holds a float, or None (FunctionWriter.float_slots)."""
+        return self.writer.slot_name(node) if node.offset in self.writer.float_slots() else None
 
     def pointer(self, node):
         """True if 'node' reads a variable the function reads fields through (FunctionWriter.typed_bases), or
@@ -2456,6 +2463,26 @@ class FunctionWriter:
     def slot_bits(self, node):
         return self.slot_widths.get(node.offset, node.bits)
 
+    def float_slots(self):
+        """The offsets of the stack slots that hold a float: each is written only with a float stored as its
+        bits (f.bits32, floats.py), and at least once. A slot like that is a float in the C, not the word of
+        a float's bits: written rounded to a float, read as the double the floating-point unit loads, or, by
+        the code that moves words, as its bits."""
+        if getattr(self, "_float_slots", None) is None and not cpu.current.slot_values:
+            self._float_slots = set()       # (the slots of a profile that has none keep their words)
+        if getattr(self, "_float_slots", None) is None:
+            floating, other = set(), set()
+            for block in self.function.blocks.values():
+                for statement in block.statements:
+                    if isinstance(statement, ir.SetStack):
+                        if statement.bits == 32 and isinstance(statement.value, ir.Op) \
+                                and statement.value.name == "f.bits32":
+                            floating.add(statement.offset)
+                        else:
+                            other.add(statement.offset)
+            self._float_slots = floating - other
+        return self._float_slots
+
     def memory(self, address, bits, key):
         """(C text, signed, an lvalue in work RAM) for an access of 'bits' at 'address' that has a name:
         a variable, a table, or a field of a structure the address points into ('key' finds the access
@@ -3644,6 +3671,8 @@ class FunctionWriter:
             if statement.offset >= 0:
                 raise EmitError(f"{self.function.name}: writes its caller's stack at {statement.offset:+d}")
             name = self.slot_name(ir.Stack(statement.offset, statement.bits))
+            if statement.offset in self.float_slots():
+                return [f"{name} = {self.expr(ir.op('f.round32', (statement.value.args[0],), 64))};"]
             return [f"{name} = {self.stored(statement.value, statement.bits)};"]
         if isinstance(statement, ir.Store) and isinstance(statement.value, ir.Op)                 and statement.value.name in ("f.bits32", "f.bits64"):
             # a float or a double written to memory (floats.py): rounded to a float for a float's bytes
@@ -4833,11 +4862,16 @@ class FunctionWriter:
         for struct, names in sorted(kept.items()):
             kind = self.emitter.pointer_ctype(struct)[:-1]    # ("const struct sound_cue *": its declarators')
             lines.append(kind + ", ".join(f"*{name} = NULL" for name in sorted(names, key=variable_order)) + ";")
-        for bits in (8, 16, 32):
+        floating_slots = self.float_slots()
+        for bits in (8, 16, 32, 64):
             names = [name for offset, name in sorted(self.slots.items(), reverse=True)
-                     if self.slot_widths[offset] == bits and name in words]
+                     if self.slot_widths[offset] == bits and name in words and offset not in floating_slots]
             if names:
                 lines.append(f"{cprint.UNSIGNED[bits]} " + ", ".join(f"{name} = 0" for name in names) + ";")
+        names = [name for offset, name in sorted(self.slots.items(), reverse=True)
+                 if offset in floating_slots and name in words]
+        if names:
+            lines.append("float " + ", ".join(f"{name} = 0" for name in names) + ";")
         for bits in (8, 16, 32, 64):
             names = [name for key, name in self.temps.items()
                      if max(self.temp_bits[key], 32 if self.temp_bits[key] == 1 else 0) == bits and name in words

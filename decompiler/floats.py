@@ -104,6 +104,13 @@ def operator(printer, node):
     if name in ("f.from32", "f.from64"):
         source = args[0]
         macro = "FLOAT_AT" if name == "f.from32" else "MEMD"
+        if isinstance(source, ir.Stack) and name == "f.from32":
+            # a stack slot that holds a float (emit.py: float_slots) is one in the C: its value, as the double
+            # the unit loads
+            slot = getattr(printer.names, "float_slot", None)
+            named = slot(source) if slot is not None else None
+            if named is not None:
+                return Value(named, PRIMARY, True, "f32")
         if isinstance(source, ir.Load):
             return Value(f"{macro}({printer.any(source.address).text})", PRIMARY, True, "f64")
         helper = "x87_float" if name == "f.from32" else "double_from_bits"
