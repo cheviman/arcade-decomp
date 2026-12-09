@@ -410,6 +410,12 @@ class Program:
         # the ones no caller runs, but a memory slot, an interrupt or a task (decompile.py: code_table)
         self.scratch = {}
         self.boundaries = set()
+        # (memory.SCRATCH_SLOT_ENDS, SCRATCH_QUIET_INTERRUPTS: decompile.quiet_ends) the boundary functions whose
+        # end leaves nothing of the scratch registers to what runs next, and the slots whose calls, and the
+        # interrupts, read of them only what their code reads where it starts
+        self.quiet = {}    # entry -> the scratch registers its end leaves to nothing
+        self.quiet_slots = {}    # slot -> the scratch registers a call through it reads only as its code does
+        self.quiet_interrupts = frozenset()    # the scratch registers an interrupt neither takes nor leaves
         # entry -> the parts of the scratch context registers live after some call to it: live where it ends,
         # whether it writes them or not, as the global variable takes them through it to its caller (outputs)
         self.through = {}
@@ -470,10 +476,26 @@ class Program:
         reads, writes, always = self.combine(self.call_targets(call))
         if call.slot is None:
             return reads, writes, always
-        return set(self.context), writes & self.context, set()
+        return self.quiet_reads(reads, self.quiet_slots.get(call.slot, ())), writes & self.context, set()
+
+    def quiet_reads(self, reads, quiet):
+        """What a call through a slot or an interrupt reads: the context registers, but of the scratch ones where it
+        is quiet for them ('quiet': memory.SCRATCH_SLOT_ENDS, SCRATCH_QUIET_INTERRUPTS) only what its code reads where
+        it starts ('reads')."""
+        if not quiet:
+            return set(self.context)
+        return {variable for variable in self.context if variable[1] not in quiet} \
+            | {variable for variable in reads & self.context if variable[1] in quiet}
+
+    def scratch_end(self, entry, index):
+        """True if the code that runs after boundary function 'entry' may read what it leaves in scratch register
+        'index'."""
+        return entry in self.boundaries and index not in self.quiet.get(entry, ())
 
     def call_reads(self, call, live_after):
         """What a call reads, given what is live after it (see the module's notes)."""
+        if self.quiet_slots.get(call.slot):
+            return self.quiet_reads(self.combine(self.call_targets(call))[0], self.quiet_slots[call.slot])
         if call.slot is not None:
             return set(self.context)
         return self.target_reads(self.call_targets(call), live_after)
@@ -627,8 +649,8 @@ class Program:
         if name in INTERRUPT_EFFECTS:
             # the handlers interrupt the code without taking anything from it or leaving anything in its
             # registers, which they save and put back; they share the context registers
-            _, writes, _ = self.combine(self.interrupt_handlers)
-            return set(self.context), writes & self.context, set()
+            reads, writes, _ = self.combine(self.interrupt_handlers)
+            return self.quiet_reads(reads, self.quiet_interrupts), writes & self.context, set()
         return set(), set(), set()
 
     def statement_writes(self, statement):
@@ -940,8 +962,8 @@ class Program:
         ends, before = {}, {}
         for entry in self.functions:
             ends[entry] = before[entry] = frozenset(self.through.get(entry, ()))
-            if entry in self.boundaries:
-                for index, mask in self.scratch.items():
+            for index, mask in self.scratch.items():
+                if self.scratch_end(entry, index):
                     ends[entry] |= register_parts(index, mask)
         pending, waiting = collections.deque(self.functions), set(self.functions)
         while pending:
@@ -983,7 +1005,7 @@ class Program:
                     # (a scratch one is live where a boundary function ends, else where its callers read it)
                     if key[0] == "r" and key[1] in self.scratch:
                         base = frozenset(register_parts(key[1], self.scratch[key[1]])) \
-                            if entry in self.boundaries else frozenset()
+                            if self.scratch_end(entry, key[1]) else frozenset()
                         base |= frozenset(v for v in self.through.get(entry, ()) if (v[0], v[1]) == key)
                     else:
                         base = frozenset(v for v in self.context if (v[0], v[1]) == key)
@@ -1068,7 +1090,8 @@ class Program:
         # what a boundary function leaves in the scratch context registers, which the code that runs next (the
         # next object's handler) may read: the rest of what the program does with them follows from there
         for entry in self.boundaries & set(handed):
-            handed[entry] |= self.scratch_left(entry)
+            handed[entry] |= {variable for variable in self.scratch_left(entry)
+                              if self.scratch_end(entry, variable[1])}
         # what a function nothing calls hands back: symbols.txt says it ("result" lines)
         for entry, registers in self.declared.items():
             if entry in handed:
@@ -1088,8 +1111,8 @@ class Program:
                         # (and what is live where this function ends is where the callee ends)
                         ends = through[entry] | {variable for variable in handed[entry]
                                                  if variable[0] == "r" and variable[1] in self.scratch}
-                        if entry in self.boundaries:
-                            for index, mask in self.scratch.items():
+                        for index, mask in self.scratch.items():
+                            if self.scratch_end(entry, index):
                                 ends |= register_parts(index, mask)
                         if not ends <= through[block.end.target]:
                             through[block.end.target] |= ends

@@ -830,6 +830,21 @@ REGISTER_HALVES = frozenset()
 # position: (segment << 16) | (uint16_t)(segment_fraction << 9), not (position & ~0xFFFFu) | ...). Each must have
 # one. Empty: the long, then the write of its low half
 LOAD_HALF_MERGES = frozenset()
+# step 7, context (fifth round): {function: (register, ...)}: the calls through a memory slot in these functions
+# (test_mode_frame's test_mode_routine) run code whose end leaves nothing of these scratch context registers
+# (signatures.SCRATCH_CONTEXT) that anything reads: what runs after such code is what the slot's caller does after the
+# call, and nothing of them is live there (dataflow.Program.quiet), so the code the slot holds is no global user of them
+# for its end, and the call reads of them only what that code reads where it starts (decompile.quiet_ends). Each must
+# call through a slot whose functions no other slot holds, and nothing of its registers may be live after its calls
+# (decompile.check_quiet_ends). Empty: the end of every function a slot holds leaves them to whatever runs next (the
+# object handlers' race_cars_start reads R12's high half)
+SCRATCH_SLOT_ENDS = {}
+# step 7, context (fifth round): {register}: an interrupt takes nothing of these scratch context registers from the code
+# it interrupts and leaves nothing in them: its handlers read none of them where they start and put each back on every
+# way out (needs.not_put_back), so waiting for an interrupt reads none of them and makes no function a global user of
+# them, and a handler's end leaves them to nothing. A handler that is a global user of one is refused (the C's handler
+# would leave the global changed). Empty: an interrupt reads all the context registers
+SCRATCH_QUIET_INTERRUPTS = frozenset()
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
