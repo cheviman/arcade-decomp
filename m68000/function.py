@@ -41,6 +41,9 @@ The status register's mode bit swaps the stack pointers on the 68000: the C has 
 slots), so a write of the status register is the interrupt mask and the flags (write_sr), and USP is never read
 but in the stretch left out.
 """
+import contextlib
+import time
+
 from decompiler.function import Block, Function
 from v60 import ir
 
@@ -48,6 +51,7 @@ import game_profile
 import recompile
 
 from . import analysis
+from . import analysis_cache
 from . import disassembler as dis
 from . import lift
 
@@ -199,6 +203,21 @@ class Program(recompile.Program):
     """The analysed 68000 program, split into functions for the decompiler"""
 
     def __init__(self, image, symbols):
+        # (the analysis is kept between runs, m68000/analysis_cache.py: what it holds after the walk is loaded when
+        # the program, the symbols, the profile and the code that analyses are what they were)
+        state = analysis_cache.load(self, image, symbols)
+        if state is not None:
+            vars(self).update(state)
+            self.name_entries()
+            return
+        started = time.time()
+        with analysis_cache.Recording() if analysis_cache.mode() != "off" else contextlib.nullcontext() as recording:
+            self.analyse(image, symbols)
+        if recording is not None:
+            vars(self).update(analysis_cache.store(self, image, symbols, recording, time.time() - started))
+            self.name_entries()
+
+    def analyse(self, image, symbols):
         self.image = image
         self.mem = dis.FlatMemory(image)
         self.symbols = symbols
@@ -240,11 +259,16 @@ class Program(recompile.Program):
             self.entries.add(starts[0])
             self.bodies[starts[0]] = self.walk(starts[0])
         self.split_shared_code()
-        self.names = self.choose_names()
-        self.unreached = {address for address, symbol in symbols.items()
-                          if symbol.kind == "func" and symbol.name.startswith("unreached_") and address in self.entries}
+        self.name_entries()
         self.second_entries = {}
         self.inner_entries = {}
+
+    def name_entries(self):
+        """What the symbols' names say of the functions: their names, and which are the "unreached_" ones (the only
+        thing of a name the analysis' cache does not keep: analysis_cache.py)"""
+        self.names = self.choose_names()
+        self.unreached = {address for address, symbol in self.symbols.items()
+                          if symbol.kind == "func" and symbol.name.startswith("unreached_") and address in self.entries}
 
     def find_register_returns(self):
         """The routines that return through a register, and the calls of them: "lea back, An" then, a few
@@ -316,7 +340,7 @@ class Program(recompile.Program):
 
     def choose_names(self):
         named = {address: symbol.name for address, symbol in self.symbols.items() if symbol.kind in ("func", "code")}
-        return {entry: named.get(entry, f"func_{entry:06X}") for entry in self.entries}
+        return {entry: named.get(entry, f"func_{entry:06X}") for entry in sorted(self.entries)}    # (sorted: in any run)
 
 
 LINK_SAVES = -0x7F000000    # (frame_statements' slots: far from any the stack's own offsets give)

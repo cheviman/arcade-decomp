@@ -72,6 +72,7 @@ from v60 import ir  # noqa: E402
 
 from . import analysis  # noqa: E402
 from . import emit  # noqa: E402
+from . import flow_cache  # noqa: E402
 from . import function as functions  # noqa: E402
 from . import lift  # noqa: E402
 from . import stack_report  # noqa: E402
@@ -94,6 +95,7 @@ def configure():
     a read of a device that does something when read (the profile's EFFECT_READ_AREAS) stays even where its value
     goes unused"""
     cpu.use(cpu.M68000)
+    flow_cache.install()    # (dataflow.Program.solve keeps what it settles between runs: m68000/flow_cache.py)
     areas = list(getattr(game_profile, "EFFECT_READ_AREAS", ()))
     cleanup.EFFECT_READS = lambda address: any(start <= (address & 0xFFFFFF) < end for start, end in areas)
     signatures.CONTEXT = ()
