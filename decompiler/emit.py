@@ -42,6 +42,7 @@ from . import device_places
 from . import floats
 from . import made_places
 from . import memory
+from . import object_host_slots
 from . import pointers
 from . import rom_copies
 from . import signatures
@@ -2077,6 +2078,14 @@ class FunctionWriter:
                         kinds[name] = handed[name]
                         walked.add(name)
                         interior.add(name)
+            if memory.ROM_STRUCT_KIN:
+                # (a pointer to a structure of the state's a call hands as a record of the program ROM's it is kin
+                # of: memory.ROM_STRUCT_KIN; before the definitions' closure, which types what is made from it)
+                for name, kind in self.struct_kin_locals(definitions, pointed).items():
+                    if name not in kinds and name not in excluded and name not in mixed and name not in walked \
+                            and name not in other_definitions and not found.get(name, {kind}) - {kind}:
+                        kinds[name] = kind
+                        self.emitter.struct_kin_used.add(kind)
             while True:
                 added = False
                 known = dict(kinds)
@@ -4017,6 +4026,37 @@ class FunctionWriter:
         self.pointer_names = self.typed_bases()
         self.pointer_names |= {self.vars.entry_name(index) for index in self.emitter.param_pointers.get(self.entry, ())
                                if self.vars.entry_live(index)}
+
+    def struct_kin_locals(self, definitions, pointed):
+        """memory.ROM_STRUCT_KIN: {name: S} of the variables every definition of which leaves pointing at the
+        start of S, a structure of the state's (pointers.py's notes, 'pointed'), and that a call hands to a
+        parameter that takes K, a record of the program ROM's S is kin of (pointer_argument casts it)."""
+        kin_of = {other: kind for kind, others in memory.ROM_STRUCT_KIN.items() for other in others}
+        candidates = {}
+        for name, places in pointed.items():
+            if not places or len(places) != len(definitions.get(name, ())):
+                continue
+            places = {self.state_place(place) if place is not None else None for place in places}
+            if len(places) != 1 or None in places:
+                continue
+            place = places.pop()
+            if place[1] == 0 and place[0] in kin_of:
+                candidates[name] = place[0]
+        handed = set()
+        writing = self.current
+        for block in self.function.blocks.values():
+            for statement in block.statements + ([block.end] if block.end is not None else []):
+                if not isinstance(statement, (ir.Call, ir.TailCall)) or statement.target is None:
+                    continue
+                target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
+                self.current = statement
+                for value in self.emitter.by_value(target):
+                    wanted = self.emitter.param_structs.get(target, {}).get(value[1]) if value[0] == "r" else None
+                    name = self.implicit_value(value[1]) if wanted is not None else None
+                    if name in candidates and kin_of[candidates[name]] == wanted:
+                        handed.add(name)
+        self.current = writing
+        return {name: kind for name, kind in candidates.items() if name in handed}
 
     def pointer_argument(self, name, struct):
         """C for the pointer to a 'struct' a callee takes, where this function holds 'name': the pointer
@@ -7899,6 +7939,10 @@ class FunctionWriter:
                                 and (self.function.name, parts[2]) in memory.ROM_FIELD_SYNCS:
                             return [assigned, f"object_sync({parts[0]});"]
                         synced = self.object_store_sync(statement, store_field, parts[0], target[0])
+                        if synced is None and memory.STATE_OBJECT_SLOTS:
+                            # (a store into the bytes of a slot every family has: memory.STATE_OBJECT_SLOTS)
+                            synced = object_host_slots.store_sync(self.emitter, statement, store_field, parts[0],
+                                                                  target[0])
                         if synced is not None:
                             setter = self.state_setter(assigned, parts) if memory.STATE_OBJECT_SETTERS else None
                             if setter is not None:
@@ -9780,6 +9824,7 @@ class Emitter:
         self.host_setters = set()   # the members of struct object a link of a native record is stored into through a
                                     # generated host_set_MEMBER (FunctionWriter.statement; decompile.py writes them)
         self.state_setters = set()  # and those a link into the state is (memory.STATE_OBJECT_SETTERS)
+        self.struct_kin_used = set()    # the structures of memory.ROM_STRUCT_KIN a variable is typed by
         self.replaced = {}          # function name -> the macro its definition is written with (BOARD_ORIGINAL):
                                     # something else puts its own in its place (decompile.py, replaced_functions)
         self.trampolines = {}       # entry -> (function, way in) of a function that only jumps to another

@@ -731,6 +731,26 @@ MEMBER_DEVICE_COPIES = False
 # does a link of the program's data. A member no such store goes into stops the decompile. Empty: the address
 # into the bytes, then object_sync_field
 STATE_OBJECT_SETTERS = frozenset()
+# step 7, views (group 3): a record of the program ROM's of ROM_PARAM_KINDS -> the structures of the state's with
+# its first members (the same widths and signs at the same offsets, its array of values an array of the same
+# values): a variable every definition of which leaves it at the start of one of them, and which a call hands to a
+# parameter that takes the record, is a pointer to that structure, and the call takes it with a cast to the
+# record's (C cannot nest a structure with a flexible array in another: an object holds a time_text, draw_text
+# takes a sprite_text_record: draw_text((const struct sprite_text_record *)text)). noise_report counts the cast
+# with the pointer conversions. A structure no variable is typed by stops the decompile. Empty: the address the
+# original holds, draw_text(pointer_to(text))
+ROM_STRUCT_KIN = {}
+# step 7, views (fifth round, group 1): arrays of an object family's links to objects, kept as pointers in its host
+# part, a slot each, as RAM_FIELDS keeps one (decompiler/link_arrays.py): "object.FAMILY.member": (slots, the
+# member that counts the slots that hold links or None, None or (the ROM_OVERWRITTEN field of the slot past the
+# array's own, (the handlers in which that slot is the array's))). The C reaches them by an index or a pointer
+# that walks them (struct object **fade_slot). Empty: none
+STATE_LINK_ARRAYS = {}
+# step 7, views (fifth round, group 1): members of struct object no family owns that hold a link into the state
+# (previous_place), kept in a slot of union object_host common to every family (decompiler/object_host_slots.py):
+# read there, stored through STATE_OBJECT_SETTERS' host_set_MEMBER (the bytes at once), any other store into their
+# bytes followed by object_sync_field. Empty: none
+STATE_OBJECT_SLOTS = frozenset()
 # step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
 # names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
 # them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C

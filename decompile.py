@@ -59,7 +59,9 @@ from decompiler import emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import jump_indexes  # noqa: E402
 from decompiler import kept_bits
+from decompiler import link_arrays  # noqa: E402
 from decompiler import loop_clears  # noqa: E402
+from decompiler import object_host_slots  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
 from decompiler import register_halves  # noqa: E402
@@ -2295,6 +2297,22 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     emitter = emit.Emitter(built, found, names, signatures.CONTEXT, needs_return_address(built), named, always,
                            program.mem.r32, trace)
     emitter.layouts = layouts
+    for kind, others in sorted(memory.ROM_STRUCT_KIN.items()):
+        # (memory.ROM_STRUCT_KIN: a record of the program ROM's a parameter takes, and structures of the state's
+        # with its first members: the same widths and signs at the same offsets, its array of values theirs)
+        if kind not in memory.ROM_PARAM_KINDS or kind not in pointers.ROM_STRUCTS:
+            raise SystemExit(f"ROM_STRUCT_KIN: {kind} is no record of the program ROM's of ROM_PARAM_KINDS")
+        for other in others:
+            if other not in pointers.STRUCTS or other in pointers.ROM_STRUCTS or other in pointers.BOARD_STRUCTS:
+                raise SystemExit(f"ROM_STRUCT_KIN: {other} is no structure of the state's")
+            for offset, bits in sorted(layouts.fields.get(kind, {}).items()):
+                array, theirs = pointers.FIELD_ARRAYS.get((kind, offset)), pointers.FIELD_ARRAYS.get((other, offset))
+                if layouts.fields.get(other, {}).get(offset) != bits \
+                        or layouts.signed.get(other, {}).get(offset) != layouts.signed[kind].get(offset) \
+                        or (array is None) != (theirs is None) \
+                        or array is not None and array[1] is not None and array != theirs:
+                    raise SystemExit(f"ROM_STRUCT_KIN: {other} has no member of {kind}'s at {offset:X} (the same "
+                                     "width and sign, an array of the same values)")
     emitter.reroll_statements = True    # an unrolled copy or clear as the loop it does (emit.rerolled_statements)
     emitter.register_names = dict(known.registers)
     emitter.writes = {entry: set(summary.writes) for entry, summary in flow.summaries.items()}
@@ -2637,6 +2655,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  + ", ".join(missing))
             emitter.rom_aliases[(family, member)] = (
                 name, kind, " || ".join(f"object->{what} == {value}" for value in values))
+        if memory.STATE_LINK_ARRAYS:
+            link_arrays.setup(emitter, rom_fields, rom_families)
+        if memory.STATE_OBJECT_SLOTS:
+            object_host_slots.setup(emitter, rom_fields)
     else:
         rom_fields = []
         rom_families = []
@@ -2651,6 +2673,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         emitter.rom_mixed = {}
         if memory.ROM_ALIASES or memory.ROM_OBJECT_LINKS:
             raise SystemExit("ROM_ALIASES, ROM_OBJECT_LINKS: the objects' links are the pointers of ROM_FIELDS")
+        if memory.STATE_LINK_ARRAYS:
+            raise SystemExit("STATE_LINK_ARRAYS: the arrays are kept by ROM_FIELDS' machinery, which has none here")
+        if memory.STATE_OBJECT_SLOTS:
+            raise SystemExit("STATE_OBJECT_SLOTS: the slots are kept by ROM_FIELDS' machinery, which has none here")
     if memory.ROM_SPARES and not rom_fields:
         raise SystemExit("ROM_SPARES: there are no objects with ROM fields")
     # the tables of links the loader makes arrays of pointers of: each one's kind, from its line of symbols.txt
@@ -3196,6 +3222,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STATE_OBJECT_SETTERS and not emitter.ram_fields:
         raise SystemExit("STATE_OBJECT_SETTERS: host_set_MEMBER writes the address as the projection writes a state "
                          "link's (ram_link_address), which only RAM_FIELDS' links have")
+    for other in sorted({other for others in memory.ROM_STRUCT_KIN.values() for other in others}
+                        - emitter.struct_kin_used):
+        raise SystemExit(f"ROM_STRUCT_KIN: no variable that points at a {other} is handed to a parameter that takes "
+                         "the record it is kin of")
     for member in sorted(memory.STATE_OBJECT_SETTERS):
         # (memory.STATE_OBJECT_SETTERS: each member a link into the state goes into, through its host_set_MEMBER)
         if member in emitter.host_setters:
@@ -3448,6 +3478,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                   for name, family, place in found}
         for family in rom_families:
             family_fields = sorted(((m, o, c) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1])
+            family_fields = link_arrays.host_fields(emitter, family, family_fields)
             union_lines.append("\tstruct")
             union_lines.append("\t{")
             prev_end = 0
@@ -3476,9 +3507,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     name, kind, _when = emitter.rom_aliases[(family, member)]
                     union_lines += [f"{indent}union", f"{indent}{{", f"{indent}\t{emitter.pointer_ctype(kind)}{name};",
                                     f"{indent}\t{ctype}{member};", f"{indent}}};"]
+                elif (family, member) in link_arrays.arrays(emitter):
+                    union_lines += link_arrays.host_lines(emitter, family, member, ctype, indent, rom_fields)
                 else:
                     union_lines.append(f"{indent}{ctype}{member};")
-                prev_end = slot + 1
+                prev_end = slot + link_arrays.slots(emitter, family, member)
             if shared is not None:
                 union_lines += shared[1]
             union_lines.append("\t} " + family + ";")
@@ -3490,6 +3523,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     union_lines.append(f"\t\tconst void *unused_{start // 4 + 1:X}[0x{(place - start) // 4 - 1:X}];")
                 union_lines.append(f"\t\tconst void *{name};")
             union_lines.append("\t};")
+        if memory.STATE_OBJECT_SLOTS:
+            object_host_slots.check_links(emitter, object_slots)
+            union_lines += object_host_slots.host_lines(emitter)
         union_lines.append("};")
         for text, loops in object_places:
             if len(loops) > 1:
@@ -3646,11 +3682,19 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = host_synced_walks(texts[entry], names[entry], memory.HOST_SYNCED_WALKS[names[entry]])
         if names.get(entry) in memory.LOOP_CLEARS:
             texts[entry] = loop_clears.loop_clears(texts[entry], names[entry], emitter)
+        if memory.STATE_LINK_ARRAYS:
+            texts[entry] = link_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), set(link_arrays.arrays(emitter)))
+        if memory.STATE_OBJECT_SLOTS:
+            texts[entry] = object_host_slots.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
         if names.get(entry) in memory.STATE_RECORD_COPIES:
             texts[entry] = record_copies.record_copies(texts[entry], names[entry], ram_h)
         if names.get(entry) in memory.STATE_RECORD_BYTES:
             struct, length = memory.STATE_RECORD_BYTES[names[entry]]
             texts[entry] = record_copies.record_bytes(texts[entry], names[entry], struct, length, emitter.layouts)
+    if memory.STATE_LINK_ARRAYS:
+        link_arrays.check_used(emitter, texts)
+    if memory.STATE_OBJECT_SLOTS:
+        object_host_slots.check_used(emitter, texts)
     order_texts(texts, names)
     write_sources(out_dir, files, texts, "game.h", keep=("sound",))
 
@@ -3868,6 +3912,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 # the C that makes a ROM field's slot from the object's bytes: for one that holds a link to another kind
                 # at other times (memory.ROM_ALIASES), by its name of the moment, as the object's bytes say
                 bytes_text = f"object->{family}.{member}"
+                if (family, member) in link_arrays.shares(emitter):
+                    return link_arrays.shared_unprojected(emitter, family, member, indent, [
+                        f"{indent}host->{family}.{member} = "
+                        f"{linked_text('rom_place', object_field_kind(family, offset), bytes_text, bias)};"])
                 if (family, member) in emitter.state_low:
                     # (the low half of an address in the object's own page; 0 is none)
                     return [f"{indent}host->{family}.{member} = {bytes_text} != 0u ? "
@@ -4049,6 +4097,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                               f"rom_address(host->{family}.{member}, {bias}u);")
                             continue
                         proj_block.append(f"\t\tobject->{family}.{member} = rom_address(host->{family}.{member}, {bias}u);")
+                    proj_block += link_arrays.projected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")
@@ -4060,6 +4109,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("static void object_unproject(const struct object *object, union object_host *host)")
                 proj_block.append("{")
                 proj_block.append("\tmemset(host, 0, sizeof *host);")
+                proj_block += object_host_slots.unprojected(emitter)
                 proj_block.append("\tswitch (object_family(object))")
                 proj_block.append("\t{")
                 for family in rom_families:
@@ -4067,6 +4117,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     for member, offset, ctype, bias in sorted(
                             ((m, o, c, b) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1]):
                         proj_block += unprojected(family, member, offset, bias, "\t\t")
+                    proj_block += link_arrays.unprojected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")
@@ -4126,6 +4177,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("\tunion object_host *host = object_host(object);")
                 proj_block.append("\tconst size_t slot = (size_t)((const uint8_t *)place - (const uint8_t *)object) / 4u;")
                 proj_block.append("")
+                proj_block += object_host_slots.synced(emitter)
                 if spares:
                     proj_block += [f"\tif ({' || '.join(f'object == &{text}' for text in sorted(spares))})",
                                    "\t\treturn;    /* (a spare object's slots are only the links stored there) */"]
@@ -4138,6 +4190,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         proj_block.append(f"\t\tif (slot == offsetof(struct object, {family}.{member}) / 4u)")
                         lines = unprojected(family, member, offset, bias, "\t\t\t")
                         proj_block += lines if len(lines) == 1 else ["\t\t{", *lines, "\t\t}"]
+                    proj_block += link_arrays.synced(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")
