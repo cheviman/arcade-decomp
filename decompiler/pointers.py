@@ -1168,9 +1168,9 @@ def indexed_access(address, state, in_fields=True, zeros=None):
             # (a record of the program's data the pointer is moved to by a number of bytes no rule shows to be whole
             # records: the record that many bytes on, STRUCT(p + n)->field, as its copy is made from there)
             element, offset = divmod(kind[1] + constant, size)
-            moved = ir.op("add", (pointer, rest[0]), POINTER_BITS)
+            moved_pointer = ir.op("add", (pointer, rest[0]), POINTER_BITS)
             index = ir.Const(element & 0xFFFFFFFF, 32) if element else None
-            return kind[0], offset, moved, kind[1], family_of(kind), index
+            return kind[0], offset, moved_pointer, kind[1], family_of(kind), index
         return None
     element, offset = divmod(kind[1] + constant, size)
     if count is None and element == 0 and not isinstance(pointer, ir.Const):
