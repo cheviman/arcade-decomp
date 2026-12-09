@@ -114,6 +114,15 @@ FLAG_DUMMIES = False
 # callees of that give theirs) takes that name (FLAG_CALL_NAMES)
 FLAG_CALL_NAMES = False
 
+# the results a function hands back through pointers work through the pointer, with no copy of their own to write back at
+# every way out ("*p_x = x; return;"), wherever that is safe (COPY_BACK_DIRECT; the profile's, off by default): a result
+# the function works on more than twice for each copy (forward_results' budget), one the Z80's 8- and 16-bit registers
+# hand back (the pointer is as wide as the variable), one only passed on to calls by pointer of which the function
+# writes a part (the copy back of that part), and a flag the function reads (forward_flags). Never one that some call
+# gives the same variable as another result, or a variable that is not a local of the caller (a global some callee may
+# read itself): those keep their copy (shared_results)
+COPY_BACK_DIRECT = False
+
 CONTROL_KEYWORDS = ("while", "for", "do", "switch", "goto", "case", "default")
 
 
@@ -807,6 +816,7 @@ def shared_results(texts):
                                                         for part in match.group(3).split(", ") if part != "void"]
     shared = {}
     for text in texts:
+        own = own_variables(text) if COPY_BACK_DIRECT else None
         for match in re.finditer(r"\b(\w+)\(", text):
             names = params.get(match.group(1))
             if not names:
@@ -831,7 +841,29 @@ def shared_results(texts):
             for argument, name in zip(arguments, names):
                 if argument in pointers and pointers.count(argument) > 1 and name.startswith("p_"):
                     shared.setdefault(match.group(1), set()).add(name)
+                elif own is not None and name.startswith("p_") and indented(text, match.start()) \
+                        and argument.lstrip("&") not in own:
+                    # (the address of something that is not a variable of the caller's: a global, a field, an
+                    # element; what the callee writes through it is seen by whatever else reads that)
+                    shared.setdefault(match.group(1), set()).add(name)
     return shared
+
+
+def indented(text, position):
+    """True if the line 'position' of 'text' is on starts with a tab: a call in a body, not a definition, a prototype
+    or a comment."""
+    return text.startswith("\t", text.rfind("\n", 0, position) + 1)
+
+
+def own_variables(text):
+    """The names a function's text declares as its own: its parameters, and its variables ('uint32_t a = 0, b;')."""
+    names = set()
+    head = re.search(r"^\w[\w ]*?(?:\b[A-Z]+_ORIGINAL\(\w+\)|\b\w+)\(([^)\n]*)\)\n\{", text, re.M)
+    if head:
+        names |= {part.split()[-1].lstrip("*") for part in head.group(1).split(", ") if part != "void"}
+    for line in re.findall(r"^\t(?:u?int\d+_t|bool|float|double) ([^\n]*);$", text, re.M):
+        names |= {part.split(" = ")[0].lstrip("*").split("[")[0] for part in line.split(", ")}
+    return names
 
 
 def through_pointer(line, name, param):
@@ -2538,13 +2570,16 @@ class FunctionWriter:
             copies = [line for line in body if re.fullmatch(rf"\t+\*p_{param} = [^;]*;", line)]
             sources = [re.fullmatch(rf"\t+\*p_{param} = (\w+);", line) for line in copies]
             if not copies or None in sources:
+                if COPY_BACK_DIRECT and copies:
+                    body = self.forward_part(body, value, param, entry)
                 continue    # (none, or a part of the register)
             sources = [found.group(1) for found in sources]
             # the variables of the values of the register the ways out hand back, and the one it comes in in,
             # are one variable (they never hold a value at the same time)
             names = sorted(set(sources) | ({entry} if entry is not None else set()), key=sources.count, reverse=True)
             name = entry if entry is not None else names[0]
-            if any(self.widths.get(each, 32) != 32 or each in self.params for each in names):
+            bits = register_bits(value[1]) if COPY_BACK_DIRECT else 32    # (the width of the caller's variable)
+            if any(self.widths.get(each, 32) != bits or each in self.params for each in names):
                 continue
             rest = [line for line in body if line not in copies]
             for other in names:
@@ -2556,8 +2591,9 @@ class FunctionWriter:
             pointed = sum(len(re.findall(rf"&{name}\b", line)) for line in rest)
             if uses == pointed:
                 body = [re.sub(rf"&{name}\b", f"p_{param}", line) for line in rest]
-            elif value not in self.not_copied and uses - pointed <= 2 * len(copies):
-                # (a variable the function works on much more than it copies back keeps its own copy)
+            elif value not in self.not_copied and (COPY_BACK_DIRECT or uses - pointed <= 2 * len(copies)):
+                # (a variable the function works on much more than it copies back keeps its own copy, unless
+                # COPY_BACK_DIRECT: the copies back at every way out cost more than the pointer's uses)
                 body = [through_pointer(line, name, param) for line in rest]
             else:
                 continue
@@ -2568,6 +2604,39 @@ class FunctionWriter:
             if param is not None and f"p_{param}" not in shared:
                 body = self.handed_on(body, param)
         return body
+
+    def forward_part(self, body, value, param, entry):
+        """'body' with a part of a register that the function only passes on to calls by pointer, and copies back at
+        its ways out ("*p_x = (*p_x & 0xFFFFFF00u) | (x & 0xFFu);", COPY_BACK_DIRECT), as the callers' pointer given to
+        those calls. The function never reads or sets the variable itself, only the calls write it, and each writes
+        a part the function may write (the summaries count what its callees may): where the variable starts as the
+        caller's, what the copies back would put in the caller's is what the calls left there already; where it starts
+        at zero, the same if the function writes the whole mask on every way out (the summaries' 'always'), and
+        otherwise the copy back would clear what the caller's had. Otherwise 'body' as it is."""
+        shared = self.emitter.shared_results.get(self.emitter.names.get(self.entry, self.function.name), set())
+        if value in self.not_copied or f"p_{param}" in shared:
+            return body
+        part = re.compile(rf"\t+\*p_{param} = \(\*p_{param} & 0x([0-9A-F]+)u\) \| (?:(\w+)|\((\w+) & 0x[0-9A-F]+u\));")
+        copies = [line for line in body if re.fullmatch(rf"\t+\*p_{param} = [^;]*;", line)]
+        found = [part.fullmatch(line) for line in copies]
+        if not copies or None in found:
+            return body
+        names = {each.group(2) or each.group(3) for each in found}
+        masks = {each.group(1) for each in found}
+        if len(names) != 1 or len(masks) != 1 or (entry is not None and names != {entry}):
+            return body
+        name = names.pop()
+        mask = ~int(masks.pop(), 16) & 0xFFFFFFFF
+        if entry is None and not self.emitter.always_covers(self.entry, value[1], mask):
+            return body
+        rest = [line for line in body if line not in copies]
+        word = re.compile(rf"(?<![\w.>]){name}\b")
+        uses = sum(len(word.findall(line)) for line in rest)
+        pointed = sum(len(re.findall(rf"&{name}\b", line)) for line in rest)
+        if uses == 0 or uses != pointed or self.widths.get(name, 32) != register_bits(value[1]) or name in self.params:
+            return body
+        self.forwarded.add(name)
+        return [re.sub(rf"&{name}\b", f"p_{param}", line) for line in rest]
 
     def forward_flags(self, body, shared):
         """'body' with the flags the function only passes on (FLAG_FORWARD): a flag it takes in and hands back whose
@@ -2610,6 +2679,10 @@ class FunctionWriter:
                     break
                 sets[before] = indent + f"*p_{param} = {assigned.group(1)};"
             if sets is None or uses != len(sets):
+                if COPY_BACK_DIRECT:
+                    # (the function reads or sets the flag itself: through the caller's pointer, as the registers')
+                    body = [through_pointer(line, name, param) for line in rest]
+                    self.forwarded.add(name)
                 continue
             body = [sets.get(index, line) for index, line in enumerate(body) if index not in copies]
             self.forwarded.add(name)
@@ -4001,6 +4074,11 @@ class Emitter:
             if variable[0] == "r" and variable[1] == register:
                 mask |= dict(dataflow.PARTS)[variable[2]]
         return mask
+
+    def always_covers(self, entry, register, mask):
+        """True if a function writes every part of a register that 'mask' covers on every way out."""
+        written = self.always.get(entry, set())
+        return all(("r", register, part) in written for part, bits in dataflow.PARTS if mask & bits)
 
     def always_written(self, entry, value):
         written = self.always.get(entry, set())

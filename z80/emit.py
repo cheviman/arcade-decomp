@@ -126,6 +126,9 @@ def use_memory_map(names, arrays):
     # (the profile's SOUND_NAMES_PAST_STORES, off by default: a value only stored as it is, besides passed on, takes the
     # name of the calls it is passed to)
     emit.NAMES_PAST_STORES = getattr(game_profile, "SOUND_NAMES_PAST_STORES", False)
+    # (the profile's SOUND_COPY_BACK_DIRECT, off by default: a result handed back through a pointer is worked on through
+    # the pointer where that is safe, with no copy to write back at every way out: decompiler/emit.py)
+    emit.COPY_BACK_DIRECT = getattr(game_profile, "SOUND_COPY_BACK_DIRECT", False)
 
 
 class SoundNames(emit.Names):

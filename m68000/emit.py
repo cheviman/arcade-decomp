@@ -138,6 +138,9 @@ def use_memory_map(names):
     emit.FLAG_DUMMIES = bool(getattr(game_profile, "FLAG_DUMMIES", False))
     emit.FLAG_CALL_NAMES = bool(getattr(game_profile, "FLAG_CALL_NAMES", False))
     emit.DEAD_FLAG_RESULTS = emit.FLAG_DUMMIES
+    # (the profile's COPY_BACK_DIRECT, off by default: a result handed back through a pointer is worked on through the
+    # pointer where that is safe, with no copy to write back at every way out: decompiler/emit.py)
+    emit.COPY_BACK_DIRECT = bool(getattr(game_profile, "COPY_BACK_DIRECT", False))
     # (and MASK_FILLS: a part set to all ones with the rest kept reads x | M)
     cprint.MASK_FILLS = getattr(game_profile, "MASK_FILLS", False)
     # (the profile's CAST_BOUNDS and CAST_IMPLICIT, off by default: the casts that cut nothing, and the ones C makes by
