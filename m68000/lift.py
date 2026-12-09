@@ -3,9 +3,9 @@
 """
 Name:        lift.py
 Description: translates decoded 68000 instructions into IR statements that do what MAME's 68000 core does
-Version:     0.1.1
+Version:     0.1.2
 Created:     29-10-2026
-Modified:    08-12-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 Every instruction the disassembler decodes as valid becomes IR (v60/ir.py, the core's IR): its operands
@@ -68,6 +68,11 @@ VECTOR_PRIVILEGE = 8
 VECTOR_TRAP = 32
 
 PRIVILEGED = {"rte", "stop", "reset"}
+
+# the profile's FLAG_SHIFT_X, off by default (decompiler/cpu.py sets it): a shift or rotate reads the X flag only
+# where it uses it (do_shift). Off, every one takes X as an argument, so that the C passes it on and a routine that
+# only ever rotates by 4 keeps X alive from whatever set it, down the chain of calls
+SHIFT_X_WHERE_USED = False
 
 
 class Unsupported(Exception):
@@ -797,8 +802,16 @@ def do_shift(lifter, instruction):
         else:
             count = lifter.temp(ir.op("and", (ir.trunc(ir.Reg(register(counter.reg)), 8), const(63, 8)), 8), "count")
     value = lifter.read(location, bits, "operand")
-    extend = lifter.temp(flag("x"), "extend")
-    args = (value, count, extend)
+    if SHIFT_X_WHERE_USED:
+        # (X goes in as the helpers' third argument only for ROXL and ROXR, which rotate it in; the other
+        # shifts read it just to keep it when they move nothing, a count that may be 0, and ROL and ROR never)
+        through_x = name in ("roxl", "roxr")
+        keeps_x = name not in ("rol", "ror") and not (isinstance(count, ir.Const) and count.value)
+        extend = lifter.temp(flag("x"), "extend") if through_x or keeps_x else None
+        args = (value, count, extend if through_x else const(0, 1))
+    else:
+        extend = lifter.temp(flag("x"), "extend")
+        args = (value, count, extend)
     result = lifter.temp(ir.op(f"helper:{name}", args, bits), "result")
     carry = ir.op(f"helper:{name}_cy", args, 1)
     lifter.set_flag("cy", carry)

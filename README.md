@@ -55,6 +55,14 @@ Nothing here is a game's: no ROM, no names, no data.
   `"auto"` picks the cut of each register (whole, 0-15 and 16-31, 0-7 and 8-31, or the three parts) that leaves the C
   the fewest writes keeping part of a global or putting one value in two, and reads joining two, by what the code's
   writes, reads and copies of the register do (`build/decompile/carried_parts.txt`, with each cut's counts).
+  The flags the C keeps as variables (`carry`, `extend`...) are fewer with three settings, each off by default and
+  none read by `m68000/decompile.py` (`decompiler/cpu.py`, `flag_options`, takes them from the game's profile for the
+  68000 alone): `FLAG_SHIFT_X`, a shift or rotate takes X as an argument only where it uses it (ROXL and ROXR, and the
+  others where the count may be 0, which then leave X as it was), so that the chain of routines that only ever rotate
+  by 4 stops handing X on to each other; `FLAG_COPIES`, the X a sum, a difference or a shift copies from C is set to
+  what C was set to where nothing else reads C (`conditions.fold_copies`); and `FLAG_DIRECT_BRANCHES`, a branch on a
+  flag its own block set tests what the flag was set to where that is a plain expression (`conditions.plain_definition`:
+  no overflow, no helper, no carry in).
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as

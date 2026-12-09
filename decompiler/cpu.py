@@ -1,9 +1,9 @@
 """
 Name:        cpu.py
 Description: what the decompiler's passes need to know about the processor whose code they work on
-Version:     0.1.0
+Version:     0.2.0
 Created:     13-10-2026
-Modified:    29-10-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 The passes were written for the V60 and work on any code lifted to the same IR: a processor is its
@@ -126,3 +126,29 @@ def use(profile):
     current = profile
     from . import dataflow
     dataflow.configure()
+    flag_options(profile)
+
+
+def flag_options(profile):
+    """The game's profile's settings for the flags of the 68000, which stay as they were (all off) for any other
+    processor and for a game that does not set them:
+      FLAG_SHIFT_X            a shift or rotate reads X only where it uses it (m68000/lift.py)
+      FLAG_COPIES             a flag set from another flag, the X a sum or a difference copies from C, takes what C
+                              was set to where C is read by nothing else (conditions.py, fold_copies)
+      FLAG_DIRECT_BRANCHES    a branch on a flag its own block set reads what the flag was set to where that is no
+                              comparison (conditions.py, as DIRECT_FLAGS, but not for an overflow or a flag the C
+                              would have to work out with a helper)
+    The profile is the game's own (game_profile), looked up here so that the driver of the 68000 has nothing to say
+    about them: a run with another processor, or with no game_profile, sets none."""
+    import sys
+    from . import conditions
+    settings = sys.modules.get("game_profile") if getattr(profile, "name", None) == "m68000" else None
+    asked = {name: bool(getattr(settings, name, False)) for name in
+             ("FLAG_SHIFT_X", "FLAG_COPIES", "FLAG_DIRECT_BRANCHES")}
+    conditions.FLAG_COPIES = asked["FLAG_COPIES"]
+    conditions.PLAIN_DIRECT_FLAGS = asked["FLAG_DIRECT_BRANCHES"]
+    try:
+        from m68000 import lift
+    except ImportError:     # (a core without the 68000)
+        return
+    lift.SHIFT_X_WHERE_USED = asked["FLAG_SHIFT_X"]

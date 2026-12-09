@@ -1,9 +1,9 @@
 """
 Name:        conditions.py
 Description: turns branches on the condition flags into comparisons of the values that set them
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    11-10-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 "cmp.h #0, 8[R25]; ble" sets four flags from 8[R25] - 0 and branches on (S xor OV) or Z: that is
@@ -12,6 +12,11 @@ instruction (a compare or subtraction, or one that leaves OV clear: test, move, 
 between changed what that instruction read, the branch tests the comparison itself. The flags are then
 dead, and cleanup.py takes them away. A branch on flags a call sets, or that come from another block,
 keeps its flags.
+
+Two settings of the 68000's profile (decompiler/cpu.py, flag_options), off by default: FLAG_DIRECT_BRANCHES, a
+branch no comparison explains reads what its flags were set to where the C writes that as an expression of its own
+(plain_definition), and FLAG_COPIES, a flag set from another flag (X from C) takes what that one was set to where
+nothing else needs it, so that one variable does for the two (fold_copies).
 """
 from v60 import ir
 
@@ -24,6 +29,11 @@ DIRECT_FLAGS = False
 # with DIRECT_FLAGS, which flags' definitions a branch reads in their place: a function of the definition (the
 # Konami CPU's: none whose overflow the C would write as a long sum, which a flag variable says better); None, all
 DIRECT_FLAG_DEFINITION = None
+# the profile's FLAG_DIRECT_BRANCHES (cpu.py flag_options), off by default: DIRECT_FLAGS for the flags whose definition
+# the C writes as a plain expression (plain_definition), whatever the processor's own setting of DIRECT_FLAGS
+PLAIN_DIRECT_FLAGS = False
+# the profile's FLAG_COPIES (cpu.py flag_options), off by default: fold_copies
+FLAG_COPIES = False
 
 FLAGS_READ = {"v": {"ov"}, "nv": {"ov"}, "l": {"cy"}, "nl": {"cy"}, "e": {"z"}, "ne": {"z"},
               "nh": {"cy", "z"}, "h": {"cy", "z"}, "n": {"s"}, "p": {"s"},
@@ -279,9 +289,22 @@ def rewrite_condition(condition, defs, temps, checked=False):
                 return ir.op("ne" if name == "l" else "eq", (bit, ir.Const(0, value.bits)), 1)
     source = source_of(defs, temps, used)
     new = comparison(name, source, checked) if source is not None else None
-    if new is None and DIRECT_FLAGS:
+    if new is None and (DIRECT_FLAGS or PLAIN_DIRECT_FLAGS):
         new = substituted(condition, defs, used, checked)
     return condition if new is None else new
+
+
+def plain_definition(definition):
+    """True if the C writes what a flag was set to as an expression of its own: no overflow, which a flag variable
+    says better than the long sum that works it out, and nothing the core's helpers work out (a sum with a carry
+    in, BCD, a shift's last bit)."""
+    for node in ir.walk(definition):
+        if isinstance(node, ir.Op):
+            if node.name in ("overflow_add", "overflow_sub") or node.name.startswith("helper:"):
+                return False
+            if node.name in ("carry_add", "carry_sub") and node.args[2] != ZERO_1:
+                return False
+    return True
 
 
 def substituted(condition, defs, used, checked):
@@ -291,7 +314,9 @@ def substituted(condition, defs, used, checked):
         reads, memory = reads_of(defs[flag])
         if (reads or memory) and not checked:
             return None
-        if DIRECT_FLAG_DEFINITION is not None and not DIRECT_FLAG_DEFINITION(defs[flag]):
+        if DIRECT_FLAGS and DIRECT_FLAG_DEFINITION is not None and not DIRECT_FLAG_DEFINITION(defs[flag]):
+            return None
+        if not DIRECT_FLAGS and not plain_definition(defs[flag]):
             return None
     return ir.rebuild(condition, lambda node: defs[node.name] if isinstance(node, ir.Flag) else None)
 
@@ -402,6 +427,55 @@ def recover_setf(block, flow):
     return changed
 
 
+def live_after_statements(block, live_in, flow, exit_live):
+    """What is live after each statement of 'block' (the list's place i: after statement i), given what is live
+    at the start of the blocks it goes on to ('live_in') and where the function ends ('exit_live')."""
+    live = set()
+    for successor in block.successors():
+        live |= live_in[successor]
+    if isinstance(block.end, (ir.Return, ir.TailCall, ir.InterruptReturn)):
+        live |= exit_live
+    temps = {}
+    flow.transfer(block.end, live, temps, end=True)
+    after = [None] * len(block.statements)
+    for index in range(len(block.statements) - 1, -1, -1):
+        after[index] = set(live)
+        flow.transfer(block.statements[index], live, temps)
+    return after
+
+
+def fold_copies(function, flow):
+    """A flag set from another flag ("x = cy", which a sum, a difference and a shift do) takes what the other flag
+    was set to when its definition still holds there and nothing else needs the other flag (it is not live after
+    the statement that set it), so that the other flag dies and the C has one variable where it had two:
+        carry = (uint16_t)(x + 1u) < x; extend = carry;      extend = (uint16_t)(x + 1u) < x;
+    Where the other flag is read again, or handed back, it stays and the copy is left as it is. Returns how many
+    copies were folded."""
+    changed = 0
+    live_in = None
+    exit_live = flow.exit_live.get(function.entry, frozenset())
+    for block in function.blocks.values():
+        for index, statement in enumerate(block.statements):
+            if not (isinstance(statement, ir.SetFlag) and isinstance(statement.value, ir.Flag)
+                    and statement.value.name != statement.name):
+                continue
+            source = statement.value.name
+            defs, _ = definitions(block, flow, index)
+            if source not in defs:
+                continue
+            setter = max(position for position in range(index) if isinstance(block.statements[position], ir.SetFlag)
+                         and block.statements[position].name == source)
+            if live_in is None:
+                live_in, _ = flow.liveness(function.entry)
+            copy = statement.value
+            statement.value = defs[source]
+            if ("f", source) in live_after_statements(block, live_in, flow, exit_live)[setter]:
+                statement.value = copy
+                continue
+            changed += 1
+    return changed
+
+
 def recover(function, flow):
     """Rewrites the branch conditions of 'function' in place; returns how many changed. A branch on
     flags its own block set reads the comparison from there; one on flags the block before it set
@@ -429,4 +503,6 @@ def recover(function, flow):
         if new is not end.condition:
             end.condition = new
             changed += 1
+    if FLAG_COPIES:
+        changed += fold_copies(function, flow)
     return changed
