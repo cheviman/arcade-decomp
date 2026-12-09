@@ -55,6 +55,13 @@ Nothing here is a game's: no ROM, no names, no data.
   `"auto"` picks the cut of each register (whole, 0-15 and 16-31, 0-7 and 8-31, or the three parts) that leaves the C
   the fewest writes keeping part of a global or putting one value in two, and reads joining two, by what the code's
   writes, reads and copies of the register do (`build/decompile/carried_parts.txt`, with each cut's counts).
+  With `CARRIED_JOINS_IN_PLACE` (off by default, nothing without `CARRIED_PART_GLOBALS`) a read of a register that holds
+  one carried part in a global and the rest in a local of the function (D5's low byte a callee sets, its other bits
+  the function's own) is written once as a copy into the local, `d5 = (d5 & ~0xFFu) | (r5 & 0xFFu);`, and reads the
+  local, in place of the join `(d5 & ~0xFFu) | (r5 & 0xFFu)` in every expression that reads it (`decompiler/carried.py`,
+  `JOINS_IN_PLACE`; the copy is not repeated in a block while neither the register nor the global is written).
+  `check_carried_joins.py` tries it on made-up IR: the programs write what the lifted ones do with it off and on, in every
+  layout of the parts, and with it off the IR is the same as `ssriders`' (`--dump`).
   With `POINTERS_BY_USE` (off by default) a parameter register a function passes on as it came in, to a function that
   takes a structure there (a `param` line of symbols.txt, or the same rule one call further), is that structure in the
   function too where its callers say nothing, so that what the function reads through it reads as fields

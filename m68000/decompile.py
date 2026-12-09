@@ -3,7 +3,7 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.6.5
+Version:     0.6.6
 Created:     29-10-2026
 Modified:    09-12-2026
 Author:      Sebastian Toyos
@@ -624,6 +624,10 @@ def carry(program, built, flow, found):
     # (the profile's CARRIED_CUTS, off by default: a parameter a function reads for itself, or a result it works out,
     # stays its own, the carried value crossing by a copy)
     carried.CUT_OWN_PORTS = getattr(game_profile, "CARRIED_CUTS", False)
+    # (the profile's CARRIED_JOINS_IN_PLACE, off by default: a read of a register whose carried parts are in globals and
+    # whose other bits are in a local copies the globals' parts into the local first, once, "d5 = (d5 & ~0xFFu) |
+    # (r5 & 0xFFu);", and reads the local: the register is one value, and it is the join that is in place)
+    carried.JOINS_IN_PLACE = getattr(game_profile, "CARRIED_JOINS_IN_PLACE", False)
     # the functions that hand what a register holds from one routine to the next ("register a5 NAME FUNCTION")
     known = disassemble.load_names(SYMBOLS, REGISTERS)
     by_name = {name: entry for entry, name in program.names.items()}

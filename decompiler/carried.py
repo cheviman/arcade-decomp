@@ -2,9 +2,9 @@
 Name:        carried.py
 Description: what the registers carry from one function to another for later code to read, part by part: those
              parts of the registers become global variables in C, the rest stay locals and parameters
-Version:     0.5.2
+Version:     0.5.3
 Created:     01-11-2026
-Modified:    07-12-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 A routine can leave something in a register that a later one, which no call links to it, reads before it sets it:
@@ -64,6 +64,13 @@ FULL = dataflow.FULL
 # takes in every function a carried value goes through, and with them the values those functions are handed for
 # themselves); the 68000's (m68000/decompile.py, the profile's CARRIED_CUTS)
 CUT_OWN_PORTS = False
+# whether a read of a register whose carried parts are in globals and whose other bits are in a local of the function
+# is written as a copy of those parts into the local, in place ("d5 = (d5 & ~0xFFu) | (r5 & 0xFFu);", once for the
+# reads that follow while neither changes), and the reads then read the local, instead of the join at every read
+# ("(d5 & ~0xFFu) | (r5 & 0xFFu)" in each expression): the 68000 has one register that holds both, and the C says so
+# once, where a call left a byte of it. Off by default; the 68000's (m68000/decompile.py, the profile's
+# CARRIED_JOINS_IN_PLACE)
+JOINS_IN_PLACE = False
 # the slots of put_back_copies: SAVED_SLOTS + 4 times the virtual register, far from any the stack's own offsets give
 # (and from the 68000's LINK_SAVES, m68000/function.py)
 SAVED_SLOTS = -0x7E000000
@@ -846,7 +853,7 @@ class Analysis:
                 made.append(made_copy)
             return made
 
-        def reader(statement):
+        def reader(statement, joins=None):
             def change(node):
                 if not isinstance(node, ir.Reg):
                     return None
@@ -861,6 +868,10 @@ class Analysis:
                 if len(found) == 1 and not wanted & ~mask:
                     other, = found
                     return ir.Reg(other, node.bits)
+                if joins is not None and wanted & ~mask:
+                    # (the register keeps its own bits; what the globals hold of it goes into it first: join_copies)
+                    joins.extend((node.index, other, bits) for other, bits in sorted(found.items()))
+                    return None
                 value = ir.Op("and", (node, ir.Const(~mask & FULL, 32)), 32) if wanted & ~mask else None
                 for other, bits in sorted(found.items()):
                     part = ir.Op("and", (ir.Reg(other, node.bits), ir.Const(bits, 32)), 32)
@@ -868,24 +879,71 @@ class Analysis:
                 return value
             return change
 
+        def join_copies(joins, synced, statement):
+            """The copies "R = (R & ~bits) | (G & bits)" that a statement's reads of the register R need before it,
+            except those 'synced' (R has taken the bits of the global G, and neither has changed since):
+            [(the copy, (R, G), its bits)]"""
+            made, taken = [], dict(synced)
+            for register, other, bits in joins:
+                have = taken.get((register, other), 0)
+                if bits & ~have:
+                    made_copy = moved_copy(register, other, bits)
+                    if getattr(statement, "origin", None) is not None:
+                        made_copy.origin = statement.origin
+                    made.append((made_copy, (register, other), bits))
+                    taken[(register, other)] = have | bits
+            return made
+
+        def written_by(item, synced):
+            """Forgets what 'item', a statement of the block, may change of what is 'synced'"""
+            if isinstance(item, (ir.SetTemp, ir.SetStack, ir.Store, ir.SetFlag)):
+                return
+            if isinstance(item, ir.SetReg):
+                for pair in [pair for pair in synced if item.index in pair]:
+                    del synced[pair]
+            else:
+                synced.clear()
+
         for entry, function in built.items():
             keep = self.keeps[entry]
             for label, block in function.blocks.items():
                 statements = []
+                synced = {}    # (register, virtual register) -> the bits of it the register has taken (JOINS_IN_PLACE)
                 for statement in block.statements:
-                    statements += copies(statement, before.get(id(statement), {}))
+                    joins = [] if JOINS_IN_PLACE else None
+                    made = copies(statement, before.get(id(statement), {}))
+                    place_at = len(made)
                     if isinstance(statement, ir.SetReg) and statement.index in self.registers \
                             and id(statement) in keep:
-                        statements += self.split_write(statement, virtual, reader(statement), global_webs, moved)
+                        made += self.split_write(statement, virtual, reader(statement, joins), global_webs, moved)
                     else:
-                        ir.map_statement(statement, reader(statement))
-                        statements.append(statement)
-                    statements += copies(statement, after.get(id(statement), {}))
+                        ir.map_statement(statement, reader(statement, joins))
+                        made.append(statement)
+                    made += copies(statement, after.get(id(statement), {}))
+                    marks = {}
+                    if joins:
+                        # (after the copies that come before the statement, before the statement itself)
+                        found = join_copies(joins, synced, statement)
+                        made[place_at:place_at] = [item for item, _, _ in found]
+                        marks = {id(item): (pair, bits) for item, pair, bits in found}
+                    for item in made:
+                        written_by(item, synced)
+                        if id(item) in marks:
+                            pair, bits = marks[id(item)]
+                            synced[pair] = synced.get(pair, 0) | bits
+                    statements += made
                 last = copies(block.end, before.get(id(block.end), {}))
+                # (a block that returns has the put back copies inserted before its last copies: no join there)
+                joins = [] if JOINS_IN_PLACE and not isinstance(block.end, (ir.Return, ir.TailCall,
+                                                                            ir.InterruptReturn)) else None
+                ir.map_statement(block.end, reader(block.end, joins))
+                if joins:
+                    for item in last:
+                        written_by(item, synced)
+                    last += [item for item, _, _ in join_copies(joins, synced, block.end)]
                 self.end_copies[id(block)] = len(last)
                 statements += last
                 block.statements = statements
-                ir.map_statement(block.end, reader(block.end))
         return moved
 
     def put_back_copies(self, used):
