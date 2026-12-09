@@ -73,6 +73,7 @@ from v60 import ir  # noqa: E402
 from z80 import analysis  # noqa: E402
 from z80 import emit  # noqa: E402
 from z80 import function as functions  # noqa: E402
+from z80 import indexes  # noqa: E402
 from z80 import lift  # noqa: E402
 from z80 import pairs  # noqa: E402
 
@@ -346,6 +347,15 @@ def write_c(program, out_dir, variables_path=None):
     def is_table(value):
         parts = memory.based(value)
         return parts is not None and any(parts[0] + distance in tables for distance in range(names_before + 1))
+    # (the profile's SOUND_INDEXED_JUMPS, off by default: a jump to the word it reads from a table of "jumps" is written as
+    # a switch on the index the table is read with, its cases the numbers of the entries, z80/indexes.py)
+    jump_tables = {}
+    if getattr(game_profile, "SOUND_INDEXED_JUMPS", False):
+        jump_tables = {address: (symbol.first, symbol.count) for address, symbol in program.symbols.items()
+                       if symbol.kind == "jumps"}
+        from decompiler import emit as decompiler_emit
+        decompiler_emit.WORD_TABLES = jump_tables
+        decompiler_emit.WORD_READER = program.mem.r16
     for entry, function in built.items():
         expressions.drop_repacks(function, flow)
         after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
@@ -366,6 +376,8 @@ def write_c(program, out_dir, variables_path=None):
         knownbits.simplify(function, found[entry], signatures.CONTEXT, results_of_calls)
         expressions.simplify_function(function)
         pairs.tidy_bytes(function, after)
+        if jump_tables:
+            indexes.switch_indexes(function, flow, jump_tables, after)
         live_after[entry] = after
         live_at_start[entry] = start
 
