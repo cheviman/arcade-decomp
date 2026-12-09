@@ -78,6 +78,12 @@ def simplify_one(node):
         return None
     name, args, bits = node.name, node.args, node.bits
     constants = [arg.value if isinstance(arg, ir.Const) else None for arg in args]
+    if cpu.current.slot_values and name in ("f.from32", "f.from64") and isinstance(args[0], ir.Op) \
+            and args[0].name == ("f.bits32" if name == "f.from32" else "f.bits64"):
+        # a float stored as its bits and loaded again (a spill through the stack): the float, as the store
+        # rounds it
+        inner = args[0].args[0]
+        return ir.op("f.round32", (inner,), 64) if name == "f.from32" else inner
     if name in ("add", "sub", "and", "or", "xor") and all(value is not None for value in constants):
         a, b = constants
         value = {"add": a + b, "sub": a - b, "and": a & b, "or": a | b, "xor": a ^ b}[name]
@@ -745,6 +751,202 @@ def inline_registers(function, flow, after, context):
     for block in function.blocks.values():
         while inline_register_block(block, flow, after, set(context)):
             changed += 1
+    return changed
+
+
+# ---- what a stack slot holds, into what reads it ----
+
+def slot_ranges(function):
+    """The (offset, bytes) of every stack slot a function reads or writes."""
+    found = set()
+    for block in function.blocks.values():
+        for statement in block.statements + [block.end]:
+            if isinstance(statement, ir.SetStack):
+                found.add((statement.offset, statement.bits // 8))
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    if isinstance(node, ir.Stack):
+                        found.add((node.offset, node.bits // 8))
+    return found
+
+
+def whole_slots(function):
+    """The offsets of the 32-bit slots no other access overlaps: one variable each, always read and written
+    whole (a slot a double fills and two words read, or a byte of one, is not one of them)."""
+    ranges = sorted(slot_ranges(function))
+    found = set()
+    for offset, size in ranges:
+        if size == 4 and all(other == offset or offset + size <= other or other + other_size <= offset
+                             for other, other_size in ranges if (other, other_size) != (offset, size)):
+            found.add(offset)
+    return found
+
+
+def slot_reads(statement, offset):
+    """How many times a statement's expressions read the stack slot at 'offset'."""
+    count = 0
+    for expression in ir.statement_expressions(statement):
+        for node in ir.walk(expression):
+            if isinstance(node, ir.Stack) and node.offset == offset:
+                count += 1
+    return count
+
+
+def slot_live(live, offset):
+    return live is None or any(variable[0] == "s" and variable[1] == offset for variable in live)
+
+
+def implicit_slot_reads(statement, flow, offset):
+    """True if a call or effect reads the stack slot without an expression saying so."""
+    if isinstance(statement, ir.Call):
+        reads = flow.call_effect(statement)[0]
+    elif isinstance(statement, ir.Effect):
+        reads = flow.effect(statement)[0]
+    else:
+        return False
+    return any(variable[0] == "s" and variable[1] == offset for variable in reads)
+
+
+def inline_slot_block(block, flow, after, whole):
+    """One pass: a stack slot set and then read once, and dead after that read, goes into the reading
+    statement (a value that waits in the stack for the next instruction: a float stored and loaded, a
+    pointer put away for one read). Returns True if something changed."""
+    statements = block.statements
+    everything = statements + [block.end]
+    for index, statement in enumerate(statements):
+        if not isinstance(statement, ir.SetStack) or statement.offset not in whole:
+            continue
+        offset = statement.offset
+        value = statement.value
+        reads, memory, effect = direct_reads(value)
+        if effect or ("s", offset) in reads:
+            continue
+        use = None
+        for position in range(index + 1, len(everything)):
+            other = everything[position]
+            if position < len(statements) and implicit_slot_reads(other, flow, offset):
+                break
+            count = slot_reads(other, offset)
+            written = ("s", offset) in writes_of(other, flow)[0]
+            if count:
+                if use is not None or (count > 1 and not cheap(value)):
+                    use = None
+                    break
+                use = position
+                if position == len(statements) or written:
+                    break
+                continue
+            if position < len(statements) and written:
+                break
+        if use is None:
+            continue
+        user = everything[use]
+        # dead after its use: the use writes it again, or nothing reads it later
+        if use < len(statements):
+            if ("s", offset) not in writes_of(user, flow)[0] and slot_live(after.get(id(user)), offset):
+                continue
+        elif slot_live(after.get(("end", id(block))), offset):
+            continue
+        movable = True
+        for between in everything[index + 1:use]:
+            written, writes_memory = writes_of(between, flow)
+            if reads & written or (memory and writes_memory):
+                movable = False
+                break
+        if not movable:
+            continue
+
+        def change(node, offset=offset, value=value):
+            return value if isinstance(node, ir.Stack) and node.offset == offset else None
+        ir.map_statement(user, change)
+        del statements[index]
+        return True
+    return False
+
+
+def inline_slots(function, flow, after):
+    """Each 32-bit stack slot set and read once in a block goes into its reader (inline_slot_block)."""
+    whole = whole_slots(function)
+    changed = 0
+    if not whole:
+        return changed
+    for block in function.blocks.values():
+        while inline_slot_block(block, flow, after, whole):
+            changed += 1
+    return changed
+
+
+def forward_slot_copies(function, flow, context):
+    """A stack slot that holds a copy of a register or a constant (an argument put away, a pointer saved
+    for after a call) reads as the register, or the constant, where the register has not been written since
+    on any way there: the slot is a place the compiler needed, not a variable of the function. What is left
+    of the slot's stores, nothing reading them, goes with the dead statements (cleanup.py). Returns how many
+    reads changed."""
+    whole = whole_slots(function)
+    if not whole:
+        return 0
+
+    def kill(state, written):
+        for variable in written:
+            if variable[0] == "r":
+                for offset in [offset for offset, held in state.items()
+                               if isinstance(held, ir.Reg) and held.index == variable[1]]:
+                    del state[offset]
+            elif variable[0] == "s":
+                state.pop(variable[1], None)
+
+    def step(statement, state):
+        written = writes_of(statement, flow)[0]
+        if isinstance(statement, ir.SetStack):
+            # (the value of this statement was read before it, with the state of before it)
+            kill(state, written)
+            held = statement.value
+            if statement.offset in whole and statement.bits == 32 and (
+                    isinstance(held, ir.Const) and held.bits == 32 or isinstance(held, ir.Reg) and held.bits == 32
+                    and cpu.kept(held.index) and held.index not in context):
+                state[statement.offset] = held
+        else:
+            kill(state, written)
+
+    def replace(statement, state):
+        if not state:
+            return 0
+        done = [0]
+
+        def change(node):
+            if isinstance(node, ir.Stack) and node.bits == 32 and node.offset in state:
+                done[0] += 1
+                return state[node.offset]
+            return None
+        ir.map_statement(statement, change)
+        return done[0]
+
+    start = {function.entry: {}}
+    pending = [function.entry]
+    while pending:
+        label = pending.pop()
+        state = dict(start[label])
+        for statement in function.blocks[label].statements:
+            # (a write that replaces a read of what the state holds: the state is of before the statement)
+            step(statement, state)
+        for successor in function.blocks[label].successors():
+            old = start.get(successor)
+            if old is None:
+                start[successor] = dict(state)
+                pending.append(successor)
+                continue
+            merged = {offset: held for offset, held in old.items() if state.get(offset) == held}
+            if merged != old:
+                start[successor] = merged
+                pending.append(successor)
+    changed = 0
+    for label, state in start.items():
+        state = dict(state)
+        block = function.blocks[label]
+        for statement in block.statements:
+            changed += replace(statement, state)
+            step(statement, state)
+        changed += replace(block.end, state)
     return changed
 
 

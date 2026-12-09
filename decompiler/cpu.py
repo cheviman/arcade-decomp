@@ -31,6 +31,11 @@ class Profile:
     variable_names: dict        # the base name of a register's variables, where it is not rN
     invalid_jump: str           # what a jump through a table calls for an entry the table does not have
     float_registers: tuple = () # registers that hold floating-point values (floats.py): a float or a double
+    frame_registers: tuple = () # registers that take the stack pointer's value as a frame pointer ("mov ebp, esp"):
+                                # stack.py follows them as stack addresses, so that [ebp + 8] is a slot as [esp + n] is
+    aligned_sp: bool = False    # the code aligns the stack pointer ("and esp, -8"): stack.py takes it as it was
+    slot_values: bool = False   # a stack slot is a place a value waits in (a spill, a saved argument): expressions.py
+                                # puts what a slot holds into what reads it, where nothing changes it in between
 
 
 V60 = Profile(
