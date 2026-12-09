@@ -2,9 +2,9 @@
 Name:        emit.py
 Description: writes the decompiled functions as C: one C function per V60 function, registers as C
              variables, results through pointers
-Version:     0.2.2
+Version:     0.3.0
 Created:     11-10-2026
-Modified:    07-12-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 Every function becomes "void name(parameters)", or returns the one value it hands back. Its parameters
@@ -95,6 +95,195 @@ def inherited_flag_names(built, found, flow, given, live_after):
                 names[(entry, flag)] = said.pop()
                 changed = True
     return names
+
+
+# ---- the flags the C keeps as variables (the profile's FLAG_* settings, all off by default) ----
+
+# a flag the function takes in and hands back that it only passes on to calls by pointer ("update(&carry); ...
+# *p_carry = carry;") goes straight through (update(p_carry)), with no variable of its own; so does one it only
+# hands back what a call returned ("carry = update(); *p_carry = carry;" is "*p_carry = update();"). The 68000's
+# (m68000/emit.py, FLAG_FORWARD)
+FLAG_FORWARD = False
+# a flag the function returns that every way out sets to a constant is that constant ("return 0u;"), with no variable
+# (FLAG_CONSTANTS)
+FLAG_CONSTANTS = False
+# a flag variable that only ever appears as a result a call hands back and nothing reads is called ignored, as the
+# registers' are, and a call's flag result nothing reads after it is not written to a variable (FLAG_DUMMIES)
+FLAG_DUMMIES = False
+# a flag variable whose every value is the one flag of a call that symbols.txt's 'flag' lines name (or the names the
+# callees of that give theirs) takes that name (FLAG_CALL_NAMES)
+FLAG_CALL_NAMES = False
+
+CONTROL_KEYWORDS = ("while", "for", "do", "switch", "goto", "case", "default")
+
+
+def flag_uses(lines, name, functions):
+    """How a flag variable is used in 'lines' (the function's C past its declarations): (outs, returned, writes,
+    reads), the callees whose result it is given to ("callee(..., &carry)"), the callees that return it ("carry =
+    callee(...);"), the statements that set it any other way, and the places that read it. A callee that is no
+    function ('functions': their names) counts as a write."""
+    word = re.compile(rf"(?<![\w.>]){re.escape(name)}\b")
+    outs, returned, writes, reads = [], [], 0, 0
+    for line in lines:
+        for found in word.finditer(line):
+            start = found.start()
+            if start > 0 and line[start - 1] == "&" and (start < 2 or line[start - 2] != "&"):
+                callee = enclosing_call(line, start - 1)
+                if callee in functions:
+                    outs.append(callee)
+                else:
+                    writes += 1
+                continue
+            if line[:start].strip() == "":
+                assign = re.match(r"\s*(?:[-+*/&|^]|<<|>>)?= ", line[found.end():])
+                if assign is not None:
+                    called = re.match(r"\s*= (\w+)\(", line[found.end():])
+                    if called is not None and called.group(1) in functions:
+                        returned.append(called.group(1))
+                    else:
+                        writes += 1
+                    continue
+            reads += 1
+    return outs, returned, writes, reads
+
+
+def enclosing_call(line, position):
+    """The name of the function whose arguments the character at 'position' of 'line' is in, or None."""
+    depth = 0
+    for index in range(position - 1, -1, -1):
+        char = line[index]
+        if char == ")":
+            depth += 1
+        elif char == "(":
+            if depth == 0:
+                found = re.search(r"(\w+)\s*$", line[:index])
+                return found.group(1) if found is not None else None
+            depth -= 1
+    return None
+
+
+def free_name(name, taken):
+    """'name', or 'name_2', 'name_3'... if 'taken' (a set of words) has it already."""
+    found, number = name, 1
+    while found in taken:
+        number += 1
+        found = f"{name}_{number}"
+    return found
+
+
+CONSTANT_TEXT = re.compile(r"(?:0x[0-9A-Fa-f]+|\d+)u?")
+
+
+def constant_returns(body, name):
+    """'body' (the lines of a function that returns the flag variable 'name', past its declarations; the variable
+    starts at 0) with each "return NAME;" the constant that reaches it, and the assignments of constants to NAME
+    taken out, when every return has one value for sure and nothing else reads or sets the variable; else the
+    same lines. The C of the structurer is regular: one statement to a line, bodies in braces on a line of their
+    own at the indent of their if, or one statement a tab deeper, so that it is read as that, with no loops,
+    jumps or switches."""
+    word = re.compile(rf"(?<![\w.>]){re.escape(name)}\b")
+    if any(re.match(r"\t*(?:" + "|".join(CONTROL_KEYWORDS) + r")\b|\t*\w+:$", line) for line in body):
+        return body
+    returns = {}
+    sets = []
+    count = len(body)
+
+    def indent(index):
+        line = body[index]
+        return len(line) - len(line.lstrip("\t"))
+
+    class Unknown(Exception):
+        pass
+
+    def one(index, level, states):
+        """One statement at 'level' from line 'index': the line after it, the values NAME may hold after it
+        (a frozenset of numbers and None for what is not one; empty where every way out of it returns)"""
+        line = body[index].strip()
+        if line.startswith("if ("):
+            return branch(index, level, states)
+        if line in ("{", "}") or line.startswith("else") or line.startswith("/*"):
+            raise Unknown
+        found = re.fullmatch(rf"{re.escape(name)} = (.*);", line)
+        if found is not None:
+            sets.append(index)
+            value = found.group(1)
+            return index + 1, frozenset([f"{int(value.rstrip('u'), 0)}u" if CONSTANT_TEXT.fullmatch(value) else None])
+        if line == f"return {name};":
+            returns[index] = states
+            return index + 1, frozenset()
+        if line.startswith("return"):
+            if word.search(line):
+                raise Unknown
+            return index + 1, frozenset()
+        if word.search(line):
+            raise Unknown
+        return index + 1, states
+
+    def block(index, level, states):
+        """Statements at 'level' until one at a lesser level or a closing brace"""
+        while index < count and indent(index) >= level and body[index].strip() != "}":
+            index, states = one(index, level, states)
+        return index, states
+
+    def part(index, level, states):
+        """A body of an if or an else that starts at line 'index' (the statement after the header's line)"""
+        if index < count and body[index] == "\t" * level + "{":
+            index, after = block(index + 1, level + 1, states)
+            if index >= count or body[index] != "\t" * level + "}":
+                raise Unknown
+            return index + 1, after
+        if index >= count or indent(index) != level + 1:
+            raise Unknown
+        return one(index, level + 1, states)
+
+    def branch(index, level, states):
+        """An if (or an 'else if' of its chain) at line 'index', its else if it has one"""
+        index, taken = part(index + 1, level, states)
+        after = taken
+        if index < count and indent(index) == level and body[index].strip() == "else":
+            index, other = part(index + 1, level, states)
+            return index, after | other
+        if index < count and indent(index) == level and body[index].strip().startswith("else if ("):
+            index, other = branch(index, level, states)    # (the rest of the chain, an if of its own)
+            return index, after | other
+        return index, after | states
+
+    try:
+        end, states = block(0, 1, frozenset(["0u"]))
+        if end != count and any(body[position].strip() != "}" for position in range(end, count)):
+            return body
+    except Unknown:
+        return body
+    if any(len(found) != 1 or None in found for found in returns.values()) or not returns:
+        return body
+    if sum(len(word.findall(line)) for line in body) != len(sets) + len(returns):
+        return body
+    out = []    # (the line, and the place it had in 'body')
+    for index, line in enumerate(body):
+        if index in returns:
+            out.append((line.replace(f"return {name};", f"return {next(iter(returns[index]))};"), index))
+        elif index not in sets:
+            out.append((line, index))
+        elif index > 0 and indent(index - 1) < indent(index) and body[index - 1].strip() != "{":
+            return body    # (the only statement of an if: taking it out would leave the if without a body)
+    # a block of braces that had more statements keeps them only for more than one: the C's own style
+    result = []
+    position = 0
+    while position < len(out):
+        line, place = out[position]
+        pad = line[:len(line) - len(line.lstrip("\t"))]
+        if line.strip() == "{" and position + 1 < len(out) and out[position + 1][0].strip() == "}" \
+                and out[position + 1][1] - place > 1:
+            return body    # (a block with nothing left)
+        if line.strip() == "{" and position + 2 < len(out) and out[position + 2][0] == pad + "}" \
+                and out[position + 2][1] - place > 2 and not out[position + 1][0].lstrip("\t").startswith(
+                    ("if ", "else", "{", "}", "/*")):
+            result.append(out[position + 1][0])    # (the statement alone, where the braces were)
+            position += 3
+            continue
+        result.append(line)
+        position += 1
+    return result
 
 
 def register_bits(index):
@@ -693,6 +882,10 @@ class FunctionWriter:
         self.controls = {}         # control variable of gotos.py -> its C name (control)
         self.forwarded = set()     # variables of results whose caller's pointer goes straight on (forward_results)
         self.not_copied = set()    # results some way out of the function does not copy back (copy_out)
+        # (FLAG_CALL_NAMES, FLAG_DUMMIES) whether the flag each call hands back is read after it, by (the callee's entry,
+        # the flag), one answer for each call written (note_flag_call), and the flag variables the function declares
+        self.flag_calls = {}
+        self.flag_locals = []
         self.written = None        # the body as the tree gives it, before forward_results (write)
         self.returned = emitter.returned(function.entry)
         self.results = emitter.by_pointer(function.entry)
@@ -2325,6 +2518,8 @@ class FunctionWriter:
         variables go into self.forwarded (declarations leaves them out)."""
         self.forwarded = set()
         shared = self.emitter.shared_results.get(self.emitter.names.get(self.entry, self.function.name), set())
+        if FLAG_FORWARD:
+            body = self.forward_flags(body, shared)
         for value in self.results:
             if value[0] != "r":
                 continue
@@ -2372,6 +2567,52 @@ class FunctionWriter:
             param = self.emitter.param_name(self.entry, value) if value[0] == "r" else None
             if param is not None and f"p_{param}" not in shared:
                 body = self.handed_on(body, param)
+        return body
+
+    def forward_flags(self, body, shared):
+        """'body' with the flags the function only passes on (FLAG_FORWARD): a flag it takes in and hands back whose
+        variable it never reads or sets, only gives to calls by pointer and copies back as the calls left it, goes
+        straight through (the caller's pointer is passed on), and one it only hands back what a call returned
+        ("carry = update(); *p_carry = carry;" ends in "*p_carry = update();") is that call's result written where
+        it goes. Neither where the function reads the flag, or sets it any other way: its variable stays. The
+        names of the variables go into self.forwarded."""
+        for value in self.results:
+            if value[0] != "f" or value in self.not_copied:
+                continue
+            param = self.emitter.param_name(self.entry, value)
+            if f"p_{param}" in shared:
+                continue
+            name = value_name(value)
+            word = re.compile(rf"(?<![\w.>]){re.escape(name)}\b")
+            copy = re.compile(rf"(\t+)\*p_{re.escape(param)} = {re.escape(name)};")
+            copies = [index for index, line in enumerate(body) if copy.fullmatch(line)]
+            if not copies:
+                continue
+            rest = [line for line in body if not copy.fullmatch(line)]
+            uses = sum(len(word.findall(line)) for line in rest)
+            pointed = sum(len(re.findall(rf"&{re.escape(name)}\b", line)) for line in rest)
+            if uses == pointed:
+                body = [re.sub(rf"&{re.escape(name)}\b", f"p_{param}", line) for line in rest]
+                self.forwarded.add(name)
+                continue
+            # (or each copy back follows the call that set the variable, with at most the copies of other results
+            # between them: what the call returned is what goes back)
+            sets = {}
+            for index in copies:
+                indent = copy.fullmatch(body[index]).group(1)
+                before = index - 1
+                while before >= 0 and re.fullmatch(rf"{indent}\*p_\w+ = \w+;", body[before]):
+                    before -= 1
+                assigned = re.fullmatch(rf"{indent}{re.escape(name)} = (\w+\(.*\));", body[before]) \
+                    if before >= 0 else None
+                if assigned is None or word.search(assigned.group(1)):
+                    sets = None
+                    break
+                sets[before] = indent + f"*p_{param} = {assigned.group(1)};"
+            if sets is None or uses != len(sets):
+                continue
+            body = [sets.get(index, line) for index, line in enumerate(body) if index not in copies]
+            self.forwarded.add(name)
         return body
 
     @staticmethod
@@ -3002,7 +3243,22 @@ class FunctionWriter:
         target, entry = self.emitter.resolve(target, entry)
         if target not in self.emitter.names:
             raise EmitError(f"{self.function.name}: calls {target:06X}, which is no function")
+        if FLAG_CALL_NAMES or FLAG_DUMMIES:
+            self.note_flag_call(target)
         return f"{self.emitter.names[target]}({self.arguments(target, return_address, entry)})"
+
+    def note_flag_call(self, target):
+        """Notes, for each flag the call being written hands back, whether anything reads it after the call (a tail
+        call hands it on when the function hands that flag back too)"""
+        live = self.after.get(id(self.current)) if isinstance(self.current, ir.Call) else None
+        for value in self.emitter.signatures[target].results:
+            if value[0] != "f":
+                continue
+            if isinstance(self.current, ir.Call):
+                alive = live is None or value in live
+            else:
+                alive = value in self.results or value == self.returned
+            self.flag_calls.setdefault((target, value[1]), []).append(alive)
 
     def call_text(self, target, return_address, entry=None):
         """The call as a statement; the value it returns goes to its variable."""
@@ -3256,6 +3512,8 @@ class FunctionWriter:
             tree, self.labels = structure.structured(self.function, self.control_name)
             self.written = self.name_controls(self.nodes(tree, 1))
         body = self.forward_results(list(self.written))
+        if FLAG_CONSTANTS and self.returned is not None and self.returned[0] == "f":
+            body = constant_returns(body, value_name(self.returned))
         if body and body[-1] == "\treturn;":
             body.pop()    # running off the end returns as well
         if UNREACHABLE_ENDS and self.returned is not None and body and body[-1] == "\t}":
@@ -3279,7 +3537,49 @@ class FunctionWriter:
         text += body
         text.append("}")
         said_lines = len(comment_lines(said)) if said else 0
-        return "\n".join(text[:said_lines] + self.named_flags(text[said_lines:])) + "\n"
+        lines = self.named_flags(text[said_lines:])
+        if FLAG_DUMMIES or FLAG_CALL_NAMES:
+            lines = self.named_flag_locals(lines)
+        return "\n".join(text[:said_lines] + lines) + "\n"
+
+    def named_flag_locals(self, lines):
+        """The function's code with its flag variables that are not its own results named for what they are (the
+        settings FLAG_DUMMIES and FLAG_CALL_NAMES): one that only ever appears as a result a call hands back, which
+        nothing reads, is ignored (ignored_2...), as the registers' are; one that something reads, whose every value
+        comes from a call (the flag it hands back or returns) of callees that all name that flag the same, takes
+        the name (a callee that nothing reads the flag of after the call does not count)."""
+        if not self.flag_locals:
+            return lines
+        functions = self.emitter.entries_by_name()
+        text = "\n".join(lines)
+        taken = set(re.findall(r"[A-Za-z_]\w*", text))
+        code = [line for line in lines[1:] if not re.match(r"\t(?:u?int\d+_t|bool|float|double) ", line)]
+        renames = {}
+        for value in self.flag_locals:
+            name = value_name(value)
+            outs, returned, writes, reads = flag_uses(code, name, functions)
+            if not outs and not returned or writes:
+                continue
+            if not reads and not returned:
+                if FLAG_DUMMIES:
+                    renames[name] = free_name("ignored", taken)
+            elif reads and FLAG_CALL_NAMES:
+                said = set()
+                for callee in outs + returned:
+                    entry = functions[callee]
+                    lives = self.flag_calls.get((entry, value[1]))
+                    if lives is None or any(lives):
+                        said.add(self.emitter.flag_names.get((entry, value[1])))
+                if len(said) == 1 and None not in said:
+                    wanted = said.pop()
+                    if self.emitter.local_name(wanted) is not None:
+                        renames[name] = free_name(wanted, taken)
+            if name in renames:
+                taken.add(renames[name])
+        if not renames:
+            return lines
+        pattern = re.compile(r"(?<![\w.>])(" + "|".join(map(re.escape, renames)) + r")\b")
+        return lines[:1] + [pattern.sub(lambda found: renames[found.group(1)], line) for line in lines[1:]]
 
     def named_flags(self, lines):
         """The function's code with its flags' variables by the names symbols.txt gives them ('flag' lines: the
@@ -3307,6 +3607,8 @@ class FunctionWriter:
         declared = {self.emitter.param_name(self.entry, value) for value in self.params}
         for value in self.results:
             if value[0] != "r":
+                if value_name(value) in self.forwarded:
+                    continue    # (the caller's pointer goes straight on: forward_flags)
                 lines.append(f"uint32_t {value_name(value)} = *p_{value_name(value)};")
                 declared.add(value_name(value))
                 continue
@@ -3328,6 +3630,7 @@ class FunctionWriter:
         declared |= {self.emitter.context_name(index) for index in self.emitter.context}    # (globals)
         if flags:
             lines.append("uint32_t " + ", ".join(f"{value_name(value)} = 0" for value in flags) + ";")
+        self.flag_locals = [value for value in flags]
         floating = self.float_kinds()
         for bits in (8, 16, 32):
             names = sorted((name for name, width in self.widths.items()
@@ -3405,6 +3708,12 @@ class Emitter:
         # the same, for runs of one group of instructions (the same IR, each group's own temporaries named
         # its own way: rerolled_statements)
         self.reroll_statements = False
+
+    def entries_by_name(self):
+        """{function name: entry}"""
+        if not hasattr(self, "_entries_by_name"):
+            self._entries_by_name = {name: entry for entry, name in self.names.items()}
+        return self._entries_by_name
 
     def context_name(self, index):
         """The C name of a register the whole program shares."""
