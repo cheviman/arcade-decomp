@@ -3,9 +3,9 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.6.4
+Version:     0.6.5
 Created:     29-10-2026
-Modified:    08-12-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--stacks] [--checks] [--trace] [--out DIR]
@@ -989,6 +989,9 @@ def write_c(program, out_dir, variables_path=None, trace=False):
             if register == index:
                 site_hints.setdefault((spot, number), kind)
     families, global_families, scoped_targets = object_families(known, names)
+    # (the profile's POINTERS_BY_USE, off by default: a parameter register a function passes on as it came in to one that
+    # takes a structure there is that structure in it too, pointers.py)
+    pointers.ENTRY_BY_USE = getattr(game_profile, "POINTERS_BY_USE", False)
     typing = pointers.Program(built, flow, found, results_of_calls, signatures.CONTEXT, known.targets, hints,
                               site_hints, scoped_targets, families, global_families)
     took("passes")

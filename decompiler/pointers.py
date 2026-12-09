@@ -2,9 +2,9 @@
 Name:        pointers.py
 Description: works out which registers point at which of the game's structures, so that a memory access
              through them reads as a field: OBJECT(r20)->unk_30 instead of mem_read32(r20 + 0x30u)
-Version:     0.1.0
+Version:     0.2.0
 Created:     12-10-2026
-Modified:    07-11-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 The structures (STRUCTS) are OutRunners': the game objects (0x100 bytes, 124 of them below each screen's
@@ -98,6 +98,11 @@ OFFSET = ("offset", 0)        # not a pointer: a value below 0x10000 (a halfword
 CONFLICT = ("conflict", 0)    # callers that know different things: nothing is known
 UNKNOWN = ("unknown", 0)      # a caller that does not know
 ROUNDS = 40
+ENTRY_BY_USE = False           # a parameter register a function passes on as it came in, to a function that takes a
+                               # structure there (symbols.txt "param" lines, or by this same rule), is that structure
+                               # in the function too: what its callers say, when they say nothing, and what the
+                               # function reads through it reads as fields (the profile's POINTERS_BY_USE)
+FRESH = ("fresh", 0)           # state[("fresh", register)]: the register still holds what the function found in it
 WORK_RAM = (0, 0)
 ADDRESS_MASK = 0xFFFFFF
 POINTER_BITS = 32              # a value read at this width holds a whole address
@@ -1241,6 +1246,9 @@ class Program:
         self.call_results = call_results     # entry -> {id(call statement): registers it hands back}
         self.context = set(context)
         self.entry_kinds = {}                # entry -> kinds every caller agrees on
+        self.by_use = {}                     # entry -> {register: kind}: what the function passes on as it found it
+                                             # to functions that take a structure there (ENTRY_BY_USE)
+        self._entry = None                   # the function being analysed
         self.exit_kinds = {}                 # entry -> kinds of what it hands back, at every return
         self.changed = set()
 
@@ -1308,6 +1316,8 @@ class Program:
             if value[0] != "r":
                 continue
             kind = state.get(value[1], UNKNOWN)
+            if ENTRY_BY_USE and ("taint", value[1]) in state:
+                kind = UNKNOWN     # (what the function's own use says of a register is no news to the callees it passes it on to)
             if summary is not None and kind[0] in STRUCTS and kind[0] not in common:
                 reads = set(summary.base)
                 for key, passed in summary.passes.items():
@@ -1317,6 +1327,57 @@ class Program:
                     kind = UNKNOWN
             found[value[1]] = kind
         return found
+
+    def tainted(self, node, state):
+        """ENTRY_BY_USE: True when 'node' is worked out from something that holds the kind its function's own use gave it
+        (state[("taint", place)]), which the callees are not told."""
+        for part in ir.walk(node):
+            if isinstance(part, ir.Reg):
+                key = part.index
+            elif isinstance(part, ir.Temp):
+                key = ("temp", part.name)
+            elif isinstance(part, ir.Stack):
+                key = ("stack", part.offset)
+            else:
+                continue
+            if ("taint", key) in state:
+                return True
+        return False
+
+    def expected(self, target, index):
+        """The structure the function 'target' takes in register 'index' by what symbols.txt says of its parameters,
+        or by use (ENTRY_BY_USE): a pointer to a structure of the work RAM or the board, or None."""
+        kind = self.hints.get(target, {}).get(index)
+        if kind is None:
+            kind = self.by_use.get(target, {}).get(index)
+        if kind is None or kind in (CONFLICT, UNKNOWN) or kind[0] not in STRUCTS or kind[0] in ROM_STRUCTS:
+            return None
+        return kind
+
+    def learn_by_use(self, targets, state):
+        """ENTRY_BY_USE: at a call (or tail call) to 'targets', each parameter register the function still holds as it
+        found it, and has no kind for, is what the callee takes there. Callees that say different things say
+        nothing (CONFLICT); the function and its callers look again when it changes."""
+        entry = self._entry
+        for target in targets:
+            function = self.signatures.get(target)
+            if function is None:
+                continue
+            for value in function.params:
+                if value[0] != "r":
+                    continue
+                index = value[1]
+                if state.get(("fresh", index)) != FRESH or known({index: state.get(index, UNKNOWN)}):
+                    continue
+                kind = self.expected(target, index)
+                if kind is None:
+                    continue
+                found = self.by_use.setdefault(entry, {})
+                merged = gather({index: found[index]}, {index: kind})[index] if index in found else kind
+                if merged != found.get(index):
+                    found[index] = merged
+                    self.changed.add(entry)
+                    self.changed |= self.callers.get(entry, set())
 
     def handed_back(self, entry):
         """Registers a function changes for its caller: its results, and the context registers it writes."""
@@ -1382,6 +1443,8 @@ class Program:
         affected -= {index for index in affected & set(OBJECT_REGISTERS)
                      if index in state and targets and all(self.keeps(target, index) for target in targets)}
         for index in affected:
+            state.pop(("fresh", index), None)
+            state.pop(("taint", index), None)
             said = {}
             for target in targets:
                 if index in self.handed_back(target):
@@ -1400,6 +1463,10 @@ class Program:
     def step(self, statement, state, zeros, record):
         if isinstance(statement, ir.SetTemp):
             kind = kind_of(statement.value, state, zeros)
+            if ENTRY_BY_USE:
+                state.pop(("taint", ("temp", statement.temp.name)), None)
+                if kind is not None and self.tainted(statement.value, state):
+                    state[("taint", ("temp", statement.temp.name))] = FRESH
             if kind is None:
                 state.pop(("temp", statement.temp.name), None)
             else:
@@ -1422,6 +1489,11 @@ class Program:
                 # blocks of variables they walk (VARIABLE_BLOCKS)
                 kind = ("object", 0)
             zeros[statement.index] = low_zeros(statement.value, zeros)
+            state.pop(("fresh", statement.index), None)
+            if ENTRY_BY_USE:
+                state.pop(("taint", statement.index), None)
+                if kind is not None and self.tainted(statement.value, state):
+                    state[("taint", statement.index)] = FRESH
             if kind is None:
                 state.pop(statement.index, None)
             else:
@@ -1429,12 +1501,18 @@ class Program:
         elif isinstance(statement, ir.SetStack):
             # a pointer kept on the function's own stack keeps its kind there (car_select_run's setup_bits)
             kind = kind_of(statement.value, state, zeros) if statement.bits == POINTER_BITS else None
+            if ENTRY_BY_USE:
+                state.pop(("taint", ("stack", statement.offset)), None)
+                if kind is not None and self.tainted(statement.value, state):
+                    state[("taint", ("stack", statement.offset))] = FRESH
             if kind is None:
                 state.pop(("stack", statement.offset), None)
             else:
                 state[("stack", statement.offset)] = kind
         elif isinstance(statement, ir.Call):
             targets = self.flow.call_targets(statement)
+            if record is None and ENTRY_BY_USE and statement.slot is None:
+                self.learn_by_use(targets, state)
             if record is None:
                 for target in targets:
                     # a call through a slot passes nothing but the context registers
@@ -1457,6 +1535,8 @@ class Program:
             written = {variable[1] for variable in self.flow.statement_writes(statement) if variable[0] == "r"}
             for index in written:
                 state.pop(index, None)
+                state.pop(("fresh", index), None)
+                state.pop(("taint", index), None)
                 zeros.pop(index, None)
                 # what symbols.txt says a register the instruction leaves points at (the byte a search found)
                 hinted = self.site_hints.get((getattr(statement, "origin", None), index))
@@ -1515,8 +1595,19 @@ class Program:
         state = {index: kind for index, kind in CONTEXT_KINDS.items()
                  if told.get(index) != CONFLICT or index in OBJECT_REGISTERS}
         state.update(known(told))
+        if ENTRY_BY_USE:
+            self._entry = entry
+            for index, kind in self.by_use.get(entry, {}).items():
+                if index not in state and kind not in (CONFLICT, UNKNOWN):
+                    state[index] = kind
+                    state[("taint", index)] = FRESH
+            for value in self.signatures[entry].params:
+                if value[0] == "r":
+                    state[("fresh", value[1])] = FRESH
         hinted = self.hints.get(entry, {})
         state.update(hinted)
+        for index in hinted:
+            state.pop(("taint", index), None)
         own = self.families.get(entry)
         if own is not None:
             # the object the function runs on is its family's, whatever its callers say
@@ -1557,6 +1648,8 @@ class Program:
                 self.note(end, state, record, zeros)
             if isinstance(end, ir.TailCall):
                 if record is None:
+                    if ENTRY_BY_USE:
+                        self.learn_by_use([end.target], state)
                     self.tell_callee(end.target, self.told(end.target, state))
                 self.after_call([end.target], state)
             if isinstance(end, (ir.Return, ir.TailCall, ir.InterruptReturn)):

@@ -55,6 +55,12 @@ Nothing here is a game's: no ROM, no names, no data.
   `"auto"` picks the cut of each register (whole, 0-15 and 16-31, 0-7 and 8-31, or the three parts) that leaves the C
   the fewest writes keeping part of a global or putting one value in two, and reads joining two, by what the code's
   writes, reads and copies of the register do (`build/decompile/carried_parts.txt`, with each cut's counts).
+  With `POINTERS_BY_USE` (off by default) a parameter register a function passes on as it came in, to a function that
+  takes a structure there (a `param` line of symbols.txt, or the same rule one call further), is that structure in the
+  function too where its callers say nothing, so that what the function reads through it reads as fields
+  (`decompiler/pointers.py`, `ENTRY_BY_USE`): the callees are not told what the function's own use says, and what the
+  callers know wins. `check_pointers_by_use.py` tries it on made-up IR: by hand, and on random programs, where with
+  the option off everything the typing says is the same as 9bbb9cc's and with it on no typed access changes.
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as
