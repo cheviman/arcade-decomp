@@ -64,7 +64,10 @@ BEFORE_TABLES = 0x20
 # that many bytes into it by its name, TABLE8(fire_blocks, 0x1u + index) (the profile's NAMED_TABLE_OFFSETS; off, it
 # stays a read through the bus)
 LOADED_INSIDE = getattr(game_profile, "NAMED_TABLE_OFFSETS", False)
-INSIDE_DISTANCE = 0x40
+# ... and how many bytes into the piece that base may be: 0x40, or the profile's NAMED_TABLE_DISTANCE (0x100 and more: a base
+# a signed type indexes from the middle of its table, 0x15128 + type in the 256 bytes from 0x150A8; a script list 0x200 into
+# its piece), TABLE8(object_type_slot_counts, 0x80u + type). The piece is the same either way: no other starts between
+INSIDE_DISTANCE = getattr(game_profile, "NAMED_TABLE_DISTANCE", 0x40)
 
 
 def ram_element(name, index, bits):
@@ -127,6 +130,8 @@ def use_memory_map(names):
     # (the profile's NAMED_CODE_CASES, off by default: a switch on the handler a table holds names each case after its
     # function)
     emit.NAMED_CODE_CASES = getattr(game_profile, "NAMED_CODE_CASES", False)
+    # (the profile's NAMED_TABLE_INTERIORS, off by default: an address inside a table the code keeps is a number)
+    emit.NAMED_TABLE_INTERIORS = bool(getattr(game_profile, "NAMED_TABLE_INTERIORS", False))
     # (the flags the C keeps as variables, four settings of the profile, all off by default: decompiler/emit.py)
     #   FLAG_FORWARD      a flag a function only passes on to calls goes straight through, no variable
     #   FLAG_CONSTANTS    a flag a function returns that is a constant on every way out is that constant
@@ -297,6 +302,8 @@ class Memory(memory.Memory):
         start = self._named_starts[position]
         if not 0 < address - start <= INSIDE_DISTANCE:
             return None
+        if address - start > 0x40 and any(byte in CODE_BYTES for byte in range(start, address + 1)):
+            return None    # (past the 0x40 the profile's NAMED_TABLE_DISTANCE adds, the piece must not end in code)
         piece = bisect.bisect_right(PIECE_STARTS, address) - 1
         if piece >= 0 and PIECE_STARTS[piece] > start:
             return None    # (another piece starts between them)
