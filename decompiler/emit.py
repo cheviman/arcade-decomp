@@ -37,6 +37,7 @@ from v60 import ir
 from . import cpu
 from . import cprint
 from . import dataflow
+from . import expressions
 from . import floats
 from . import memory
 from . import pointers
@@ -46,6 +47,20 @@ from . import variables
 
 class EmitError(Exception):
     pass
+
+
+# A register set once and read once, by the call or the return after it, goes into that call or return
+# ("x = 4u; f(x);" is "f(4u);"): an option of the games that turn it on (decompile.py), where the C
+# reads better so and what the games share is left as it was.
+INLINE_SINGLE_USE = False
+INLINE_WHY = {}     # why a value was not put into its use, and how many times (plan_inlines)
+INLINE_WHY_LOCK = threading.Lock()     # (the functions are written on threads)
+SIMPLE_ASSIGNMENT = re.compile(r"(\w+) = (.+);")
+
+
+def partial_keeps(statement):
+    """True if a register write keeps bits of the register as they were: (r & keep) | value."""
+    return bool(dataflow.partial_write(statement)[2])
 
 
 def register_name(index):
@@ -772,8 +787,12 @@ CONTROL_PATTERN = "\x01([^\x01]*)\x01"
 
 
 class FunctionWriter:
-    def __init__(self, emitter, function, after, fields=None, live_in=frozenset()):
+    def __init__(self, emitter, function, after, fields=None, live_in=frozenset(), inline=None):
         self.emitter = emitter
+        self.inline = INLINE_SINGLE_USE if inline is None else inline
+        self.inline_plan = {}      # id(an assignment) -> (the call or return that reads it, the register)
+        self.inlined = {}          # (id(that call or return), register) -> the C of the value, put there
+        self.inlined_used = set()  # the keys of inlined something took
         self.fields = fields or {}       # pointers.py: memory accesses that are fields of a structure
         self.function = function
         self.entry = function.entry
@@ -836,6 +855,143 @@ class FunctionWriter:
             value[1]: self.widths.get(self.vars.entry_name(value[1]) or "", 32)
             for value in self.params if value[0] == "r"}
         emitter.published(function.entry)
+        if self.inline:
+            self.inline_plan = self.plan_inlines()
+
+    def plan_inlines(self):
+        """{id(an assignment of a register): (the call or return that reads it, the register)} for each
+        register a statement sets and one call or return reads, as an argument or as what the function hands
+        back, with nothing between them that writes what the value reads (and no write of memory or call, if
+        it reads memory): where the value can go into that call or return. Whether it does is for the writer
+        (hold): the assignment has to come out as a plain "x = value;"."""
+        found = {}
+        flow = self.emitter.flow
+        if flow is None:
+            return found
+
+        def why(reason):
+            with INLINE_WHY_LOCK:
+                INLINE_WHY[reason] = INLINE_WHY.get(reason, 0) + 1
+        webs = {}
+        for item in list(self.vars.webs.parent):
+            webs.setdefault(self.vars.webs.find(item), []).append(item)
+        readers = {}    # definition -> [(statement, register of an implicit read, or None)]
+        for block in self.function.blocks.values():
+            for statement in block.statements + [block.end]:
+                for expression in ir.statement_expressions(statement):
+                    for node in ir.walk(expression):
+                        if isinstance(node, ir.Reg):
+                            for definition in self.vars.uses.get(id(node), ()):
+                                readers.setdefault(definition, []).append((statement, None))
+        for (statement_id, register), definitions in self.vars.implicit.items():
+            for definition in definitions:
+                readers.setdefault(definition, []).append((self.vars.statement_of(statement_id), register))
+        for block in self.function.blocks.values():
+            statements = block.statements
+            everything = statements + [block.end]
+            position_of = {id(statement): position for position, statement in enumerate(everything)}
+            for position, statement in enumerate(statements):
+                if isinstance(statement, ir.Call) and self.returned is not None and self.returned[0] == "r":
+                    register = self.returned[1]    # (what a call hands back, into the return after it)
+                elif isinstance(statement, ir.SetReg):
+                    register = statement.index
+                else:
+                    continue
+                definition = self.vars.defined.get((id(statement), register))
+                if definition is None or cpu.current.register_bits.get(register, 32) != 32:
+                    why("no definition, or not 32 bits")
+                    continue
+                found_readers = readers.get(definition, [])
+                if len(found_readers) != 1 or found_readers[0][1] != register:
+                    why("not one reader" if len(found_readers) != 1 else "its reader is an expression")
+                    continue
+                user = found_readers[0][0]
+                after = position_of.get(id(user))
+                if after is None or after <= position:
+                    why("its reader is in another block")
+                    continue
+                root = self.vars.webs.find(definition)
+                if webs.get(root) != [definition]:
+                    why("its variable has other definitions")
+                    continue
+                if self.vars.widths.get(root) != 32 or self.vars.chosen_name(register, [definition]) is not None:
+                    why("its variable is named or not 32 bits")
+                    continue
+                if isinstance(user, ir.Return):
+                    if self.returned is None or self.returned[0] != "r" or self.returned[1] != register \
+                            or self.emitter.result_structs.get(self.entry) is not None:
+                        why("a return of another register")
+                        continue
+                elif isinstance(user, ir.Call) and user.slot is None and user.target is not None \
+                        or isinstance(user, ir.TailCall):
+                    arguments, handed = self.call_registers(user)
+                    target = self.emitter.resolve(user.target & 0xFFFFFF if isinstance(user, ir.Call) else user.target,
+                                                  getattr(user, "entry", None))[0]
+                    if register not in arguments or register in handed \
+                            or self.emitter.param_structs.get(target, {}).get(register) is not None:
+                        why("a call that does not take it as an argument")
+                        continue
+                else:
+                    why("a reader that is not a call or a return")
+                    continue
+                if isinstance(statement, ir.Call):
+                    # the call is the last statement, and the return the one that reads its value
+                    if not isinstance(user, ir.Return) or after != position + 1 \
+                            or definition not in self.vars.returned_bits:
+                        why("a call's value that is not returned next")
+                        continue
+                    reads, memory = set(), False
+                elif partial_keeps(statement):
+                    why("a partial write")
+                    continue
+                else:
+                    reads, memory, effect = expressions.direct_reads(statement.value)
+                    if effect:
+                        why("its value has an effect")
+                        continue
+                name = self.vars.def_name(statement, register)
+                if name is None or name in self.walks or name in self.local_pointers \
+                        or self.kept_pointer(register) is not None:
+                    why("a pointer the C keeps")
+                    continue
+                movable = True
+                for between in everything[position + 1:after]:
+                    written, writes_memory = expressions.writes_of(between, flow)
+                    if reads & written or memory and writes_memory:
+                        movable = False
+                        break
+                if movable:
+                    found[id(statement)] = (user, register)
+                    why("put into its use")
+                else:
+                    why("something in between writes what it reads")
+        return found
+
+    def printed(self, statement):
+        """The lines of a statement; one that goes into the call or the return that reads it is held back
+        (plan_inlines): its value is what that call or return writes."""
+        lines = [line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)]
+        planned = self.inline_plan.get(id(statement))
+        if planned is not None and len(lines) == 1:
+            found = SIMPLE_ASSIGNMENT.fullmatch(lines[0])
+            if found is not None and found.group(1) == self.vars.def_name(statement, planned[1]) \
+                    and "ignored" not in found.group(2):
+                self.inlined[(id(planned[0]), planned[1])] = found.group(2)
+                return []
+        return lines
+
+    def inlined_value(self, user, register):
+        """The C of the value put into the call or return 'user' for the register, or None."""
+        key = (id(user), register)
+        if key in self.inlined:
+            self.inlined_used.add(key)
+            return self.inlined[key]
+        return None
+
+    def unused_inlines(self):
+        """True if a value held back for a call or a return went into none: the function has to be written
+        again without them."""
+        return any(key not in self.inlined_used for key in self.inlined)
 
     def typed_bases(self):
         """The C names of the variables the function reads fields through (the base of an access that is a
@@ -4249,6 +4405,10 @@ class FunctionWriter:
                 # nothing in this function sets the register, and it is no parameter of its own: 0
                 values.append("NULL" if self.emitter.param_structs.get(target, {}).get(value[1]) else "0u")
                 continue
+            held = self.inlined_value(self.current, value[1])
+            if held is not None:
+                values.append(held)     # (the value set for it, put here)
+                continue
             name = self.implicit_value(value[1])
             wanted = self.emitter.param_structs.get(target, {}).get(value[1])
             if wanted is not None:
@@ -4444,7 +4604,10 @@ class FunctionWriter:
         return f"address_of({name})" if name in self.local_pointers else name
 
     def return_text(self):
-        return f"return {self.out_value(self.returned)};" if self.returned is not None else "return;"
+        if self.returned is None:
+            return "return;"
+        held = self.inlined_value(self.current, self.returned[1]) if self.returned[0] == "r" else None
+        return f"return {held};" if held is not None else f"return {self.out_value(self.returned)};"
 
     # ---- the tree of structure.py ----
 
@@ -4468,7 +4631,7 @@ class FunctionWriter:
         variable, does nothing and is left out)"""
         lines = []
         for statement in node.statements:
-            lines += [line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)]
+            lines += self.printed(statement)
         return lines
 
     def node(self, node, depth, last):
@@ -4484,7 +4647,7 @@ class FunctionWriter:
             texts = []
             for statement in node.statements:
                 # an assignment of a variable to itself (two registers that hold one variable) does nothing
-                texts.append([line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)])
+                texts.append(self.printed(statement))
             if self.emitter.reroll_statements:
                 lines += self.rerolled_statements(node.statements, texts)
             else:
