@@ -921,6 +921,13 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     def is_table(value):
         return analysis.CODE_START <= value < emit.PROGRAM_AREA[1] and value not in code
     table_bases = getattr(game_profile, "CONSTANT_TABLE_BASES", False)
+    # (the profile's CONSTANT_ADDRESS_TEMPS, off by default: the address a temporary binds, the sum of a register that
+    # holds a variable's or a table's address on every way to it and the rest, reads at that address: the lift binds
+    # the address of a read-modify-write once, "addq.b #1, (A6,D7.w)" on a counter by an index. expressions.table_bases)
+    address_temps = getattr(game_profile, "CONSTANT_ADDRESS_TEMPS", False)
+
+    def is_base(value):
+        return is_table(value) or emit.WORK_RAM_AREA[0] <= value < emit.WORK_RAM_AREA[1]
     for entry, function in built.items():
         expressions.drop_repacks(function, flow)
         after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
@@ -929,7 +936,9 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         if expressions.propagate_constants(function, results_of_calls, signatures.CONTEXT) \
                 | expressions.fold_kept_constants(function, results_of_calls, signatures.CONTEXT) \
                 | (expressions.table_bases(function, results_of_calls, signatures.CONTEXT, is_table)
-                   if table_bases else 0):
+                   if table_bases else 0) \
+                       | (expressions.table_bases(function, results_of_calls, signatures.CONTEXT, is_base, loads=False,
+                                           temps=True) if address_temps else 0):
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
         if expressions.inline_registers(function, flow, after, whole):
