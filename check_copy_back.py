@@ -143,8 +143,8 @@ def build_function(rng, index, bits, callables, has_part):
             args = ["&x", "&y", "&carry"]
             if rng.random() < 0.15:
                 args[1] = "&x"    # the same variable for two results
-            elif rng.random() < 0.1:
-                args[2] = "&x"
+            elif bits == 32 and rng.random() < 0.1:
+                args[2] = "&x"    # (the flag is 32 bits wide: one of a Z80 register of 16 cannot be the same variable)
             if has_part:
                 args.insert(2, "&d")
             return [f"{pad}{rng.choice(callables)}({expression(rng, readable, bits, 1)}, {', '.join(args)});"]
