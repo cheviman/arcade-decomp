@@ -2,7 +2,7 @@
 Name:        pointers.py
 Description: works out which registers point at which of the game's structures, so that a memory access
              through them reads as a field: OBJECT(r20)->unk_30 instead of mem_read32(r20 + 0x30u)
-Version:     0.2.0
+Version:     0.3.0
 Created:     12-10-2026
 Modified:    09-12-2026
 Author:      Sebastian Toyos
@@ -68,6 +68,8 @@ This only decides how accesses are written, never what they do: the C reads and 
 The structures, places and rules above are the V60 program's. Another program sets its own in the module's
 names below (tools/decompile_sound.py: the Z80's sound channels in its shared RAM, 16-bit pointers).
 """
+import sys
+
 from v60 import ir
 
 STRUCTS = {}
@@ -102,6 +104,10 @@ ENTRY_BY_USE = False           # a parameter register a function passes on as it
                                # structure there (symbols.txt "param" lines, or by this same rule), is that structure
                                # in the function too: what its callers say, when they say nothing, and what the
                                # function reads through it reads as fields (the profile's POINTERS_BY_USE)
+BY_USE_RECORDS = False         # ENTRY_BY_USE also takes the records of the program's data (ROM_STRUCTS): a register a
+                               # function passes on as it came in to one that takes a record there is that record in
+                               # the function too, so that what it walks through it (a cursor that advances a field at
+                               # a time) reads as the record's fields. The profile's POINTERS_BY_USE_RECORDS
 FRESH = ("fresh", 0)           # state[("fresh", register)]: the register still holds what the function found in it
 WORK_RAM = (0, 0)
 ADDRESS_MASK = 0xFFFFFF
@@ -1168,9 +1174,9 @@ def indexed_access(address, state, in_fields=True, zeros=None):
             # (a record of the program's data the pointer is moved to by a number of bytes no rule shows to be whole
             # records: the record that many bytes on, STRUCT(p + n)->field, as its copy is made from there)
             element, offset = divmod(kind[1] + constant, size)
-            moved = ir.op("add", (pointer, rest[0]), POINTER_BITS)
+            moved_pointer = ir.op("add", (pointer, rest[0]), POINTER_BITS)
             index = ir.Const(element & 0xFFFFFFFF, 32) if element else None
-            return kind[0], offset, moved, kind[1], family_of(kind), index
+            return kind[0], offset, moved_pointer, kind[1], family_of(kind), index
         return None
     element, offset = divmod(kind[1] + constant, size)
     if count is None and element == 0 and not isinstance(pointer, ir.Const):
@@ -1248,6 +1254,11 @@ class Program:
         self.entry_kinds = {}                # entry -> kinds every caller agrees on
         self.by_use = {}                     # entry -> {register: kind}: what the function passes on as it found it
                                              # to functions that take a structure there (ENTRY_BY_USE)
+        # (BY_USE_RECORDS, or the profile's POINTERS_BY_USE_RECORDS where the game's profile is loaded: the setting is
+        # read here, not where the module is imported, so that the game's profile may be loaded after it)
+        self.by_use_records = BY_USE_RECORDS or bool(getattr(sys.modules.get("game_profile"), "POINTERS_BY_USE_RECORDS", False))
+        self.by_use_rom = {}                 # the same for the records of the program's data, kept apart: a structure of the
+                                             # work RAM a register is passed on as always wins over a record (BY_USE_RECORDS)
         self._entry = None                   # the function being analysed
         self.exit_kinds = {}                 # entry -> kinds of what it hands back, at every return
         self.changed = set()
@@ -1312,6 +1323,10 @@ class Program:
         summary = self.flow.summaries.get(target)
         common = {kind[0] for kind in CONTEXT_KINDS.values()}
         found = {index: state.get(index, UNKNOWN) for index in self.context}
+        if ENTRY_BY_USE and self.by_use_records:
+            for index in self.context:     # (a record the function's own use gave a context register, or one worked out from it, is no news either)
+                if ("taint", index) in state and found[index][0] in ROM_STRUCTS:
+                    found[index] = UNKNOWN
         for value in self.signatures[target].params:
             if value[0] != "r":
                 continue
@@ -1350,7 +1365,9 @@ class Program:
         kind = self.hints.get(target, {}).get(index)
         if kind is None:
             kind = self.by_use.get(target, {}).get(index)
-        if kind is None or kind in (CONFLICT, UNKNOWN) or kind[0] not in STRUCTS or kind[0] in ROM_STRUCTS:
+        if kind is None and self.by_use_records:
+            kind = self.by_use_rom.get(target, {}).get(index)
+        if kind is None or kind in (CONFLICT, UNKNOWN) or kind[0] not in STRUCTS                 or kind[0] in ROM_STRUCTS and not self.by_use_records:
             return None
         return kind
 
@@ -1367,12 +1384,17 @@ class Program:
                 if value[0] != "r":
                     continue
                 index = value[1]
-                if state.get(("fresh", index)) != FRESH or known({index: state.get(index, UNKNOWN)}):
+                if state.get(("fresh", index)) != FRESH:
                     continue
+                if known({index: state.get(index, UNKNOWN)}) and not (
+                        ("taint", index) in state and index not in self.by_use.get(entry, {})
+                        and index in self.by_use_rom.get(entry, {})):
+                    continue    # (a record the register has by use is no kind of its own: a structure of the work RAM
+                                # its callees take there is still learned, and wins)
                 kind = self.expected(target, index)
                 if kind is None:
                     continue
-                found = self.by_use.setdefault(entry, {})
+                found = (self.by_use_rom if kind[0] in ROM_STRUCTS else self.by_use).setdefault(entry, {})
                 merged = gather({index: found[index]}, {index: kind})[index] if index in found else kind
                 if merged != found.get(index):
                     found[index] = merged
@@ -1464,8 +1486,9 @@ class Program:
         if isinstance(statement, ir.SetTemp):
             kind = kind_of(statement.value, state, zeros)
             if ENTRY_BY_USE:
+                was = self.by_use_records and kind is not None and kind[0] in ROM_STRUCTS and self.tainted(statement.value, state)     # (before its own taint goes: t = t + 4)
                 state.pop(("taint", ("temp", statement.temp.name)), None)
-                if kind is not None and self.tainted(statement.value, state):
+                if kind is not None and (was or self.tainted(statement.value, state)):
                     state[("taint", ("temp", statement.temp.name))] = FRESH
             if kind is None:
                 state.pop(("temp", statement.temp.name), None)
@@ -1491,8 +1514,9 @@ class Program:
             zeros[statement.index] = low_zeros(statement.value, zeros)
             state.pop(("fresh", statement.index), None)
             if ENTRY_BY_USE:
+                was = self.by_use_records and kind is not None and kind[0] in ROM_STRUCTS and self.tainted(statement.value, state)     # (before its own taint goes: r = r + 4)
                 state.pop(("taint", statement.index), None)
-                if kind is not None and self.tainted(statement.value, state):
+                if kind is not None and (was or self.tainted(statement.value, state)):
                     state[("taint", statement.index)] = FRESH
             if kind is None:
                 state.pop(statement.index, None)
@@ -1502,8 +1526,9 @@ class Program:
             # a pointer kept on the function's own stack keeps its kind there (car_select_run's setup_bits)
             kind = kind_of(statement.value, state, zeros) if statement.bits == POINTER_BITS else None
             if ENTRY_BY_USE:
+                was = self.by_use_records and kind is not None and kind[0] in ROM_STRUCTS and self.tainted(statement.value, state)     # (before its own taint goes)
                 state.pop(("taint", ("stack", statement.offset)), None)
-                if kind is not None and self.tainted(statement.value, state):
+                if kind is not None and (was or self.tainted(statement.value, state)):
                     state[("taint", ("stack", statement.offset))] = FRESH
             if kind is None:
                 state.pop(("stack", statement.offset), None)
@@ -1599,6 +1624,10 @@ class Program:
             self._entry = entry
             for index, kind in self.by_use.get(entry, {}).items():
                 if index not in state and kind not in (CONFLICT, UNKNOWN):
+                    state[index] = kind
+                    state[("taint", index)] = FRESH
+            for index, kind in (self.by_use_rom.get(entry, {}) if self.by_use_records else {}).items():
+                if index not in state and index not in self.by_use.get(entry, {}) and kind not in (CONFLICT, UNKNOWN):
                     state[index] = kind
                     state[("taint", index)] = FRESH
             for value in self.signatures[entry].params:
