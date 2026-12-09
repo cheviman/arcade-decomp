@@ -35,6 +35,15 @@ INSIDE = set()    # the AS/AT accesses (their C) that lie inside the field or va
 # whether (x & ~M) | M, a part of a value set to all ones (st, moveq #-1 to a byte) with the rest kept, reads x | M:
 # off by default; the 68000's (m68000/emit.py, the profile's MASK_FILLS)
 MASK_FILLS = False
+# casts that cut or widen nothing, left out where the value is known to fit (off by default; the 68000's,
+# m68000/emit.py, the profile's CAST_BOUNDS): every printed value knows how many bits it can have (Value.bound), and
+# a cut to a width it fits in, a widening to 32 bits before a shift or a sum that cannot reach the sign bit, and a
+# sign extension of a value below the sign bit are written as the value itself
+CAST_BOUNDS = False
+# the casts C makes by itself (off by default; the profile's CAST_IMPLICIT, read by emit.py): a value that goes into
+# a narrower variable, or is passed to a narrower parameter, is not cast to its width first
+CAST_IMPLICIT = False
+BOOLEAN = ("eq", "ne", "lt", "le", "ult", "ule", "lor", "land")
 
 
 def part(bits, name, offset, whole):
@@ -136,14 +145,15 @@ def fits16(node):
 class Value:
     """Printed C for an IR value. 'signed' is the width of a value the C already holds as a signed number
     of that width (a signed field, a sign extension), 0 otherwise: a signed comparison needs no cast."""
-    __slots__ = ("text", "prec", "exact", "ctype", "signed")
+    __slots__ = ("text", "prec", "exact", "ctype", "signed", "bound")
 
-    def __init__(self, text, prec, exact, ctype, signed=0):
+    def __init__(self, text, prec, exact, ctype, signed=0, bound=None):
         self.text = text
         self.prec = prec
         self.exact = exact
         self.ctype = ctype
         self.signed = signed
+        self.bound = bound    # (CAST_BOUNDS) the C value is below 2 ** bound, never negative; None: not known
 
 
 def inverted_mask(value, bits):
@@ -198,11 +208,25 @@ class Printer:
         """The value right in its low node.bits bits."""
         return self.emit(node)
 
+    def limit(self, value, node):
+        """(CAST_BOUNDS) the number of bits the C value of 'node', printed as 'value', can have (it is below 2 ** that,
+        never negative), or None when it is not known: what the value says of itself, and for an exact one its width."""
+        if not CAST_BOUNDS or value.signed or node.bits > 32:
+            return None
+        if value.bound is None:
+            return node.bits if value.exact else None
+        return min(value.bound, node.bits) if value.exact else value.bound
+
     def exact(self, node):
         value = self.emit(node)
         if value.exact:
             return value
         bits = node.bits
+        if CAST_BOUNDS and bits <= 32:
+            fits = self.limit(value, node)
+            if fits is not None and fits <= bits:
+                # (it holds no more bits than the cut keeps: nothing to cut)
+                return Value(value.text, value.prec, True, value.ctype, 0, fits)
         if bits == 1:
             return Value(f"{self.wrap(value, BIT_AND)} & 1u", BIT_AND, True, "u32" if value.ctype == "u32" else value.ctype)
         return Value(f"({UNSIGNED[bits]}){self.wrap(value, UNARY)}", UNARY, True,
@@ -213,7 +237,9 @@ class Printer:
         value = self.exact(node)
         if value.ctype in ("u32", "u64"):
             return value
-        return Value(f"(uint32_t){self.wrap(value, UNARY)}", UNARY, True, "u32")
+        if CAST_BOUNDS and value.bound is not None and value.bound <= 31:
+            return value    # (an int that is not negative: shifting, dividing it is what the unsigned does)
+        return Value(f"(uint32_t){self.wrap(value, UNARY)}", UNARY, True, "u32", 0, value.bound)
 
     def text(self, node, exact=False):
         return (self.exact(node) if exact else self.any(node)).text
@@ -248,15 +274,16 @@ class Printer:
 
     def emit(self, node):
         if isinstance(node, ir.Const):
-            return Value(literal(node.value, node.bits), PRIMARY, True, "u64" if node.bits == 64 else "u32")
+            return Value(literal(node.value, node.bits), PRIMARY, True, "u64" if node.bits == 64 else "u32", 0,
+                         (node.value & ir.MASKS[node.bits]).bit_length() if node.bits <= 32 else None)
         if isinstance(node, ir.Reg):
             name, bits = self.names.register_node(node)
             kind = self.float_kind(node)
             if kind is not None:
                 return Value(name, PRIMARY, True, kind)
-            return Value(name, PRIMARY, True, "u32" if bits == 32 else "int")
+            return Value(name, PRIMARY, True, "u32" if bits == 32 else "int", 0, bits if bits <= 32 else None)
         if isinstance(node, ir.Flag):
-            return Value(self.names.flag(node.name), PRIMARY, True, "u32")
+            return Value(self.names.flag(node.name), PRIMARY, True, "u32", 0, 1)
         if isinstance(node, ir.Control):
             return Value(self.names.control(node.name), PRIMARY, True, "int")
         if isinstance(node, ir.Temp):
@@ -264,10 +291,11 @@ class Printer:
             kind = self.float_kind(node)
             if kind is not None:
                 return Value(name, PRIMARY, True, kind)
-            return Value(name, PRIMARY, True, "u64" if bits == 64 else ("u32" if bits == 32 else "int"))
+            return Value(name, PRIMARY, True, "u64" if bits == 64 else ("u32" if bits == 32 else "int"), 0,
+                         bits if bits <= 32 else None)
         if isinstance(node, ir.Stack):
             name, bits = self.names.slot(node)
-            return Value(name, PRIMARY, True, "u32" if bits == 32 else "int")
+            return Value(name, PRIMARY, True, "u32" if bits == 32 else "int", 0, bits if bits <= 32 else None)
         if isinstance(node, ir.Load):
             ctype = "u64" if node.bits == 64 else ("u32" if node.bits == 32 else "int")
             named = self.names.memory(node)
@@ -275,20 +303,23 @@ class Printer:
                 text, signed = named
                 part = part_read(text)
                 if part is not None:
-                    return Value(part, UNARY, True, ctype)
+                    return Value(part, UNARY, True, ctype, 0, node.bits)
                 if signed:
                     return Value(text, PRIMARY, False, "int", node.bits)
-                return Value(text, PRIMARY, True, ctype)
+                return Value(text, PRIMARY, True, ctype, 0, node.bits)
             device = getattr(self.names, "device_register", None)
             device = device(node.address.value & 0xFFFFFF) if device and isinstance(node.address, ir.Const) else None
             if device is not None:
-                return Value(f"io_read{node.bits}({device})", PRIMARY, True, ctype)    # (a register of a device)
+                return Value(f"io_read{node.bits}({device})", PRIMARY, True, ctype, 0, node.bits)    # (a register of a device)
             register = self.names.board_register(node.address.value & 0xFFFFFF) \
                 if isinstance(node.address, ir.Const) else None
             address = register or self.any(node.address).text
-            return Value(f"mem_read{node.bits}({address})", PRIMARY, True, ctype)
+            return Value(f"mem_read{node.bits}({address})", PRIMARY, True, ctype, 0, node.bits)
         if isinstance(node, ir.Op):
-            return self.operator(node)
+            value = self.operator(node)
+            if CAST_BOUNDS and value.bound is None and node.name in BOOLEAN:
+                value.bound = 1
+            return value
         raise TypeError(f"not an expression: {node!r}")
 
     def float_kind(self, node):
@@ -306,19 +337,23 @@ class Printer:
         if name == "trunc":
             # the low bits are the value; exact() cuts it where that matters
             value = self.any(args[0])
-            return Value(value.text, value.prec, False, value.ctype)
+            return Value(value.text, value.prec, False, value.ctype, 0, self.limit(value, args[0]))
         if name == "fits":
             # known to be within 'bits' already (knownbits.py): nothing to cut
             value = self.exact(args[0])
-            return Value(value.text, value.prec, True, value.ctype)
+            return Value(value.text, value.prec, True, value.ctype, 0, bits if CAST_BOUNDS and bits <= 32 else None)
         if name == "zext":
             value = self.exact(args[0])
             if bits == 64 and value.ctype != "u64":
                 return Value(f"(uint64_t){self.wrap(value, UNARY)}", UNARY, True, "u64")
-            return Value(value.text, value.prec, True, value.ctype)
+            return Value(value.text, value.prec, True, value.ctype, 0, self.limit(value, args[0]))
         if name == "sext":
             source = args[1].value
             value = self.any(args[0])
+            below = self.limit(value, args[0])
+            if below is not None and below < source and bits <= 32:
+                # (the sign bit is zero: the sign extension widens it with zeros, the value as it is)
+                return Value(value.text, value.prec, False, value.ctype, 0, below)
             text = value.text if value.signed == source else f"({SIGNED[source]}){self.wrap(value, UNARY)}"
             prec = value.prec if value.signed == source else UNARY
             if bits == 64:
@@ -380,8 +415,10 @@ class Printer:
             return Value(f" {symbol} ".join(parts), prec, True, "int")
         if name == "select":
             condition, yes, no = self.exact(args[0]), self.exact(args[1]), self.exact(args[2])
+            below = [self.limit(yes, args[1]), self.limit(no, args[2])]
             return Value(f"{self.wrap(condition, CONDITIONAL + 1)} ? {self.wrap(yes, CONDITIONAL + 1)} : "
-                         f"{self.wrap(no, CONDITIONAL)}", CONDITIONAL, True, self.joined(yes, no))
+                         f"{self.wrap(no, CONDITIONAL)}", CONDITIONAL, True, self.joined(yes, no), 0,
+                         max(below) if None not in below else None)
         if name in ("udiv", "urem"):
             # by a constant that is not 0 (expressions.py)
             left = self.exact(args[0])
@@ -411,6 +448,15 @@ class Printer:
         ctype = self.joined(left, right)
         small = name == "mul" and isinstance(right_node, ir.Const) and right_node.value < 0x8000 \
             and narrow_source(left_node) <= 16
+        reach = None
+        if CAST_BOUNDS and bits <= 32:
+            # how many bits the result can have, when both are known; an int sum or product below the sign bit
+            # overflows nothing, and needs no widening
+            below_left, below_right = self.limit(left, left_node), self.limit(right, right_node)
+            if below_left is not None and below_right is not None and name != "sub":
+                reach = max(below_left, below_right) + 1 if name == "add" else below_left + below_right
+                if ctype == "int" and reach <= 31:
+                    small = True
         if ctype == "int" and (bits >= 32 or name == "mul") and not small:
             # in uint32_t: a product, or anything at 32 bits, could overflow an int
             left = Value(f"(uint32_t){self.wrap(left, UNARY)}", UNARY, left.exact, "u32")
@@ -425,7 +471,9 @@ class Printer:
         right_text = self.wrap(right, prec + 1)    # a - (b - c)
         text = f"{self.wrap(left, prec)} {symbol} {right_text}"
         exact = (bits == 32 and ctype == "u32") or (bits == 64 and ctype == "u64")
-        return Value(text, prec, exact, ctype)
+        if CAST_BOUNDS and bits <= 32 and ctype == "u32":
+            reach = 32 if reach is None else min(reach, 32)
+        return Value(text, prec, exact, ctype, 0, reach if CAST_BOUNDS and bits <= 32 else None)
 
     def bitwise(self, node):
         name, (left_node, right_node), bits = node.name, node.args, node.bits
@@ -477,7 +525,15 @@ class Printer:
             exact = left.exact or right.exact or (bits == 32 and ctype == "u32")
         else:
             exact = (left.exact and right.exact) or (bits == 32 and ctype == "u32")
-        return Value(f"{self.wrap(left, prec)} {symbol} {self.wrap(right, prec)}", prec, exact, ctype)
+        reach = None
+        if CAST_BOUNDS and bits <= 32:
+            below = [self.limit(left, left_node), self.limit(right, right_node)]
+            if name == "and":
+                known = [value for value in below if value is not None]
+                reach = min(known) if known else None
+            elif None not in below:
+                reach = max(below)
+        return Value(f"{self.wrap(left, prec)} {symbol} {self.wrap(right, prec)}", prec, exact, ctype, 0, reach)
 
     def shift(self, node):
         name, (value_node, count_node), bits = node.name, node.args, node.bits
@@ -485,17 +541,23 @@ class Printer:
         limit = 64 if bits == 64 else 32
         if name == "shl":
             value = self.any(value_node)
-            if value.ctype == "int":
+            below = self.limit(value, value_node)
+            reach = None
+            if below is not None and constant is not None and constant < limit and bits <= 32:
+                reach = min(32, below + constant)
+            if value.ctype == "int" and not (reach is not None and below + constant <= 31):
                 value = Value(f"(uint32_t){self.wrap(value, UNARY)}", UNARY, value.exact, "u32")
             if constant is not None and constant < limit:
-                return Value(f"{self.operand(value)} << {constant}", SHIFT, bits == limit, value.ctype)
+                return Value(f"{self.operand(value)} << {constant}", SHIFT, bits == limit, value.ctype, 0, reach)
             helper = "shl64" if bits == 64 else "shl32"
             count = self.exact(count_node).text
             return Value(f"{helper}({value.text}, (int)({count}))", PRIMARY, bits == limit, value.ctype)
         if name == "shr":
             value = self.exact(value_node)
             if constant is not None and constant < limit:
-                return Value(f"{self.operand(value)} >> {constant}", SHIFT, True, value.ctype)
+                below = self.limit(value, value_node)
+                return Value(f"{self.operand(value)} >> {constant}", SHIFT, True, value.ctype, 0,
+                             max(below - constant, 0) if below is not None else None)
             helper = "shr64" if bits == 64 else "shr32"
             value = self.unsigned(value_node)
             count = self.exact(count_node).text
