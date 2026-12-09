@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the 68000 program's functions as C, through the decompiler's writer
-Version:     0.3.1
+Version:     0.3.2
 Created:     29-10-2026
-Modified:    08-12-2026
+Modified:    09-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the 68000's memory, its effects
@@ -127,6 +127,17 @@ def use_memory_map(names):
     # (the profile's NAMED_CODE_CASES, off by default: a switch on the handler a table holds names each case after its
     # function)
     emit.NAMED_CODE_CASES = getattr(game_profile, "NAMED_CODE_CASES", False)
+    # (the flags the C keeps as variables, four settings of the profile, all off by default: decompiler/emit.py)
+    #   FLAG_FORWARD      a flag a function only passes on to calls goes straight through, no variable
+    #   FLAG_CONSTANTS    a flag a function returns that is a constant on every way out is that constant
+    #   FLAG_DUMMIES      a flag nothing reads is "ignored", as the registers', and a call's flag result nothing reads
+    #                     after it is not written to a variable
+    #   FLAG_CALL_NAMES   a flag variable all of whose values are one callee's flag, by its name (symbols.txt flag lines)
+    emit.FLAG_FORWARD = bool(getattr(game_profile, "FLAG_FORWARD", False))
+    emit.FLAG_CONSTANTS = bool(getattr(game_profile, "FLAG_CONSTANTS", False))
+    emit.FLAG_DUMMIES = bool(getattr(game_profile, "FLAG_DUMMIES", False))
+    emit.FLAG_CALL_NAMES = bool(getattr(game_profile, "FLAG_CALL_NAMES", False))
+    emit.DEAD_FLAG_RESULTS = emit.FLAG_DUMMIES
     # (and MASK_FILLS: a part set to all ones with the rest kept reads x | M)
     cprint.MASK_FILLS = getattr(game_profile, "MASK_FILLS", False)
     # (and SIGNED_OFFSETS: a place plus a sign-extended word keeps its type, (d8,An,Dn.w) into the tile RAM)
