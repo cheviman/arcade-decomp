@@ -883,11 +883,15 @@ def constants_after(statement, known, call_results, context):
         known.clear()
 
 
-def table_bases(function, call_results, context, is_table):
+def table_bases(function, call_results, context, is_table, loads=True, temps=False):
     """A load through a register that holds the same constant on every way to it, an address 'is_table' says is one
     of the program's tables ("lea table, A6" before a loop that reads "(A6,D7.w)"): the load reads at that constant
     plus the rest, so that it reads as that table's element (decompiler/memory.py), wherever the register was set.
-    Only the loads change: the register keeps its value for anything else that uses it. Returns how many changed."""
+    Only the loads change: the register keeps its value for anything else that uses it. Returns how many changed.
+    With 'temps' (the profile's CONSTANT_ADDRESS_TEMPS) the address a temporary binds changes too, the sum of such a
+    register and the rest ("addq.b #1, (A6,D7.w)" reads and writes the byte at that sum, which the lift binds once:
+    the counter reads as the variable's element and not as memory by an address in a register); with 'loads' off,
+    only those."""
     blocks = function.blocks
     predecessors = {}
     for label, block in blocks.items():
@@ -939,17 +943,46 @@ def table_bases(function, call_results, context, is_table):
     for label in order:
         known = entering(label)
 
+        def based(inner, known=known):
+            return known[inner.index] if isinstance(inner, ir.Reg) and inner.index in known \
+                and is_table(known[inner.index].value & 0xFFFFFF) else None
+
         def change(node, known=known):
-            if isinstance(node, ir.Load):
-                address = ir.rebuild(node.address, lambda inner: known[inner.index]
-                                     if isinstance(inner, ir.Reg) and inner.index in known
-                                     and is_table(known[inner.index].value & 0xFFFFFF) else None)
+            if loads and isinstance(node, ir.Load):
+                address = ir.rebuild(node.address, based)
                 if address is not node.address and address != node.address:
                     return ir.Load(ir.rebuild(address, simplify_node), node.bits)
             return None
+        # (the addresses temporaries are bound to, with the registers they were worked out from: where a read or write
+        # goes through one, the address itself is there, so that it reads as the variable's element)
+        bound = {}
         for statement in blocks[label].statements + [blocks[label].end]:
             before = repr(statement)
+            if temps and isinstance(statement, ir.Store) and isinstance(statement.address, ir.Temp) \
+                and statement.address.name in bound:
+                statement.address = bound[statement.address.name][0]
+            elif temps and isinstance(statement, ir.SetTemp) and isinstance(statement.value, ir.Load) \
+                and isinstance(statement.value.address, ir.Temp) and statement.value.address.name in bound:
+                statement.value = ir.Load(bound[statement.value.address.name][0], statement.value.bits)
             ir.map_statement(statement, change)
+            if temps and isinstance(statement, ir.SetTemp):
+                bound.pop(statement.temp.name, None)
+            if temps and isinstance(statement, ir.SetTemp) and isinstance(statement.value, ir.Op) \
+                and statement.value.name == "add":
+                folded = ir.rebuild(ir.rebuild(statement.value, based), simplify_node)
+                # (only registers, constants and the operations on them: nothing that reads memory or another temporary,
+                # which can change before the temporary is read)
+                if folded != statement.value and all(isinstance(node, (ir.Reg, ir.Const, ir.Op))
+                                                     for node in ir.walk(folded)):
+                    statement.value = folded
+                    bound[statement.temp.name] = (folded, {node.index for node in ir.walk(folded)
+                                                           if isinstance(node, ir.Reg)})
+            if temps and bound:
+                if isinstance(statement, ir.SetReg):
+                    for name in [name for name, (_, registers) in bound.items() if statement.index in registers]:
+                        del bound[name]
+                elif isinstance(statement, (ir.Call, ir.Effect)):
+                    bound.clear()
             if repr(statement) != before:
                 count += 1
             if statement is not blocks[label].end:

@@ -73,6 +73,15 @@ Nothing here is a game's: no ROM, no names, no data.
   call further) is that record in the function too, kept apart from the work RAM's (`by_use_rom`), and neither it nor what
   is worked out from it, a context register's included, is told to the callees. `check_records_by_use.py` tries it on
   made-up IR: with the option off the typing is 27a7101's, with it on no typed access changes and records are added.
+  `CONSTANT_ADDRESS_TEMPS` (the profile's, off by default, read by `m68000/decompile.py`): where a register holds the address
+  of a variable or a table on every way to it, the sum the lift binds once for a read-modify-write ("addq.b #1, (A6,D7.w)":
+  `t = A6 + D7; v = load t; store t, v + 1`) is the constant plus the rest, in the same block, until the register or the
+  index is set again, a call or an effect comes, or the temporary is set again (`expressions.table_bases`, `temps`): the
+  counter or the field reads as the variable's or the table's element and not as memory by an address in a register.
+  `check_address_temps.py` tries it on made-up IR: by hand, and on random programs, where with the option off every
+  statement is the same as f7da376's, with it on running the function does the same reads and writes at the same addresses,
+  and four versions made worse on purpose (they forget a call, a register or a temporary set again, or let a read of memory
+  into the sum) each fail.
   The flags the C keeps as variables (`carry`, `extend`...) are fewer with three settings, each off by default and
   none read by `m68000/decompile.py` (`decompiler/cpu.py`, `flag_options`, takes them from the game's profile for the
   68000 alone): `FLAG_SHIFT_X`, a shift or rotate takes X as an argument only where it uses it (ROXL and ROXR, and the
