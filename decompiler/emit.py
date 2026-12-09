@@ -4741,7 +4741,9 @@ class FunctionWriter:
             number = self.emitter.rom_mixed.get(("global", member))
             return f"{memory.STATE}->{number}" if number is not None else None
         if family is not None:
-            return None
+            # (an object family's field, memory.STATE_LOW_MIXED: the number's name in place of the field's)
+            number = self.emitter.rom_mixed.get((f"object.{family}", member)) if isinstance(family, str) else None
+            return text[:-len(member)] + number if number is not None and text.endswith(member) else None
         # (a record's: its member's name is no other structure's, ROM_FIELDS checks)
         number = next((self.emitter.rom_mixed.get((f[0], f[1])) for f in self.emitter.record_fields if f[1] == member),
                       None)
@@ -4759,7 +4761,7 @@ class FunctionWriter:
             node = node.args[0]
         if not self.emitter.rom_mixed:
             return None
-        if isinstance(node, ir.Load) and node.bits == 32:
+        if isinstance(node, ir.Load) and (node.bits == 32 or node.bits == 16 and memory.STATE_LOW_MIXED):
             place = self.memory(node.address, node.bits, id(node))
             return self.mixed_number(place[0]) if place is not None else None
         if not isinstance(node, ir.Reg):
@@ -9832,6 +9834,7 @@ class Emitter:
         self.moved_fills_used = set()     # functions with a pointer into the board moved by values (BOARD_MOVED_POINTERS)
         self.board_slices_used = set()    # functions with a memcpy between the board's values and others' (BOARD_SLICE_MOVES)
         self.byte_stores_used = set()     # functions that store a byte into a halfword of the board's (BOARD_BYTE_STORES)
+        self.low_mixed_used = set()       # the entries of ROM_MIXED that STATE_LOW_MIXED took
         self.nested_views_used = set()    # (family, member) of the views' arrays NESTED_ROM_VIEWS took
         self.view_links_used = set()      # the views' fields RAM_FIELDS makes links into the state (STATE_VIEW_LINKS)
         self.nested_elements_used = set()  # functions with a nested field's address by its path (STATE_NESTED_ELEMENTS)

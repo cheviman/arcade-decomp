@@ -605,6 +605,15 @@ STATE_VIEW_LINKS = False
 # race_car_rider_host riders[2], a slot for each 4 bytes of a record), and host_of(record) is the host part of its
 # number. False: a place is a ROM field of the family's where the view starts
 NESTED_ROM_VIEWS = False
+# step 7, ring (fifth round, item 4): True: an entry of ROM_MIXED may be an object family's field of STATE_LOW_LINKS
+# (OutRunners' player_car.hit_other: the low half of the hit object's address after a hit of kind 1, the other car's
+# player after one of kind 2): the number is a name of its own beside the field's in a union of the family's
+# (hit_player); a store of a pointer is the host part's pointer, of anything else the number and NULL; a read into a
+# page the pointer, any other read the number. The projection writes the low half only when there is a pointer, and
+# takes the bytes back as a link only when they are the low half of an object's start in the object's page (no
+# object starts in the first bytes of its page: a number less than the first object's offset is no link). False: such
+# an entry stops the decompile
+STATE_LOW_MIXED = False
 # step 7, ring (fourth round, group 1): True: a pointer to an array of values (an "elements" kind) where the original
 # holds the address of a field as wide inside a structure nested in the one a pointer the C keeps points at is the
 # field's address by its path (&record->state.wheel_effect_2), as one of the structure's own fields is. False: only its

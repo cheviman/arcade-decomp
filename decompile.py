@@ -2510,10 +2510,20 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         # -> the number's name, a name symbols.txt gives the same place
         rom_mixed = {}
         for entry, number in sorted(memory.ROM_MIXED.items()):
-            if entry not in memory.ROM_FIELDS:
+            low_mixed = memory.STATE_LOW_MIXED and entry in memory.STATE_LOW_LINKS
+            if entry not in memory.ROM_FIELDS and not low_mixed:
                 raise SystemExit(f"ROM_MIXED: {entry} is no entry of ROM_FIELDS")
             parts = entry.split(".")
-            if parts[0] == "global":
+            if low_mixed:
+                # (an object's 16-bit link into its own page or a number, memory.STATE_LOW_MIXED: the number a name of
+                # its own, ram.h writes it beside the field's in a union of the family's)
+                family_names = {name for name, _bits, _signed
+                         in emitter.layouts.scoped.get("object", {}).get(parts[1], {}).values()}
+                if not number.isidentifier() or number in family_names:
+                    raise SystemExit(f"STATE_LOW_MIXED: {entry}: {number} is no new name for object.{parts[1]}")
+                rom_mixed[(f"object.{parts[1]}", parts[2])] = number
+                emitter.low_mixed_used.add(entry)
+            elif parts[0] == "global":
                 # (the number is the variable's own name, the link a scoped global's name for the same place)
                 address = next(f[1] for f in global_fields if f[0] == parts[1])
                 if known.variables.get(address, (None,))[0] != number:
@@ -3016,6 +3026,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  f"record inside its ring, which {failed[0] if failed else 'no call'} does not pass")
         if not emitter.ring_walks_used:
             raise SystemExit("STATE_RING_WALKS: no record of a ring is proved inside it by a walk of it")
+    if memory.STATE_LOW_MIXED and not emitter.low_mixed_used:
+        raise SystemExit("STATE_LOW_MIXED: no field of STATE_LOW_LINKS is in ROM_MIXED")
     if memory.NESTED_ROM_VIEWS and not emitter.nested_views_used:
         raise SystemExit("NESTED_ROM_VIEWS: no place of a view of ROM_VIEWS is an array of its records nested in an object "
                          "family's fields")
@@ -3553,6 +3565,19 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for (struct, member), number in sorted(emitter.rom_mixed.items()) if memory.ROM_FIELDS else ():
         if struct == "global":
             continue
+        if struct.startswith("object."):
+            # (an object family's field, memory.STATE_LOW_MIXED: in the family's structure of struct object's union)
+            family = struct.partition(".")[2]
+            end = ram_h.index(f"}} {family};\n")
+            start = ram_h.rindex("\tstruct\n", 0, end)
+            found = re.findall(rf"^(\t+)((?:u?int16_t) ){member};$", ram_h[start:end], re.M)
+            if len(found) != 1:
+                raise SystemExit(f"STATE_LOW_MIXED: object.{family}'s {member} is no 16-bit member of its own in ram.h")
+            tabs, ctype = found[0]
+            ram_h = ram_h[:start] + re.sub(rf"^{tabs}{ctype}{member};$",
+                                           f"{tabs}union\n{tabs}{{\n{tabs}\t{ctype}{member};\n{tabs}\t{ctype}{number};"
+                                           f"\n{tabs}}};", ram_h[start:end], count=1, flags=re.M) + ram_h[end:]
+            continue
         # (a field that holds a link or a number: its bytes by the number's name too, in a union with the field's)
         start = ram_h.index(f"\nstruct {struct}\n{{\n") + 1
         end = ram_h.index("\n};\n", start)
@@ -3835,11 +3860,32 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 "}",
                 "",
             ] if emitter.mixed_links or emitter.board_fields else []
+            if any(holder.startswith("object.") for holder, _member in emitter.rom_mixed):
+                # (memory.STATE_LOW_MIXED: the bytes a link only where an object of the state's starts)
+                ram_link_lines += ["/* the object of the state's that starts at 'address', or none (a field that holds the low half",
+                                   "   of an object's address or a number, memory.STATE_LOW_MIXED) */",
+                                   "static struct object *object_starting(uint32_t address)",
+                                   "{",
+                                   "\tconst uintptr_t at = (uintptr_t)ram_link(address);",
+                                   ""]
+                for text, loops in object_places:
+                    if loops:
+                        base = text.split("[")[0]
+                        ram_link_lines += [f"\tif (at - (uintptr_t){base} < sizeof {base} "
+                                           f"&& (at - (uintptr_t){base}) % sizeof (struct object) == 0u)",
+                                           "\t\treturn (struct object *)at;"]
+                    else:
+                        ram_link_lines += [f"\tif (at == (uintptr_t)&{text})", "\t\treturn (struct object *)at;"]
+                ram_link_lines += ["\treturn NULL;", "}", ""]
 
             def unprojected(family, member, offset, bias, indent):
                 # the C that makes a ROM field's slot from the object's bytes: for one that holds a link to another kind
                 # at other times (memory.ROM_ALIASES), by its name of the moment, as the object's bytes say
                 bytes_text = f"object->{family}.{member}"
+                if (f"object.{family}", member) in emitter.rom_mixed:
+                    # (a link or a number, memory.STATE_LOW_MIXED: a link only where an object starts)
+                    return [f"{indent}host->{family}.{member} = object_starting((address_of(object) & 0xFFFF0000u) | "
+                            f"{bytes_text});"]
                 if (family, member) in emitter.state_low:
                     # (the low half of an address in the object's own page; 0 is none)
                     return [f"{indent}host->{family}.{member} = {bytes_text} != 0u ? "
@@ -4011,6 +4057,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         if (family, member) in emitter.state_low:
                             # (the low half of its address, the game's support's LOW_LINK, 0 for none: the object's
                             # page is the record's)
+                            if (f"object.{family}", member) in emitter.rom_mixed:
+                                # (a number at other times, memory.STATE_LOW_MIXED: the bytes keep it when no pointer)
+                                proj_block.append(f"\t\tif (host->{family}.{member} != NULL)")
+                                proj_block.append(f"\t\t\tobject->{family}.{member} = LOW_LINK(host->{family}.{member});")
+                                continue
                             proj_block.append(f"\t\tobject->{family}.{member} = LOW_LINK(host->{family}.{member});")
                             continue
                         if (f"object.{family}", member) in emitter.ram_fields:
