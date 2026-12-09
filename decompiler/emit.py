@@ -821,6 +821,7 @@ class FunctionWriter:
         self.forwarded = set()     # variables of results whose caller's pointer goes straight on (forward_results)
         self.not_copied = set()    # results some way out of the function does not copy back (copy_out)
         self.written = None        # the body as the tree gives it, before forward_results (write)
+        self.tree = None           # structure.structured's (tree, labels): another writer of the function may take it
         self.returned = emitter.returned(function.entry)
         self.results = emitter.by_pointer(function.entry)
         self.params = emitter.by_value(function.entry)
@@ -4792,7 +4793,9 @@ class FunctionWriter:
     def write(self):
         """The function's C. Written again (once emitter.shared_results is known), only its last steps run."""
         if self.written is None:
-            tree, self.labels = structure.structured(self.function, self.control_name)
+            if self.tree is None:
+                self.tree = structure.structured(self.function, self.control_name)
+            tree, self.labels = self.tree
             self.written = self.name_controls(self.nodes(tree, 1))
         body = self.forward_results(list(self.written))
         if body and body[-1] == "\treturn;":
