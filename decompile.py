@@ -1837,6 +1837,13 @@ def board_link_member(emitter, kind, name, offset, bits, signed, count, target):
             raise SystemExit(f"BOARD_STEP_MEMBERS: {kind}.{name}: no single unsigned 32-bit number of a record of one "
                              "size, of bytes of values of an array of the board's areas")
         return name, offset, "step", (step, memory.element_bytes(arrays[0][1])), None
+    if bits == 32 and memory.BOARD_LINK_ADDRESSES:
+        # (the whole address of a value of the array: memory.BOARD_LINK_ADDRESSES; no page, no closing value)
+        if signed or count is not None or kind in variants.RECORDS or len(arrays) != 1 \
+                or memory.element_bytes(arrays[0][1]) != 2 or f"{kind}.{name}" in memory.BOARD_LINK_CLOSINGS:
+            raise SystemExit(f"BOARD_LINK_ADDRESSES: {kind}.{name}: no single unsigned 32-bit value of a record of one "
+                             "size that holds links into an array of halfwords of the board's areas")
+        return name, offset, "board", (member, None, emitter.pointer_ctype(arrays[0][1])), None
     if bits != 16 or count is not None or target is not None or kind in variants.RECORDS or len(arrays) != 1 \
             or memory.element_bytes(arrays[0][1]) != 2 \
             or arrays[0][0] >> 16 != (arrays[0][0] + 2 * arrays[0][2] - 1) >> 16:
@@ -1911,6 +1918,69 @@ def closed_next_member(kind, members):
     (name, the values' offset, "next", kind, None): a pointer to the record after it, right before its values."""
     at = next(index for index, member in enumerate(members) if member[2] == "values")
     return members[:at] + [(memory.CLOSED_RECORD_NEXTS[kind], members[at][1], "next", kind, None)] + members[at:]
+def nested_view_place(emitter, view, name, parts, fields_of, size, rom_fields):
+    """memory.NESTED_ROM_VIEWS: a place of the view 'view' (ROM_VIEWS' 'name': "object.FAMILY.MEMBER") that is an array
+    of the view's records nested in an object family's scoped fields (symbols.txt's "scoped object FAMILY OFFSET
+    MEMBER VIEW[N]"): each record's fields of the view are the family's ROM fields there, as MEMBER[i].FIELD (added to
+    'rom_fields', and to RAM_FIELDS' where the view's field is one), and the place (name, family, start, count) for
+    view_places; None for a place that is no such array."""
+    if not memory.NESTED_ROM_VIEWS or len(parts) != 3 or parts[0] != "object":
+        return None
+    family, member = parts[1], parts[2]
+    found = next(((offset, count) for offset, (nested, struct, count)
+                  in emitter.layouts.scoped_nested.get(pointers.OBJECT, {}).get(family, {}).items()
+                  if nested == member and struct == view), None)
+    if found is None:
+        return None
+    start, count = found
+    if name != member or start % 4 or size % 4:
+        raise SystemExit(f"NESTED_ROM_VIEWS: {view} {name}: object.{family}.{member} is no array of the view's records "
+                         "on 4-byte slots by its own name")
+    if any(f[0] == family and start <= f[2] < start + size * count for f in rom_fields):
+        raise SystemExit(f"NESTED_ROM_VIEWS: {view} {name}: {family} has ROM fields of its own inside "
+                         f"object.{family}.{member}")
+    for number in range(count):
+        for _view, field, offset, ctype, bias in fields_of:
+            place = start + number * size + offset
+            text = f"{member}[{number}].{field}"
+            rom_fields.append((family, text, place, ctype, bias))
+            pointers.SCOPED_TARGETS.setdefault((pointers.OBJECT, family, place), pointers.TARGETS[(view, offset)])
+            if (view, field) in emitter.ram_fields:
+                emitter.ram_fields.add((f"object.{family}", text))
+    emitter.nested_views_used.add((family, member))
+    return name, family, start, count
+
+
+def object_board_field(emitter, family, member, kind):
+    """memory.OBJECT_BOARD_FIELDS: field 'member' of object family 'family' (in RAM_FIELDS), a link of 'kind' (a
+    pointers.link_kind), into an array of the board's areas: the array (its C) in emitter.board_fields, as a struct's
+    field's (the key ("object.FAMILY", member)); nothing for a link into the state."""
+    if kind[0] not in memory.array_kinds():
+        return
+    start, array, _kind, _count = next(block for block in memory.board_arrays() if block[2] == kind[0])
+    emitter.board_fields[(f"object.{family}", member)] = f"{memory.block_owner(start)}->{array}"
+
+
+def object_board_guards(emitter):
+    """Stops the decompile where memory.OBJECT_BOARD_FIELDS, BOARD_LINK_ADDRESSES, BOARD_MOVED_POINTERS or
+    BOARD_BYTE_STORES, BOARD_INDEXED_VALUES or BOARD_SLICE_MOVES is on and takes nothing."""
+    if memory.OBJECT_BOARD_FIELDS and not any(owner.startswith("object.") for owner, _member in emitter.board_fields):
+        raise SystemExit("OBJECT_BOARD_FIELDS: no field of an object family's in RAM_FIELDS is a link into an array of "
+                         "the board's areas")
+    if memory.BOARD_LINK_ADDRESSES and not any(what == "board" and len(detail) == 3 and detail[1] is None
+                                               for members in emitter.link_records.values()
+                                               for _name, _offset, what, detail, _count in members):
+        raise SystemExit("BOARD_LINK_ADDRESSES: no 32-bit member of BOARD_LINK_MEMBERS holds an address of the board's")
+    if memory.BOARD_MOVED_POINTERS and not emitter.moved_fills_used:
+        raise SystemExit("BOARD_MOVED_POINTERS: no pointer into an array of the board's areas is moved by whole values")
+    if memory.BOARD_INDEXED_VALUES and not memory.indexed_values_used:
+        raise SystemExit("BOARD_INDEXED_VALUES: no access to an array of the board's areas is by a number of its "
+                         "values the code works out")
+    if memory.BOARD_SLICE_MOVES and not emitter.board_slices_used:
+        raise SystemExit("BOARD_SLICE_MOVES: no copy between values of an array of the board's areas and values of the "
+                         "state's or the program's data is a memcpy")
+    if memory.BOARD_BYTE_STORES and not emitter.byte_stores_used:
+        raise SystemExit("BOARD_BYTE_STORES: no byte is stored into a halfword of an array of the board's areas")
 
 
 def board_link_members_taken(emitter):
@@ -2556,10 +2626,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             link = target[0]
             kind = pointers.link_kind(link)
             if state_link:
-                if not state_target(kind) or kind[0] in memory.array_kinds() or (low_link and kind[1]):
+                if not state_target(kind) or kind[0] in memory.array_kinds() and (low_link or not memory.OBJECT_BOARD_FIELDS) \
+                        or (low_link and kind[1]):
                     raise SystemExit(f"RAM_FIELDS: {entry} points at no structure of the state, at its start")
                 if low_link and any(f[0] == family and f[2] // 4 == offset // 4 for f in rom_fields):
                     raise SystemExit(f"STATE_LOW_LINKS: {entry} shares its host part's slot with another field")
+                object_board_field(emitter, family, member, kind)
                 emitter.ram_fields.add((f"object.{family}", member))
                 if low_link:
                     emitter.state_low.add((family, member))
@@ -2584,6 +2656,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 raise SystemExit(f"ROM_VIEWS: {view} is no structure")
             for name, start in sorted(starts.items()):
                 parts = start.split(".")
+                array_place = nested_view_place(emitter, view, name, parts, fields_of, size, rom_fields)
+                if array_place is not None:
+                    view_places.setdefault(view, []).append(array_place)
+                    continue
                 found = next((f for f in rom_fields if len(parts) == 3 and parts[0] == "object"
                               and (f[0], f[1]) == (parts[1], parts[2])), None)
                 if found is None:
@@ -2600,6 +2676,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         for view in sorted({f[0] for f in view_fields} - set(view_places)):
             raise SystemExit(f"ROM_FIELDS: {view} is a structure the state does not hold, and no view "
                              "(memory.ROM_VIEWS)")
+        if memory.NESTED_ROM_VIEWS:
+            # (with the family's fields of the views' arrays nested in its own: NESTED_ROM_VIEWS)
+            rom_fields.sort(key=lambda f: (f[0], f[2]))
+            rom_families = sorted(set(f[0] for f in rom_fields))
         emitter.rom_fields = rom_fields
         emitter.record_fields = record_fields + view_fields
         emitter.record_structs = set(record_structs)
@@ -2609,10 +2689,20 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         # -> the number's name, a name symbols.txt gives the same place
         rom_mixed = {}
         for entry, number in sorted(memory.ROM_MIXED.items()):
-            if entry not in memory.ROM_FIELDS:
+            low_mixed = memory.STATE_LOW_MIXED and entry in memory.STATE_LOW_LINKS
+            if entry not in memory.ROM_FIELDS and not low_mixed:
                 raise SystemExit(f"ROM_MIXED: {entry} is no entry of ROM_FIELDS")
             parts = entry.split(".")
-            if parts[0] == "global":
+            if low_mixed:
+                # (an object's 16-bit link into its own page or a number, memory.STATE_LOW_MIXED: the number a name of
+                # its own, ram.h writes it beside the field's in a union of the family's)
+                family_names = {name for name, _bits, _signed
+                         in emitter.layouts.scoped.get("object", {}).get(parts[1], {}).values()}
+                if not number.isidentifier() or number in family_names:
+                    raise SystemExit(f"STATE_LOW_MIXED: {entry}: {number} is no new name for object.{parts[1]}")
+                rom_mixed[(f"object.{parts[1]}", parts[2])] = number
+                emitter.low_mixed_used.add(entry)
+            elif parts[0] == "global":
                 # (the number is the variable's own name, the link a scoped global's name for the same place)
                 address = next(f[1] for f in global_fields if f[0] == parts[1])
                 if known.variables.get(address, (None,))[0] != number:
@@ -3126,10 +3216,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  f"record inside its ring, which {failed[0] if failed else 'no call'} does not pass")
         if not emitter.ring_walks_used:
             raise SystemExit("STATE_RING_WALKS: no record of a ring is proved inside it by a walk of it")
+    if memory.STATE_LOW_MIXED and not emitter.low_mixed_used:
+        raise SystemExit("STATE_LOW_MIXED: no field of STATE_LOW_LINKS is in ROM_MIXED")
+    if memory.NESTED_ROM_VIEWS and not emitter.nested_views_used:
+        raise SystemExit("NESTED_ROM_VIEWS: no place of a view of ROM_VIEWS is an array of its records nested in an object "
+                         "family's fields")
     if memory.STATE_VIEW_LINKS and not emitter.view_links_used:
         raise SystemExit("STATE_VIEW_LINKS: no field of a view of ROM_VIEWS is a link into the state")
     if memory.STATE_NESTED_ELEMENTS and not emitter.nested_elements_used:
         raise SystemExit("STATE_NESTED_ELEMENTS: no pointer to values of an array is a field of a nested structure's")
+    object_board_guards(emitter)
     if memory.STATE_LINKED_FIELD_INDEXES and not emitter.linked_indexes_used:
         raise SystemExit("STATE_LINKED_FIELD_INDEXES: no element of an array of an object's family is reached through a "
                          "link a field of the state holds")
@@ -3499,8 +3595,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         ]
         view_lines = []
         for view in sorted(view_places):
-            families = sorted({family for _name, family, _place in view_places[view]})
-            place_names = [name for name, _family, _place in view_places[view]]
+            families = sorted({place[1] for place in view_places[view]})
+            place_names = [place[0] for place in view_places[view]]
             places_text = " and ".join(part for part in (", ".join(place_names[:-1]), place_names[-1]) if part)
             view_lines += [f"/* the host part of a struct {view}, a view of {' and '.join(families)}'s ROM fields at "
                            f"its {places_text}",
@@ -3513,10 +3609,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     view_lines.append(f"\tconst void *unused_{prev_end:X}[0x{slot - prev_end:X}];")
                 view_lines.append(f"\t{ctype}{member};")
                 prev_end = slot + 1
+            if any(len(place) == 4 for place in view_places[view]) and prev_end < pointers.STRUCTS[view] // 4:
+                # (a slot for each 4 bytes of the record: the host parts of an array of them, memory.NESTED_ROM_VIEWS)
+                view_lines.append(f"\tconst void *unused_{prev_end:X}[0x{pointers.STRUCTS[view] // 4 - prev_end:X}];")
             view_lines += ["};", ""]
         union_lines[0:0] = view_lines
-        starts = {(family, place): (view, name) for view, found in view_places.items()
-                  for name, family, place in found}
+        starts = {(place[1], place[2]): (view, place[0]) for view, found in view_places.items()
+                  for place in found if len(place) == 3}
+        # (the views' arrays nested in a family's fields: their host parts an array in the family's, NESTED_ROM_VIEWS)
+        arrays = {(place[1], place[2]): (view, place[0], place[3]) for view, found in view_places.items()
+                  for place in found if len(place) == 4}
         for family in rom_families:
             family_fields = sorted(((m, o, c) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1])
             family_fields = link_arrays.host_fields(emitter, family, family_fields)
@@ -3524,7 +3626,19 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             union_lines.append("\t{")
             prev_end = 0
             shared = None     # (the view whose place the fields are in: its end, the lines that close it, several)
+            inside_end = 0    # (the end of a views' array the fields are in: its host parts', written)
             for member, offset, ctype in family_fields:
+                if offset < inside_end:
+                    continue
+                if (family, offset) in arrays:
+                    view, name, count = arrays[(family, offset)]
+                    slot = offset // 4
+                    if slot > prev_end:
+                        union_lines.append(f"\t\tconst void *unused_{prev_end:X}[0x{slot - prev_end:X}];")
+                    union_lines.append(f"\t\tstruct {view}_host {name}[0x{count:X}];")
+                    inside_end = offset + pointers.STRUCTS[view] * count
+                    prev_end = inside_end // 4
+                    continue
                 if shared is not None and offset >= shared[0]:
                     union_lines += shared[1]
                     shared = None
@@ -3657,6 +3771,19 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         + "#endif\n")
     for (struct, member), number in sorted(emitter.rom_mixed.items()) if memory.ROM_FIELDS else ():
         if struct == "global":
+            continue
+        if struct.startswith("object."):
+            # (an object family's field, memory.STATE_LOW_MIXED: in the family's structure of struct object's union)
+            family = struct.partition(".")[2]
+            end = ram_h.index(f"}} {family};\n")
+            start = ram_h.rindex("\tstruct\n", 0, end)
+            found = re.findall(rf"^(\t+)((?:u?int16_t) ){member};$", ram_h[start:end], re.M)
+            if len(found) != 1:
+                raise SystemExit(f"STATE_LOW_MIXED: object.{family}'s {member} is no 16-bit member of its own in ram.h")
+            tabs, ctype = found[0]
+            ram_h = ram_h[:start] + re.sub(rf"^{tabs}{ctype}{member};$",
+                                           f"{tabs}union\n{tabs}{{\n{tabs}\t{ctype}{member};\n{tabs}\t{ctype}{number};"
+                                           f"\n{tabs}}};", ram_h[start:end], count=1, flags=re.M) + ram_h[end:]
             continue
         # (a field that holds a link or a number: its bytes by the number's name too, in a union with the field's)
         start = ram_h.index(f"\nstruct {struct}\n{{\n") + 1
@@ -3953,6 +4080,23 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 "}",
                 "",
             ] if emitter.mixed_links or emitter.board_fields else []
+            if any(holder.startswith("object.") for holder, _member in emitter.rom_mixed):
+                # (memory.STATE_LOW_MIXED: the bytes a link only where an object of the state's starts)
+                ram_link_lines += ["/* the object of the state's that starts at 'address', or none (a field that holds the low half",
+                                   "   of an object's address or a number, memory.STATE_LOW_MIXED) */",
+                                   "static struct object *object_starting(uint32_t address)",
+                                   "{",
+                                   "\tconst uintptr_t at = (uintptr_t)ram_link(address);",
+                                   ""]
+                for text, loops in object_places:
+                    if loops:
+                        base = text.split("[")[0]
+                        ram_link_lines += [f"\tif (at - (uintptr_t){base} < sizeof {base} "
+                                           f"&& (at - (uintptr_t){base}) % sizeof (struct object) == 0u)",
+                                           "\t\treturn (struct object *)at;"]
+                    else:
+                        ram_link_lines += [f"\tif (at == (uintptr_t)&{text})", "\t\treturn (struct object *)at;"]
+                ram_link_lines += ["\treturn NULL;", "}", ""]
 
             def unprojected(family, member, offset, bias, indent):
                 # the C that makes a ROM field's slot from the object's bytes: for one that holds a link to another kind
@@ -3962,10 +4106,17 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     return link_arrays.shared_unprojected(emitter, family, member, indent, [
                         f"{indent}host->{family}.{member} = "
                         f"{linked_text('rom_place', object_field_kind(family, offset), bytes_text, bias)};"])
+                if (f"object.{family}", member) in emitter.rom_mixed:
+                    # (a link or a number, memory.STATE_LOW_MIXED: a link only where an object starts)
+                    return [f"{indent}host->{family}.{member} = object_starting((address_of(object) & 0xFFFF0000u) | "
+                            f"{bytes_text});"]
                 if (family, member) in emitter.state_low:
                     # (the low half of an address in the object's own page; 0 is none)
                     return [f"{indent}host->{family}.{member} = {bytes_text} != 0u ? "
                             f"ram_link((address_of(object) & 0xFFFF0000u) | {bytes_text}) : NULL;"]
+                if (f"object.{family}", member) in emitter.board_fields:
+                    array = emitter.board_fields[f"object.{family}", member]
+                    return [f"{indent}host->{family}.{member} = board_array_link({bytes_text}, {array}, sizeof {array});"]
                 if (f"object.{family}", member) in emitter.ram_fields:
                     return [f"{indent}host->{family}.{member} = ram_link({bytes_text});"]
                 placed = linked_text("rom_place", object_field_kind(family, offset), bytes_text, bias)
@@ -4130,9 +4281,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         if (family, member) in emitter.state_low:
                             # (the low half of its address, the game's support's LOW_LINK, 0 for none: the object's
                             # page is the record's)
+                            if (f"object.{family}", member) in emitter.rom_mixed:
+                                # (a number at other times, memory.STATE_LOW_MIXED: the bytes keep it when no pointer)
+                                proj_block.append(f"\t\tif (host->{family}.{member} != NULL)")
+                                proj_block.append(f"\t\t\tobject->{family}.{member} = LOW_LINK(host->{family}.{member});")
+                                continue
                             proj_block.append(f"\t\tobject->{family}.{member} = LOW_LINK(host->{family}.{member});")
                             continue
                         if (f"object.{family}", member) in emitter.ram_fields:
+                            # (a pointer into an array of the board's areas too, memory.OBJECT_BOARD_FIELDS: no work
+                            # RAM's address is one of the board's, so for none the bytes stay what they hold)
                             proj_block.append(f"\t\tobject->{family}.{member} = "
                                               f"ram_link_address(host->{family}.{member}, object->{family}.{member});")
                             continue
@@ -4328,7 +4486,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     proj_block.append("\tunion object_host *host = object_host(object);")
                     proj_block.append("")
                     first = next(f for f in view_fields if f[0] == view)
-                    for name, family, place in view_places[view]:
+                    for found in view_places[view]:
+                        name, family, place = found[:3]
+                        if len(found) == 4:
+                            # (a record of an array of them in the object: the host part of its number, the array's
+                            # host parts in the same order, memory.NESTED_ROM_VIEWS)
+                            records = f"object->{family}.{name}"
+                            proj_block.append(f"\tif ((uintptr_t)view - (uintptr_t){records} < sizeof {records})")
+                            proj_block.append(f"\t\treturn &host->{family}.{name}[view - {records}];")
+                            continue
                         member = next(f[1] for f in rom_fields if f[0] == family and f[2] == place + first[2])
                         proj_block.append(f"\tif ((const void *)view == (const void *)&object->{family}.{member})")
                         proj_block.append(f"\t\treturn &host->{family}.{name};")

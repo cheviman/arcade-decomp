@@ -885,6 +885,19 @@ def renumbered(head, body, local_name, given=frozenset()):
     return changed
 
 
+def operand_text(text):
+    """C 'text' as the operand of a multiplication or a shift: in parentheses unless it is a name, a member or an
+    element, or one already in parentheses whole ((near_page & 0xCu) << 7 is no operand of * 2 as it is)."""
+    if re.fullmatch(r"[A-Za-z_]\w*(?:(?:->|\.)\w+|\[[^][]*\])*|0x[0-9A-F]+u?|[0-9]+u?", text):
+        return text
+    depth = 0
+    for index, char in enumerate(text):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0 and index < len(text) - 1:
+            return f"({text})"
+    return text if text.startswith("(") else f"({text})"
+
+
 def constant_parts(node):
     """(the rest, the constants added up, signed) of a value that is something plus or minus constants
     (race - 0x10u - 1u: race and -0x11); (node, 0) for any other."""
@@ -4769,7 +4782,9 @@ class FunctionWriter:
             number = self.emitter.rom_mixed.get(("global", member))
             return f"{memory.STATE}->{number}" if number is not None else None
         if family is not None:
-            return None
+            # (an object family's field, memory.STATE_LOW_MIXED: the number's name in place of the field's)
+            number = self.emitter.rom_mixed.get((f"object.{family}", member)) if isinstance(family, str) else None
+            return text[:-len(member)] + number if number is not None and text.endswith(member) else None
         # (a record's: its member's name is no other structure's, ROM_FIELDS checks)
         number = next((self.emitter.rom_mixed.get((f[0], f[1])) for f in self.emitter.record_fields if f[1] == member),
                       None)
@@ -4787,7 +4802,7 @@ class FunctionWriter:
             node = node.args[0]
         if not self.emitter.rom_mixed:
             return None
-        if isinstance(node, ir.Load) and node.bits == 32:
+        if isinstance(node, ir.Load) and (node.bits == 32 or node.bits == 16 and memory.STATE_LOW_MIXED):
             place = self.memory(node.address, node.bits, id(node))
             return self.mixed_number(place[0]) if place is not None else None
         if not isinstance(node, ir.Reg):
@@ -4991,16 +5006,29 @@ class FunctionWriter:
         """(the array's member, C) of the member of a native record that holds a pointer into an array of the board's
         areas (memory.BOARD_LINK_MEMBERS) that the 16-bit load 'node' reads whole (text_layer, output->cell); None for
         any other node."""
-        if not memory.BOARD_LINK_MEMBERS or not isinstance(node, ir.Load) or node.bits != 16:
+        if not memory.BOARD_LINK_MEMBERS or not isinstance(node, ir.Load) or node.bits not in (16, 32):
             return None
         field = self.fields.get(id(node))
         if field is None:
             return None
         for _name, offset, what, detail, _count in self.emitter.link_records.get(field[0], ()):
-            if what == "board" and offset == field[1]:
+            # (a 32-bit load reads a member of the whole address, memory.BOARD_LINK_ADDRESSES: no page)
+            if what == "board" and offset == field[1] and (detail[1] is None) == (node.bits == 32):
                 place = self.memory(node.address, node.bits, id(node))
                 return (detail[0], place[0]) if place is not None else None
         return None
+
+    def board_address_member(self, node, struct):
+        """C for the pointer a native record's 32-bit member of the whole address of a value of an array of the board's
+        areas holds (memory.BOARD_LINK_ADDRESSES), where the 32-bit load 'node' reads it whole and the array's values
+        are of kind 'struct'; None for any other."""
+        if not memory.BOARD_LINK_ADDRESSES or not isinstance(node, ir.Load) or node.bits != 32:
+            return None
+        held = self.board_member(node)
+        if held is None or not any(array == held[0] and kind == struct for _start, array, kind, _count
+                                   in memory.board_arrays()):
+            return None
+        return held[1]
 
     def board_member_none(self, node):
         """The value of the member the 16-bit load 'node' reads (memory.BOARD_LINK_MEMBERS) that stands for no value:
@@ -5178,7 +5206,8 @@ class FunctionWriter:
         """memory.BOARD_ARRAY_PARTS: the C of a store of a constant word at a constant address of an array of 16-bit
         values of the board's areas, the two halfwords it writes, the low one first (shared->bookkeeping[
         bookkeeping_seat_1_credits] = 0u;); None for a store at no such place. Any other store there of another
-        width than the values' (a byte, a word the code works out) stops the decompile."""
+        width than the values' (a word the code works out; a byte, but with memory.BOARD_BYTE_STORES: its byte of the
+        halfword, the other kept) stops the decompile."""
         address = memory.constant_address(statement.address) if memory.BOARD_ARRAY_PARTS else None
         parts = memory.array_parts(address, statement.bits)
         if parts is None:
@@ -5186,6 +5215,18 @@ class FunctionWriter:
         constant = statement.value
         while isinstance(constant, ir.Op) and constant.name in ("zext", "fits", "trunc"):
             constant = constant.args[0]
+        if len(parts) == 1 and memory.BOARD_BYTE_STORES:
+            # (a byte of a halfword: the other byte kept)
+            place, shift = parts[0]
+            self.emitter.array_parts_used.add(self.entry)
+            self.emitter.byte_stores_used.add(self.entry)
+            if isinstance(constant, ir.Const):
+                byte = constant.value & 0xFF
+                return [f"{place} &= 0x{0xFF00 >> shift:X}u;" if not byte else
+                        f"{place} = ({place} & 0x{0xFF00 >> shift:X}u) | 0x{byte << shift:X}u;"]
+            byte = self.stored(statement.value, 8)
+            return [f"{place} = ({place} & 0xFF00u) | {byte};" if not shift else
+                    f"{place} = ({place} & 0xFFu) | ({byte} << 8u);"]
         if len(parts) != 2 or not isinstance(constant, ir.Const):
             raise EmitError(f"{self.function.name}: BOARD_ARRAY_PARTS: a store of {statement.bits} bits at "
                             f"{address:06X}, in an array of halfwords of the board's areas, that is no constant word")
@@ -5241,7 +5282,7 @@ class FunctionWriter:
             return self.ring_shift_text(node)    # (a ring's record moved by whole records: memory.STATE_RING_SHIFTS)
         if memory.STATE_RING_EVIDENCE_PLACES and not shift and self.ring_evidence_place(node, struct) is not None:
             return self.ring_evidence_place(node, struct)    # (memory.STATE_RING_EVIDENCE_PLACES)
-        linked = (self.array_link(node, struct) or self.array_step(node, struct) or self.array_count(node, struct)
+        linked = (self.board_address_member(node, struct) or self.array_link(node, struct) or self.array_step(node, struct) or self.array_count(node, struct)
                   or state_arrays.indexed_place(self, node, struct) or self.page_link_step(node, struct)
                   or self.board_link_walked(node, struct)) \
             if not shift else None
@@ -5364,9 +5405,9 @@ class FunctionWriter:
                     if count.name == "shl" and size & (size - 1) == 0 and (1 << amount) % size == 0:
                         shift = amount - (size.bit_length() - 1)
                         inner = self.expr(count.args[0])
-                        records = f"({inner} << {shift})" if shift else inner
+                        records = f"({operand_text(inner)} << {shift})" if shift else inner
                     elif count.name == "mul" and amount % size == 0:
-                        records = f"{self.expr(count.args[0])} * {amount // size}" if amount != size \
+                        records = f"{operand_text(self.expr(count.args[0]))} * {amount // size}" if amount != size \
                             else self.expr(count.args[0])
                 if records is None:
                     raise SystemExit(f"ROM_FIELDS: {self.function.name}: {host} read as a pointer to {struct} moved "
@@ -5754,12 +5795,15 @@ class FunctionWriter:
             else:
                 terms.append(node)
         gather(base)
+        # (or one into an array of halfwords of the board's areas, memory.BOARD_MOVED_POINTERS: the car select's line
+        # scroll places, rowscroll_address + 104 + ((near_page & 0xCu) << 7) * 2)
+        board = memory.BOARD_MOVED_POINTERS and struct in memory.array_kinds()
         pointer = [term for term in terms if (self.kept_node(term) or (None, None))[0]
-                   in getattr(self, "rom_closure_locals", ())]
+                   in getattr(self, "rom_closure_locals", ()) or board and self.kept_node(term) is not None]
         if len(pointer) != 1:
             return None
         name, own = self.kept_node(pointer[0])
-        size = pointers.STRUCTS[struct]
+        size = memory.element_bytes(struct) if board else pointers.STRUCTS[struct]
         if own != struct or name in self.walks or offset % size:
             return None
         counts = []
@@ -5770,6 +5814,8 @@ class FunctionWriter:
             if count is None:
                 return None
             counts.append(count)
+        if board and name not in getattr(self, "rom_closure_locals", ()):
+            self.emitter.moved_fills_used.add(self.entry)
         records = offset // size
         text = name + (f" + {records}" if records > 0 else f" - {-records}" if records < 0 else "")
         for count in counts:
@@ -6851,6 +6897,11 @@ class FunctionWriter:
                     first = element[1]
                 # (an array's element by its array's name and number: time_difficulty[2], time_difficulty_2)
                 first = re.sub(r"\[(\w+)\]", r"_\1", first)
+                named = re.fullmatch(r"\w+\[(\w+) \+ .*\]", first) if memory.BOARD_INDEXED_VALUES else None
+                if named is not None and named[1] in memory.array_names.values():
+                    # (a value of an array of the board's areas by a number from a named one, by that name:
+                    # registers[nbg0_scroll_x + other_layer * 2u], nbg0_scroll_x; memory.BOARD_INDEXED_VALUES)
+                    first = named[1]
                 if not re.fullmatch(r"\w+", first):
                     # (an element of a view of an address, or of an array by a worked-out number, by the view's
                     # or the array's name: SPRITE_WORDS(p)[0], sprite_words; NBG0_SCROLL_X[layer * 2u], nbg0_scroll_x)
@@ -8587,6 +8638,10 @@ class FunctionWriter:
                 sliced = self.slice_move(source, dest, length1.value, size.value)
                 if sliced is not None:
                     return sliced    # (two structures' slices: memory.TYPED_SLICE_MOVES)
+            if memory.BOARD_SLICE_MOVES and not downward.value and isinstance(length1, ir.Const):
+                sliced = self.board_slice_move(source, dest, length1.value, size.value)
+                if sliced is not None:
+                    return sliced    # (the board's values and the state's: memory.BOARD_SLICE_MOVES)
             # the same count both ways: a copy (MOVCD from the last element down, for overlapping moves)
             backward = "_backward" if downward.value else ""
             place = self.device_places.move_place(dest)
@@ -8632,12 +8687,28 @@ class FunctionWriter:
         kept = self.kept_node(dest)
         if kept is not None and kept[1] in memory.array_kinds():
             return fill(kept[0], kept[1])
+        moved = self.moved_array_fill(dest) if memory.BOARD_MOVED_POINTERS else None
+        if moved is not None:
+            return fill(*moved)
         if isinstance(dest, ir.Const) and isinstance(length, ir.Const):
             address = dest.value & 0xFFFFFF
             found = memory.array_value(address, 16)
             if found is not None and found[2] in memory.array_kinds() and found[4] + length.value <= found[3]:
                 return fill(f"&{memory.array_place(address, 16)}", found[2])
         return None
+
+    def moved_array_fill(self, dest):
+        """(C, kind) of the place a halfword fill starts at where 'dest' is a pointer the C keeps into an array of
+        halfwords of the board's areas moved by a constant number of bytes, a whole number of its values
+        (memory.BOARD_MOVED_POINTERS: line_select_table - 224, the road's line select tables of the other pages);
+        None for any other."""
+        base, offset = constant_parts(dest)
+        kept = self.kept_node(base) if offset else None
+        if kept is None or kept[1] not in memory.array_kinds() or memory.element_bytes(kept[1]) != 2 or offset % 2:
+            return None
+        self.emitter.moved_fills_used.add(self.entry)
+        count = offset // 2
+        return (f"{kept[0]} + {count}" if count > 0 else f"{kept[0]} - {-count}"), kept[1]
 
     def fill_register(self):
         """The variable a string move's fill (R26) is read from."""
@@ -8893,6 +8964,29 @@ class FunctionWriter:
         if values_to is None or values_from is None:
             return None
         made_places.SLICE_MOVES.add(self.function.name)
+        return f"memcpy({values_to}, {values_from}, 0x{count * width:X}u);"
+
+    def board_slice_move(self, source, dest, count, width):
+        """memory.BOARD_SLICE_MOVES: memcpy for a forward copy of 'count' values 'width' bytes wide between values of
+        an array of BOARD_BLOCKS at a constant address and values of one array that is no memory of the board's (the
+        state's, the program's data: typed_slice), either way; None for any other copy."""
+        if count < 2:
+            return None
+        ends = []
+        for node in (dest, source):
+            base, offset = constant_parts(node)
+            address = (base.value + offset) & 0xFFFFFF if isinstance(base, ir.Const) else None
+            ends.append(address is not None and memory.array_value(address, width * 8) is not None)
+        if ends[0] == ends[1]:
+            return None
+        other = source if ends[0] else dest
+        base, offset = constant_parts(other)
+        if not isinstance(base, ir.Const) or memory.plain_hardware((base.value + offset) & 0xFFFFFF)                 or memory.hardware_area((base.value + offset) & 0xFFFFFF):
+            return None
+        values_to, values_from = self.typed_slice(dest, count, width), self.typed_slice(source, count, width)
+        if values_to is None or values_from is None:
+            return None
+        self.emitter.board_slices_used.add(self.entry)
         return f"memcpy({values_to}, {values_from}, 0x{count * width:X}u);"
 
     def member_device_copies(self, statement):
@@ -9797,6 +9891,11 @@ class Emitter:
         self.pointer_compares_used = set()  # functions comparing two records as pointers (STATE_POINTER_COMPARES)
         self.linked_indexes_used = set()  # functions with an element through a state link (STATE_LINKED_FIELD_INDEXES)
         self.unread_temps_used = set()    # functions a temporary's assignment is left out of (STATE_UNREAD_TEMPS)
+        self.moved_fills_used = set()     # functions with a pointer into the board moved by values (BOARD_MOVED_POINTERS)
+        self.board_slices_used = set()    # functions with a memcpy between the board's values and others' (BOARD_SLICE_MOVES)
+        self.byte_stores_used = set()     # functions that store a byte into a halfword of the board's (BOARD_BYTE_STORES)
+        self.low_mixed_used = set()       # the entries of ROM_MIXED that STATE_LOW_MIXED took
+        self.nested_views_used = set()    # (family, member) of the views' arrays NESTED_ROM_VIEWS took
         self.view_links_used = set()      # the views' fields RAM_FIELDS makes links into the state (STATE_VIEW_LINKS)
         self.nested_elements_used = set()  # functions with a nested field's address by its path (STATE_NESTED_ELEMENTS)
         self.board_link_walks = {}        # memory.BOARD_LINK_WALKS' kinds -> the array's kind (decompile.py)

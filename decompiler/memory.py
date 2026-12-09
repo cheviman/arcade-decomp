@@ -598,11 +598,63 @@ STATE_UNREAD_TEMPS = False
 # host part is the family's there, so it holds the same host pointer (race_car_spray's effect over race_car's
 # spray_2_effect and spray_1_effect). False: a view holds links into the program's data only
 STATE_VIEW_LINKS = False
+# step 7, ring (fifth round, item 3): True: a place of a view of ROM_VIEWS may be an array of the view's records nested
+# in an object family's scoped fields (symbols.txt's "scoped object race_car 90 riders race_car_rider[2]", the
+# place "riders": "object.race_car.riders"): the view's fields of each record are the family's ROM fields there
+# (riders[0].seat_places), the family's host part holds an array of the view's host parts there (struct
+# race_car_rider_host riders[2], a slot for each 4 bytes of a record), and host_of(record) is the host part of its
+# number. False: a place is a ROM field of the family's where the view starts
+NESTED_ROM_VIEWS = False
+# step 7, ring (fifth round, item 4): True: an entry of ROM_MIXED may be an object family's field of STATE_LOW_LINKS
+# (OutRunners' player_car.hit_other: the low half of the hit object's address after a hit of kind 1, the other car's
+# player after one of kind 2): the number is a name of its own beside the field's in a union of the family's
+# (hit_player); a store of a pointer is the host part's pointer, of anything else the number and NULL; a read into a
+# page the pointer, any other read the number. The projection writes the low half only when there is a pointer, and
+# takes the bytes back as a link only when they are the low half of an object's start in the object's page (no
+# object starts in the first bytes of its page: a number less than the first object's offset is no link). False: such
+# an entry stops the decompile
+STATE_LOW_MIXED = False
 # step 7, ring (fourth round, group 1): True: a pointer to an array of values (an "elements" kind) where the original
 # holds the address of a field as wide inside a structure nested in the one a pointer the C keeps points at is the
 # field's address by its path (&record->state.wheel_effect_2), as one of the structure's own fields is. False: only its
 # own fields (pointer_to(address_of(&record->state.wheel_effect_2)) for the nested one)
 STATE_NESTED_ELEMENTS = False
+# step 7, ring (fifth round): True: a field of an object family's in RAM_FIELDS may be a link into an array of the
+# board's areas (its kind an "elements" kind of an array of BOARD_BLOCKS, with BOARD_POINTERS), as a struct's field may
+# (board_fields): the object's host part keeps the pointer (host_of(object)->road_surface.line_scroll_table), the
+# projection writes its address into the object's bytes and reads it back with board_array_link. Off: RAM_FIELDS
+# refuses such a field ("points at no structure of the state")
+OBJECT_BOARD_FIELDS = False
+# step 7, ring (fifth round): True: a 32-bit member of BOARD_LINK_MEMBERS holds the whole address of a value of its
+# array, not the low half in a page (OutRunners' road_surface_layer_setup.line_scroll_table: 31C1C0): the loader puts
+# the pointer there (ROM_MEMBER_BOARD of 4 bytes; NULL for 0), and the C reads it as the pointer. Off: 16-bit ones only
+BOARD_LINK_ADDRESSES = False
+# step 7, ring (fifth round): True: a pointer the C keeps into an array of halfwords of the board's areas moved by a
+# constant number of bytes and counts of bytes, each a whole number of its values, is the pointer moved by values: a
+# fill of halfwords from one (set_halfwords) is fill_halfwords(pointer + values, ...) (OutRunners' road_surface_start:
+# the line select tables of the four pages, line_select_table - 224 ...), a place the code works out from one is the
+# pointer plus the values (car_select_skew_floor: rowscroll_address + 104 + ((near_page & 0xCu) << 7) * 2). Off:
+# set_halfwords(address_of(pointer) + bytes, ...), pointer_to(address_of(pointer) + bytes)
+BOARD_MOVED_POINTERS = False
+# step 7, ring (fifth round, item 2): True: with BOARD_ARRAY_PARTS, a store of a byte at a constant address of an array
+# of 16-bit values of the board's areas writes that byte of its halfword and keeps the other (OutRunners'
+# vblank_update_scrolls: video->registers[video_line_control] = (video->registers[video_line_control] & 0xFFu) |
+# (control_byte << 8u), the line control register's high byte). Off: such a store stops the decompile
+BOARD_BYTE_STORES = False
+# step 7, ring (fifth round, item 2): True: an access at a value of an array of BOARD_BLOCKS (not of HALF_AREAS) plus a
+# number of its values the code works out is that value of the array, by the number of the first and the count
+# (video->registers[nbg0_scroll_x + running_layer * 2u]); a wider store there, of the board's, its values from it on
+# (element_run: a layer's 16.16 scroll into two halfword registers). Off: by the address (mem_write32(address_of(
+# &video->registers[nbg0_scroll_x]) + running_layer * 4u, ...))
+BOARD_INDEXED_VALUES = False
+# step 7, ring (fifth round, item 2): True: a forward copy of halfwords or bytes between values of an array of
+# BOARD_BLOCKS at a constant address and values of one array of the state's or the program's data (typed_slice: no
+# memory of the board's, so the two never overlap) is memcpy of the two slices (int_vector_40: memcpy(
+# &video->registers[nbg2_scroll_x], &game->video_registers[0x10], 0x10u), the scrolls the vertical blank sends). Off:
+# move_halfwords(address_of(&video->registers[nbg2_scroll_x]), ...)
+BOARD_SLICE_MOVES = False
+# the arrays of BOARD_BLOCKS an access BOARD_INDEXED_VALUES writes reached (Memory.access fills it)
+indexed_values_used = set()
 # step 7, cells: elements kinds of 16-bit values every table of which is one of BOARD_LINK_TABLES, which the code walks
 # with a pointer (OutRunners' test_mode_cells: the bars' cells): a pointer of the kind points into the loader's array
 # of pointers (uint16_t *const *bar_cells), and a value read through it is the pointer to the board's value, where the
@@ -1818,6 +1870,9 @@ class Memory:
         centered = not indexed and not table_index(rest, bits)
         if centered and not signed_number(index):
             return None
+        indexed_value = self.indexed_value(base, rest, bits, index_text, indexed or not centered)
+        if indexed_value is not None:
+            return indexed_value
         ram = work_ram(base)
         board = plain_hardware(base) and base in self.board
         if not ram and not board and (not program_rom(base) or base + index_limit(rest) * (bits // 8) >= ROM_AREAS[0][1]):
@@ -1880,6 +1935,28 @@ class Memory:
         macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
         start = "GAME_VARIABLES" if base == VARIABLES else f"{item.name}_ADDRESS"
         return f"{macro}({start} + {added(index_text(rest))})", False, lvalue
+
+    @staticmethod
+    def indexed_value(base, rest, bits, index_text, counted):
+        """BOARD_INDEXED_VALUES: (text, signed, True) of an access of 'bits' at 'base', a value of an array of
+        BOARD_BLOCKS (not of HALF_AREAS), plus 'rest', a number of its values the code works out ('counted': an index,
+        not a displacement): video->registers[nbg0_scroll_x + running_layer * 2u]; a wider access its values from it
+        on, as one (AS32(...), which element_run splits). None for any other access."""
+        found = array_value(base) if BOARD_INDEXED_VALUES and counted else None
+        if found is None or half_kind(found[2]):
+            return None
+        size = element_bytes(found[2])
+        index = element_index(rest, size * 8)
+        if index is None or bits < size * 8 or bits % (size * 8):
+            return None
+        place = array_place(base)
+        array, first = place[:place.index("[")], place[place.index("[") + 1:-1]
+        text = f"{array}[{first + ' + ' if found[4] else ''}{added(index_text(index)) if found[4] else index_text(index)}]"
+        signed = pointers.ELEMENTS[found[2]].startswith("s")
+        indexed_values_used.add(found[1])
+        if bits == size * 8:
+            return text, signed, True
+        return cprint.part(bits, text, 0, size * 8, signed), False, True
 
     def register(self, value):
         """Name of a hardware register at 'value' (NAME_ADDRESS for a variable of the board's plain
@@ -2194,6 +2271,16 @@ def board_closing(detail):
     return f", 0u, 0x{detail[3]:04X}u, 0x{detail[4]:04X}u, 0x{detail[5]:04X}u"
 
 
+def board_address_row(offset, place, detail):
+    """The ROM_MEMBER_BOARD row of a 32-bit member that holds the whole address of a value of an array of the board's
+    areas (BOARD_LINK_ADDRESSES): 4 bytes, no page, and the addresses of the array's first and last values, which the
+    loader holds the member's to (0 is none)."""
+    start, _member, kind, count = next(block for block in board_arrays() if block[1] == detail[0])
+    last = start + element_bytes(kind) * (count - 1)
+    return (f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BOARD, 4u, 1u, ROM_RECORD_NONE, 0u, 0u, 0u, 0u, "
+            f"0x{start:08X}u, 0x{last:08X}u }},")
+
+
 def record_kinds(links, tables, prefix):
     """The C of the registry of the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS,
     pointers.LINK_RECORDS): the kind each table of links leads to, a descriptor for each kind (its members: where
@@ -2235,6 +2322,9 @@ def record_kinds(links, tables, prefix):
             if what == "inside":
                 rows += [f"\t{{ 0x{at:02X}u, offsetof(struct {kind}, {path}), ROM_MEMBER_VALUE, {bits // 8}u, 1u, "
                          "ROM_RECORD_NONE }," for path, at, bits in detail[1]]
+                continue
+            if what == "board" and detail[1] is None:
+                rows.append(board_address_row(offset, place, detail))
                 continue
             if what == "board":
                 # (a link into an array of the board's areas: the loader puts the pointer there, NULL for 0, by the
