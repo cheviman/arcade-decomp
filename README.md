@@ -61,6 +61,11 @@ Nothing here is a game's: no ROM, no names, no data.
   (`decompiler/pointers.py`, `ENTRY_BY_USE`): the callees are not told what the function's own use says, and what the
   callers know wins. `check_pointers_by_use.py` tries it on made-up IR: by hand, and on random programs, where with
   the option off everything the typing says is the same as 9bbb9cc's and with it on no typed access changes.
+  `POINTERS_BY_USE_RECORDS` (off by default, needs `POINTERS_BY_USE`) does the same for the structures of the program's
+  data (`struct NAME SIZE rom`): a cursor a function walks as one of those records (a `param` line, or the same rule one
+  call further) is that record in the function too, kept apart from the work RAM's (`by_use_rom`), and neither it nor what
+  is worked out from it, a context register's included, is told to the callees. `check_records_by_use.py` tries it on
+  made-up IR: with the option off the typing is 27a7101's, with it on no typed access changes and records are added.
   The flags the C keeps as variables (`carry`, `extend`...) are fewer with three settings, each off by default and
   none read by `m68000/decompile.py` (`decompiler/cpu.py`, `flag_options`, takes them from the game's profile for the
   68000 alone): `FLAG_SHIFT_X`, a shift or rotate takes X as an argument only where it uses it (ROXL and ROXR, and the
