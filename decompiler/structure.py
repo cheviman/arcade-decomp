@@ -1809,6 +1809,9 @@ CASE_STOPS = False          # a case of a switch stops where another case starts
                             # into it when it goes just before it: fall_into_cases), rather than writing that case's
                             # code as its own (structured tries it)
 LARGER_GROWTH = 30          # statements a function may grow by for that
+BIGGER_COPIES = ()          # (the profile's STRUCTURE_BIGGER_COPIES, off) more (TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS), each
+                            # tried as LARGER_COPIES is, when the ways above still leave jumps a block cannot write
+BIGGER_GROWTH = 30          # (STRUCTURE_BIGGER_GROWTH) statements a function may grow by for them
 
 
 class _Settings(threading.local):
@@ -1865,6 +1868,14 @@ def structured(function, control_name):
             if found[0] < best[0] and found[1] <= size(tree) + LARGER_GROWTH \
                     or found[0] == best[0] < len(labels) and found[1] < best[1]:
                 best, chosen = found, way
+        if best[0]:
+            for copies in BIGGER_COPIES:
+                for way in ((copies, False), (copies, True), (copies, False, True), (copies, True, True)):
+                    other, other_labels = structure(function, None, *way)
+                    found = (len(other_labels), size(other))
+                    if found[0] < best[0] and found[1] <= size(tree) + BIGGER_GROWTH \
+                            or found[0] == best[0] < len(labels) and found[1] < best[1]:
+                        best, chosen = found, way
     return structure(function, control_name, *chosen)
 
 

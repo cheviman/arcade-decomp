@@ -471,10 +471,42 @@ DEAD_FLAG_RESULTS = False
 SIGNED_TABLES = frozenset()
 
 
+# the tables of 16-bit code addresses a jump reads, {base: (first entry, count)}, and a function that reads the program's
+# memory a word at a time (the Z80's, z80/indexes.py: the profile's SOUND_INDEXED_JUMPS); none by default
+WORD_TABLES = None
+WORD_READER = None
+
+
+def word_switch_index(value, keys):
+    """For a jump to a 16-bit code address read from base + index * 2 of one of WORD_TABLES: (the index, {case
+    address: [index numbers]}), as switch_index; or None."""
+    address = value.address
+    if not (isinstance(address, ir.Op) and address.name == "add"):
+        return None
+    left, right = address.args
+    base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)
+    if not isinstance(base, ir.Const) or base.value not in WORD_TABLES:
+        return None
+    found = stride_of(offset)
+    if found is None or found[1] != 2:
+        return None
+    first, count = WORD_TABLES[base.value]
+    numbers = {key: [] for key in keys}
+    for number in range(first, count):
+        target = WORD_READER(base.value + number * 2)
+        if target in numbers:
+            numbers[target].append(number)
+    if all(numbers.values()):
+        return found[0], numbers
+    return None
+
+
 def switch_index(value, keys, read32):
     """For a jump through a table: (the index the table is read with, {case address: [index numbers]}),
     or None. Two kinds of table: code at base + index * stride (a run of branches), and code addresses
     read from base + index * 4 (read32 reads the program ROM)."""
+    if WORD_TABLES and isinstance(value, ir.Load) and value.bits == 16:
+        return word_switch_index(value, keys)
     if isinstance(value, ir.Op) and value.name == "add":
         left, right = value.args
         base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)

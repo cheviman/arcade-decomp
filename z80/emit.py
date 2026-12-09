@@ -18,6 +18,8 @@ SOUND_ROM_AREA (TMNT: the Z80's own RAM at 8000-87FF, its program at 0000-7FFF, 
 (runtime/include/sound/support.h). The timing model's Effects (z80_block, z80_cycles), DI and EI, OUT and
 the block moves print as calls of that header, the ports by the names sound_symbols.txt gives them.
 """
+import re
+
 from decompiler import cprint
 from decompiler import cpu
 from decompiler import emit
@@ -172,6 +174,13 @@ class SoundWriter(emit.FunctionWriter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.printer = SoundPrinter(self)
+
+    def temp_hint(self, temp):
+        """A jump table's index (z80/indexes.py, the profile's SOUND_INDEXED_JUMPS) is table_index until a "local" line
+        names it; the decompiler's hint for the others."""
+        if emit.WORD_TABLES and re.fullmatch(r"t[0-9A-F]{4}_0_index", temp.name):
+            return self.vars.unused("table_index")
+        return super().temp_hint(temp)
 
     def numbers(self):
         """The decompiler's numbers, and with the profile's SOUND_NUMBER_ARGUMENTS ({function name: registers}, none

@@ -93,6 +93,13 @@ SIGNED_CODE_TABLES = getattr(game_profile, "SIGNED_CODE_TABLES", False)
 # left there), stops the program at invalid_jump() of the register's value, as a jump through a table past its
 # entries does. Without it the C writer refuses the function (structure.py: "block end ComputedJump")
 UNKNOWN_JUMPS_STOP = getattr(game_profile, "UNKNOWN_JUMPS_STOP", False)
+# the profile's LINK_JUMPS_RETURN, no register by default: a "jmp (An)" of one of those registers that the analysis finds
+# no target of, in a function that never writes the register, is the function's return: the register holds the address
+# its caller left to go back to ("lea back(pc),A6; bra routine", the routines of the EEPROM, the sound editor's text
+# routines: Sunset Riders' 0199FE and 019A50, which nothing calls, and so have no caller to say where). It is a return,
+# the function takes no such register, and it is not UNKNOWN_JUMPS_STOP's invalid_jump(). A register the function does
+# write is not a link register: its jump stays as it was
+LINK_JUMPS_RETURN = frozenset(getattr(game_profile, "LINK_JUMPS_RETURN", ()))
 # the profile's TRAP_STATUS, off by default: a TRAP whose handler goes back with RTE is a call that leaves the status
 # register as the handler leaves the one the exception pushed (Sunset Riders' TRAP #0 and #1, 001E90 "ori.w #$600, (A7)"
 # and 001E9A "andi.w #$f8ff, (A7)": the interrupt mask of the code that takes them). The handler starts by keeping
@@ -627,6 +634,12 @@ class Builder:
                        for other in body.values())
         return False
 
+    def returns_through_link(self, jump, body):
+        """True for "jmp (An)" with no known target, An one of LINK_JUMPS_RETURN's, in a routine none of the instructions
+        of which writes An: the jump goes back to the address its caller left in An (0199FE)"""
+        operand = jump.operands[0]
+        return operand.mode == "indirect" and operand.reg in LINK_JUMPS_RETURN and not self.analysis.targets(jump.address)             and all(operand.reg not in analysis.writes(instruction) for instruction in body.values())
+
     def pops_own_return(self, jump, body):
         """True for "jmp (An)" with no known target in a routine that pops its return address into An
         ("movea.l (A7)+, An") before it, An left alone in between: 008B5A"""
@@ -725,6 +738,10 @@ class Builder:
             if not choices:
                 raise lift.Unsupported(f"{address:06X}: {instruction.text} goes to no code the analysis finds")
             statements.append(ir.Call(address=target, choices=choices, return_address=following))
+            return None
+        if mnemonic == "jmp" and LINK_JUMPS_RETURN and self.returns_through_link(instruction,
+                                                                                 self.program.bodies[function.entry]):
+            block.end = ir.Return()
             return None
         if mnemonic == "jmp" and ASSEMBLY_STACKS and self.pops_own_return(instruction, self.program.bodies[function.entry]):
             # (back through the register the routine popped its return address into: a return whose address
