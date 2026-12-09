@@ -301,6 +301,9 @@ UNREACHABLE_ENDS = False
 # handlers, which the data decides) names each case after the function it runs (case NAME_ADDRESS:) rather than its
 # address: off by default; the 68000's (m68000/emit.py, the profile's NAMED_CODE_CASES)
 NAMED_CODE_CASES = False
+# a constant that is an address inside a table of the program's data, past its start, prints as NAME_ADDRESS + 0xN
+# (the profile's NAMED_TABLE_INTERIORS, off by default: a number)
+NAMED_TABLE_INTERIORS = False
 # whether a number widened into a field's address (an index, a signed word, "(A4,D4.w)") leaves its variable no
 # pointer, whatever else the function does with it: off by default; the 68000's (m68000/emit.py, SIGNED_OFFSETS)
 INDEXES_NOT_POINTERS = False
@@ -665,6 +668,8 @@ class Printer(cprint.Printer):
                     or 0x100000 <= node.value < 0x200000 and node.value & 0xFFFF:
                 near = self.writer.emitter.label_before(node.value) \
                     if id(node) in self.writer.sum_operands() else None
+                if near is None and id(node) not in self.writer.sum_operands():
+                    near = self.writer.emitter.table_interior(node.value)
                 if near is not None:
                     # a table's address plus a few bytes, plus an index: the bytes into the data label
                     return cprint.Value(f"{near[0]}_ADDRESS + 0x{near[1]:X}u", cprint.ADD, True, "u32")
@@ -674,7 +679,7 @@ class Printer(cprint.Printer):
                 # an address below 0x10000 an instruction names (absolute or PC-relative): a few bytes into a
                 # piece of data (a text's characters past its place), or one nothing names yet (in a sum, as
                 # above 0x10000, a table of branches the code jumps into is no value of its own)
-                near = self.writer.emitter.label_before(node.value)
+                near = self.writer.emitter.label_before(node.value) or self.writer.emitter.table_interior(node.value)
                 if near is not None:
                     return cprint.Value(f"{near[0]}_ADDRESS + 0x{near[1]:X}u", cprint.ADD, True, "u32")
                 self.writer.emitter.raw_addresses.setdefault(node.value, set()).add(self.writer.function.name)
@@ -3907,6 +3912,15 @@ class Emitter:
                 offset = address - start
                 return (region, cprint.PRIMARY) if not offset else (f"{region} + 0x{offset:X}u", cprint.ADD)
         return None
+
+    def table_interior(self, value):
+        """(table, bytes into it) for an address inside a ROM table symbols.txt gives the number of elements of
+        (table NAME[COUNT] TYPE), past its first element's start: a pointer the code keeps to one of its
+        elements (NAMED_TABLE_INTERIORS, off by default: None); or None."""
+        if not NAMED_TABLE_INTERIORS or not memory.program_rom(value):
+            return None
+        found = self.memory.element(self.memory.tables, value)
+        return None if found is None else (found[0].name, found[1] * (found[0].bits // 8) + found[2])
 
     def label_before(self, value):
         """(data label, bytes into it) for an address up to 0xF bytes past the start of a piece of data

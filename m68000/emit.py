@@ -130,6 +130,8 @@ def use_memory_map(names):
     # (the profile's NAMED_CODE_CASES, off by default: a switch on the handler a table holds names each case after its
     # function)
     emit.NAMED_CODE_CASES = getattr(game_profile, "NAMED_CODE_CASES", False)
+    # (the profile's NAMED_TABLE_INTERIORS, off by default: an address inside a table the code keeps is a number)
+    emit.NAMED_TABLE_INTERIORS = bool(getattr(game_profile, "NAMED_TABLE_INTERIORS", False))
     # (the flags the C keeps as variables, four settings of the profile, all off by default: decompiler/emit.py)
     #   FLAG_FORWARD      a flag a function only passes on to calls goes straight through, no variable
     #   FLAG_CONSTANTS    a flag a function returns that is a constant on every way out is that constant

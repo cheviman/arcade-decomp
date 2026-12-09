@@ -784,10 +784,13 @@ def game_files(entries):
                         "the game's functions, part {number:02} (in the order of their 68000 addresses)")
 
 
-def code_values(program):
+def code_values(program, labels=()):
     """Code addresses the program holds as values (lea, pea, movea.l #, move.l # of a function's address, and
-    what the analysis saw stored in the objects' fields): NAME_ADDRESS in the C"""
+    what the analysis saw stored in the objects' fields): NAME_ADDRESS in the C. 'labels': the addresses of
+    symbols.txt's code lines (a place inside a function), which count as entries too (the profile's
+    NAMED_CODE_LABEL_VALUES, off by default: none)"""
     found = set()
+    entries = program.entries if not labels else set(program.entries) | set(labels)
     for instruction in program.analysis.instructions.values():
         if instruction.mnemonic not in ("lea", "pea", "movea", "move") or not instruction.operands:
             continue
@@ -798,10 +801,10 @@ def code_values(program):
             value = source.value & 0xFFFFFF
         else:
             continue
-        if value in program.entries and value >= analysis.CODE_START:
+        if value in entries and value >= analysis.CODE_START:
             found.add(value)
     for values in program.analysis.object_fields.values():
-        found |= {value for kind, value in values if kind == analysis.CONSTANT and value in program.entries}
+        found |= {value for kind, value in values if kind == analysis.CONSTANT and value in entries}
     return found
 
 
@@ -1030,7 +1033,10 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     emitter.param_pointers = {entry: set(kinds) for entry, kinds in hints.items()}
     emitter.flow = flow
     emitter.result_bits = dict(cleanup.RESULT_BITS)
-    emitter.code_addresses = {address: names[address] + "_ADDRESS" for address in code_values(program)}
+    named_labels = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "code"} \
+        if getattr(game_profile, "NAMED_CODE_LABEL_VALUES", False) else {}
+    emitter.code_addresses = {address: (names[address] if address in names else named_labels[address]) + "_ADDRESS"
+                              for address in code_values(program, named_labels)}
     # (the profile's ADDRESS_REFERENCES, off by default: a number below 0x10000 an instruction names as a data address
     # is that address, named by the data around it or reported as an address printed as a number)
     if getattr(game_profile, "ADDRESS_REFERENCES", False):
