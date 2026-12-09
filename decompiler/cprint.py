@@ -19,6 +19,7 @@ from v60 import ir
 
 from . import cpu
 from . import floats
+from . import scoped
 
 UNSIGNED = {8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}
 SIGNED = {8: "int8_t", 16: "int16_t", 32: "int32_t", 64: "int64_t"}
@@ -31,9 +32,9 @@ BITWISE = {BIT_AND, BIT_XOR, BIT_OR}
 
 
 PART = re.compile(r"A([ST])(8|16|32)\((.*?)(?:, (\d+))?\)$")
-INSIDE = set()    # the AS/AT accesses (their C) that lie inside the field or variable they are written over
+INSIDE = scoped.Set()    # the AS/AT accesses (their C) that lie inside the field or variable they are written over
 # the ones that reach past the end of it: C -> (name, offset, its bits, signed or None when not known)
-WIDE = {}
+WIDE = scoped.Dict()
 
 
 def part(bits, name, offset, whole, signed=None):

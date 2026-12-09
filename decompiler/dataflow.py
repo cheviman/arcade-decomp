@@ -35,10 +35,12 @@ halfword or the whole of R0 ends up zero, and where it does not, so the caller's
 takes only the matching results as written.
 """
 import collections
+import copy
+import threading
 
 from v60 import ir
 
-from . import cpu
+from . import cpu, scoped
 
 PARTS = ((0, 0x000000FF), (1, 0x0000FF00), (2, 0xFFFF0000))
 FULL = 0xFFFFFFFF
@@ -352,18 +354,75 @@ class Summary:
 
 class Watched(dict):
     """The functions' summaries, noting which are looked up while 'seen' is a set: the ones a function's
-    own summary is worked out from (Program.solve_summaries)."""
+    own summary is worked out from (Program.solve_summaries). While 'sweep' is one (a round on threads),
+    it says what is looked up and notes it for each function apart."""
     seen = None
+    sweep = None
 
     def get(self, key, default=None):
+        if self.sweep is not None:
+            return self.sweep.look(self, key, default)
         if self.seen is not None:
             self.seen.add(key)
         return dict.get(self, key, default)
 
     def __getitem__(self, key):
+        if self.sweep is not None:
+            return self.sweep.look(self, key, Sweep.MISSING)
         if self.seen is not None:
             self.seen.add(key)
         return dict.__getitem__(self, key)
+
+
+class Sweep:
+    """A round of Program.solve_summaries with its functions on threads at once. Gone through in order, a
+    function sees the summaries of the ones before it as the round leaves them, and its own and those of the
+    ones after it as the round before left them. So here: a function that looks up one of the first waits
+    for its turn to be over, and the summary a function's turn makes goes into 'new', not into the summaries
+    (where the ones before it could read it), until the round is over. Each function comes out as it does
+    in order, whichever thread is the quicker. 'here' is each thread's own: the function it is going
+    through, and the summaries that function has looked up."""
+    MISSING = object()
+
+    def __init__(self, program, order):
+        self.program = program
+        self.place = {entry: index for index, entry in enumerate(order)}
+        self.done = {entry: threading.Event() for entry in order}
+        self.new = {}                   # function -> the summary its turn made, where it changed
+        self.old = dict(program.version)    # each function's version as the round before left it
+        self.here = threading.local()
+
+    def settled(self, key):
+        """Whether the turn of 'key' comes before the one going on (this thread's), so that what it
+        leaves is what that turn sees."""
+        place = self.place.get(key)
+        return place is not None and place < self.place[self.here.entry]
+
+    def look(self, summaries, key, default):
+        """What 'summaries' holds at 'key' for the function going through, which notes the lookup."""
+        found = self.MISSING
+        if getattr(self.here, "entry", None) is not None:
+            if self.here.seen is not None:
+                self.here.seen.add(key)
+            if self.here.own is not None and key == self.here.entry:
+                found = self.here.own       # (its own summary, as its turn has changed it so far)
+            elif self.settled(key):
+                self.done[key].wait()
+                found = self.new.get(key, self.MISSING)
+        if found is self.MISSING:
+            found = dict.get(summaries, key, self.MISSING)
+        if found is self.MISSING:
+            if default is self.MISSING:
+                raise KeyError(key)
+            return default
+        return found
+
+    def __getitem__(self, key):
+        """The version of the summary of 'key' that the function going through sees."""
+        if self.settled(key):
+            self.done[key].wait()
+            return self.program.version[key]
+        return self.old.get(key, 0)
 
 
 class Program:
@@ -388,6 +447,7 @@ class Program:
         # solve before and the next one only the code of the functions in 'touched' has changed
         self.carry = False
         self.solving = False
+        self.threads = 1        # how many threads the work that goes function by function is shared among
         self.gone_through = 0   # how many times a function's summary has been worked out
         self.forget()
         self.declared = {}    # entry -> register numbers a function nothing calls hands back (symbols.txt)
@@ -822,14 +882,15 @@ class Program:
         self.exit_seen = {}     # function -> what was live where it ends then
         self.touched = set()    # functions whose code has changed since (the program says, with 'carry')
 
-    def stale(self, entry):
+    def stale(self, entry, version=None):
         """Whether going through a function again may give another summary than the one kept: its code,
-        what is live where it ends, a summary it looked up or the one kept has changed since."""
+        what is live where it ends, a summary it looked up or the one kept has changed since. 'version':
+        the versions of the summaries it looked up, as the function sees them (a Sweep's)."""
         read = self.read.get(entry)
         if read is None or entry in self.touched or self.own[entry] != self.version[entry] \
                 or self.exit_seen[entry] != self.exit_live.get(entry, frozenset()):
             return True
-        version = self.version
+        version = self.version if version is None else version
         return any(version[key] != seen for key, seen in read.items())
 
     def solve_summaries(self):
@@ -847,6 +908,8 @@ class Program:
             self.forget()
         if not isinstance(self.summaries, Watched):
             self.summaries = Watched(self.summaries)
+        if self.threads > 1:
+            return self.solve_summaries_on_threads()
         summaries, version = self.summaries, self.version
         rounds = 0
         changed = True
@@ -872,6 +935,55 @@ class Program:
                 self.exit_seen[entry] = self.exit_live.get(entry, frozenset())
                 self.touched.discard(entry)
         return rounds
+
+    def solve_summaries_on_threads(self):
+        """solve_summaries with each round's functions on threads (Sweep): the same summaries, as the
+        round in order makes them."""
+        summaries = self.summaries
+        order = list(self.functions)
+        rounds = 0
+        changed = True
+        with scoped.Pool(self.threads) as pool:
+            while changed:
+                rounds += 1
+                sweep = Sweep(self, order)
+                summaries.sweep = sweep
+                try:
+                    results = pool.map(lambda entry: self.turn(sweep, entry), order)
+                finally:
+                    summaries.sweep = None
+                for entry, new in sweep.new.items():
+                    summaries[entry] = new
+                self.gone_through += sum(gone for gone, _ in results)
+                changed = any(did for _, did in results)
+        return rounds
+
+    def turn(self, sweep, entry):
+        """What solve_summaries does for one function in its turn, on a thread of a round (Sweep):
+        (whether it was gone through, whether its summary changed)."""
+        here = sweep.here
+        here.entry, here.seen, here.own = entry, None, None
+        try:
+            if not self.stale(entry, sweep):
+                return False, False
+            here.seen = seen = set()
+            new = self.solve_function(entry)
+            here.seen = None
+            self.read[entry] = {key: sweep[key] for key in seen}      # as it saw them: before its own
+            before = dict.__getitem__(self.summaries, entry)
+            new_key, before_key = new.key(), before.key()
+            changed = new_key != before_key
+            if changed:
+                sweep.new[entry] = new
+                self.version[entry] += 1
+            self.kept_key[entry] = new_key if changed else before_key
+            self.own[entry] = self.version[entry]
+            self.exit_seen[entry] = self.exit_live.get(entry, frozenset())
+            self.touched.discard(entry)
+            return True, changed
+        finally:
+            here.entry = here.seen = None
+            sweep.done[entry].set()
 
     def reset(self):
         """Forgets the summaries and outputs, for functions that changed so that they read less."""
@@ -914,30 +1026,76 @@ class Program:
         once its callee's are known."""
         changed = True
         rounds = 0
-        while changed:
-            changed = False
-            rounds += 1
-            if rounds > 50:
-                raise RuntimeError("the context registers' reads do not settle")
-            for entry, summary in self.summaries.items():
-                keys = {(variable[0], variable[1]) for variable in summary.writes & self.context}
-                zeroed = self.zeroed.get(entry, ())
-                start = self.functions[entry].entry
-                for key in sorted(keys):
-                    # (a scratch one is live where a boundary function ends, else where its callers read it)
-                    if key[0] == "r" and key[1] in self.scratch:
-                        base = frozenset(register_parts(key[1], self.scratch[key[1]])) \
-                            if entry in self.boundaries else frozenset()
-                        base |= frozenset(v for v in self.through.get(entry, ()) if (v[0], v[1]) == key)
-                    else:
-                        base = frozenset(v for v in self.context if (v[0], v[1]) == key)
-                    exit_live = base | frozenset(v for v in self.exit_live.get(entry, ()) if (v[0], v[1]) == key)
-                    found, _ = self.liveness(entry, exit_live=exit_live)
-                    reads = {variable for variable in found[start] if variable[0] in ("r", "f")
-                             and (variable[0], variable[1]) not in zeroed}
-                    if summary.passes.get(key) != reads:
-                        summary.passes[key] = reads
-                        changed = True
+        with scoped.Pool(self.threads) as pool:
+            while changed:
+                changed = False
+                rounds += 1
+                if rounds > 50:
+                    raise RuntimeError("the context registers' reads do not settle")
+                if self.threads > 1:
+                    changed = self.context_round_on_threads(pool)
+                    continue
+                for entry, summary in self.summaries.items():
+                    for key, reads in self.context_reads(entry, summary):
+                        if summary.passes.get(key) != reads:
+                            summary.passes[key] = reads
+                            changed = True
+
+    def context_reads(self, entry, summary):
+        """For each context register the function writes: (its key, what the function reads for the value it
+        hands back of it), the passes of its callees as they stand when each is asked for."""
+        keys = {(variable[0], variable[1]) for variable in summary.writes & self.context}
+        zeroed = self.zeroed.get(entry, ())
+        start = self.functions[entry].entry
+        for key in sorted(keys):
+            # (a scratch one is live where a boundary function ends, else where its callers read it)
+            if key[0] == "r" and key[1] in self.scratch:
+                base = frozenset(register_parts(key[1], self.scratch[key[1]])) \
+                    if entry in self.boundaries else frozenset()
+                base |= frozenset(v for v in self.through.get(entry, ()) if (v[0], v[1]) == key)
+            else:
+                base = frozenset(v for v in self.context if (v[0], v[1]) == key)
+            exit_live = base | frozenset(v for v in self.exit_live.get(entry, ()) if (v[0], v[1]) == key)
+            found, _ = self.liveness(entry, exit_live=exit_live)
+            yield key, {variable for variable in found[start] if variable[0] in ("r", "f")
+                        and (variable[0], variable[1]) not in zeroed}
+
+    def context_round_on_threads(self, pool):
+        """A round of context_passes with its functions on threads (Sweep): each sees the passes of the
+        ones before it as the round makes them, whether any changed."""
+        if not isinstance(self.summaries, Watched):
+            self.summaries = Watched(self.summaries)
+        summaries = self.summaries
+        order = list(summaries)
+        sweep = Sweep(self, order)
+        summaries.sweep = sweep
+        try:
+            results = pool.map(lambda entry: self.context_turn(sweep, entry), order)
+        finally:
+            summaries.sweep = None
+        for entry, found in zip(order, results):
+            dict.__getitem__(summaries, entry).passes.update(found)
+        return any(results)
+
+    def context_turn(self, sweep, entry):
+        """context_passes' turn for one function on a thread of a round: {key: what it now reads}, where it changed."""
+        here = sweep.here
+        here.entry, here.seen, here.own = entry, None, None
+        try:
+            summary = dict.__getitem__(self.summaries, entry)
+            found = {}
+            for key, reads in self.context_reads(entry, here.own or summary):
+                if (here.own or summary).passes.get(key) != reads:
+                    if not found:
+                        here.own = copy.copy(summary)
+                        here.own.passes = dict(summary.passes)
+                    found[key] = here.own.passes[key] = reads
+            if found:
+                sweep.new[entry] = here.own
+            return found
+        finally:
+            here.entry = here.own = None
+            sweep.done[entry].set()
 
     def live_after_calls(self, entry):
         return self.liveness(entry, record_calls=True)[1]
@@ -952,8 +1110,14 @@ class Program:
         through a memory slot takes nothing back (signatures.py)."""
         handed = {entry: set() for entry in self.functions}
         through = {entry: set() for entry in self.functions}
-        for entry in self.functions:
-            for call, live in self.live_after_calls(entry):
+        entries = list(self.functions)
+        if self.threads > 1:
+            with scoped.Pool(self.threads) as pool:
+                lives = pool.map(self.live_after_calls, entries)
+        else:
+            lives = map(self.live_after_calls, entries)
+        for entry, calls in zip(entries, lives):
+            for call, live in calls:
                 if call.slot is not None:
                     continue
                 for target in self.call_targets(call):

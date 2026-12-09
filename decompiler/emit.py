@@ -30,6 +30,7 @@ that make the C exact on any compiler.
 """
 import bisect
 import re
+import threading
 
 from v60 import ir
 
@@ -834,6 +835,7 @@ class FunctionWriter:
         emitter.param_widths[function.entry] = {
             value[1]: self.widths.get(self.vars.entry_name(value[1]) or "", 32)
             for value in self.params if value[0] == "r"}
+        emitter.published(function.entry)
 
     def typed_bases(self):
         """The C names of the variables the function reads fields through (the base of an access that is a
@@ -4238,7 +4240,7 @@ class FunctionWriter:
                 values.append("return_address")
             else:
                 values.append(f"0x{return_address:06X}u")
-        widths = self.emitter.param_widths.get(target, {})
+        widths = self.emitter.widths_before(target, self.entry)
         for value in self.emitter.by_value(target):
             if value[0] != "r":
                 values.append(self.use(value))
@@ -4695,6 +4697,8 @@ class Emitter:
         self.read32 = read32    # reads the program ROM (switch tables)
         self.register_names = {}    # context register -> its name (symbols.txt)
         self.param_widths = {}      # entry -> {register: width of the parameter} (FunctionWriter)
+        self.order = None           # entry -> its place among the functions written, with them on threads (in_order)
+        self.ready = {}             # entry -> the event that says its param_widths is there (in_order)
         self.param_pointers = {}    # entry -> the registers symbols.txt says it takes pointers to a structure in
         self.result_bits = {}       # entry -> bits of the register it returns, where narrower (cleanup.RESULT_BITS)
         self.second_entries = {}    # entry -> its other ways in (decompile.py), taken by entry_point
@@ -5096,6 +5100,29 @@ class Emitter:
         if self.returned(entry) is not None:
             return []
         return ordered(self.signatures[entry].results)
+
+    def in_order(self, entries):
+        """The functions 'entries', in this order, are written on threads at the same time (the first of each
+        FunctionWriter is made, and its param_widths is there, before the rest of it is written): a call
+        is written with the widths of the parameters of the callee as they are when the functions are
+        written one after the other, those of the ones written before it (widths_before)."""
+        self.order = {entry: number for number, entry in enumerate(entries)}
+        self.ready = {entry: threading.Event() for entry in self.order}
+
+    def published(self, entry):
+        """'entry's param_widths is there (or its function will not be written): those that wait for it go on."""
+        if entry in self.ready:
+            self.ready[entry].set()
+
+    def widths_before(self, target, caller):
+        """param_widths of 'target' as the writer of 'caller' finds them: those of the functions written
+        before it, its own, and none of the ones written after (they were not there yet). With the functions
+        written on threads (in_order) it waits for the one written before it to have them."""
+        if self.order is not None and target != caller:
+            if target not in self.order or self.order[target] > self.order[caller]:
+                return {}
+            self.ready[target].wait()
+        return self.param_widths.get(target, {})
 
     def prototype(self, entry):
         params = []

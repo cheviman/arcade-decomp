@@ -31,6 +31,7 @@ found = y; }" reads "found = x; if (!found) { ...; found = y; }".
 """
 from v60 import ir
 
+from . import scoped
 from .structure import Break, Continue, End, Goto, If, Label, Loop, Mark, Switch, contains_break, negate
 
 TRUE = ir.Const(1, 1)
@@ -42,7 +43,7 @@ class GotoError(Exception):
     pass
 
 
-fresh_names = set()    # the names the loops new_loop makes have used in the tree being done
+fresh_names = scoped.Set()    # the names the loops new_loop makes have used in the tree being done
 
 
 def fresh(name):
