@@ -1789,6 +1789,39 @@ def closed_values_member(kind, name, offset, bits, count, last):
     return name, offset, "values", bits, 0
 
 
+def nested_view_place(emitter, view, name, parts, fields_of, size, rom_fields):
+    """memory.NESTED_ROM_VIEWS: a place of the view 'view' (ROM_VIEWS' 'name': "object.FAMILY.MEMBER") that is an array
+    of the view's records nested in an object family's scoped fields (symbols.txt's "scoped object FAMILY OFFSET
+    MEMBER VIEW[N]"): each record's fields of the view are the family's ROM fields there, as MEMBER[i].FIELD (added to
+    'rom_fields', and to RAM_FIELDS' where the view's field is one), and the place (name, family, start, count) for
+    view_places; None for a place that is no such array."""
+    if not memory.NESTED_ROM_VIEWS or len(parts) != 3 or parts[0] != "object":
+        return None
+    family, member = parts[1], parts[2]
+    found = next(((offset, count) for offset, (nested, struct, count)
+                  in emitter.layouts.scoped_nested.get(pointers.OBJECT, {}).get(family, {}).items()
+                  if nested == member and struct == view), None)
+    if found is None:
+        return None
+    start, count = found
+    if name != member or start % 4 or size % 4:
+        raise SystemExit(f"NESTED_ROM_VIEWS: {view} {name}: object.{family}.{member} is no array of the view's records "
+                         "on 4-byte slots by its own name")
+    if any(f[0] == family and start <= f[2] < start + size * count for f in rom_fields):
+        raise SystemExit(f"NESTED_ROM_VIEWS: {view} {name}: {family} has ROM fields of its own inside "
+                         f"object.{family}.{member}")
+    for number in range(count):
+        for _view, field, offset, ctype, bias in fields_of:
+            place = start + number * size + offset
+            text = f"{member}[{number}].{field}"
+            rom_fields.append((family, text, place, ctype, bias))
+            pointers.SCOPED_TARGETS.setdefault((pointers.OBJECT, family, place), pointers.TARGETS[(view, offset)])
+            if (view, field) in emitter.ram_fields:
+                emitter.ram_fields.add((f"object.{family}", text))
+    emitter.nested_views_used.add((family, member))
+    return name, family, start, count
+
+
 def object_board_field(emitter, family, member, kind):
     """memory.OBJECT_BOARD_FIELDS: field 'member' of object family 'family' (in RAM_FIELDS), a link of 'kind' (a
     pointers.link_kind), into an array of the board's areas: the array (its C) in emitter.board_fields, as a struct's
@@ -2444,6 +2477,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 raise SystemExit(f"ROM_VIEWS: {view} is no structure")
             for name, start in sorted(starts.items()):
                 parts = start.split(".")
+                array_place = nested_view_place(emitter, view, name, parts, fields_of, size, rom_fields)
+                if array_place is not None:
+                    view_places.setdefault(view, []).append(array_place)
+                    continue
                 found = next((f for f in rom_fields if len(parts) == 3 and parts[0] == "object"
                               and (f[0], f[1]) == (parts[1], parts[2])), None)
                 if found is None:
@@ -2460,6 +2497,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         for view in sorted({f[0] for f in view_fields} - set(view_places)):
             raise SystemExit(f"ROM_FIELDS: {view} is a structure the state does not hold, and no view "
                              "(memory.ROM_VIEWS)")
+        if memory.NESTED_ROM_VIEWS:
+            # (with the family's fields of the views' arrays nested in its own: NESTED_ROM_VIEWS)
+            rom_fields.sort(key=lambda f: (f[0], f[2]))
+            rom_families = sorted(set(f[0] for f in rom_fields))
         emitter.rom_fields = rom_fields
         emitter.record_fields = record_fields + view_fields
         emitter.record_structs = set(record_structs)
@@ -2975,6 +3016,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  f"record inside its ring, which {failed[0] if failed else 'no call'} does not pass")
         if not emitter.ring_walks_used:
             raise SystemExit("STATE_RING_WALKS: no record of a ring is proved inside it by a walk of it")
+    if memory.NESTED_ROM_VIEWS and not emitter.nested_views_used:
+        raise SystemExit("NESTED_ROM_VIEWS: no place of a view of ROM_VIEWS is an array of its records nested in an object "
+                         "family's fields")
     if memory.STATE_VIEW_LINKS and not emitter.view_links_used:
         raise SystemExit("STATE_VIEW_LINKS: no field of a view of ROM_VIEWS is a link into the state")
     if memory.STATE_NESTED_ELEMENTS and not emitter.nested_elements_used:
@@ -3338,8 +3382,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         ]
         view_lines = []
         for view in sorted(view_places):
-            families = sorted({family for _name, family, _place in view_places[view]})
-            place_names = [name for name, _family, _place in view_places[view]]
+            families = sorted({place[1] for place in view_places[view]})
+            place_names = [place[0] for place in view_places[view]]
             places_text = " and ".join(part for part in (", ".join(place_names[:-1]), place_names[-1]) if part)
             view_lines += [f"/* the host part of a struct {view}, a view of {' and '.join(families)}'s ROM fields at "
                            f"its {places_text}",
@@ -3352,17 +3396,35 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     view_lines.append(f"\tconst void *unused_{prev_end:X}[0x{slot - prev_end:X}];")
                 view_lines.append(f"\t{ctype}{member};")
                 prev_end = slot + 1
+            if any(len(place) == 4 for place in view_places[view]) and prev_end < pointers.STRUCTS[view] // 4:
+                # (a slot for each 4 bytes of the record: the host parts of an array of them, memory.NESTED_ROM_VIEWS)
+                view_lines.append(f"\tconst void *unused_{prev_end:X}[0x{pointers.STRUCTS[view] // 4 - prev_end:X}];")
             view_lines += ["};", ""]
         union_lines[0:0] = view_lines
-        starts = {(family, place): (view, name) for view, found in view_places.items()
-                  for name, family, place in found}
+        starts = {(place[1], place[2]): (view, place[0]) for view, found in view_places.items()
+                  for place in found if len(place) == 3}
+        # (the views' arrays nested in a family's fields: their host parts an array in the family's, NESTED_ROM_VIEWS)
+        arrays = {(place[1], place[2]): (view, place[0], place[3]) for view, found in view_places.items()
+                  for place in found if len(place) == 4}
         for family in rom_families:
             family_fields = sorted(((m, o, c) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1])
             union_lines.append("\tstruct")
             union_lines.append("\t{")
             prev_end = 0
             shared = None     # (the view whose place the fields are in: its end, the lines that close it, several)
+            inside_end = 0    # (the end of a views' array the fields are in: its host parts', written)
             for member, offset, ctype in family_fields:
+                if offset < inside_end:
+                    continue
+                if (family, offset) in arrays:
+                    view, name, count = arrays[(family, offset)]
+                    slot = offset // 4
+                    if slot > prev_end:
+                        union_lines.append(f"\t\tconst void *unused_{prev_end:X}[0x{slot - prev_end:X}];")
+                    union_lines.append(f"\t\tstruct {view}_host {name}[0x{count:X}];")
+                    inside_end = offset + pointers.STRUCTS[view] * count
+                    prev_end = inside_end // 4
+                    continue
                 if shared is not None and offset >= shared[0]:
                     union_lines += shared[1]
                     shared = None
@@ -4144,7 +4206,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     proj_block.append("\tunion object_host *host = object_host(object);")
                     proj_block.append("")
                     first = next(f for f in view_fields if f[0] == view)
-                    for name, family, place in view_places[view]:
+                    for found in view_places[view]:
+                        name, family, place = found[:3]
+                        if len(found) == 4:
+                            # (a record of an array of them in the object: the host part of its number, the array's
+                            # host parts in the same order, memory.NESTED_ROM_VIEWS)
+                            records = f"object->{family}.{name}"
+                            proj_block.append(f"\tif ((uintptr_t)view - (uintptr_t){records} < sizeof {records})")
+                            proj_block.append(f"\t\treturn &host->{family}.{name}[view - {records}];")
+                            continue
                         member = next(f[1] for f in rom_fields if f[0] == family and f[2] == place + first[2])
                         proj_block.append(f"\tif ((const void *)view == (const void *)&object->{family}.{member})")
                         proj_block.append(f"\t\treturn &host->{family}.{name};")

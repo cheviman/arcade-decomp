@@ -9832,6 +9832,7 @@ class Emitter:
         self.moved_fills_used = set()     # functions with a pointer into the board moved by values (BOARD_MOVED_POINTERS)
         self.board_slices_used = set()    # functions with a memcpy between the board's values and others' (BOARD_SLICE_MOVES)
         self.byte_stores_used = set()     # functions that store a byte into a halfword of the board's (BOARD_BYTE_STORES)
+        self.nested_views_used = set()    # (family, member) of the views' arrays NESTED_ROM_VIEWS took
         self.view_links_used = set()      # the views' fields RAM_FIELDS makes links into the state (STATE_VIEW_LINKS)
         self.nested_elements_used = set()  # functions with a nested field's address by its path (STATE_NESTED_ELEMENTS)
         self.board_link_walks = {}        # memory.BOARD_LINK_WALKS' kinds -> the array's kind (decompile.py)

@@ -598,6 +598,13 @@ STATE_UNREAD_TEMPS = False
 # host part is the family's there, so it holds the same host pointer (race_car_spray's effect over race_car's
 # spray_2_effect and spray_1_effect). False: a view holds links into the program's data only
 STATE_VIEW_LINKS = False
+# step 7, ring (fifth round, item 3): True: a place of a view of ROM_VIEWS may be an array of the view's records nested
+# in an object family's scoped fields (symbols.txt's "scoped object race_car 90 riders race_car_rider[2]", the
+# place "riders": "object.race_car.riders"): the view's fields of each record are the family's ROM fields there
+# (riders[0].seat_places), the family's host part holds an array of the view's host parts there (struct
+# race_car_rider_host riders[2], a slot for each 4 bytes of a record), and host_of(record) is the host part of its
+# number. False: a place is a ROM field of the family's where the view starts
+NESTED_ROM_VIEWS = False
 # step 7, ring (fourth round, group 1): True: a pointer to an array of values (an "elements" kind) where the original
 # holds the address of a field as wide inside a structure nested in the one a pointer the C keeps points at is the
 # field's address by its path (&record->state.wheel_effect_2), as one of the structure's own fields is. False: only its
