@@ -1,9 +1,9 @@
 """
 Name:        disassemble.py
 Description: recursive-descent disassembly of the V70 program into a listing and a coverage report
-Version:     0.1.0
+Version:     0.1.1
 Created:     11-10-2026
-Modified:    27-10-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/disassemble.py [rom folder or .zip] [--trace executed.txt ...]   (default ROM: rom/)
@@ -131,7 +131,7 @@ def parse_layout(attributes, where):
 
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
-              "file", "anchor", "comment", "elements", "constant", "task", "unread", "flag")    # names for the decompiled C (load_names; file lines:
+              "file", "anchor", "comment", "elements", "constant", "task", "unread", "flag", "label")    # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
 
@@ -218,6 +218,8 @@ class Names(NamedTuple):
                          # runs to the next in that register ('register a5 NAME FUNCTION': the object loop)
     flags: dict          # (function name, flag) -> the name of the function's variable for that flag of the CPU
                          # ('flag FUNCTION cy NAME': what the carry says there, "found", "done")
+    labels: dict        # code address -> the name of a place inside a function the code jumps to ('label ADDRESS
+                        # NAME'): the C's control variable for the jumps there (decompiler/gotos.py)
 
 
 def load_names(path, registers=None):
@@ -273,6 +275,9 @@ def load_names(path, registers=None):
         ADDRESS  anchor VARIABLE OFFSET  the address a list walk starts from: a structure there would have
                                          VARIABLE (the list's head) as its field at OFFSET (the link the walk
                                          follows), so the C writes it as VARIABLE's address less OFFSET
+        label    ADDRESS NAME            the name of a place inside a function the code jumps to: the C's
+                                         control variable for the jumps there, where it needs one (no
+                                         function starts there, as one would at a 'code' line)
         comment  FUNCTION TEXT           what the C says about the function, in a /* */ block above it
         constant FUNCTION VALUE NAME     a number the function uses (VALUE in hexadecimal), by name: a
                                          divisor, a count, a code the program compares with
@@ -284,7 +289,7 @@ def load_names(path, registers=None):
     'registers' ({name: number}) lets param and local lines name a register by its name (hl, iy) on a
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
-                  set(), {}, set(), set(), {}, {}, {})
+                  set(), {}, set(), set(), {}, {}, {}, {})
     registers = registers or {}
 
     def register_number(text):
@@ -425,6 +430,12 @@ def load_names(path, registers=None):
             if names.flags.get((parts[1], flag), parts[3]) != parts[3]:
                 raise SystemExit(f"{where}: {parts[1]}'s {parts[2]} is '{names.flags[(parts[1], flag)]}' already")
             names.flags[(parts[1], flag)] = parts[3]
+            continue
+        if parts[0] == "label":
+            # (no entry of anything: the analysis walks the function as it did, and only the C's name changes)
+            if len(parts) != 3 or not re.fullmatch(r"[0-9A-Fa-f]+", parts[1]) or not parts[2].isidentifier():
+                raise SystemExit(f"{where}: expected 'label ADDRESS NAME'")
+            names.labels[int(parts[1], 16)] = parts[2]
             continue
         if parts[0] == "register":
             # (RN, or the register's name on a processor whose registers have names: d7; with a function, what it

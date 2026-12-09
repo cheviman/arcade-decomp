@@ -3,13 +3,13 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.6.2
+Version:     0.6.4
 Created:     29-10-2026
-Modified:    07-12-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--stacks] [--checks] [--trace] [--out DIR]
-                                 [--symbols FILE] [--variables FILE]
+                                 [--symbols FILE] [--variables FILE] [--threads N]
        (the core's decompile.py runs this when the game's profile says DECOMPILER = "m68000.decompile")
   --check     build every function's IR and report what does not lift, without writing anything
   --stacks    only follow the stack (ASSEMBLY_STACKS): which functions keep it in memory and what each leaves on it,
@@ -21,6 +21,8 @@ Usage: python tools/decompile.py [rom folder or .zip] [--check] [--stacks] [--ch
   --out       where to write the C (src/ by default)
   --symbols   the names to use instead of symbols.txt
   --variables also list every function's local variables and the instructions that write them
+  --threads   solve what the functions read and write them in N threads (decompiler/threads.py: the same C as with
+              one; a Python without the GIL runs them at once)
 
 The program goes through the decompiler the V60 and Z80 programs go through (decompiler/), with the 68000's
 profile (decompiler/cpu.py): m68000/function.py splits it into functions from the static analysis (symbols.txt,
@@ -48,6 +50,7 @@ import disassemble  # noqa: E402
 from decompile import call_results, fewer_controls, fewer_write_backs, grouped_prototypes  # noqa: E402
 from decompile import replaced_functions, source_files, twin, write_sources, write_variables  # noqa: E402
 from decompile import write_backs  # noqa: E402
+import decompile as driver  # noqa: E402  (its in_threads)
 from decompile import name_params_by_use  # noqa: E402
 from decompiler import carried  # noqa: E402
 from decompiler import cleanup  # noqa: E402
@@ -58,6 +61,7 @@ from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import pointers  # noqa: E402
+from decompiler import threads  # noqa: E402
 from decompiler import preserved  # noqa: E402
 from decompiler import signatures  # noqa: E402
 from decompiler import stack  # noqa: E402
@@ -874,8 +878,17 @@ def table_registry(named, loaded):
     return lines
 
 
+STARTED = time.time()
+
+
+def took(stage):
+    """How long the run has taken, up to the end of 'stage' (the log says where it is while it runs)"""
+    print(f"time:       {stage}, {time.time() - STARTED:.0f} s", flush=True)
+
+
 def write_c(program, out_dir, variables_path=None, trace=False):
     built, failures = build_functions(program)
+    took("functions built")
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
     decompiler_emit.SIGNED_TABLES = program.analysis.signed_tables()
@@ -978,7 +991,9 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     families, global_families, scoped_targets = object_families(known, names)
     typing = pointers.Program(built, flow, found, results_of_calls, signatures.CONTEXT, known.targets, hints,
                               site_hints, scoped_targets, families, global_families)
+    took("passes")
     fields, accesses = typing.run()
+    took("pointers typed")
     joined_writes = join_long_writes(built, fields, accesses, live_after)
     through = [(hit[1], hit[2]) for found_fields in fields.values() for hit in found_fields.values()
                if hit[0] == "global"]
@@ -1019,6 +1034,7 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         emitter.referenced = referenced_addresses(program)
     emitter.data_labels = {address: name for address, name in data_names.items() if address not in named.tables}
     emitter.code_labels = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "code"}
+    emitter.code_labels.update(known.labels)    # (label lines: places inside a function, no entry of any)
     emitter.comments = dict(known.comments)
     emitter.constants = dict(known.constants)
     emitter.replaced = replaced_functions([(ROOT / "runtime" / "replaced.txt", "BOARD_ORIGINAL"),
@@ -1034,6 +1050,14 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     emitter.result_names = {(entries_by_name[function_name], register): name
                             for (function_name, register), name in known.results.items()
                             if function_name in entries_by_name}
+    # the flags functions hand back, with the names symbols.txt's 'flag' lines give them, and the callers that only
+    # hand them on (decompiler/emit.py inherited_flag_names, as the 053248's and the Z80's)
+    unknown = sorted(function_name for function_name, _ in known.flags if function_name not in entries_by_name)
+    if unknown:
+        raise SystemExit(f"{SYMBOLS.name}: flag lines for what is no function: {', '.join(unknown[:5])}")
+    given = {(entries_by_name[function_name], flag): name for (function_name, flag), name in known.flags.items()}
+    emitter.flag_names = decompiler_emit.inherited_flag_names(built, found, flow, given, live_after)
+    emitter.flag_names_given = set(given)
     emitter.local_sites = {(spot, value): name for (function_name, spot, value), name in known.locals.items()
                            if spot != "entry"}
     emitter.local_names = {(entries_by_name[function_name], spot, value): name
@@ -1062,38 +1086,60 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     if decompiler_emit.PARAMS_BY_USE:
         name_params_by_use(emitter, writers, lambda entry: emit.Writer(emitter, built[entry], live_after[entry],
                                                                         fields[entry], live_at_start[entry]))
+    took("writers made")
     texts = {}
     problems = []
-    for entry, writer in writers.items():
+
+    def written(entry):
+        # (the function's C, or what stops it)
         try:
-            texts[entry] = writer.write()
+            return writers[entry].write(), None
         except (decompiler_emit.EmitError, GotoError) as problem:
-            problems.append((entry, str(problem)))
+            return None, str(problem)
         except ValueError as problem:
             # (a block's end the structure does not know, a jump with no target: listed with the others, each
             # with its function, where it was a traceback at the first after the whole analysis)
-            problems.append((entry, f"{type(problem).__name__}: {problem}"))
+            return None, f"{type(problem).__name__}: {problem}"
+    order = list(writers)
+    for entry, (text, problem) in zip(order, driver.in_threads(written, order)):
+        if problem is None:
+            texts[entry] = text
+        else:
+            problems.append((entry, problem))
+    took("functions written")
+
+    def again(entries):
+        # (the functions whose results another function hands back too, written again with that known)
+        entries = [entry for entry in entries
+                   if entry in texts and emitter.shared_results.get(emitter.names.get(entry))]
+        for entry, text in zip(entries, driver.in_threads(lambda entry: writers[entry].write(), entries)):
+            texts[entry] = text
     emitter.shared_results = decompiler_emit.shared_results(texts.values())
-    for entry in texts:
-        if emitter.shared_results.get(emitter.names.get(entry)):
-            texts[entry] = writers[entry].write()
-    for entry in joined:
-        for way in joined[entry] if entry in texts else ():
+    again(list(texts))
+
+    def fewest(entry):
+        # (the way of the function that hands its results back with the fewest write-backs)
+        writer, text = writers[entry], texts[entry]
+        for way in joined[entry]:
             other = emit.Writer(emitter, way, live_after[entry], fields[entry], live_at_start[entry])
             try:
-                text = other.write()
+                other_text = other.write()
             except (decompiler_emit.EmitError, GotoError):
                 continue
-            if fewer_write_backs(text, texts[entry]):
-                writers[entry], texts[entry] = other, text
+            if fewer_write_backs(other_text, text):
+                writer, text = other, other_text
+        return writer, text
+    order = [entry for entry in joined if entry in texts]
+    for entry, (writer, text) in zip(order, driver.in_threads(fewest, order)):
+        writers[entry], texts[entry] = writer, text
+    took("write-backs joined")
     split = fewer_controls(
         texts, writers,
         lambda entry, way: emit.Writer(emitter, way, live_after[entry], fields[entry], live_at_start[entry]),
         lambda entry: (live_after[entry], fields[entry]))
+    took("control variables")
     emitter.shared_results = decompiler_emit.shared_results(texts.values())
-    for entry in set(joined) | split:
-        if entry in texts and emitter.shared_results.get(emitter.names.get(entry)):
-            texts[entry] = writers[entry].write()
+    again(list(set(joined) | split))
     if problems:
         for entry, problem in problems[:30]:
             print(f"  {entry:06X}  {problem}")
@@ -1203,6 +1249,7 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     print(f"unnamed:    {len(raw)} addresses of the program used as values")
     left = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     gotos = sum(text.count("goto ") for text in texts.values())
+    took("files written")
     print(f"functions:  {len(entries)} in {out_dir}")
     print(f"statements: {left} ({before - left} dead ones removed)")
     print(f"branches:   {flow.conditions_recovered} now compare values instead of flags")
@@ -1373,7 +1420,7 @@ def main(arguments):
     decompiler_emit.CHECKED_JUMPS = "--checks" in arguments
     out_dir = ROOT / "src"
     variables_path = None
-    for option in ("--out", "--symbols", "--variables"):
+    for option in ("--out", "--symbols", "--variables", "--threads"):
         if option in arguments:
             position = arguments.index(option)
             value = Path(arguments[position + 1])
@@ -1382,6 +1429,8 @@ def main(arguments):
                 out_dir = value
             elif option == "--symbols":
                 SYMBOLS = value
+            elif option == "--threads":
+                threads.COUNT = int(str(value))
             else:
                 variables_path = value
     checking = "--check" in arguments

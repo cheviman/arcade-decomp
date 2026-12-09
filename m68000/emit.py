@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the 68000 program's functions as C, through the decompiler's writer
-Version:     0.3.0
+Version:     0.3.1
 Created:     29-10-2026
-Modified:    30-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the 68000's memory, its effects
@@ -91,7 +91,10 @@ def use_memory_map(names):
     memory.ROM_NAMES_FROM = getattr(game_profile, "CODE_START", 0x1000)
     memory.VARIABLES = None
     memory.HARDWARE = list(getattr(game_profile, "HARDWARE", []))
-    memory.PLAIN_HARDWARE = ()
+    # the board's memories the code uses as plain memory (the profile's PLAIN_HARDWARE, none by default): what is there
+    # is variables and structures of the board, lvalues through board() that the board keeps the other way round, as
+    # the work RAM (BOARD8(address), OBJECT(address) is board(address, sizeof(struct object)))
+    memory.PLAIN_HARDWARE = tuple(getattr(game_profile, "PLAIN_HARDWARE", ()))
     memory.BUS_ONLY = []
     memory.BYTE_INDEXES = True
     memory.BOUNDED_INDEXES = True

@@ -22,6 +22,7 @@ The result is a tree of the node classes below; emit.py prints it.
 """
 import copy
 import copy as copy_module    # (copy_until has a local named copy)
+import threading
 from dataclasses import dataclass, field
 
 from v60 import ir
@@ -240,18 +241,18 @@ class Graph:
                 return False    # (the one way back: the ways into it meet there, join_exits)
             if isinstance(block.end, (ir.Return, ir.TailCall, ir.InterruptReturn)):
                 # (with CASE_STOPS, one only one block jumps to, however long: written there, it is not copied)
-                return len(block.statements) <= SMALL_EXIT or CASE_STOPS and len(self.predecessors[label]) == 1
+                return len(block.statements) <= SMALL_EXIT or _now.CASE_STOPS and len(self.predecessors[label]) == 1
             # a short way out: code that only ends the function, small enough to be written where it is
             # jumped to ("if (hit) { ...; return; }")
             reach = self.reachable_from(label)
             if getattr(self.function, "meet_at_exit", False) \
                     and any(isinstance(self.blocks[inner].end, ir.Return) for inner in reach):
                 return False    # (a way to the one way back meets the others there: decompile.py tries it)
-            return len(reach) <= WAY_OUT_BLOCKS and all(not successors(self.blocks[inner]) or
+            return len(reach) <= _now.WAY_OUT_BLOCKS and all(not successors(self.blocks[inner]) or
                                            all(after in reach for after in successors(self.blocks[inner]))
                                            for inner in reach) \
                 and all(label not in successors(self.blocks[inner]) for inner in reach) \
-                and sum(len(self.blocks[inner].statements) + 1 for inner in reach) <= TAIL_COPY
+                and sum(len(self.blocks[inner].statements) + 1 for inner in reach) <= _now.TAIL_COPY
         def kept(label):
             targets = list(successors(self.blocks[label]))
             # an ending one of the other ways also runs into is where they meet ("if (x) { ... }" and then it)
@@ -424,7 +425,7 @@ def split_entry_region(function, component, entries, graph, notes, limit=None):
                 if successor != other and successor in component and successor not in piece:
                     piece.add(successor)
                     stack.append(successor)
-        if sum(len(blocks[label].statements) + 1 for label in piece) > (limit or REGION_COPY) \
+        if sum(len(blocks[label].statements) + 1 for label in piece) > (limit or _now.REGION_COPY) \
                 or not any(other in successors(blocks[label]) for label in piece):
             continue
         made = {}
@@ -1050,7 +1051,7 @@ class Structurer:
                     exits[successor] = exits.get(successor, 0) + 1
         if len(ends) == 1:
             end = next(iter(ends))
-            meet = self.meeting_past(end, set(exits) - {end}, body) if MEET_FOLLOW else None
+            meet = self.meeting_past(end, set(exits) - {end}, body) if _now.MEET_FOLLOW else None
             if meet is not None:
                 # the loop's other ways out all come to one place, and its natural end only goes there too or
                 # ends the function: that place is where the loop goes on, and the natural end is written
@@ -1110,7 +1111,7 @@ class Structurer:
                 return None
         alone = all(source in body or source in reach for label in reach
                     for source in self.graph.predecessors.get(label, ()))
-        if not alone and sum(len(self.blocks[label].statements) + 1 for label in reach) > REGION_COPY:
+        if not alone and sum(len(self.blocks[label].statements) + 1 for label in reach) > _now.REGION_COPY:
             return None
         return meet
 
@@ -1145,7 +1146,7 @@ class Structurer:
         reach = self.reachable(target)
         if any(target in successors(self.blocks[label]) for label in reach):
             return None
-        if sum(len(self.blocks[label].statements) + 1 for label in reach) > TAIL_COPY:
+        if sum(len(self.blocks[label].statements) + 1 for label in reach) > _now.TAIL_COPY:
             return None
         if getattr(self.function, "meet_at_exit", False) \
                 and any(isinstance(self.blocks[label].end, ir.Return) for label in reach):
@@ -1189,7 +1190,7 @@ class Structurer:
                 stack.append(successor)
         if any(target in successors(self.blocks[label]) for label in reach):
             return None
-        if sum(len(self.blocks[label].statements) + 1 for label in reach) > REGION_COPY:
+        if sum(len(self.blocks[label].statements) + 1 for label in reach) > _now.REGION_COPY:
             return None
         copy = Structurer.__new__(Structurer)
         copy.function, copy.blocks, copy.graph = self.function, self.blocks, self.graph
@@ -1242,12 +1243,12 @@ class Structurer:
                     return chain + [Break()], None
                 # (a copy of the way out, from inside the loop: its jumps to where the loop goes on are break)
                 return self.goto(target, None, loop if not loop.in_switch else None), None
-        if CASE_STOPS and (loop is None or loop.in_switch) and getattr(self, "current_case", None) is not None \
+        if _now.CASE_STOPS and (loop is None or loop.in_switch) and getattr(self, "current_case", None) is not None \
                 and target == self.case_follow and target != stop:
             return [Break()], None    # (where the switch goes on, from inside one of its ifs)
         if target == stop:
             return [], None
-        if CASE_STOPS and target in getattr(self, "case_starts", ()) and target != getattr(self, "current_case", None) \
+        if _now.CASE_STOPS and target in getattr(self, "case_starts", ()) and target != getattr(self, "current_case", None) \
                 and target not in self.emitted:
             # another case of the switch being written: a goto to where it starts
             self.labels.add(target)
@@ -1377,7 +1378,7 @@ class Structurer:
 
     def follow_of(self, label, stop, loop):
         """Where the two or more ways out of 'label' meet again inside the current region, or None."""
-        if CASE_STOPS and (loop is None or loop.in_switch) and getattr(self, "current_case", None) is not None:
+        if _now.CASE_STOPS and (loop is None or loop.in_switch) and getattr(self, "current_case", None) is not None:
             # inside a case: its ways out (break, the start of another case, a small exit) do not meet the
             # others
             follow = self.case_ipdom().get(label)
@@ -1520,13 +1521,13 @@ class Structurer:
                 for target in after[stack.pop()]:
                     if target == LOOP_EXIT or target in reach:
                         continue
-                    if target == label or len(reach) >= WAY_OUT_BLOCKS:
+                    if target == label or len(reach) >= _now.WAY_OUT_BLOCKS:
                         return False
                     reach.add(target)
                     stack.append(target)
             return all(all(target == LOOP_EXIT or target in reach for target in after[inner]) for inner in reach) \
                 and all(label not in after[inner] for inner in reach) \
-                and sum(len(self.blocks[inner].statements) + 1 for inner in reach) <= TAIL_COPY
+                and sum(len(self.blocks[inner].statements) + 1 for inner in reach) <= _now.TAIL_COPY
         succ = {label: [target for target in targets if target != LOOP_EXIT and not leaving(target)]
                 or [LOOP_EXIT] for label, targets in after.items()}
         reaching = Graph.reach_back(succ, LOOP_EXIT)
@@ -1550,7 +1551,7 @@ class Structurer:
                 nodes, next_label = self.jump(other, stop, loop)
                 out += nodes
                 return next_label
-        if CASE_STOPS and (loop is None or loop.in_switch) and getattr(self, "current_case", None) is not None:
+        if _now.CASE_STOPS and (loop is None or loop.in_switch) and getattr(self, "current_case", None) is not None:
             # inside a case, a short way to where the switch goes on: "if (x) { ...; break; }" first
             for exit_label, other, condition in ((then_label, else_label, end.condition),
                                                 (else_label, then_label, negate(end.condition))):
@@ -1810,26 +1811,36 @@ CASE_STOPS = False          # a case of a switch stops where another case starts
 LARGER_GROWTH = 30          # statements a function may grow by for that
 
 
+class _Settings(threading.local):
+    """The copy limits and the ways structure() gives the function it structures, apart for each thread (the
+    writers of the functions run in threads): what structure() has not set in this thread is the module's"""
+    def __getattr__(self, name):
+        return globals()[name]
+
+
+_now = _Settings()
+
+
 def structure(function, control_name=None, copies=None, meet_follow=False, case_stops=False):
     """The tree for 'function', and the labels gotos still need: none when 'control_name' (label -> the name
     of a control variable for it) is given, as gotos.py then takes the gotos out. 'copies' are other
     (TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS); 'meet_follow' lets a loop go on where its other ways out meet past its
     natural end (natural_follow); 'case_stops' (CASE_STOPS) has a case stop where another starts."""
-    global TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS, MEET_FOLLOW, CASE_STOPS
-    usual = TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS, MEET_FOLLOW, CASE_STOPS
+    usual = dict(_now.__dict__)
     if copies is not None:
-        TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS = copies
-    MEET_FOLLOW = meet_follow
-    CASE_STOPS = case_stops
+        _now.TAIL_COPY, _now.REGION_COPY, _now.WAY_OUT_BLOCKS = copies
+    _now.MEET_FOLLOW = meet_follow
+    _now.CASE_STOPS = case_stops
     try:
         structurer = Structurer(function)
         tree = tidy(structurer.build(), structurer.labels)
     finally:
-        TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS, MEET_FOLLOW, CASE_STOPS = usual
+        _now.__dict__.clear()
+        _now.__dict__.update(usual)
     fallthrough_cases(tree)
     fall_into_cases(tree)
     if case_stops:
-        copy_case_gotos(tree, 2 * (copies or (TAIL_COPY, REGION_COPY))[1])    # (structured keeps it only where the function grows little)
+        copy_case_gotos(tree, 2 * (copies or (_now.TAIL_COPY, _now.REGION_COPY))[1])    # (structured keeps it only where the function grows little)
     drop_fallthrough_gotos(tree)
     group_cases(tree)
     if control_name is not None and goto_targets(tree):

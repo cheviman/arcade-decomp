@@ -1,9 +1,9 @@
 """
 Name:        decompile.py
 Description: decompiles the game's V70 program into readable C, one C function per original function
-Version:     0.1.0
+Version:     0.1.1
 Created:     11-10-2026
-Modified:    01-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--trace] [--checks] [--out DIR] [--symbols FILE]
@@ -54,6 +54,7 @@ from decompiler import expressions  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import pointers  # noqa: E402
+from decompiler import threads  # noqa: E402
 from decompiler import function as functions  # noqa: E402
 from decompiler.gotos import GotoError  # noqa: E402
 from decompiler import preserved  # noqa: E402
@@ -715,6 +716,12 @@ def fewer_write_backs(text, other):
     return mine[1] <= theirs[1] and (mine[0] < theirs[0] or mine[0] == theirs[0] and mine[2] < theirs[2])
 
 
+# the functions are written in decompiler/threads.py's COUNT threads (--threads N in the CPUs' decompilers): each
+# function's C apart from the others' (decompiler/structure.py keeps the settings it gives one function apart for
+# each thread), the results in the functions' order, so the C is the same with any number of them
+in_threads = threads.run
+
+
 SPLIT_COPY = 64      # statements, at most, of the piece of a loop entered at two places that fewer_controls copies
 SPLIT_GROWTH = 40    # lines a function's C may grow by for that
 
@@ -799,13 +806,15 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
     fewest lines, is kept, when it has fewer than the usual one and is no more than SPLIT_GROWTH lines
     longer. 'write_way' (entry, function) is the writer of a way, 'notes_of' (entry) the function's notes.
     Returns the entries kept another way."""
-    changed = set()
     ways = [(limit, shared, again) for again in (False, True) for shared in (None, "heads", "all")
             for limit in (None, SPLIT_COPY) if again or shared or limit]
-    for entry in list(texts):
+
+    def fewest(entry):
+        # (the writer and the C of the way kept, None when the usual one stays)
+        kept = None
         _, controls, lines = write_backs(texts[entry])
         if not controls:
-            continue
+            return None
         notes = notes_of(entry)
         base, usual = writers[entry].function, texts[entry]
         registers = set(re.findall(r"\br\d+\b", usual))
@@ -829,8 +838,15 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
                 continue    # (a register the copy's notes do not find a variable for: not the same C)
             if other_controls < controls and other_lines <= lines + SPLIT_GROWTH and (other_controls, other_lines) < best:
                 best = (other_controls, other_lines)
-                writers[entry], texts[entry] = other, text
-                changed.add(entry)
+                kept = other, text
+        return kept
+
+    changed = set()
+    entries = list(texts)
+    for entry, kept in zip(entries, in_threads(fewest, entries)):
+        if kept is not None:
+            writers[entry], texts[entry] = kept
+            changed.add(entry)
     return changed
 
 

@@ -1,9 +1,9 @@
 """
 Name:        dataflow.py
 Description: what each function reads, writes and hands back in registers and flags, across the program
-Version:     0.2.0
+Version:     0.2.1
 Created:     11-10-2026
-Modified:    30-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 Variables are the parts of the V60 registers (("r", n, part): part 0 is bits 0-7, part 1 bits 8-15,
@@ -50,6 +50,7 @@ from collections import deque
 from v60 import ir
 
 from . import cpu
+from . import threads
 
 PARTS = ((0, 0x000000FF), (1, 0x0000FF00), (2, 0xFFFF0000))
 FULL = 0xFFFFFFFF
@@ -894,15 +895,19 @@ class Program:
                              if variable[0] == "r" and variable[1] in self.handler_registers}
         summary.base = entry_reads(frozenset()) if handed else set(summary.reads)
         if summary.base != summary.reads:
-            for key in {(variable[0], variable[1]) for variable in handed}:
-                summary.passes[key] = entry_reads(frozenset(v for v in handed if (v[0], v[1]) == key))
+            # (each value it hands back apart, and each part of one: none needs another's, so in threads)
+            keys = list({(variable[0], variable[1]) for variable in handed})
+            found = threads.run(lambda key: entry_reads(frozenset(v for v in handed if (v[0], v[1]) == key)), keys)
+            summary.passes.update(zip(keys, found))
             if PASSES_BY_PART:
+                parts = []
                 for key, found in summary.passes.items():
-                    parts = sorted(v for v in handed if v[0] == "r" and (v[0], v[1]) == key)
-                    if len(parts) < 2 or found <= summary.base:
+                    some = sorted(v for v in handed if v[0] == "r" and (v[0], v[1]) == key)
+                    if len(some) < 2 or found <= summary.base:
                         continue    # (one part handed back, or nothing read for it beyond what it reads anyway)
-                    for variable in parts:
-                        summary.part_passes[variable] = entry_reads(frozenset((variable,)))
+                    parts += some
+                found = threads.run(lambda variable: entry_reads(frozenset((variable,))), parts)
+                summary.part_passes.update(zip(parts, found))
         return summary
 
     def solve_summaries(self):
@@ -949,6 +954,8 @@ class Program:
         back the ones that read it (WORKLIST)"""
         if getattr(self, "_users", None) is None:
             self._users = self.summary_users()
+        if threads.COUNT > 1:
+            return self.solve_summaries_in_waves()
         pending = deque(self.functions)
         queued = set(pending)
         solved = 0
@@ -963,6 +970,26 @@ class Program:
                     if user not in queued and user in self.functions:
                         queued.add(user)
                         pending.append(user)
+        return solved
+
+    def solve_summaries_in_waves(self):
+        """solve_summaries_by_callers in threads (threads.COUNT): the functions waiting are solved together, each
+        from the summaries the wave starts with, and the ones that read a summary that changed wait for the next
+        wave. The summaries only grow (and what is always written only shrinks), so they settle where the list
+        one after another leaves them."""
+        pending = list(self.functions)
+        solved = 0
+        while pending:
+            found = threads.run(self.solve_function, pending)
+            solved += len(pending)
+            waiting = {}
+            for entry, new in zip(pending, found):
+                if new.key() != self.summaries[entry].key():
+                    self.summaries[entry] = new
+                    for user in self._users.get(entry, ()):
+                        if user in self.functions:
+                            waiting[user] = None
+            pending = list(waiting)
         return solved
 
     def reset(self):
@@ -1118,8 +1145,9 @@ class Program:
         """For each function: the variables some caller reads after calling it, out of what it writes. A call
         through a memory slot takes nothing back (signatures.py)."""
         handed = {entry: set() for entry in self.functions}
-        for entry in self.functions:
-            for call, live in self.live_after_calls(entry):
+        entries = list(self.functions)
+        for entry, calls in zip(entries, threads.run(self.live_after_calls, entries)):    # (each function's apart)
+            for call, live in calls:
                 if call.slot is not None:
                     continue
                 for target in self.call_targets(call):

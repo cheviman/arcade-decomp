@@ -1,9 +1,9 @@
 """
 Name:        decompile_sound.py
 Description: decompiles the Z80 sound program into readable C, one C function per original function
-Version:     0.1.0
+Version:     0.1.1
 Created:     13-10-2026
-Modified:    01-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile_sound.py [--check] [--checks] [--out DIR] [--timing FILE]
@@ -425,6 +425,7 @@ def write_c(program, out_dir, variables_path=None):
     emitter.flow = flow
     emitter.data_labels = {address: name for address, name in data_names.items() if address not in named.tables}
     emitter.code_labels = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "code"}
+    emitter.code_labels.update(known.labels)    # (label lines: places inside a function, no entry of any)
     # (the profile's SOUND_CODE_VALUES, off by default: the handlers the program stores in its channels' records, a
     # function's address it loads as a value, by name, NAME_ADDRESS, and the switches on them case by case)
     if getattr(game_profile, "SOUND_CODE_VALUES", False):

@@ -1,9 +1,9 @@
 """
 Name:        gotos.py
 Description: takes out of structure.py's tree the gotos it leaves, with control variables
-Version:     0.2.0
+Version:     0.2.1
 Created:     16-10-2026
-Modified:    29-11-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 What the structurer cannot write as if, loops, switch, break and continue (a loop entered at two places,
@@ -311,9 +311,25 @@ def lift(nodes, index, statement_index, goto, name):
 
 
 def logical(operator, a, b):
+    """'a' (a control variable's read, or its negation: nothing that reads memory) joined to 'b' by 'operator'. Where
+    'b' already tests 'a' with the same operator ("found || found || x"), it is tested once, first: the other
+    operands keep their order, and a second read of the same variable gives what the first did"""
     if operator == "lor" and b == TRUE or operator == "land" and b == FALSE:
         return b
+    operands = joined_operands(operator, b)
+    rest = [operand for operand in operands if operand != a]
+    if rest and len(rest) < len(operands):
+        b = rest[-1]
+        for operand in reversed(rest[:-1]):
+            b = ir.op(operator, (operand, b), 1)
     return ir.op(operator, (a, b), 1)
+
+
+def joined_operands(operator, expression):
+    """The operands of a chain of 'operator' ("a || b || c": a, b, c), in order"""
+    if isinstance(expression, ir.Op) and expression.name == operator:
+        return [part for argument in expression.args for part in joined_operands(operator, argument)]
+    return [expression]
 
 
 def attach_rest(goto_path, label_path):

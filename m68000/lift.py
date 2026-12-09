@@ -3,9 +3,9 @@
 """
 Name:        lift.py
 Description: translates decoded 68000 instructions into IR statements that do what MAME's 68000 core does
-Version:     0.1.0
+Version:     0.1.1
 Created:     29-10-2026
-Modified:    29-10-2026
+Modified:    08-12-2026
 Author:      Sebastian Toyos
 
 Every instruction the disassembler decodes as valid becomes IR (v60/ir.py, the core's IR): its operands
@@ -754,10 +754,16 @@ def do_logic_status(lifter, instruction):
     source, destination = instruction.operands
     operation = {"andi": "and", "ori": "or", "eori": "xor"}[instruction.mnemonic]
     if destination.mode == "ccr":
-        value = ir.op(operation, (ccr_of(), const(source.value & 0xFF, 8)), 8)
-        result = lifter.temp(value, "ccr")
+        # (bit by bit: a flag the immediate sets, clears or flips, and none it keeps as it is; the same as MAME's
+        # core, which writes back the whole CCR with the others unchanged)
         for name in FLAGS:
-            lifter.set_flag(name, ir.bit(result, FLAG_BITS[name]))
+            bit = (source.value >> FLAG_BITS[name]) & 1
+            if operation == "or" and bit:
+                lifter.set_flag(name, const(1, 1))
+            elif operation == "and" and not bit:
+                lifter.set_flag(name, const(0, 1))
+            elif operation == "xor" and bit:
+                lifter.set_flag(name, lnot(flag(name)))
         return
     lifter.privileged()
     value = lifter.temp(ir.op(operation, (sr_of(), const(source.value & 0xFFFF, 16)), 16), "sr")
