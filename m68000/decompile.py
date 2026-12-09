@@ -113,6 +113,10 @@ def configure():
     # (and JOIN_KEPT_PARTS: a part written into a register whose rest is read afterwards is the same variable)
     variables.JOIN_KEPT_PARTS = getattr(game_profile, "JOIN_KEPT_PARTS", False)
     expressions.PARTIAL_WRITES_STAY = variables.JOIN_KEPT_PARTS    # (and stays a statement: x = (x & ~0xFFu) | y)
+    # (and STRUCTURE_BIGGER_COPIES, off: (TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS) more, tried where the usual and the larger
+    # copies leave a jump a block cannot write, the function growing by STRUCTURE_BIGGER_GROWTH statements at most)
+    structure.BIGGER_COPIES = tuple(tuple(copies) for copies in getattr(game_profile, "STRUCTURE_BIGGER_COPIES", ()))
+    structure.BIGGER_GROWTH = getattr(game_profile, "STRUCTURE_BIGGER_GROWTH", structure.LARGER_GROWTH)
     knownbits.SIGN_EXTENSIONS = True
     decompiler_emit.WIDENED_INDEXES = True
     if ASSEMBLY_STACKS:
