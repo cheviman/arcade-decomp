@@ -3118,6 +3118,10 @@ class FunctionWriter:
         if named is not None:
             return f"{lvalue} {'+=' if operation == 'add' else '-='} {named};"
         if operation in ("add", "sub") and isinstance(right, ir.Const):
+            number = self.number_name(right)
+            if number is not None:
+                # a number of the function by its name (a screen's edge), as the expressions print it
+                return f"{lvalue} {'+=' if operation == 'add' else '-='} {number};"
             bits = right.bits
             value = right.value & ((1 << bits) - 1)
             if value >> (bits - 1) and (1 << bits) - value < 0x10000:
