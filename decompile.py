@@ -70,6 +70,7 @@ from decompiler import repeated_tests  # noqa: E402
 from decompiler import task_starts  # noqa: E402
 from decompiler import scratch_webs  # noqa: E402
 from decompiler import register_halves  # noqa: E402
+from decompiler import page_locals  # noqa: E402
 from decompiler import needs  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
@@ -2139,6 +2140,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if register_halves.run(function, flow, found[entry], program.names.get(entry)):
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
+        if function.name in memory.PAGE_LOCAL_POINTERS and page_locals.run(function, flow, found[entry], function.name):
+            # (pointers into one record copied by their low halves: memory.PAGE_LOCAL_POINTERS)
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
         if counted_places.fold(function, counts):
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
@@ -2165,6 +2170,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         live_at_start[entry] = start
     counted_places.check(counts)
     expressions.check_step_places()
+    for name in sorted(set(memory.PAGE_LOCAL_POINTERS) - page_locals.DONE):
+        raise SystemExit(f"PAGE_LOCAL_POINTERS: {name} copies no low half of a pointer into its record over another's")
     for function_name, register in sorted(memory.REGISTER_HALVES - {row[:2] for row in register_halves.SPLIT}):
         raise SystemExit(f"REGISTER_HALVES: {function_name}'s R{register} is no register of two halfwords split in two")
     for function_name in sorted(memory.LOAD_HALF_MERGES - {row[0] for row in register_halves.MERGED}):
@@ -3444,6 +3451,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                          ("POINTER_SELF_MOVES", "no pointer is moved from itself")):
         if getattr(memory, option) and option not in emitter.step7_used:
             raise SystemExit(f"{option}: {what}")
+    for name in sorted(memory.BOARD_SCALED_MOVES - emitter.scaled_moves_used):
+        raise SystemExit(f"BOARD_SCALED_MOVES: {name} moves no pointer into the board back by a variable's quotient")
     for struct, offset, _count in sorted(set(pointers.RINGS.values()) - emitter.rings_used):
         raise SystemExit(f"STATE_RINGS: no pointer into {struct}'s member at {offset:X} is masked as a ring's")
     for function, kind in sorted(pointers.SLOTS - emitter.slots_used):

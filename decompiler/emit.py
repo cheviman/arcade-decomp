@@ -5389,6 +5389,10 @@ class FunctionWriter:
             moved = self.rom_local_moved(base, offset, struct)
             if moved is not None:
                 return moved
+        if self.function.name in memory.BOARD_SCALED_MOVES:
+            moved = self.board_scaled_move(base, offset, struct)    # (memory.BOARD_SCALED_MOVES)
+            if moved is not None:
+                return moved
         if self.emitter.mixed_links and isinstance(base, ir.Load) and not offset:
             place = self.memory(base.address, base.bits, id(base))
             linked = self.mixed_board_link(place[0]) if place is not None else None
@@ -5862,6 +5866,26 @@ class FunctionWriter:
                 part = f"({part})"
             text += f" + {part}"
         return text
+
+    def board_scaled_move(self, base, offset, struct):
+        """C for a pointer into an array of values of the board's areas (memory.BOARD_MOVED_POINTERS) moved back by a
+        variable, 'base' the pointer less the variable and 'offset' 0, where every assignment of the variable that
+        reaches here makes it a multiple of a value's bytes (memory.BOARD_SCALED_MOVES): the pointer less the
+        variable's quotient (scroll_place - line_count / 2u); None otherwise."""
+        if offset or not (memory.BOARD_MOVED_POINTERS and struct in memory.array_kinds()) \
+                or not (isinstance(base, ir.Op) and base.name == "sub" and base.bits == pointers.POINTER_BITS):
+            return None
+        pointer, moved = base.args
+        kept = self.kept_node(pointer)
+        if kept is None or kept[1] != struct or not isinstance(moved, ir.Reg) \
+                or kept[0] in self.walks and self.walk_offset(pointer.index):
+            return None    # (one that walks the array: from a value's start)
+        size = memory.element_bytes(struct)
+        if size & (size - 1) or self.held_zeros(moved, 3) < size.bit_length() - 1:
+            return None
+        count = ir.op("udiv", (moved, ir.Const(size, moved.bits)), moved.bits) if size > 1 else moved
+        self.emitter.scaled_moves_used.add(self.function.name)
+        return f"{kept[0]} - {self.expr(count)}"
 
     def record_element(self, node, struct, shift):
         """C for the pointer to the 'struct' at the address 'node' ('shift' bytes on) where that is a record
@@ -9884,6 +9908,8 @@ class Emitter:
         self.state_low = set()      # (family, member) of the objects' 16-bit links in their own page (STATE_LOW_LINKS)
         self.state_low_used = False
         self.step7_used = set()     # step 7's switches some C was written by (decompile.py stops on one on and unused)
+        self.scaled_moves_used = set()    # functions a pointer into the board is moved back by a quotient in
+        # (memory.BOARD_SCALED_MOVES)
         self.ram_fields = set()     # (struct, member) of the record fields that are links into the state, and
         #                             ("object.FAMILY", member) of the objects' (memory.RAM_FIELDS)
         self.record_structs = set()  # the structures of record_fields with a host part in the state (not views)
