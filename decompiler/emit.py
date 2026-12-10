@@ -1155,6 +1155,7 @@ class FunctionWriter:
         self.forwarded = set()     # variables of results whose caller's pointer goes straight on (forward_results)
         self.not_copied = set()    # results some way out of the function does not copy back (copy_out)
         self.written = None        # the body as the tree gives it, before forward_results (write)
+        self.tree = None           # structure.structured's (tree, labels): another writer of the function may take it
         self.returned = emitter.returned(function.entry)
         self.results = emitter.by_pointer(function.entry)
         self.params = emitter.by_value(function.entry)
@@ -7834,7 +7835,9 @@ class FunctionWriter:
             self.refuse_cut_links()
             if memory.ROM_BACK_LISTS and self.emitter.link_mixed:
                 self.refuse_back_numbers()
-            tree, self.labels = structure.structured(self.function, self.control_name)
+            if self.tree is None:
+                self.tree = structure.structured(self.function, self.control_name)
+            tree, self.labels = self.tree
             if tested_calls.ENABLED or tested_calls.DROP_UNREAD:
                 self.tested_calls, self.tested_blocks, self.unread_calls, self.tested_counts = tested_calls.find(
                     tree, self.returned_flag, self.flag_life, self.flag_end)
