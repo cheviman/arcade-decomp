@@ -542,6 +542,20 @@ TYPED_TABLE_COPIES = False
 # (test_mode_menu_cursor_cells[cursor], not ARRAY_LINK(video->text_layer, ...)); a read of one as a number stops
 # the decompile. Empty: none
 BOARD_LINK_TABLES = {}
+# step 7, blocks (sixth round): "STRUCT.member" of a structure of the state's whose records are an array inside one
+# structure with a host part (a block of STATE_BLOCKS at the start of a 64 KB page each), and whose member is an array
+# of 16-bit links to objects of that block (symbols.txt's u16[N] object: the low halves the original keeps): the C keeps
+# a struct object * for each in the record's host part, held in its holder's (low_link_arrays.py: the object area's two
+# lists, run_objects' current_object = list_entry[0]); the projection writes each object's offset in its holder and
+# takes back the object that starts there. The functions reach them through the host part (a walk from the first,
+# a store by an index), and a clear of a record's halfwords or blocks is a memset with the record's sync after it;
+# anything else stops the decompile. Empty: none
+STATE_LOW_LINK_ARRAYS = frozenset()
+# step 7, blocks (sixth round): structures of STATE_BLOCKS' with a block each of more than one (the screens) whose
+# blocks the code tells apart by bits of a pointer's address (init_screen's index = address_of(screen) >> 16; and
+# & 1u): the C says which block the pointer is, with the number the original's address gives each (which_blocks.py:
+# index = screen == &game->screen_1 ? 0u : 1u;). Empty: none
+STATE_WHICH_BLOCKS = frozenset()
 # step 7, ring: True: a field of a record of a ring of the state's (STATE_RINGS) that the code reads or writes at the
 # ring's start plus a number of bytes it works out, a whole number of records (STATE_FIELD_INDEXES' element_index),
 # is the record by its index and the field by its name (screen->road_segments[(segment_offset & 0x7FFu) * 2u /

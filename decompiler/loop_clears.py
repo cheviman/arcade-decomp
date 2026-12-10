@@ -7,9 +7,12 @@ memset(object_area_of(screen), ...) and memset(screen, ...); an area of the boar
 place it names: memset(video, 0, offsetof(struct video_ram, video_control))). Where those places hold what the C keeps
 in the host's memory (a record with a host part, a variable of HOST_VARIABLES), the clears are bracketed by
 HOST_ram_begin and HOST_ram_end, as the helper's string move was. The loop's variables and the assignments that set
-them up go with it: each one is written again before it is read after the loop, or never read again. A function it
-names with no such loop, a loop over bytes that no whole places of the C cover, or a variable of the loop read after
-it stops the decompile."""
+them up go with it: each one is written again before it is read after the loop, or never read again. A loop of
+repeats over a view of a whole record a pointer of the function's own points at, with the stores of its last block
+after it (start_object: object_bytes = pointer_to(address_of(object)), 31 times two zero words and a step, and two
+more), is memset(object, 0, sizeof *object) and the record's sync (object_sync: its host part from the bytes). A
+function it names with no such loop, a loop over bytes that no whole places of the C cover, or a variable of the loop
+read after it stops the decompile."""
 import re
 
 from . import memory, pointers
@@ -225,10 +228,61 @@ def undeclared(text, names):
     return "\n".join(lines)
 
 
+REPEAT = re.compile(r"\tfor \(uint32_t repeat = 0; repeat < (0x[0-9A-F]+|\d+)u; repeat\+\+\)")
+ZERO_STORE = re.compile(r"\t*(\w+)\[(\d+)\] = 0u;")
+RECORD_VIEW = re.compile(r"\t(\w+) = pointer_to\(address_of\((\w+)\)\);")
+
+
+def record_fill(lines, at, text, emitter):
+    """(the line of its view's set-up, the line of its last store, the record, its structure) for the loop at 'at' when
+    it and the stores after it clear a whole record a pointer of the function's own points at (start_object's
+    object_bytes = pointer_to(address_of(object)), then 31 times object_bytes[0] = 0u; object_bytes[1] = 0u;
+    object_bytes += 2; and two stores more); None for any other loop."""
+    repeat = REPEAT.fullmatch(lines[at])
+    view = RECORD_VIEW.fullmatch(lines[at - 1]) if at > 0 else None
+    if repeat is None or view is None or lines[at + 1] != "\t{":
+        return None
+    pointer, record = view.groups()
+    kind = re.search(rf"^\t(?:const )?struct (\w+) \*{record} = NULL;$", text, re.M)
+    width = element_bytes(text, pointer)
+    if kind is None or width is None or kind.group(1) not in pointers.STRUCTS:
+        return None
+    end = at + 2
+    while end < len(lines) and lines[end] != "\t}":
+        end += 1
+    body = lines[at + 2:end]
+    stores = [ZERO_STORE.fullmatch(line) for line in body[:-1]]
+    if not stores or any(store is None or store.group(1) != pointer or int(store.group(2)) != index
+                         for index, store in enumerate(stores)) \
+            or body[-1] != f"\t\t{pointer} += {len(stores)};":
+        return None
+    tail = [ZERO_STORE.fullmatch(line) for line in lines[end + 1:end + 1 + len(stores)]]
+    if len(tail) != len(stores) or any(store is None or store.group(1) != pointer or int(store.group(2)) != index
+                                       for index, store in enumerate(tail)):
+        return None
+    if (int(repeat.group(1), 0) + 1) * len(stores) * width != pointers.STRUCTS[kind.group(1)]:
+        return None
+    return at - 1, end + len(stores), record, kind.group(1)
+
+
 def loop_clears(text, name, emitter):
     """The function's loops of clears as clears of what they cover (memory.LOOP_CLEARS)."""
     lines = text.split("\n")
     taken = []
+    for at in [number_ for number_, line in enumerate(lines) if REPEAT.fullmatch(line)]:
+        found = record_fill(lines, at, text, emitter)
+        if found is None:
+            continue
+        first, end, record, struct = found
+        pointer = RECORD_VIEW.fullmatch(lines[first]).group(1)
+        if not dead_after(lines, end, {pointer}) or re.search(rf"&{pointer}\b", text):
+            stop(name, f"a loop of clears whose variables ({pointer}) are read after it")
+        written = [f"\tmemset({record}, 0, sizeof *{record});"]
+        if struct == pointers.OBJECT or struct in emitter.record_structs:
+            written.append(f"\t{struct}_sync({record});")    # (its host part's pointers, from the bytes)
+        elif host_part(emitter, struct):
+            written = [f"\t{memory.HOST}_ram_begin();"] + written + [f"\t{memory.HOST}_ram_end();"]
+        taken.append((first, end, written, {pointer}))
     for do in [number_ for number_, line in enumerate(lines) if line == "\tdo"]:
         values, first = setups(lines, do)
         found = fills(lines, do, values, text)
@@ -245,7 +299,7 @@ def loop_clears(text, name, emitter):
     if not taken:
         stop(name, "no loop of clears, one block right after the one before")
     gone = set()
-    for first, end, written, used in reversed(taken):
+    for first, end, written, used in sorted(taken, key=lambda item: item[0], reverse=True):
         lines[first:end + 1] = written
         gone |= used
     text = "\n".join(lines)

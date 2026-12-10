@@ -61,6 +61,8 @@ from decompiler import jump_indexes  # noqa: E402
 from decompiler import kept_bits
 from decompiler import link_arrays  # noqa: E402
 from decompiler import loop_clears  # noqa: E402
+from decompiler import low_link_arrays  # noqa: E402
+from decompiler import which_blocks  # noqa: E402
 from decompiler import object_host_slots  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import repeated_tests  # noqa: E402
@@ -3550,6 +3552,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         spares = spare_objects(places, object_roots, object_places)
     if memory.STATE_LOW_LINKS and not emitter.state_low_used:
         raise SystemExit("STATE_LOW_LINKS: no read of a 16-bit link into the page of a pointer to the state")
+    if memory.STATE_LOW_LINK_ARRAYS:
+        if not (memory.ROM_FIELDS and memory.HOST):
+            raise SystemExit("STATE_LOW_LINK_ARRAYS: the arrays are kept by ROM_FIELDS' machinery, which has none here")
+        low_link_arrays.setup(emitter, nested, record_fields, record_structs)
     record_places = {}
     queue_places = {}    # (the arrays of a structure of memory.ROM_QUEUES: their C, how many records)
     held_records = {}    # (a structure whose records are an array inside another's that has a host part, as
@@ -3566,6 +3572,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 found += places(block_struct, struct, text, count, [])
             if not found:
                 raise SystemExit(f"ROM_FIELDS: no struct {struct} in the state")
+            if struct in low_link_arrays.structs(emitter):
+                # (an array of links into its holder's page: memory.STATE_LOW_LINK_ARRAYS)
+                held_records[struct] = low_link_arrays.holder(emitter, struct, found)
+                record_places[struct] = []
+                continue
             if any(emitter.board_low.get((f[0], f[1])) for f in record_fields if f[0] == struct):
                 # (memory.BOARD_LINK_PAGES: the records an array inside one holder structure's, which has a host part)
                 holders = [(owner, name, count) for owner in record_structs if owner != struct
@@ -3734,7 +3745,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 "{",
             ]
             for _struct, member, _offset, ctype, _bias in (f for f in record_fields if f[0] == struct):
-                union_lines.append(f"\t{ctype}{member};")
+                union_lines.append(f"\t{ctype}{member}{low_link_arrays.count_text(emitter, struct, member)};")
                 if (struct, member) in emitter.rom_flags:
                     union_lines.append(f"\tuint32_t {emitter.rom_flags[(struct, member)][0]};")
             for held, (owner, name, count) in sorted(held_records.items()):
@@ -3751,7 +3762,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 bits = any(key[0] == struct for key in emitter.rom_flags)
                 declarations.append(f"void host_set_{struct}(struct {struct} *{struct}, {ctype}link"
                                     + (", uint32_t bits);" if bits else ");"))
-            if struct not in queue_places and struct not in held_records:
+            if struct not in queue_places and (struct not in held_records or struct in low_link_arrays.structs(emitter)):
                 declarations.append(f"void {struct}_sync(const struct {struct} *{struct});")
             generic.append(f"struct {struct} *: {struct}_host, const struct {struct} *: {struct}_host")
     if global_fields and memory.HOST:
@@ -3862,6 +3873,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     missing = sorted(set(memory.REPEATED_TESTS) - {names.get(entry) for entry in texts})
     if missing:
         raise SystemExit("REPEATED_TESTS: no function " + ", ".join(missing))
+    if memory.STATE_WHICH_BLOCKS:
+        which_blocks.check(emitter)
     for entry, text in texts.items():
         if memory.HOST and names.get(entry) in memory.HOST_SYNCED:
             texts[entry] = host_synced(text, names[entry])
@@ -3871,6 +3884,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = loop_clears.loop_clears(texts[entry], names[entry], emitter)
         if memory.STATE_LINK_ARRAYS:
             texts[entry] = link_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), set(link_arrays.arrays(emitter)))
+        if memory.STATE_LOW_LINK_ARRAYS:
+            texts[entry] = low_link_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
+        if memory.STATE_WHICH_BLOCKS:
+            texts[entry] = which_blocks.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
         if memory.STATE_OBJECT_SLOTS:
             texts[entry] = object_host_slots.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
         if names.get(entry) in memory.STATE_RECORD_COPIES:
@@ -3882,6 +3899,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = repeated_tests.repeated_tests(texts[entry], names[entry])
     if memory.STATE_LINK_ARRAYS:
         link_arrays.check_used(emitter, texts)
+    if memory.STATE_LOW_LINK_ARRAYS:
+        low_link_arrays.check_used(emitter, texts)
+    if memory.STATE_WHICH_BLOCKS:
+        which_blocks.check_used(emitter)
     if memory.STATE_OBJECT_SLOTS:
         object_host_slots.check_used(emitter, texts)
     order_texts(texts, names)
@@ -4582,6 +4603,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 for struct in record_structs:
                     if struct in queue_places:
                         continue
+                    if struct in low_link_arrays.structs(emitter):
+                        proj_block += low_link_arrays.functions(emitter, struct, record_places)
+                        continue
                     fields_of = [f for f in record_fields if f[0] == struct]
                     proj_block.append(f"/* a struct {struct}'s ROM fields into its bytes: the addresses the original holds there */")
                     proj_block.append(f"static void {struct}_project(struct {struct} *record, const struct {struct}_host *host)")
@@ -4608,7 +4632,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                  if owner == struct]
                     for held, name, count in held_here:
                         proj_block.append(f"\tfor (size_t index = 0; index < 0x{count:X}; index++)")
-                        proj_block.append(f"\t\t{held}_project(&record->{name}[index], &host->{name}[index]);")
+                        proj_block.append(f"\t\t{held}_project(&record->{name}[index], &host->{name}[index]"
+                                          f"{low_link_arrays.holder_argument(emitter, held)});")
                     proj_block.append("}")
                     proj_block.append("")
                     pages = sorted({emitter.board_low[f[0], f[1]] for f in fields_of if (f[0], f[1]) in emitter.board_low})
@@ -4637,10 +4662,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             f"sizeof {emitter.board_fields[struct, member]})"
                         proj_block.append(f"\thost->{member} = {linked};")
                     for held, name, count in held_here:
-                        page = next(emitter.board_low[key] for key in emitter.board_low if key[0] == held)
+                        page = low_link_arrays.holder_argument(emitter, held) or ", record->" + next(
+                            emitter.board_low[key] for key in emitter.board_low if key[0] == held)
                         proj_block.append(f"\tfor (size_t index = 0; index < 0x{count:X}; index++)")
-                        proj_block.append(f"\t\t{held}_unproject(&record->{name}[index], &host->{name}[index], "
-                                          f"record->{page});")
+                        proj_block.append(f"\t\t{held}_unproject(&record->{name}[index], &host->{name}[index]"
+                                          f"{page});")
                     proj_block.append("}")
                     proj_block.append("")
                     proj_block.append(f"/* the host part of a struct {struct} of the state's (host_of): its struct {struct}_host in "
