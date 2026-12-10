@@ -4,9 +4,9 @@
 Name:        ir.py
 Description: intermediate representation of V60 code: expressions over registers, flags, memory and
              temporaries, and the statements that change them
-Version:     0.1.0
+Version:     0.3.0
 Created:     11-10-2026
-Modified:    16-10-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 Every value is an unsigned integer of a known width in bits (1 for flags and conditions, 8, 16, 32,
@@ -26,9 +26,90 @@ FLAGS = ("z", "s", "ov", "cy")
 class Const:
     value: int
     bits: int = 32
+    # where the value comes from when an instruction's operand names a data label for it: a Mark (marked()), else
+    # None. It is no field of the dataclass: a marked constant compares, hashes and prints as the plain one, so
+    # every pass decides as it does without it, and copies and pickles keep it (it is in the instance's __dict__)
+    mark = None
 
     def __post_init__(self):
         object.__setattr__(self, "value", self.value & MASKS[self.bits])
+
+
+@dataclass(frozen=True)
+class Mark:
+    """The origin of a constant that is a data label's address (the data's addresses by name): the label
+    'label' (at 'address') that the operand of the instruction at 'instruction' names, 'offset' bytes past it,
+    of which the constant is the 'part': "whole" (the 32-bit address), "low" (its low word) or "high" (its top
+    half). It is matched by the instruction, never by the value: the lift makes it only where the listing
+    names the label in that instruction's operand."""
+    label: str
+    address: int
+    offset: int
+    part: str
+    instruction: int
+
+
+def marked(value, bits, mark):
+    """Const(value, bits) carrying 'mark' (None: a plain one)."""
+    node = Const(value, bits)
+    if mark is not None:
+        object.__setattr__(node, "mark", mark)
+    return node
+
+
+def marks(node):
+    """The marks of the constants in an expression, in walk()'s order."""
+    return [part.mark for part in walk(node) if isinstance(part, Const) and part.mark is not None]
+
+
+# where the data's labels are: a fold keeps a mark only where its label's address plus its offset is still in it
+CARTRIDGE = (0x200000, 0x400000)
+# the parts of an address a mark can stand for, each as its value from the label's address plus the offset
+PARTS = {"whole": lambda target: target, "low": lambda target: target & 0xFFFF, "high": lambda target: target >> 16,
+         "page": lambda target: target & 0xFFFF0000}
+
+
+def mark_holds(mark, value):
+    """Whether 'value' is the part of the label's address plus the offset that the mark says it is."""
+    return value == PARTS[mark.part]((mark.address + mark.offset) & MASKS[32])
+
+
+def folded(value, bits, operation, operands):
+    """Const(value, bits), the result of 'operation' on 'operands' (the Op's arguments, constants), with the mark
+    the fold keeps: one mark only, through
+      - a sum with a plain constant, or the marked one less a plain constant: its offset moves by it;
+      - a cut to 16 bits or a mask of FFFFh (its low word), a shift right by 16 (its top half) or a mask of FFFF0000h
+        (its page), of a whole address;
+      - a widening or a cut that leaves the value as it is: the same part.
+    Two marks, a mark through any other operation, a label's address plus the offset that is out of the cartridge (a
+    length, as SerialCodeEnd less SerialComm_Int's address), or a result that is not that address in that part
+    (mark_holds) keep nothing. With no mark among the operands it is Const(value, bits)."""
+    node = Const(value, bits)
+    marked = [(position, operand.mark) for position, operand in enumerate(operands)
+              if isinstance(operand, Const) and operand.mark is not None]
+    if len(marked) != 1:
+        return node
+    position, mark = marked[0]
+    others = [operand.value for number, operand in enumerate(operands) if number != position]
+    kept = None
+    if operation in ("add", "sub") and len(operands) == 2 and isinstance(operands[1 - position], Const):
+        delta = others[0] - (1 << bits) if others[0] >> (bits - 1) & 1 else others[0]
+        if operation == "add":
+            kept = Mark(mark.label, mark.address, mark.offset + delta, mark.part, mark.instruction)
+        elif position == 0:
+            kept = Mark(mark.label, mark.address, mark.offset - delta, mark.part, mark.instruction)
+    elif mark.part == "whole" and (operation == "trunc" and bits == 16
+                                   or operation == "and" and others == [0xFFFF]):
+        kept = Mark(mark.label, mark.address, mark.offset, "low", mark.instruction)
+    elif mark.part == "whole" and operation == "and" and others == [0xFFFF0000]:
+        kept = Mark(mark.label, mark.address, mark.offset, "page", mark.instruction)
+    elif mark.part == "whole" and operation == "shr" and position == 0 and others == [16]:
+        kept = Mark(mark.label, mark.address, mark.offset, "high", mark.instruction)
+    elif operation in ("zext", "trunc") and operands[0].value == value:
+        kept = mark
+    if kept is not None and CARTRIDGE[0] <= kept.address + kept.offset < CARTRIDGE[1] and mark_holds(kept, value):
+        object.__setattr__(node, "mark", kept)
+    return node
 
 
 @dataclass(frozen=True)
@@ -281,6 +362,10 @@ def map_statement(statement, change):
         statement.frame = apply(statement.frame)
 
 
+# an Op: the pointer to a place, or to a table of the program's data some bytes on (decompiler/table_places.py)
+TABLE_PLACE = "table_place"
+
+
 # ---- building helpers ----
 
 def const(value, bits=32):
@@ -295,7 +380,7 @@ def zext(value, bits):
     if value.bits == bits:
         return value
     if isinstance(value, Const):
-        return Const(value.value, bits)
+        return folded(value.value, bits, "zext", (value,))
     return Op("zext", (value,), bits)
 
 
@@ -303,7 +388,7 @@ def trunc(value, bits):
     if value.bits == bits:
         return value
     if isinstance(value, Const):
-        return Const(value.value, bits)
+        return folded(value.value & MASKS[bits], bits, "trunc", (value,))
     return Op("trunc", (value,), bits)
 
 

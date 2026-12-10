@@ -3,7 +3,7 @@ Name:        cprint.py
 Description: prints IR expressions as plain C, with casts and parentheses only where the value needs them
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    06-11-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 An IR value has a width; C has its integer types and promotions. Every printed value says whether it
@@ -24,6 +24,11 @@ from . import scoped
 UNSIGNED = {8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}
 SIGNED = {8: "int8_t", 16: "int16_t", 32: "int32_t", 64: "int64_t"}
 PORT_NAMES = {}    # I/O port -> its name, for a processor with ports (tools/decompile_sound.py)
+# a constant compared as a signed number whose name is no single operand (a column of a table of records,
+# "NAME_ADDRESS + 0x10u": emit.py's rom_address_name keeps the text of address_text and not its precedence) is cast
+# in parentheses, "(int32_t)(NAME_ADDRESS + 0x10u)": the cast of the name alone, "(int32_t)NAME_ADDRESS + 0x10u", adds
+# an unsigned number to it, and the comparison is then unsigned. Off by default, for the C as it was
+SIGNED_NAME_WHOLE = False
 
 # C precedence: higher binds tighter
 PRIMARY, UNARY, MULTIPLY, ADD, SHIFT, RELATION, EQUALITY = 16, 15, 13, 12, 11, 10, 9
@@ -187,6 +192,11 @@ def page_offset(node, base):
     return None
 
 
+# the starts of the C of a memory read that is made as many times as the original makes it (a function of the bus:
+# "ngp_read"): a range test, which has its value twice, is not written with one
+READ_ONCE = ()
+
+
 def fits16(node):
     """True if 'node' holds no more than 16 bits: a halfword read, a value cut or widened from 16 bits or
     fewer, a mask of them, a small number."""
@@ -250,6 +260,21 @@ def signed_literal(value, bits):
     if value == -(1 << 31):
         return "INT32_MIN"
     return str(value) if -10 < value < 10 else (f"0x{value:X}" if value >= 0 else f"-0x{-value:X}")
+
+
+def one_operand(text):
+    """True when a cast in front of 'text' takes all of it: a name, a call or a macro (NAME(...)), or text in one pair
+    of parentheses."""
+    if re.fullmatch(r"[A-Za-z_]\w*", text):
+        return True
+    if not text.endswith(")"):
+        return False
+    depth = 0
+    for at in range(len(text) - 1, -1, -1):
+        depth += {")": 1, "(": -1}.get(text[at], 0)
+        if depth == 0:
+            return at == 0 or re.fullmatch(r"[A-Za-z_]\w*", text[:at]) is not None
+    return False
 
 
 class Printer:
@@ -349,7 +374,8 @@ class Printer:
             device = getattr(self.names, "device_register", None)
             device = device(node.address.value & 0xFFFFFF) if device and isinstance(node.address, ir.Const) else None
             if device is not None:
-                return Value(f"io_read{node.bits}({device})", PRIMARY, True, ctype)    # (a register of a device)
+                reader = getattr(self.names, "device_reader", "io_read")
+                return Value(f"{reader}{node.bits}({device})", PRIMARY, True, ctype)    # (a register of a device)
             register = self.names.board_register(node.address.value & 0xFFFFFF) \
                 if isinstance(node.address, ir.Const) else None
             address = register or self.any(node.address).text
@@ -690,6 +716,8 @@ class Printer:
         natural = isinstance(value, (ir.Load, ir.Temp)) and value.bits == bits
         printed = self.any(value) if natural else self.exact(value)
         text = self.wrap(printed, SHIFT)
+        if READ_ONCE and any(start in text for start in READ_ONCE):
+            return None
         if printed.signed or printed.ctype == "int":
             first, last = signed_literal(low, bits), signed_literal(low + count - 1, bits)
         else:
@@ -710,6 +738,27 @@ class Printer:
         name, (left_node, right_node) = node.name, node.args
         width = left_node.bits
         symbol = "<" if name == "lt" else "<="
+        link = getattr(self.names, "link_zero", None)
+        if link is not None and width == 32:
+            # (a link of the program's data compared with 0 as a signed number: an address is always positive, so
+            # 0 < link is link != NULL and link <= 0 is link == NULL; sprite_animation's frames, a link when positive)
+            if name == "lt" and isinstance(left_node, ir.Const) and left_node.value == 0:
+                found = link(right_node)
+                if found is not None:
+                    return Value(f"{found} != NULL", EQUALITY, True, "int")
+            # (one that may be how far back its walk goes, a number below 0: no link)
+            if name == "le" and isinstance(left_node, ir.Const) and left_node.value == 0:
+                found = self.names.link_not_negative(right_node)
+                if found is not None:
+                    return Value(f"{found} != NULL", EQUALITY, True, "int")
+            if name == "lt" and isinstance(right_node, ir.Const) and right_node.value == 0:
+                found = self.names.link_not_negative(left_node)
+                if found is not None:
+                    return Value(f"{found} == NULL", EQUALITY, True, "int")
+            if name == "le" and isinstance(right_node, ir.Const) and right_node.value == 0:
+                found = link(left_node)
+                if found is not None:
+                    return Value(f"{found} == NULL", EQUALITY, True, "int")
 
         def side(operand):
             if isinstance(operand, ir.Const):
@@ -718,6 +767,8 @@ class Printer:
                     return number    # a number of the function by its name (a screen's edge)
                 named = self.constant_name(operand)
                 if named is not None:
+                    if SIGNED_NAME_WHOLE and not one_operand(named):
+                        named = f"({named})"    # (the cast takes all of it: SIGNED_NAME_WHOLE)
                     return f"({SIGNED[width]}){named}"    # (an address compared as a signed number)
                 return signed_literal(operand.value, width)
             value = self.any(operand)

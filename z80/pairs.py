@@ -151,12 +151,56 @@ def part_of(value, part):
     return ir.trunc(ir.op("shr", (value, SHIFT), 16), 8)
 
 
+SAME_ACROSS_BLOCKS = False    # the split bytes that hold the pair's on every way into a block (Splitter.same_at)
+SAME_USED = []    # the functions where that leaves out a putting back (SAME_ACROSS_BLOCKS has to do something)
+
+
 class Splitter:
     def __init__(self, function, flow, signature):
         self.function = function
         self.flow = flow
         self.signature = signature
         self.counts = {}
+
+    def same_after(self, statement, pair, split, same):
+        """The split bytes that hold what the pair holds after 'statement', from 'same' before it: as split()
+        leaves them (a call has the bytes it reads put back and those it writes taken out, a write of the pair
+        takes its bytes out or changes one)."""
+        if isinstance(statement, ir.Call):
+            reads, writes, always = self.flow.call_effect(statement)
+            wanted = self.parts_of(reads, pair) | (self.parts_of(writes, pair) - self.parts_of(always, pair))
+            return same | (wanted & split) | (self.parts_of(writes, pair) & split)
+        if isinstance(statement, ir.SetReg) and statement.index == pair:
+            parts = dataflow.partial_write(statement)[0] & {0, 1}
+            if len(parts) == 1:
+                return same - parts
+            return set() if split == {0, 1} else set(split)
+        return same
+
+    def same_at(self, pair, split):
+        """{label: the split bytes that hold what the pair holds on every way into the block} (SAME_ACROSS_BLOCKS;
+        none where the function starts, but its parameter's bytes, taken from it there)."""
+        function = self.function
+        params = {value[1] for value in self.signature.params if value[0] == "r"}
+        start = {function.entry: set(split) if pair in params else set()}
+        reached = {}
+        pending = [function.entry]
+        while pending:
+            label = pending.pop()
+            same = set(start[label])
+            for statement in function.blocks[label].statements:
+                same = self.same_after(statement, pair, split, same)
+            for successor in function.blocks[label].successors():
+                if successor == function.entry and pair not in params:
+                    continue    # (the start brings none in)
+                old = reached.get(successor)
+                new = set(same) if old is None else old & same
+                if new != old:
+                    reached[successor] = new
+                    if successor != function.entry:
+                        start[successor] = new
+                    pending.append(successor)
+        return start
 
     def temp(self, value, origin):
         """A temporary for the pair's value an instruction writes: pADDR_N_pair, the Nth at that instruction
@@ -256,16 +300,25 @@ class Splitter:
         function = self.function
         results = {value[1] for value in self.signature.results if value[0] == "r"}
         params = {value[1] for value in self.signature.params if value[0] == "r"}
+        across = self.same_at(pair, split) if SAME_ACROSS_BLOCKS else {}
         for label, block in function.blocks.items():
             statements = []
             # the split bytes that still hold what the pair holds there (taken from it, and neither
-            # changed since): putting them back would change nothing
-            same = set()
+            # changed since): putting them back would change nothing (on every way into the block too, with
+            # SAME_ACROSS_BLOCKS)
+            same = set(across.get(label, ()))
+            # (and as they are from the block's start alone, to see what the ways into it leave out)
+            local, previous = set(), None
             if label == function.entry and pair in params:
                 # (where the function starts: "local" lines name its bytes by it)
                 statements += self.unpack(pair, split, function.entry)
                 same = set(split)
+            if label == function.entry and pair in params:
+                local = set(split)
             for statement in block.statements:
+                if previous is not None:
+                    local = self.same_after(previous, pair, split, local)
+                previous = statement
                 origin = getattr(statement, "origin", None)
                 if isinstance(statement, ir.Call):
                     reads, writes, always = self.flow.call_effect(statement)
@@ -274,6 +327,8 @@ class Splitter:
                     wanted = self.parts_of(reads, pair) | (self.parts_of(writes, pair)
                                                            - self.parts_of(always, pair))
                     packed = self.pack(pair, split, origin, wanted - same)
+                    if SAME_ACROSS_BLOCKS and (wanted - same) & split != (wanted - local) & split:
+                        SAME_USED.append(function.name)    # (a byte left out for the ways into the block)
                     if packed is not None:
                         statements.append(packed)
                         same |= wanted & split
@@ -452,6 +507,128 @@ def split_slots(function):
         if here:
             ir.map_statement(block.end, reader(here))
         block.statements = statements
+
+
+WEB_SLOTS = -0x20000    # a web of a slot after its first one: WEB_SLOTS * n + the slot's offset (split_slot_webs)
+SLOT_WEBS = frozenset()    # the functions split_slot_webs splits the slots of (game_profile.SOUND_SLOT_WEBS)
+
+
+def split_slot_webs(function):
+    """A 16-bit stack slot of the function's own that it uses for things apart (webs: the pushes and the pops they
+    reach, through the blocks; none reached by what the slot held when the function started), each web of it after
+    the first one a slot of its own: its stores and its reads at WEB_SLOTS * n + the offset (n = 1, 2, ... in the
+    order of the webs' first stores, in the blocks' order). Only a slot every store and read of which is of
+    16 bits, with nothing at the byte above or below it. Returns how many webs it moved."""
+    blocks = function.blocks
+    labels = list(blocks)
+    widths, order = {}, {}
+    for label in labels:
+        block = blocks[label]
+        for statement in block.statements + ([block.end] if block.end is not None else []):
+            expressions = [statement.value] if isinstance(statement, ir.SetStack) \
+                else ir.statement_expressions(statement)
+            for node in (node for expression in expressions for node in ir.walk(expression)):
+                if isinstance(node, ir.Stack):
+                    widths.setdefault(node.offset, set()).add(node.bits)
+            if isinstance(statement, ir.SetStack):
+                widths.setdefault(statement.offset, set()).add(statement.bits)
+                order.setdefault(id(statement), len(order))
+    offsets = {offset for offset, bits in widths.items()
+               if BYTE_SLOTS < offset < 0 and bits == {16} and offset - 1 not in widths and offset + 1 not in widths}
+    if not offsets:
+        return 0
+
+    def walk(label, state, record=None):
+        """The stores reaching each slot after 'label' (and, with 'record', the reads on the way)."""
+        state = dict(state)
+        block = blocks[label]
+        for statement in block.statements + ([block.end] if block.end is not None else []):
+            expressions = [statement.value] if isinstance(statement, ir.SetStack) \
+                else ir.statement_expressions(statement)
+            if record is not None:
+                for offset in stack_reads(expressions):
+                    if offset in offsets:
+                        record.append((statement, offset, state[offset]))
+            if isinstance(statement, ir.SetStack) and statement.offset in offsets:
+                state[statement.offset] = frozenset([id(statement)])
+        return state
+
+    start = {function.entry: {offset: frozenset(["entry"]) for offset in offsets}}
+    pending = [function.entry]
+    while pending:
+        label = pending.pop()
+        state = walk(label, start[label])
+        for successor in blocks[label].successors():
+            old = start.get(successor)
+            new = state if old is None else {offset: old[offset] | state[offset] for offset in offsets}
+            if new != old:
+                start[successor] = new
+                pending.append(successor)
+    reads = []
+    for label in labels:
+        if label in start:
+            walk(label, start[label], reads)
+
+    parent = {}
+
+    def find(key):
+        while parent.setdefault(key, key) != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+    # (the stores of the blocks the start reaches: one elsewhere stays where it is, as its reads do)
+    stores = {id(statement): statement.offset for label in labels if label in start
+              for statement in blocks[label].statements
+              if isinstance(statement, ir.SetStack) and statement.offset in offsets}
+    for key, offset in stores.items():
+        find(("write", key))
+    for statement, offset, writes in reads:
+        for write in writes:
+            parent[find(("read", id(statement), offset))] = find(("write", write) if write != "entry"
+                                                                 else ("entry", offset))
+    # each slot's webs, in the order of their first stores; a web the function's start reaches stays where it is
+    webs = {}
+    for key, offset in stores.items():
+        root = find(("write", key))
+        first = webs.setdefault(offset, {}).get(root)
+        webs[offset][root] = order[key] if first is None else min(first, order[key])
+    moved_to = {}
+    for offset, roots in webs.items():
+        entry = find(("entry", offset)) if ("entry", offset) in parent else None
+        others = sorted((first, root) for root, first in roots.items() if root != entry)
+        for number, (_first, root) in enumerate(others[0 if entry in roots else 1:], 1):
+            moved_to[root] = WEB_SLOTS * number + offset
+    if not moved_to:
+        return 0
+    readers = {}
+    for statement, offset, writes in reads:
+        root = find(("read", id(statement), offset))
+        if root in moved_to:
+            readers.setdefault(id(statement), {})[offset] = moved_to[root]
+
+    def reader(places):
+        def change(node):
+            if isinstance(node, ir.Stack) and node.offset in places:
+                return ir.Stack(places[node.offset], node.bits)
+            return None
+        return change
+    for label in labels:
+        block = blocks[label]
+        for statement in block.statements:
+            if isinstance(statement, ir.SetStack) and id(statement) in stores \
+                    and find(("write", id(statement))) in moved_to:
+                here = readers.get(id(statement))
+                if here:
+                    ir.map_statement(statement, reader(here))
+                statement.offset = moved_to[find(("write", id(statement)))]
+                continue
+            here = readers.get(id(statement))
+            if here:
+                ir.map_statement(statement, reader(here))
+        here = readers.get(id(block.end)) if block.end is not None else None
+        if here:
+            ir.map_statement(block.end, reader(here))
+    return len(moved_to)
 
 
 # ---- reading the bytes of pairs put together as the bytes ----
@@ -731,11 +908,14 @@ def tidy_block(block, kept):
                    for expression in ir.statement_expressions(statement) for node in ir.walk(expression))}
 
 
-def split(function, flow, signature):
-    """Splits, in place, the bytes of pairs 'function' writes on their own; returns the pairs it split."""
+def split(function, flow, signature, whole=()):
+    """Splits, in place, the bytes of pairs 'function' writes on their own, but those of 'whole'; returns the pairs
+    it split."""
     splitter = Splitter(function, flow, signature)
     done = []
     for pair in PAIRS:
+        if pair in whole:
+            continue
         parts = splitter.bytes_to_split(pair)
         if parts:
             splitter.split(pair, parts)

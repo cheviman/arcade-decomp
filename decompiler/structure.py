@@ -3,7 +3,7 @@ Name:        structure.py
 Description: turns a function's blocks and jumps into if / else, loops, switch, break and continue
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    29-10-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 The control flow graph is read with dominators. A block a back edge jumps to heads a loop: its body is
@@ -27,8 +27,14 @@ from dataclasses import dataclass, field
 from v60 import ir
 
 from . import floats
+from . import memory
 from . import scoped
 
+# The statements, expressions and blocks the notes about a function know by their id (id(statement), ("end",
+# id(block))), kept alive while the program runs: the id of one that is freed (a way of writing a function that is
+# not kept) is the next new node's, which would take its note (a store to a variable, written as another record's
+# field). Every copy of a block goes in (copy_note), and the program's own nodes once they have their notes (keep_noted)
+KEPT = []
 SMALL_EXIT = 4    # statements of an ending block that is copied rather than jumped to
 COPY_LATCHES = True    # a jump to the few statements a loop goes round again after is written as a copy of
                         # them ending in continue or break (copied_latch): a walk over objects or voices
@@ -396,12 +402,12 @@ def split_loop_entries(function, notes, limit=None, rounds_limit=8):
                 outside = [source for source in graph.predecessors[small] if source not in component]
                 made = {}
                 twin = copy.copy(block)
+                KEPT.append(twin)
                 twin.label = ("entry", small)
                 twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
                 twin.end = copy.deepcopy(block.end, made)
                 for note in notes:
-                    for key in [key for key in note if isinstance(key, int) and key in made]:
-                        note[id(made[key])] = copied_note(note[key], made)
+                    copy_note(note, made)
                     if ("end", id(block)) in note:
                         note[("end", id(twin))] = note[("end", id(block))]
                 blocks[twin.label] = twin
@@ -446,6 +452,7 @@ def split_entry_header(function, component, entries, graph, notes, limit=None):
     for label in sorted(piece, key=str):
         block = blocks[label]
         twin = copy.copy(block)
+        KEPT.append(twin)
         twin.label = ("entries", header, label)
         twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
         twin.end = copy.deepcopy(block.end, made)
@@ -454,8 +461,7 @@ def split_entry_header(function, component, entries, graph, notes, limit=None):
             if ("end", id(block)) in note:
                 note[("end", id(twin))] = note[("end", id(block))]
     for note in notes:
-        for key in [key for key in note if isinstance(key, int) and key in made]:
-            note[id(made[key])] = copied_note(note[key], made)
+        copy_note(note, made)
     for label, twin in twins.items():
         blocks[twin.label] = twin
         for inner in piece:
@@ -489,6 +495,7 @@ def split_entry_region(function, component, entries, graph, notes, limit=None):
         for label in sorted(piece, key=str):
             block = blocks[label]
             twin = copy.copy(block)
+            KEPT.append(twin)
             twin.label = ("entry", start, label)
             twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
             twin.end = copy.deepcopy(block.end, made)
@@ -497,8 +504,7 @@ def split_entry_region(function, component, entries, graph, notes, limit=None):
                 if ("end", id(block)) in note:
                     note[("end", id(twin))] = note[("end", id(block))]
         for note in notes:
-            for key in [key for key in note if isinstance(key, int) and key in made]:
-                note[id(made[key])] = copied_note(note[key], made)
+            copy_note(note, made)
         for label, twin in twins.items():
             blocks[twin.label] = twin
             for inner in piece:
@@ -568,6 +574,41 @@ def strongly_connected(blocks, order):
     return found
 
 
+def keep_noted(function, notes):
+    """Keeps alive everything of 'function' that its notes may know by its id, and drops their entries for what the
+    function no longer has (statements taken out after the notes were made): what is made later may get their id."""
+    nodes, blocks = set(), set()
+    for block in function.blocks.values():
+        blocks.add(id(block))
+        KEPT.append(block)
+        for statement in block.statements + ([block.end] if block.end is not None else []):
+            nodes.add(id(statement))
+            KEPT.append(statement)
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    nodes.add(id(node))
+                    KEPT.append(node)
+    for note in notes:
+        for found in (note, getattr(note, "moves", {})):
+            for key in [key for key in found if isinstance(key, int) and key not in nodes
+                        or isinstance(key, tuple) and key[0] == "end" and key[1] not in blocks]:
+                del found[key]
+
+
+def copy_note(note, made):
+    """Gives the copies 'made' (by the id of the original) the original's entries of a note. With tables of links
+    (memory.ROM_LINK_TABLES), pointers.py's record of where the registers point at each statement too: a variable
+    that walks what such a table points at is a pointer in every way of writing the function, as its element is
+    (second_task's attract_car_list)."""
+    KEPT.append(made)
+    for key in [key for key in note if isinstance(key, int) and key in made]:
+        note[id(made[key])] = copied_note(note[key], made)
+    moves = getattr(note, "moves", None)
+    if moves and memory.ROM_LINK_TABLES:
+        for key in [key for key in moves if key in made]:
+            moves[id(made[key])] = moves[key]
+
+
 def copied_note(value, made):
     """A note about a node, for its copy: the nodes it names (a field's base register) are the copy's, also
     inside an expression the note puts together itself (a base the code adds up: screen + 2000 + R1)."""
@@ -613,12 +654,12 @@ def split_small_exits(function, notes):
             # variable a register read finds, the field a load reads) can differ between the copies
             made = {}
             twin = copy.copy(block)
+            KEPT.append(twin)
             twin.label = ("exit", label, number)
             twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
             twin.end = copy.deepcopy(block.end, made)
             for note in notes:
-                for key in [key for key in note if isinstance(key, int) and key in made]:
-                    note[id(made[key])] = copied_note(note[key], made)
+                copy_note(note, made)
                 if ("end", id(block)) in note:
                     note[("end", id(twin))] = note[("end", id(block))]
             function.blocks[twin.label] = twin
@@ -664,12 +705,12 @@ def split_shared_blocks(function, notes, heads_only=False):
             for number, source in enumerate(list(dict.fromkeys(predecessors[label]))[1:], 2):
                 made = {}
                 twin = copy.copy(block)
+                KEPT.append(twin)
                 twin.label = ("shared", label, number)
                 twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
                 twin.end = copy.deepcopy(block.end, made)
                 for note in notes:
-                    for key in [key for key in note if isinstance(key, int) and key in made]:
-                        note[id(made[key])] = copied_note(note[key], made)
+                    copy_note(note, made)
                     if ("end", id(block)) in note:
                         note[("end", id(twin))] = note[("end", id(block))]
                 function.blocks[twin.label] = twin
@@ -763,6 +804,7 @@ def dispatch_block(function, label, first, live):
     new = ("dispatch", label)
     if new not in function.blocks:
         dispatch = copy.copy(block)
+        KEPT.append(dispatch)
         dispatch.label = new
         dispatch.statements = block.statements[first:]
         dispatch.end = block.end
@@ -920,23 +962,40 @@ def join_exits(function, notes, tail_calls=False):
     exits = [label for label, block in function.blocks.items() if isinstance(block.end, ir.Return)
              or tail_calls and isinstance(block.end, ir.TailCall) and block.end.entry is None]
     function.single_exit = bool(exits)
+    # {id of a jump on into another function: the call it is made} (what the checks of the C ask the writer for, by
+    # the original's statements: decompile.ways_out_joined)
+    function.joined_calls = {}
     if len(exits) < 2:
         return
     joined = copy.copy(function.blocks[exits[0]])
+    KEPT.append(joined)
     joined.label = ("exit", "joined")
     joined.statements = []
     joined.end = ir.Return()
     function.blocks[joined.label] = joined
+    # (pointers.py's record of where the registers point, memory.STATE_WALK_HANDED: at the joined way back, where
+    # every way out agrees)
+    for note in notes:
+        moves = getattr(note, "moves", None)
+        if moves and memory.STATE_WALK_HANDED:
+            found = [moves.get(id(function.blocks[label].end)) for label in exits]
+            if found[0] is not None and all(state == found[0] for state in found):
+                moves[id(joined.end)] = found[0]
     for label in exits:
         block = function.blocks[label]
         if isinstance(block.end, ir.TailCall):
             call = ir.Call(target=block.end.target, return_address=None)
+            KEPT.append(call)
             if hasattr(block.end, "origin"):
                 call.origin = block.end.origin    # (symbols.txt's local lines name what it hands back by the jump)
             block.statements = block.statements + [call]
+            function.joined_calls[id(block.end)] = call
             for note in notes:
                 if ("end", id(block)) in note:
                     note[id(call)] = note[("end", id(block))]
+                moves = getattr(note, "moves", None)
+                if moves and memory.STATE_WALK_HANDED and id(block.end) in moves:
+                    moves[id(call)] = moves[id(block.end)]
         else:
             for note in notes:
                 if ("end", id(block)) in note:
@@ -1050,12 +1109,12 @@ def thread_known_tests(function, notes, steady, depth=4):
             if block.statements:
                 made = {}
                 twin = copy.copy(block)
+                KEPT.append(twin)
                 twin.label = ("known", label, source)
                 twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
                 twin.end = ir.Goto(known)
                 for note in notes:
-                    for key in [key for key in note if isinstance(key, int) and key in made]:
-                        note[id(made[key])] = copied_note(note[key], made)
+                    copy_note(note, made)
                 blocks[twin.label] = twin
                 retarget(blocks[source].end, label, twin.label)
             else:

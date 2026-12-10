@@ -33,6 +33,11 @@ results only when they did; their callers test R0 right away ("tb R0", or "test.
 zero). A summary also keeps what a function always writes on its exits where the low byte, the low
 halfword or the whole of R0 ends up zero, and where it does not, so the caller's side of such a test
 takes only the matching results as written.
+
+Summary.passes are by register: a caller that reads one part of a register after a call also keeps what the
+other parts it may write are made of. Once everything is solved, narrow_passes (PASSES_BY_PART) works that
+out for each part by itself, for the cleaning (cleanup.py): a byte write of a register whose other parts
+nothing reads needs none of what it held.
 """
 import collections
 import copy
@@ -47,6 +52,13 @@ FULL = 0xFFFFFFFF
 # the field of an object that holds the handler the object loop calls (OutRunners: "jsr [4[R20]]", 011CD2),
 # then fields holding handlers the object later moves there (SegaSonic: 1C, and 9C)
 HANDLER_SLOTS = ()
+# whether what is live where a function ends goes on to the functions it calls, and from them to theirs
+# (extend_through). Off, a function takes it only from its own callers (and through tail calls), and a part of a
+# scratch context register that its caller only lets through may be lost in it
+THROUGH_CALLS = False
+# what narrow_passes does, off by default (it does nothing). It needs THROUGH_CALLS: with a register's passes by part,
+# more writes of a part are made writes of the whole register
+PASSES_BY_PART = False
 ZERO_MASKS = (0xFF, 0xFFFF, FULL)                 # what a test of R0 looks at: byte, halfword, word
 
 
@@ -427,6 +439,8 @@ class Sweep:
 
 class Program:
     """Data flow over the decompiler's functions."""
+    # (function, a part it hands back) -> what it reads for that part (narrow_passes)
+    part_passes = {}
 
     def __init__(self, functions, analysis, interrupt_handlers, context=()):
         self.functions = functions
@@ -532,7 +546,9 @@ class Program:
                 continue
             reads |= summary.base
             for variable in live_after & summary.writes:
-                found = summary.passes.get((variable[0], variable[1]))
+                found = self.part_passes.get((target, variable))
+                if found is None:
+                    found = summary.passes.get((variable[0], variable[1]))
                 # a value not handed back yet (the outputs still grow): everything it may read
                 reads |= summary.reads if found is None else found
         return reads
@@ -997,7 +1013,8 @@ class Program:
         R0 goes through it). Outputs only grow, until they settle. Every function is gone through in the
         first round of summaries; with 'carry', what the solve before went through stands, but for the
         functions in 'touched' and for whoever looked up a summary changed where it was since
-        (context_passes adds to its passes)."""
+        (context_passes adds to its passes). With THROUGH_CALLS, 'through' and the passes are worked out in
+        turn until they settle, so that each was worked out with the other as it stays."""
         if not self.carry:
             self.forget()
         else:
@@ -1011,12 +1028,51 @@ class Program:
                 self.solve_summaries()
                 outputs = self.outputs()
                 if all(outputs[entry] <= self.exit_live.get(entry, frozenset()) for entry in self.functions):
+                    self.extend_through()
                     self.context_passes()
+                    # (what a call reads of those registers depends on these passes, and so does what is live
+                    # after the calls before it: again, until it adds nothing)
+                    while self.extend_through():
+                        self.context_passes()
                     return
                 for entry in self.functions:
                     self.exit_live[entry] = frozenset(self.exit_live.get(entry, frozenset()) | outputs[entry])
         finally:
             self.solving = False
+
+    def extend_through(self):
+        """Adds to 'through' the parts of the scratch context registers that are live where a function ends
+        because they are live where one that calls it ends, whether that one writes them or not (a boundary
+        function, or one whose own callers read them). outputs works with what each function hands back,
+        which is only what it may write: a part that its caller leaves alone was not live after the call,
+        and a byte or halfword write there could be made a write of the whole register, which changed it.
+        Until none changes: the sets only grow. Returns how many functions have more."""
+        if not THROUGH_CALLS:
+            return 0
+        ends, before = {}, {}
+        for entry in self.functions:
+            ends[entry] = before[entry] = frozenset(self.through.get(entry, ()))
+            if entry in self.boundaries:
+                for index, mask in self.scratch.items():
+                    ends[entry] |= register_parts(index, mask)
+        pending, waiting = collections.deque(self.functions), set(self.functions)
+        while pending:
+            entry = pending.popleft()
+            waiting.discard(entry)
+            exit_live = self.exit_live.get(entry, frozenset()) | ends[entry]
+            reached = [(target, live) for call, live in self.liveness(entry, True, exit_live)[1] if call.slot is None
+                       for target in self.call_targets(call)]
+            reached += [(block.end.target, exit_live) for block in self.functions[entry].blocks.values()
+                        if isinstance(block.end, ir.TailCall)]
+            for target, live in reached:
+                live = {variable for variable in live if variable[0] == "r" and variable[1] in self.scratch}
+                if target in ends and not live <= ends[target]:
+                    ends[target] |= live
+                    if target not in waiting:
+                        waiting.add(target)
+                        pending.append(target)
+        self.through = {entry: set(parts) for entry, parts in ends.items()}
+        return sum(self.through[entry] != before[entry] for entry in self.functions)
 
     def context_passes(self):
         """What each function reads for the context registers it writes, kept as for a value it hands back.
@@ -1097,6 +1153,54 @@ class Program:
             here.entry = here.own = None
             sweep.done[entry].set()
 
+    def narrow_passes(self):
+        """Works out part_passes from the solved summaries, before the functions are cleaned: what each reads
+        for each part of a register some caller reads after it. It starts from the passes, which are right
+        for each part, and works out each again with the others as they are, so every step is right too,
+        until none changes. Nothing else is worked out again (signatures, what each function hands back),
+        and a solve after it needs it done again. Returns (parts, parts with less to read, rounds)."""
+        self.part_passes = {}
+        if not PASSES_BY_PART:
+            return 0, 0, 0
+        if not THROUGH_CALLS:
+            raise RuntimeError("PASSES_BY_PART needs THROUGH_CALLS")
+        wanted = {}
+        for entry, summary in self.summaries.items():
+            ends = self.exit_live.get(entry, frozenset()) | self.through.get(entry, set())
+            wanted[entry] = sorted(variable for variable in summary.writes & ends if variable[0] == "r"
+                                   and not summary.passes.get((variable[0], variable[1]), set()) <= summary.base)
+        callers = {}
+        for entry, function in self.functions.items():
+            for block in function.blocks.values():
+                for statement in block.statements + [block.end]:
+                    if isinstance(statement, ir.Call):
+                        targets = self.call_targets(statement) if statement.slot is None else ()
+                    else:
+                        targets = (statement.target,) if isinstance(statement, ir.TailCall) else ()
+                    for target in targets:
+                        callers.setdefault(target, set()).add(entry)
+        pending, rounds = {entry for entry in wanted if wanted[entry]}, 0
+        while pending:
+            rounds += 1
+            changed = set()
+            for entry in [entry for entry in wanted if entry in pending]:
+                zeroed = self.zeroed.get(entry, ())
+                for variable in wanted[entry]:
+                    found, _ = self.liveness(entry, exit_live=frozenset((variable,)))
+                    reads = {read for read in found[self.functions[entry].entry] if read[0] in ("r", "f")
+                             and (read[0], read[1]) not in zeroed}
+                    before = self.part_passes.get((entry, variable))
+                    if before is None:
+                        before = self.summaries[entry].passes[variable[0], variable[1]]
+                    # (what it reads with nothing handed back is read anyway)
+                    if not reads <= before | self.summaries[entry].base:
+                        raise RuntimeError(f"{entry:06X}: what it reads for {variable} grew: {sorted(reads - before)}")
+                    if before - reads:
+                        self.part_passes[entry, variable] = frozenset(reads)
+                        changed.add(entry)
+            pending = {caller for entry in changed for caller in callers.get(entry, ()) if wanted.get(caller)}
+        return sum(len(parts) for parts in wanted.values()), len(self.part_passes), rounds
+
     def live_after_calls(self, entry):
         return self.liveness(entry, record_calls=True)[1]
 
@@ -1155,4 +1259,8 @@ class Program:
                             through[block.end.target] |= ends
                             changed = True
         self.through = through
+        if not self.solving:
+            # (this started 'through' again. What the solve added to it is added here too: signatures.compute asks
+            # for the outputs last, and the cleaning reads 'through' after that)
+            self.extend_through()
         return handed

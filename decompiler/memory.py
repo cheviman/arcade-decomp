@@ -88,9 +88,176 @@ NAMED_BASES = {}
 STATE = None
 # (address, member, structure or None, count of structures or bytes) of the blocks of STATE's structure
 STATE_BLOCKS = ()
+# what STATE's structure is, as its static asserts say it (the sound program's: the RAM it shares)
+STATE_MEMORY = "the work RAM"
+# The board's plain memories (PLAIN_HARDWARE) as areas of the game's native video and sound layer, each one
+# structure the C reaches through a pointer, as STATE is the work RAM: {area of HARDWARE: (pointer, structure,
+# the C of the board's bytes it lays over)}, e.g. {"VIDEO": ("video", "video_ram", "s32_board.video_ram")}. Its
+# variables (symbols.txt io lines there) are its members at their places (video->video_control), and its bytes
+# are the board's memory itself, which the board's devices read as the program runs (projection.c points it
+# there). Empty: each variable a macro over its address (BOARD16(NAME_ADDRESS))
+BOARD_AREAS = {}
+# of those, the areas whose memory keeps 16-bit words in the host's order: a byte there sits at its lane of the
+# word (BYTE_LANES, game/support.h)
+LANE_AREAS = frozenset()
+# The board's registers (a name of symbols.txt at an address of a device: the I/O chips, the interrupt controller,
+# the mixer...) by their numbers, not their addresses: an enum DEVICE_ENUM of their names in address order, their
+# addresses only in projection.c's DEVICE_TABLE, read and written through the runtime's device_read8(NAME),
+# device_write8(NAME, value)...; where the code works a place out from one, DEVICE_ADDRESS(NAME) gives its address.
+# False: each a #define of its address, read and written through io_read8(NAME)...
+DEVICE_NUMBERS = False
+DEVICE_ENUM, DEVICE_NONE, DEVICE_TABLE, DEVICE_ADDRESS = "board_register", "NO_REGISTER", "board_register_addresses", \
+    "device_address"
+DEVICE_READ, DEVICE_WRITE = "device_read", "device_write"
+# The places of the board's devices the C keeps (device_places.py): a variable that holds a place in a device holds
+# DEVICE_PLACE(DEVICE, offset), the device's number and the low half of its address (each device lies in one 64 KB page
+# of the bus: a place's low half is its address's), and reaches it through device_read8_at(place),
+# device_write32_at(place, value)...; a register's place is register_place(NAME). DEVICES: (start, size, name) of
+# each device on the bus, in the order of their numbers (an enum DEVICE_PLACE_ENUM, from 1; the windows in
+# projection.c's DEVICE_WINDOWS); DEVICE_UNITS: (base, shift) -> the first device of a run of them that a number picks
+# as rotate(number, shift) | base (the screen's palette: (number << 19) | (number >> 13) | 0x600000), the next device
+# the next number's. Off: the bus's addresses, io_read8(address)...
+DEVICE_PLACES = False
+DEVICES = ()
+DEVICE_UNITS = {}
+DEVICE_PLACE_ENUM, DEVICE_PLACE_NONE, DEVICE_WINDOWS = "board_device", "NO_DEVICE", "board_device_windows"
+DEVICE_REGISTER_PLACE, DEVICE_READ_AT, DEVICE_WRITE_AT = "register_place", "device_read", "device_write"
+# what holds a device's place in the C where the original holds the address (DEVICE_PLACES): "struct.member" of a
+# record of the state (screen.mixer) or "object.family.member" (object.route_map.sea_colour_address), a 32-bit field
+# whose bytes the generated projection makes the address for the state's hash (device_field_address) and back;
+# "struct.member" of a kind of ROM_LINK_RECORDS (screen_hardware.mixer), a member the loader makes the place
+# (ROM_MEMBER_DEVICE); or the name of a table of 32-bit values (route_map_sea_colour_addresses), an array the loader
+# makes of the places (game_device_tables). 0 is none, as it is. Each read of one is a place where the C keeps one
+# (device_places.py), each store into a field one; anything else stops the decompile. Empty: none
+DEVICE_FIELDS = frozenset()
+# context registers whose global variable holds a device's place where the original holds its address
+# (DEVICE_PLACES): a write of a device's address into it, or a callee's place handed back into it, is the place, where
+# every way from it reaches no read of the global but a call's argument a place goes to (device_places.GlobalPlaces:
+# OutRunners' EEPROM port, which eeprom_begin hands back into R12, and the network check's link board); the end of a
+# function, a task's switch, and a function where the register is the global too only take it on. Any other read
+# it may reach stops the decompile. Empty: none
+CONTEXT_PLACES = frozenset()
+# context registers whose global variable's reads are the number of the board's it holds where every way to the read,
+# as the C has it, brings one (context_constants.py: the network check's R12, the link board at 0x800000, which it and
+# the functions it calls reach their places from). Empty: off
+CONTEXT_CONSTANTS = frozenset()
+# the names the game's support header gives the board's plain memories' places (VIDEO_RAM, TEXT_LAYER): what
+# noise_report.py's board_places counts besides ram.h's
+BOARD_PLACE_NAMES = ()
+# (address, member, structure, count) of the blocks inside the areas of BOARD_AREAS, as STATE_BLOCKS' in the state:
+# the C reaches them through their area's pointer (shared->screen_sound_pages[1].command). A block whose structure is
+# an "elements" kind of symbols.txt is an array of those values (board_arrays: video->text_layer[...])
+BOARD_BLOCKS = ()
+# the C keeps a pointer to a value of an array of BOARD_BLOCKS as a pointer of the host's (array_kinds)
+BOARD_POINTERS = False
+# an array of BOARD_BLOCKS (its member) -> how the C writes the number of one of its values: a function of the number
+# that gives its C (OutRunners' text layer: TEXT_CELL(column, row)); a number in hexadecimal for the others
+ARRAY_INDEXES = {}
+# with BOARD_POINTERS, the helpers of the C over a pointer into an array of BOARD_BLOCKS: a fill of its halfwords as
+# fill_halfwords(cell, count, value), the low half of its address as LINK_OF(video->text_layer, cell)
+BOARD_ARRAY_HELPERS = False
+# of the areas of BOARD_AREAS, those whose memory keeps one byte for each halfword of address, on its low lane (the
+# link board's, 800000-800FFF, is s32_board.comm_ram[0x800]): an address's place in the area's bytes is half its
+# offset. An array of BOARD_BLOCKS there is of bytes (an "elements" kind of 8 bits), a value every two addresses: a
+# 16-bit write there keeps the value's low byte (link->bytes[n] = (uint8_t)value), a 16-bit read gives 0xFF00 and
+# the byte ((0xFF00u | link->bytes[n])), and an odd address is no value of it (the bus reads FF there and drops a
+# write: a name of symbols.txt there stays a register of the board)
+HALF_AREAS = frozenset()
+# the arrays of BOARD_BLOCKS (their members) whose values symbols.txt names: each name is the number of its value, in
+# an enum of the array's (link->bytes[LINK_BOARD_ERROR]); without it a name inside an array stops the decompile
+ARRAY_NAMES = frozenset()
+# address -> name of the values of the arrays of ARRAY_NAMES that symbols.txt names (Memory fills it)
+array_names = {}
+
+
+def board_arrays():
+    """The blocks of BOARD_BLOCKS that are arrays of plain values (their structure an "elements" kind)."""
+    return tuple(block for block in BOARD_BLOCKS if block[2] in pointers.ELEMENTS)
+
+
+def half_kind(kind):
+    """True for an "elements" kind of the arrays of a memory of HALF_AREAS (a byte every two addresses)."""
+    return any(block[2] == kind and hardware_area(block[0]) in HALF_AREAS for block in board_arrays())
+
+
+def half_kinds():
+    return frozenset(kind for kind in pointers.ELEMENTS if half_kind(kind))
+
+
+def element_bytes(kind):
+    """The bytes of the original's addresses a value of the "elements" kind 'kind' takes (pointers.ELEMENTS: u16,
+    s32...): its own, and twice those in a memory of HALF_AREAS, where its byte is on the low lane of a halfword."""
+    own = int(re.search(r"[0-9]+", pointers.ELEMENTS[kind]).group()) // 8
+    return own * 2 if half_kind(kind) else own
+
+
+def array_access(address, bits):
+    """(text, signed, True) for the value of 'bits' at the constant 'address' of an array of board_arrays(), as
+    emit.py's places of memory; None for none."""
+    found = array_value(address, bits)
+    return (array_place(address, bits), pointers.ELEMENTS[found[2]].startswith("s"), True) if found else None
+
+
+def array_kinds():
+    """The "elements" kinds of the arrays of board_arrays() when BOARD_POINTERS: the C keeps a pointer to one of
+    their values as a pointer of the host's (uint16_t *cell = &video->text_layer[...])."""
+    return frozenset(block[2] for block in board_arrays()) if BOARD_POINTERS else frozenset()
+
+
+def all_blocks():
+    """The blocks of the state (STATE_BLOCKS) and of the board's areas (BOARD_BLOCKS) that are records."""
+    return tuple(STATE_BLOCKS) + tuple(block for block in BOARD_BLOCKS if block[2] not in pointers.ELEMENTS)
+
+
+def array_value(address, bits=None):
+    """(start, member, kind, count, number) of the value at 'address' of an array of board_arrays(), of 'bits' bits
+    when given; None where no value of one starts there."""
+    for start, member, kind, count in board_arrays():
+        size = element_bytes(kind)
+        # (a byte of a memory of HALF_AREAS: read or written as its halfword too)
+        widths = (8, 16) if half_kind(kind) else (size * 8,)
+        if start <= address < start + size * count and not (address - start) % size \
+                and (bits is None or bits in widths):
+            return start, member, kind, count, (address - start) // size
+    return None
+
+
+def half_access(address, bits):
+    """True for an access of 16 bits at the constant 'address' of a value of an array of a memory of HALF_AREAS (its
+    byte, as the bus has it: the low byte written, 0xFF00 and the byte read)."""
+    found = array_value(address, bits)
+    return found is not None and bits == 16 and half_kind(found[2])
+
+
+def array_place(address, bits=None):
+    """C for the value at 'address' of an array of board_arrays() (video->text_layer[TEXT_CELL(24, 12)]), or None."""
+    found = array_value(address, bits)
+    if found is None:
+        return None
+    start, member, _kind, _count, number = found
+    index = ARRAY_INDEXES[member](number) if member in ARRAY_INDEXES else array_names[address] \
+        if address in array_names else f"0x{number:X}" if number > 9 else str(number)
+    return f"{block_owner(start)}->{member}[{index}]"
+
+
+def block_owner(address):
+    """The pointer the C reaches the block at 'address' through: its area's (BOARD_AREAS) or the state's."""
+    area = BOARD_AREAS.get(hardware_area(address))
+    return area[0] if area is not None else STATE
 TYPED_MOVES = False    # write a copy of a constant count as typed C when its ends are each one exact thing
 TYPED_POINTERS = False # carry proven state pointers through local values
 ZERO_BLOCK = None      # (start, end) of a block of zeros in the ROM: a copy from inside it is a memset
+# write a string move out of the program's data from its table, never from its address (rom_copies.py): a fill (from
+# ZERO_BLOCK), a structure's assignment, or a copy of the table's values; what is none of them stops the decompiler
+ROM_COPIES = False
+# a data label of the program ROM -> the structure of STATE_BLOCKS it is one record of, which the string moves copy
+# over the state's whole (ROM_COPIES): const struct X NAME, a loaded table (OutRunners: game->eeprom =
+# default_settings). Its assets have to lay it out by the structure's fields. Empty: none
+ROM_STATE_RECORDS = {}
+# the program ROM's table of the interrupts' handlers (its name: symbols.txt's table NAME[320] u32), whose address the
+# program loads in the system base register: a table of functions' numbers (CODE_TABLES), which the C hands to the
+# runtime (set_interrupt_table(NAME)). None: the register gets the table's address
+INTERRUPT_TABLE = None
 # The game's variables the C keeps in a structure of their own in the host's memory, reached through a pointer of
 # this name (world->frame_count), instead of in STATE's: the ones HOST_VARIABLES names, which the code reaches only
 # by name. STATE's structure keeps their places, where the generated HOST_project puts them (the state's hash,
@@ -99,6 +266,27 @@ HOST = None
 HOST_VARIABLES = frozenset()
 # the generated functions whose body HOST_project and HOST_unproject bracket (they reach memory by its address)
 HOST_SYNCED = frozenset()
+# the walks over memory by its address that cross the places HOST's variables keep in STATE's structure, in a
+# function that reaches them by name elsewhere (so its whole body cannot be bracketed): function -> the statements
+# that start them, as the C sets the walk's pointer ("clear_address = &game->waiting_task_frame"). The loop that
+# follows each (do ... while, at the statement's depth) is bracketed by HOST_ram_begin and HOST_ram_end, so what it
+# writes reaches the host's variables too (OutRunners' clears of its variables, at the boot and after the test
+# mode). Empty: none
+HOST_SYNCED_WALKS = {}
+# the state's structures the program also moves by halfwords in the V70's order, through a pointer that walks them
+# (OutRunners' settings, to and from the EEPROM's 64 words): structure -> (the C for the one place it is at, {the
+# function that walks it: its pointer}). projection.c gets STRUCT_halfword(record, place) and
+# STRUCT_set_halfword(record, place, value), the halfword at that place as the V70 holds it, made of the fields
+# there (the same bytes as the host's on a little-endian processor), and STRUCT_byte(record, place); in those
+# functions a read or a store of POINTER[0] calls them, so the halfwords are the V70's on any processor. Empty: none
+V70_ORDER_WALKS = {}
+# a function that reads bytes through a parameter, which some of its callers point into a structure of
+# V70_ORDER_WALKS (crc16: the settings, and the program's data elsewhere): function -> (the structure, the
+# parameter that points to the bytes and the one that counts them, by their names in its C, the functions whose
+# calls point it there). It gets a second form, FUNCTION_STRUCT(record, ...), which makes those bytes as the V70
+# holds them (STRUCT_byte) and hands them to the function, and those functions call that form with the
+# structure's one place first. Empty: none
+V70_ORDER_FORMS = {}
 # the state's fields that hold the address of code: "struct.member" for a member of a record (struct object's
 # handler), or the name of a HOST variable; the C keeps a function's number there (enum game_function, an index
 # into game_functions[]) and the generated projection (src/projection.c) puts the address in its place for the
@@ -110,6 +298,16 @@ CODE_FIELDS = frozenset()
 # puts the address the original holds into the object's bytes by the family of its handler. Needs HOST and
 # CODE_FIELDS. Empty: off
 ROM_FIELDS = frozenset()
+# the fields of the state that hold the address of a place of the state: the start of one of its structures, an
+# object, or a value of an array of them ("struct.member" for a structure with no families, OutRunners'
+# screen.race_copy, the race record a screen shows; "object.FAMILY.member" for an object's, route_map.scroll_x_address,
+# a copy of a video register): the C keeps a typed pointer in the host part, as for ROM_FIELDS'
+# (host_of(screen)->race_copy->state.speed, not RACE(screen->race_copy)->state.speed), and the projection puts the
+# address the original holds into its bytes; from them, a link is an exact address of the work RAM's state
+# (anything else stays a number in the bytes, no pointer). A link some function reaches by its bytes stops the
+# decompile. A temporary that reads one whole (the V70's double indirect addressing) is a pointer of its kind too.
+# Needs ROM_FIELDS' machinery: HOST, CODE_FIELDS and at least one ROM field. Empty: off
+RAM_FIELDS = frozenset()
 # An entry "global.NAME" of ROM_FIELDS is a variable of the state (a var, or a scoped global's name for it) whose
 # target is a ROM structure or elements kind: the C keeps it as a typed pointer in struct HOST (HOST->NAME), and the
 # projection puts the address into the variable's bytes.
@@ -121,11 +319,60 @@ ROM_FIELDS = frozenset()
 # bytes'; a test for 0 tests both (pointer == NULL && number == 0). The projection writes the pointer's address only
 # when there is one, and takes the bytes back as a link when they hold an address of the program's data. Empty: off
 ROM_MIXED = {}
+# The objects' ROM fields ("object.FAMILY.MEMBER", of ROM_FIELDS) whose place the code also writes some other way,
+# through a pointer it walks over it, once the link there has been used (OutRunners' sunset_fade.fade_list: the
+# fades the code lists before it reach it with the ninth). A store of a link goes through a generated
+# host_set_FAMILY_MEMBER, which keeps the pointer and writes its address into the object's bytes at once, and the
+# projection leaves those bytes alone: they are always what the original holds, whatever the code writes there
+# after. Empty: none
+ROM_OVERWRITTEN = frozenset()
+# the tables of the program ROM's data that hold links (32-bit addresses of its data; symbols.txt types them: a
+# u32 table with a target, or a table of an elements kind with one) and that the C reads as arrays of pointers: the
+# game's loader makes each one's array from its piece of the assets (table.c's game_link_tables names them), and the
+# C reads the pointer, car_handlings[model]->steering. A read of one as a number, or moved by what is no whole
+# number of elements, stops the decompile. Needs LOADED_TABLES. Empty: off
+ROM_LINK_TABLES = frozenset()
+# (function, table): the reads of a table of ROM_LINK_TABLES that function still needs as the number the original
+# holds (its result handed back through a pointer, race_car_put_frame's *p_palette): address_of(NAME[i]). Every
+# other read as a number stops the decompile, and so does a pair that no read uses
+ROM_LINK_NUMBERS = frozenset()
+# the record kinds of the program ROM's data whose records the game's loader makes as native structs (a descriptor
+# each in table.c, game_record_kinds: where each member lies in the V70's record and in the struct, and the kind
+# its link leads to), their links the pointers the C keeps: car_handling->steering[wheel], not
+# WHEEL_STEERING(car_handling->steering)[wheel]. Every way the C reaches a record of such a kind gives the view: a
+# table of links (ROM_LINK_TABLES), a table of records, a ROM field, a typed local or parameter; the pieces keep the
+# chips' bytes. A record of the kind read as bytes, a member read at another width, a pointer to one made from a
+# number (rom_pointer, a data_at cast, record_at) stops the decompile: nothing is half native. Needs LOADED_TABLES.
+# A 24-bit link with a byte on top (symbols.txt's top lines: OutRunners' radio_songs) is two members of its native
+# record, and a list of links closed by 0 with one more record after it (elements ... closed) after a native record is
+# an array of pointers closed by NULL, then the pointer to that record (closed_lists.py). A member whose target is a
+# place of the state (a structure or an array of values of the work RAM: a tilemap set-up's copies of the video
+# registers) is a pointer into the state, which the loader makes with ram() (ROM_MEMBER_STATE_LINK), none where the
+# value is no address of the work RAM: route_map_registers->scroll_x_address[0].
+# A kind with cases (symbols.txt's variant lines: records of several sizes in a stream, the road's courses) is native
+# the same way, a struct with the members of all its cases and 'next' (variants.py), its loader's descriptor the
+# cases; without its kind here its variant lines, and the members of its cases, say nothing. Empty: off
+ROM_LINK_RECORDS = frozenset()
+# "kind.member": the number's name, for a link member of a kind of ROM_LINK_RECORDS that is an array past the
+# record's end and holds a number at other times (sprite_animation's frames: a frame's link when positive, else an
+# order): the C reads frames[i] where it wants the pointer (NULL where the entry is no link) and frame_orders[i],
+# the words in place, where it wants the number. Empty: none
+# A link member of a record may be one too: the loader puts the number beside the pointer (NULL where it is no link)
+ROM_LINK_MIXED = {}
 # (function, name): the clears of an object's bytes the C follows by making the object's host part again from
 # its bytes: after each call of the function or helper 'name' in 'function', the object at the call's first
 # argument (an address: object_sync_at), and after each store of struct object's own member 'name' there (the last
 # of a clear the code makes itself, start_object's slot), that object (object_sync)
 ROM_FIELD_SYNCS = frozenset()
+# "STRUCT.MEMBER", an object inside a structure of the state's: one that no function runs, whose ROM fields no function
+# reads, and that is started again and again without a clear (OutRunners' object_area.spare_object, what start_object
+# hands out when every slot is taken): its bytes may hold anything an earlier start left, which is no link of its
+# handler's family. Its host part is only what the code has stored there since its bytes were last taken: the projection
+# writes those links, by its handler's family, and leaves every other place as it is, and no slot is made of its bytes.
+# Where a slot has no pointer nothing was stored, so no function may store NULL in another object's ROM field: the
+# decompile stops at a 0. That none of the links a start stores is NULL, and that no number is stored over one before
+# its bytes are next taken, is the profile's word. Empty: none
+ROM_SPARES = frozenset()
 # the structures that are views of some of an object family's ROM fields (a structure the code points into the
 # object with, race_car_rider over race_car's driver_places): view -> {name: "object.family.member"}, the family's
 # ROM field where each place of the view starts, every field in it one of the view's "view.member" entries of
@@ -139,6 +386,313 @@ ROM_VIEWS = {}
 # of them by name, a pointer of that kind), is that pointer too (OutRunners' test mode texts: text =
 # test_mode_menu_text; test_mode_draw_texts(character, text)). Needs ROM_FIELDS. Empty: off
 ROM_PARAM_KINDS = frozenset()
+# "KIND.MEMBER" -> the elements kind of the values (or the structure of the records) KIND.MEMBER is an array of, a
+# record of the program ROM's read in place: a pointer to such a record that the code moves on to the array is from
+# there on one to its values, a variable of its own (OutRunners' upload_palette: colours = colour_block->colours;
+# print_text_layer: characters = text_record->characters), not the record's moved by bytes. Empty: none
+ROM_FOLLOWING = {}
+# an elements kind of the program ROM's, of ROM_PARAM_KINDS -> the elements kinds of the state's whose values are as
+# its: a parameter that points at the first takes a pointer to one of the others too, as C does (an object's own
+# list, or text, where another call gives the program ROM's). Empty: none
+ROM_KIN = {}
+# the functions whose pointer result is where the next record of any kind starts, past the end of the one they read:
+# const void * in the C, which the caller's record pointer takes (text_record = print_text_layer(text_record)).
+# Empty: none
+ROM_NEXT_RECORDS = frozenset()
+# (function, kind) -> "proved" or "data": where the function moves a pointer to records (or values) of the kind, the
+# program ROM's, by a count of bytes it works out that the decompiler does not see as a number times their size, but
+# which is always whole records: the C moves the pointer by the records it is (places += view_offset / 4u). "proved":
+# the decompiler shows it from what the function works the count out of, or stops; "data": the profile's word, for
+# counts that come from another function or from the program's data. Either way the profile says that none is below 0
+# (the C divides it as an unsigned number). A pair no such count is at stops it. Empty: none
+ROM_BYTE_COUNTS = {}
+# (function, kind) -> "proved": ROM_BYTE_COUNTS' rule for the structures of the game's state (a pointer the C keeps
+# moved by a count of bytes to an array of those records inside the structure it points at:
+# &screen->projected_segments[projected_offset / 16u]). Only "proved": the decompiler shows from what the function works
+# the count out of that it is whole records, or stops. Empty: none
+STATE_BYTE_COUNTS = {}
+# (function, kind): a stack slot of the function's, every store to which is a pointer the C keeps to a record of the
+# kind, the program ROM's, or to the same place of it, is that pointer (OutRunners' car_select_run: kept_setup = setup;
+# set_up_background(background); kept_setup->video_register_bits), not its address. Empty: none
+ROM_SLOTS = frozenset()
+# (function, kind): ROM_SLOTS' rule for the structures of the game's state (time_digits_draw keeps the next digit's
+# record on its stack across draw_object: saved_digit_record = digit_record + 1). Empty: none
+STATE_SLOTS = frozenset()
+# True: a pointer to a structure of the state's that a definition leaves pointing past its record's start, at a field
+# (load_settings' settings = &game->eeprom.settings.eeprom_write_count, the bytes the crc goes over), walks its
+# record: the C keeps the record's pointer, and the field's address where the code reads it (emit.walk_steps)
+STATE_INTERIOR_SETS = False
+# (structure, member): "proved", the evidence that every pointer to the member's records the code keeps points into
+# the member of the record of 'structure' a register the whole program shares points at (the current screen's):
+# arrays the code walks as rings, within their 64 KB page, back to the start by masks of the address (the screen's
+# sprite places, & EFFF). The member's count a power of two. Empty: none
+STATE_RINGS = {}
+# True: a place of the structure pointers.BELOW says is below a structure of the state's, reached from a pointer the
+# C keeps to that structure, is through UNDER_of(pointer) (object_area_of(screen)->next_list), a function ram.h has,
+# made of STATE_BLOCKS (each block of the structure above has one of the structure below at BELOW's distance)
+STATE_BELOW = False
+# True: the address of a place of a structure of the state's that the code makes as a pointer the C keeps to it plus a
+# constant, where something starts there, is the address of that place by its name (address_of(&screen->road_segments[0]),
+# not address_of(screen) + 0x2000u)
+STATE_KEPT_PLACES = False
+# True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
+# is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
+# name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
+STATE_WALK_RECORDS = False
+# True (with STATE_WALK_RECORDS): a parameter that walks its records may come in past its record's start (screen + 40,
+# car_hit_box + 2): the C passes the record, and every caller's pointer has to be as far into a record of its kind.
+# Empty: such a parameter is no pointer
+STATE_ENTRY_OFFSETS = False
+# "STRUCT.MEMBER": a count of the state's that the records after it follow (screen.hit_box_count, then car_hit_boxes),
+# which the code reaches with a register it sets at the count, goes through it with a post-increment and walks the
+# records with: the count by its name (screen->hit_box_count) and the register only the records' pointer, from their
+# start (counted_places.py). Empty: none
+STATE_COUNTS = frozenset()
+# True: a call that returns a pointer to the start of a record of the state's (its result a C
+# pointer to the structure) may set a pointer that walks those records: the C takes the callee's pointer
+# (hit_box = player_car_write_hit_box(...), which writes a box and hands back the next one). False: such a pointer is
+# no walk
+STATE_WALK_HANDBACKS = False
+# True: a pointer that walks the state's records goes across calls: a call that hands one back by a handback
+# line's structure, or returns one, sets it (the sound program's voice, set_voice_modulation_screen_1), and
+# every way of writing a function (decompile.twin, structure.join_exits) keeps pointers.py's record of where
+# the registers point. False: only an array of the board's areas' is set by a call, and only with ROM fields
+# do the ways keep the record
+STATE_WALK_HANDED = False
+# True: a pointer that walks the state's records moves by records where a register that holds a constant
+# (pointers.CONSTANTS) moves it, the size of a record or a multiple (the sound program's add hl,de with de =
+# 9: voice++). False: only a constant in the code itself moves it by records
+STATE_WALK_HELD = False
+# True: the state's paged records (pointers.PAGED: one a page long on each page) are C pointers that walk them
+# where the code moves within a page or onto the next (pointers.PAGE_MOVES: ld l,n; inc l; dec l; inc h): a
+# value in the page of a pointer's is that pointer's record, a field reached through it is the pointer's
+# (sequence_player->delta_time_high, not z80_write8(IN_PAGE(...))). False: the page's numbers (IN_PAGE)
+STATE_PAGED_WALKS = False
+# True: a paged record's pointer moved by a number of pages the code works out (the Z80's add a,h; ld h,a) is the C
+# pointer moved by that many records (player += (int8_t)(...): pointers.PAGE_STEPS); the pair a param line types
+# as one stays whole for it (z80/pairs.py), and a handback line's may be written only in its record's byte, the
+# field's the caller's. False: the page's numbers
+STATE_PAGE_STEPS = False
+# True: a pointer the C keeps that the code moves by a register holding a constant (pointers.CONSTANTS), a whole
+# number of its records, is moved by records whether it walks them or not (the sound program's add ix,de with de = 9:
+# voice++). False: only the pointers that walk their records (STATE_WALK_HELD); the rest, the address moved
+STATE_HELD_MOVES = False
+# True: the parameters a param line gives a structure of the state that type each other in a cycle (the sound
+# program's start_sound and take_sound_command: each hands the player to the other's) are pointers, all taken as
+# such once the closure of decompile.state_signatures is done and any whose uses or callers do not hold up dropped,
+# until the rest hold. False: the closure's alone, which only grows
+STATE_PARAM_CYCLES = False
+# True: the Z80's fills of the state (a store of a byte, then a move_block from it to the byte after: LD (HL),0
+# and LDIR with DE = HL + 1) are one fill_block of what they cover, typed: the thing they fill whole, whole elements of
+# an array, a record's bytes from its start through a member, the state's from its start (the sound program's
+# sound_reset, clear_player). False: the store and move_block(source, destination, count, 1)
+STATE_FILLS = False
+# True: a stack slot of memory.STATE_SLOTS that keeps a pointer's page (p & FF00, p into a paged record: ld l,0 then
+# PUSH HL) keeps the record's start, a pointer to it (the sound program's step_player). False: the number
+STATE_PAGE_SLOTS = False
+# (function, pair): a register pair the function takes that holds a 256-byte queue of the state's (its page: a paged
+# record) and the index of a place in it (its low byte), that the function and its callers hand on: the queue and
+# the index apart, a pointer and a byte (z80/queues.py: the sound program's MIDI queues, DE). Empty: the pair
+# whole, a number
+STATE_QUEUE_PAIRS = frozenset()
+# the variables of the state that hold the address of a record of one of its arrays (the sound program's next_voice,
+# a voice): the C keeps a typed pointer for each in a host part (sound_host->next_voice), and the generated projection
+# (z80/host_links.py: sound_project, sound_unproject) puts its address into the state's bytes and takes it back.
+# Empty: none
+STATE_HOST_LINKS = frozenset()
+# ... and those links that hold an address a number of bytes into their record (symbols.txt: u16 STRUCT+OFFSET, the
+# sound program's drum_timeout_cursor at a voice's drum_timeout): the C keeps the record's pointer, the projection
+# adds the offset (host.c's link_address, link_record). False: a link only to a record's start
+STATE_HOST_LINK_OFFSETS = False
+# ... and those that hold a place of a table of the program's data (symbols.txt: u16 ELEMENTS, the elements of one
+# table with a count: the sound program's engine_sweep_position in engine_sweep_revs), a const pointer into the table
+# in the host part (z80/host_links.py). False: a link only into the state's arrays
+STATE_HOST_ROM_LINKS = False
+# "struct.member" -> the member of the same record that holds the bank of the window, or None: the fields of the
+# records of an array of the state that hold a place of the program's data, its elements kind their target
+# (symbols.txt: field ... u16 ELEMENTS, the sound program's sequence_player.position and .playlist): a const pointer
+# into the data the C keeps in a host record per record (struct sequence_player_host, reached with
+# sequence_player_host(player)), which the projection puts into the record's bytes as the address the original holds
+# and takes back with the record's bank (z80/host_links.py). Empty: off
+STATE_HOST_FIELD_LINKS = {}
+# function -> "struct.member" of the function's record that holds the bank of the place a link the program's data
+# holds leads to, or None for a link into the fixed part (below the window, bank 0): the 16-bit reads through a
+# pointer into the data a field link holds that read a link of the data (a song's record's sequence, a playlist's
+# jump), sound_data_link(place, bank) in the C, the runtime's (the place the link leads to, as the loader's tables of
+# links give theirs). Needs STATE_HOST_FIELD_LINKS. Empty: none
+STATE_DATA_LINKS = {}
+# function -> "struct.member" that holds the bank: the functions that step a pointer into the data a field link holds
+# past the end of its bank's window onto the next bank (next_sequence_byte: inc hl; ld a,h; cp $C0; ... ld h,$A0):
+# the C's pointer, which runs on through the data, reaches the bank's end (position == sound_bank_end(player->bank),
+# the runtime's) and the set of the high byte to the window's start goes. Needs STATE_HOST_FIELD_LINKS. Empty: none
+STATE_BANK_WRAPS = {}
+# the sound program's LDIRs from its ROM's data (bytes a pointer the C keeps points at: a sound set of part_templates)
+# into the start of a record of the state's arrays, as copies (z80/rom_moves.py: move_from_rom). False: move_block
+STATE_ROM_MOVES = False
+# the sound program's variables that walk bytes over an array of 16-bit values of the state (a constant address
+# in the array, then one added at a time, read only as the address of a store of a byte: CC 50's bend_byte) as
+# a byte offset into the array, their stores set_halfword_byte (z80/byte_walks.py). False: addresses
+STATE_BYTE_WALKS = False
+# a handback line of a register the function does not take, only hands back through its pointer: a result typed
+# as a pointer of the line's kind, inside the function too (the sound program's load_fm_patch: register_list,
+# patch_data). False: a handback line is of a register the function both takes and hands back
+RESULT_HANDBACKS = False
+# the sound program's 16-bit places (a variable's name, or STRUCT.FIELD) the Z80 reads and writes a byte at a time
+# through a register pair with nothing between, as one 16-bit access of the pair (z80/pair_accesses.py:
+# engine_sweep_position, a sequence player's position and playlist). Empty: two byte accesses
+STATE_PAIR_ACCESSES = frozenset()
+# a register set to a constant reads as that constant where a block after its block reads or writes memory at it
+# (the register alone the address), when every way into that block holds the same one (expressions.
+# propagate_constants: the sound program's skip_midi_data_screen_N, whose HL holds &screen_N_midi_read for both
+# its increments). False: inside each block
+CONSTANTS_ACROSS = False
+# the state's arrays of values (symbols.txt: var NAME[COUNT] TYPE) the C keeps typed pointers into: member -> its
+# "elements" kind (state_arrays.py: uint16_t *bend_entry = &sound->screen_1_pitch_bends[channel]). Empty: none
+STATE_VALUE_ARRAYS = {}
+# the program ROM's tables of byte offsets to the records of an array of the state's (symbols.txt: u32 STRUCT@BASE),
+# entry i record i's, that the C does without: BASE + NAME[i] is &STATE->member[i] (state_tables.py: OutRunners'
+# race_copy_offsets, &game->race_copies[player]). NAME -> how the number i stays below the array's count: "proved",
+# the decompiler shows it, or stops; "data", the profile's word. The entries are checked against the ROM's bytes; a
+# table no read reaches a record through stops the decompile. Empty: none, the sum is printed as the original has it
+# (and the same sum read as a number: address_of(&game->race_copies[player].racer_count))
+STATE_OFFSET_TABLES = {}
+# (function, member) -> "proved" or "data": where the function reaches a record of the state's array 'member' as the
+# array's address plus the record's number shifted by the record's size and cut to 16 bits (a 16-bit shift:
+# RACE_COPY_1 + (uint16_t)(player << 7)), the record by its number (&game->race_copies[player]), the cut doing nothing:
+# "proved", the decompiler shows that the number shifted fits 16 bits, or stops; "data", the profile's word. A pair no
+# such value is at stops it. Empty: none
+STATE_SHIFTED_NUMBERS = {}
+# True: in a function where a scratch context register (signatures.SCRATCH_CONTEXT) is the global variable
+# (signatures.GLOBAL_USERS), a value of it that a call hands back as a C result, or that a call takes as a C argument,
+# goes from function to function in C and not in the global, when every function the call may reach has the register
+# as a register like the rest: variables.py makes a local of its web when nothing else in it reaches another function
+# (OutRunners' player_car_move: the segment player_car_drive hands back and player_car_place_view takes). Off: such a
+# web is the global variable
+SCRATCH_HANDED = False
+# True: the scratch context registers' masks (signatures.SCRATCH_CONTEXT: what is live where a boundary function
+# ends) are proved, not taken: from nothing live there, what the boundary functions and the interrupt handlers need
+# where they start, and what is read after a call through a slot, grows until it stays the same (context_masks.py),
+# and that must be the masks, bit for bit, or the decompile stops. Off: the masks are the profile's word
+SCRATCH_MASKS_PROVED = False
+# True: in a function where a scratch context register is the global variable, a write of only the parts of it no
+# boundary function's end keeps (outside signatures.SCRATCH_CONTEXT's mask, the low half of OutRunners' R12: needs
+# SCRATCH_MASKS_PROVED), "R = (R & keep) | value" or "R &= keep", is a local of its own, and the global variable keeps
+# the rest as it was, when nothing outside the function reads what it writes and the function reads nothing else of
+# it (variables.py: sunset_fade_start's palette offset). Off: the global variable, the rest kept in C
+SCRATCH_LOW_PARTS = False
+# the structures of the state's records in arrays (a queue, a ring) with one ROM field each, "STRUCT.MEMBER" in
+# ROM_FIELDS: the host part is an array for each of the state's, and a record of one by its number is its address in
+# the C (&screen->unpack_queue[unpack_write_place]). The link may lead to the program ROM's data or to the state. Its
+# bytes are the original's at all times: the C stores it through a generated host_set_STRUCT(record, link), which
+# writes them too, so the projection leaves them alone, and only its way back makes the pointers (none where no
+# pointer stands for what they hold). A record outside the arrays (a number past their end) has no host part: its
+# link is made from its bytes when it is read. Empty: none, such an array is refused
+ROM_QUEUES = frozenset()
+# those of ROM_QUEUES whose code lets one record more in, past the array's end: there its bytes are those of the fields
+# after the array, each written and read by its own name. Empty: none
+ROM_QUEUES_PAST = frozenset()
+# "STRUCT.MEMBER", a ROM field of one of ROM_QUEUES -> (the number's name, its bits): the bits above the link that its
+# place holds too, a number beside the pointer in the host part (OutRunners' palette_uploads:
+# host_of(upload)->colour_record and host_of(upload)->list_flag, bit 31; host_set_palette_upload(record, link, bits)).
+# Empty: none
+ROM_FLAGS = {}
+# a structure of the program ROM's symbols.txt declares for a link that may lead to several kinds -> those kinds:
+# const void * in the C, which takes and gives a pointer to any of them. Empty: none
+ROM_ANY = {}
+# function -> (R, N): the function, which calls nothing, takes in R, a register the whole program shares, something
+# that is not what R holds everywhere else, which each caller puts there just before: in the C it is a parameter of its
+# own, register N's, which neither the function nor its callers use (OutRunners' network_check_blink_text(wait_text),
+# not current_object = pointer_to(wait_text_ADDRESS)). R keeps what it held, where the original leaves what the
+# function made of it, so this is only for an R the program sets again before it reads it, which is the profile's word.
+# Empty: none
+CONTEXT_PARAMETERS = {}
+# (function, kind): where a register of the function's that held a number, or a pointer to another kind, gets a pointer
+# to a record (or to values) of the kind, the program ROM's, the pointer is a variable of its own (OutRunners'
+# attract_lamps_update: the step's number, then &attract_lamp_steps[number]). Empty: none
+ROM_OWN_POINTERS = frozenset()
+# (function, kind): a temporary of the function's (a value an instruction works out once) that is a pointer the C keeps
+# to a record, or to values, of the kind, the program ROM's, is that pointer (goal_actor_run's exchange of its script's
+# two places). Empty: none
+ROM_TEMPS = frozenset()
+# (function, R): a temporary the function puts in R, a scratch register the whole program shares, and reads back from it
+# in the same block, with nothing that writes R between: the C reads the temporary (OutRunners' unpack_tile_pages:
+# page_list = next_entry). Empty: none
+SCRATCH_KEPT = frozenset()
+# function -> (R, N, ((first, after), ...)): the walks the function does in R, a scratch register the whole program shares
+# (SCRATCH_CONTEXT), from the instruction at 'first' up to the one at 'after', where a block starts that each way out of
+# the walk goes to: in the C the walk is in register N, which the function does not use, a variable of its own, and at
+# 'after' R gets what the original leaves in it. Nothing else may come into the walk, which calls nothing (OutRunners'
+# road_tiles_change_update, which goes through its data's bytes in R12). Empty: none
+SCRATCH_WALKS = {}
+# (function, R) -> NAME: the function's parameter in R, a pointer to bytes (an elements kind of one byte, its param line's)
+# it reads one at a time whatever they are, is const void *NAME in the signature, which any pointer goes into as it is
+# (OutRunners' crc16: crc16(signature_text, 48), crc16(settings, length)); the function's own variable is the pointer to
+# the bytes. A call that gives it anything but a pointer of its own (a number) stops the decompile. Where they
+# are the state's, they are the host's bytes, as a byte read by its address gives them. Empty: none
+ANY_PARAMETERS = {}
+# function -> (address, N): the instruction there reads out of a table, by an index in a register, the code address
+# that the function jumps to (or calls), in that block or a later one. In the C register N, which the function does not use, holds
+# the index, the table is read by it where the jump is, and the first register keeps what it held before, where the
+# original leaves the address (jump_indexes.py; OutRunners' draw_object, init_screen). That no caller reads the address in it after
+# a way out between the two is the profile's word. Empty: none
+JUMP_INDEXES = {}
+# function -> (address, read, R, N, KIND): the instruction at 'address' sets R to a table of the program's data that
+# starts a page (its low half is 0), where R walks halfwords that are KIND's of the board's on the function's other
+# way; nothing but R's low half moves in the table. In the C R is the bytes into the table there, from 0, and N, a
+# number above the processor's registers, is the pointer that the instruction at 'read' and the ones after it read
+# through, made there of the table by its name or of the other place (table_places.py; OutRunners' road rows, where
+# each item's sprite was the frame before, or the blank places). That the walk stays in the table, and that no
+# other place R holds there is below 10000, is the profile's word. Empty: none
+TABLE_PLACES = {}
+# an elements kind of the program ROM's -> one of the board's memories', with values as its: a parameter that points at
+# the first is also given places of those memories, constant ones, with the second's macro (OutRunners' bookkeeping_copy:
+# bookkeeping_defaults, or BOOKKEEPING_HALFWORDS(source)), and a string move from it takes its values (copy_table:
+# rom_copies.py, with ROM_COPIES). That they are not changed by the move itself is the profile's word. Empty: none
+BOARD_KIN = {}
+# a pointer a call takes to a record of the program's data that can only be a place of the game's state (a record
+# that a register the program shares points at, and a constant: state_places.py) is made with pointer_to(), not
+# with rom_pointer(), which looks for the program's data first (OutRunners' texts in the objects). Off: rom_pointer()
+STATE_PLACES = False
+# the functions whose halfwords read as two bytes are put together with no cast (text[0] | (text[1] << 8u)): a byte
+# moved up by 8 bits is an int that holds it, and the C's own rules make the rest of the expression unsigned where the
+# function has it in one. Empty: none
+BYTE_PAIRS = frozenset()
+# the objects' ROM fields ("object.FAMILY.MEMBER", of ROM_FIELDS) whose place holds a link to another kind at other
+# times, by another name (symbols.txt's alias line): "object.FAMILY.NAME" -> (the ROM field, what says the place holds
+# NAME's link: "state", the numbers of the object's state, or "handler", the names of the functions its handler is).
+# Only the object's bytes say it, so its host part is worked out from them alone, as any other ROM field's
+# (OutRunners' flashing_scenery: the spawner's record in state 0, then the palettes it cycles through). The C has the
+# two pointers in one slot, each by its name: a read or a store takes the one whose kind the code wants or gives, and
+# stops the decompile where it is neither. The projection leaves the bytes as they are where the slot has no pointer
+# (a place no such link is in: they stay what the code wrote), so the C may not store NULL there. Empty: none
+ROM_ALIASES = {}
+# "KIND.MEMBER" (a 32-bit member of a kind of ROM_LINK_RECORDS, beside its record's one function member): the name of
+# the pointer the loader makes of it, the link as the objects of the function's family keep it at that place of theirs
+# when they start (object_link, in the projection: a native record or the program's data in place; none where they
+# keep none there, or the number is no link). With the member's own name the pointer takes its place; with another the
+# number stays beside it (OutRunners' road object stream: most often the object's record, for one handler a number),
+# and where the code stores the member into an object the C stores both, the number in its bytes and the pointer in
+# the slot of its host part (host_of(object)->parameter). One place of struct object in a game. Empty: none
+ROM_OBJECT_LINKS = {}
+# the code stores the links of ROM_OBJECT_LINKS at several places of struct object, each member's at one (OutRunners'
+# parameter, and list_data for the lists of objects: host_of(object)->list_data = pair->data): its descriptor says
+# which, the last thing in it, and the loader gives it to object_link(function, place, address). A member whose
+# pointer is alone, with no number beside it, may go into an object whatever its family is: the profile's word that
+# each function beside one keeps a link there (a number would be lost). Off: one place, object_link(function, address)
+ROM_OBJECT_PLACES = False
+# the elements kinds (signed values of the program ROM's; or a record of one link, of ROM_LINK_MIXED, which is that
+# number where it is no link, and none of them 0) of which a negative value is how many bytes back, from right
+# after it, the walk of the list goes on, always whole values (OutRunners' flashing_scenery_palettes): where the code
+# adds such a value to the pointer it read it through, and the one test on the way says it is negative, the C moves the
+# pointer by values (palettes -= (0u - element) / 2u), not through its address. Empty: none
+ROM_BACK_LISTS = frozenset()
+# a switch (or a call) on a code address read out of a jump table by an index goes on the index, not on the
+# addresses, in two more cases than without it: the call's table is read in its block (OutRunners' road object
+# stream's command), or the switch's or the call's table is read in the block before, with nothing between that
+# writes memory or the registers the index reads (draw_object's draw mode). Off: those are on the addresses. The
+# sound program's (game_profile's SOUND_INDEX_SWITCHES): its tables of 16-bit code addresses, read by its table
+# reader, which the JP (HL) after it jumps through (z80/links.inline_reads: playlist_command's command)
+INDEX_SWITCHES = False
 # the program ROM's tables that hold only code: a named table of 32-bit elements with a count, every word the
 # entry of a function the state's code fields may hold. The C keeps them as arrays of the functions'
 # numbers (enum game_function) in table.c, not as tables the assets supply. Needs CODE_FIELDS. False: off
@@ -305,6 +859,37 @@ def small(index):
     return False
 
 
+
+def below_pairs(above, size, under):
+    """[(block above, block below)] of STATE_BLOCKS' members for a structure 'above' with 'under' 'size' bytes below
+    it (pointers.BELOW); None where a block of it has no block of one record of 'under' there."""
+    blocks = {address: (member, struct, count) for address, member, struct, count in STATE_BLOCKS}
+    pairs = []
+    for address, member, struct, count in STATE_BLOCKS:
+        if struct != above:
+            continue
+        found = blocks.get(address - size)
+        if count != 1 or found is None or found[1] != under or found[2] != 1:
+            return None
+        pairs.append((member, found[0]))
+    return pairs or None
+
+
+def below_functions():
+    """ram.h's UNDER_of(above) for each pair of pointers.BELOW (STATE_BELOW): the block below the block the pointer
+    points at; board_outside for any other place."""
+    if not STATE_BELOW:
+        return []
+    lines = []
+    for above, (size, under) in sorted(pointers.BELOW.items()):
+        pairs = below_pairs(above, size, under)
+        lines += ["", f"/* the struct {under} below a struct {above} of the state's, 0x{size:X} bytes below it */",
+                  f"static inline struct {under} *{under}_of(const struct {above} *{above})", "{"]
+        for member, below in pairs:
+            lines += [f"\tif ({above} == &{STATE}->{member})", f"\t\treturn &{STATE}->{below};"]
+        lines += [f"\tboard_outside(address_of({above}));", "}"]
+    return lines
+
 class Item:
     def __init__(self, address, name, bits, signed=False):
         self.address = address
@@ -316,14 +901,112 @@ class Item:
         self.unnamed = False  # a name the decompiler made up for an address symbols.txt names nothing at
         self.state = False    # a variable of the game's state, a field of STATE's structure
         self.host = False     # ... kept in the host's memory, a field of HOST's structure
+        self.area = None      # a variable of a memory of the board: the pointer to its area (BOARD_AREAS)
 
     @property
     def c(self):
-        """The item as the C names it: a variable of the game's state as its field (game->frame_count),
-        anything else by its name."""
+        """The item as the C names it: a variable of the game's state as its field (game->frame_count), one of
+        an area of the board as the area's (video->video_control), anything else by its name."""
         if self.host:
             return f"{HOST}->{self.name}"
+        if self.area is not None:
+            return f"{self.area}->{self.name}"
         return f"{STATE}->{self.name}" if self.state else self.name
+
+
+# {address: where its data ends} of the data labels (data_names) whose end is known; what the code reads inside one
+# is a place in it (Memory.within), with no made up name of its own. None: of none
+LABEL_ENDS = None
+
+
+def item_members(items, blocks, end):
+    """(address, size, declaration, name) of variables at their places in a structure of memory: an array the
+    code indexes with no count of its own runs as far as the next name, or the end of the block it is in, or
+    'end'."""
+    starts = sorted({block[0] for block in blocks} | {item.address for item in items})
+    members = []
+    for item in items:
+        kind = TYPES[item.bits][1:] if item.signed else TYPES[item.bits]
+        count = item.count
+        if item.indexed and count is None:
+            limit = next((address for address in starts if address > item.address), end)
+            for address, size, _, _ in blocks:
+                if address <= item.address < address + size:
+                    limit = min(limit, address + size)
+            count = max((limit - item.address) // (item.bits // 8), 1)
+        members.append((item.address, item.bits // 8 * (count if item.indexed else 1),
+                        f"{kind} {item.name}" + (f"[0x{count:X}]" if item.indexed else "") + ";", item.name))
+    return members
+
+
+def laid_out(struct, start, end, members):
+    """The C lines of a packed structure 'struct' of the memory from 'start' to 'end' with its 'members' at their
+    places, (address, size, declaration, name): the ones that share bytes in a union, each at its place in it,
+    and padding between."""
+    clusters = []    # [first, end, members]: places that share bytes
+    for member in sorted(members, key=lambda member: (member[0], -member[1])):
+        if clusters and member[0] < clusters[-1][1]:
+            clusters[-1][1] = max(clusters[-1][1], member[0] + member[1])
+            clusters[-1][2].append(member)
+        else:
+            clusters.append([member[0], member[0] + member[1], [member]])
+    lines = ["#pragma pack(push, 1)", f"struct {struct}", "{"]
+    position = start
+    for first, last, found in clusters:
+        if first > position:
+            lines.append(f"\tuint8_t pad_{position:0{ADDRESS_DIGITS}X}[0x{first - position:X}];")
+        if len(found) == 1:
+            lines.append("\t" + found[0][2])
+        else:
+            # the union's ways of reading those bytes: each the places that follow one another without
+            # sharing any (an array, and beside it the names of its bytes one after another)
+            ways = []
+            for member in found:
+                way = next((way for way in ways if member[0] >= way[-1][0] + way[-1][1]), None)
+                if way is None:
+                    ways.append([member])
+                else:
+                    way.append(member)
+            lines += ["\tunion", "\t{"]
+            for way in ways:
+                if len(way) == 1 and way[0][0] == first:
+                    lines.append("\t\t" + way[0][2])
+                    continue
+                lines += ["\t\tstruct", "\t\t{"]
+                place = first
+                for address, size, declaration, name in way:
+                    if address > place:
+                        lines.append(f"\t\t\tuint8_t pad_to_{name}[0x{address - place:X}];")
+                    lines.append("\t\t\t" + declaration)
+                    place = address + size
+                lines.append("\t\t};")
+            lines.append("\t};")
+        position = last
+    if position < end:
+        lines.append(f"\tuint8_t pad_{position:0{ADDRESS_DIGITS}X}[0x{end - position:X}];")
+    return lines + ["};", "#pragma pack(pop)"]
+
+
+def byte_lanes(members, items):
+    """'members' (item_members()) of a memory that keeps 16-bit words in the host's order with each byte variable
+    made one of the two of its word: BYTE_LANES(even, odd) puts them in the order of the host's lanes."""
+    widths = {item.name: item for item in items}
+    words = {}
+    kept = []
+    for member in members:
+        item = widths[member[3]]
+        if item.bits != 8:
+            kept.append(member)
+            continue
+        if item.indexed:
+            raise SystemExit(f"BOARD_AREAS: {item.name} is an array of bytes in a memory of 16-bit words")
+        words.setdefault(member[0] & ~1, {})[member[0] & 1] = member
+    for word, pair in sorted(words.items()):
+        halves = [pair[lane][2] if lane in pair else f"uint8_t pad_{word + lane:0{ADDRESS_DIGITS}X};"
+                  for lane in (0, 1)]
+        name = "_".join(pair[lane][3] for lane in sorted(pair))
+        kept.append((word, 2, f"BYTE_LANES({halves[0]}, {halves[1]})", name))
+    return kept
 
 
 class Memory:
@@ -333,6 +1016,8 @@ class Memory:
         name the tables that start there; 'own': {family: accesses} of the reads and writes a family of
         functions makes of work RAM it names its own way (scoped global): an indexed one makes the family's
         variable an array, and leaves alone the variable the rest of the program knows there."""
+        self.within = {}      # address of a read inside a table (LABEL_ENDS) -> the table's address
+        self.label_ends = dict(LABEL_ENDS or {})
         self.variables = {}
         self.layouts = layouts
         self.tables = {}
@@ -399,22 +1084,36 @@ class Memory:
                 continue
             if where is None or (where == "hardware" and parts is not None):
                 continue
-            if where == "variables" and self.layouts is not None and self._in_block_field(value, bits):
+            if where in ("variables", "hardware") and self.layouts is not None and self._in_block_field(value, bits):
                 continue
+            if where == "hardware" and array_value(value) is not None:
+                continue    # (a value of an array of the board's areas: the array's)
             widths[where].setdefault(value, Counter())[bits] += 1
             if parts is not None:
                 indexed.add(value)
         self.add_unnamed(self.variables, widths["variables"], lambda address: f"unk_{address:0{ADDRESS_DIGITS}X}")
         data_names = data_names or {}
         self.add_unnamed(self.tables, widths["tables"],
-                         lambda address: data_names.get(address, f"rom_{address:0{ADDRESS_DIGITS}X}"))
+                         lambda address: data_names.get(address, f"rom_{address:0{ADDRESS_DIGITS}X}"),
+                         lambda address, counts: self.add_within(address, counts, data_names))
         self.add_unnamed(self.hardware, widths["hardware"],
                          lambda address: f"{hardware_area(address)}_{address:0{ADDRESS_DIGITS}X}")
         # the board's plain memories: variables of the board, not registers
+        # (an odd address of a memory of HALF_AREAS holds no byte of it: a name there stays a register)
         self.board = {address: self.hardware.pop(address) for address in list(self.hardware)
-                      if plain_hardware(address)}
+                      if plain_hardware(address) and not (hardware_area(address) in HALF_AREAS and address & 1)}
+        # the values of an array of ARRAY_NAMES that symbols.txt names: the numbers of the array's values
+        array_names.clear()
+        for address in sorted(self.board):
+            found = array_value(address)
+            if found is not None and found[1] in ARRAY_NAMES:
+                array_names[address] = self.board.pop(address).name
         for address in board_indexed & set(self.board):
             self.board[address].indexed = True
+        for address, item in self.board.items():
+            area = BOARD_AREAS.get(hardware_area(address))
+            if area is not None:
+                item.area = area[0]
         for address in indexed:
             for items in (self.variables, self.tables):
                 if address in items:
@@ -459,10 +1158,10 @@ class Memory:
             item.host = True
 
     def _in_block_field(self, address, bits):
-        """Whether the 'bits' at a constant address inside a STATE_BLOCKS block (structure not None) are
-        named by the block's layout (_block_has_field): the block's member path names them, so Memory adds
-        no unnamed item for them."""
-        for block_addr, member, structure, count in STATE_BLOCKS:
+        """Whether the 'bits' at a constant address inside a block of STATE_BLOCKS or BOARD_BLOCKS (structure
+        not None) are named by the block's layout (_block_has_field): the block's member path names them, so
+        Memory adds no unnamed item for them."""
+        for block_addr, member, structure, count in all_blocks():
             if structure is None:
                 continue
             block_size = pointers.STRUCTS.get(structure, 0)
@@ -520,13 +1219,44 @@ class Memory:
             place += size
         return True
 
-    def add_unnamed(self, items, widths, name_of):
+    def add_unnamed(self, items, widths, name_of, add_within=None):
         for address, counts in sorted(widths.items()):
             if address in items or self.inside(items, address) is not None or self.element(items, address):
+                if add_within is not None and address not in items:
+                    self.add_element(address)
+                continue
+            if add_within is not None and add_within(address, counts):
                 continue
             bits = max(counts, key=lambda width: (counts[width], -width))
             items[address] = Item(address, name_of(address), bits)
             items[address].unnamed = True
+
+    def add_within(self, address, counts, data_names):
+        """True if 'address', which would get a made up name, is inside the data of a label of 'data_names', before
+        its end (label_ends). Then it is a place in the label's table, which is made here, as wide as most of the
+        reads ('counts'), if nothing reads it at its start. Only where a read starts counts: how far it goes is for
+        what reads it by its name to prove (an index can take it past the end too)."""
+        start = max((label for label in self.label_ends if label <= address), default=None)
+        if address in data_names or start not in data_names or address >= self.label_ends[start]:
+            return False
+        if start not in self.tables:
+            item = self.tables[start] = Item(start, data_names[start], max(counts, key=lambda width: (counts[width], -width)))
+            item.unnamed = item.indexed = True
+        self.within[address] = start
+        return True
+
+    def add_element(self, address):
+        """Notes an address read inside a table with a number of elements, with LABEL_ENDS: it is written as a place
+        in it (place_within) where it is read by its address. What reads it by its name is as without this."""
+        found = self.element(self.tables, address) if LABEL_ENDS is not None else None
+        if found is not None:
+            self.within[address] = found[0].address
+
+    def place_within(self, address):
+        """(table, how many bytes into it) for an address read inside a label's data or inside a table with a number
+        of elements (within), or None."""
+        item = self.tables.get(self.within.get(address))
+        return (item, address - item.address) if item is not None else None
 
     def drop_unread(self, texts):
         """Forgets the variables and tables with a made-up name (unk_208001, rom_000001) that none of the C
@@ -541,14 +1271,15 @@ class Memory:
                             if item.unnamed and item.name not in words and f"{item.name}_ADDRESS" not in words]:
                 del items[address]
 
-    @staticmethod
-    def element(items, address):
+    def element(self, items, address):
         """(array, element number, byte into it) when 'address' falls in an array symbols.txt gives the number
-        of elements of (var NAME[COUNT]), past its first element's start; or None."""
+        of elements of (var NAME[COUNT]), past its first element's start, or is read inside a label's data
+        (place_within: a table that may have no number of elements); or None."""
         for item in items.values():
             if item.count is not None and item.address < address < item.address + item.count * (item.bits // 8):
                 return (item,) + divmod(address - item.address, item.bits // 8)
-        return None
+        place = self.place_within(address) if items is self.tables else None
+        return None if place is None else (place[0],) + divmod(place[1], place[0].bits // 8)
 
     @staticmethod
     def inside(items, address):
@@ -573,11 +1304,20 @@ class Memory:
         if outer is not None:
             return cprint.part(bits, outer.c, address - outer.address, outer.bits, outer.signed)
         found = self.element(items, address)
+        if found is not None and found[0].count is None:
+            return self.read_within(address, bits)
         if found is not None:
             array, number, byte = found
             name = f"{array.c}[{number}]"
             return name if byte == 0 and bits == array.bits else cprint.part(bits, name, byte, array.bits, array.signed)
         return None
+
+    def read_within(self, address, bits, index=None):
+        """The C for a read of 'bits' at a place in a label's data (place_within), and the text 'index' more bytes:
+        by the bytes from the table's start (its elements may not start there, and nothing says how many it has)."""
+        item, offset = self.place_within(address)
+        offset = f"0x{offset:X}u" + (f" + {added(index)}" if index is not None else "")
+        return f"TABLE{bits}({item.name}, {offset})" if LOADED_TABLES else f"{ROM_MACRO}{bits}({item.name}_ADDRESS + {offset})"
 
     def access(self, address, bits, index_text, indexed=False, signed_text=None):
         """C for an access of 'bits' at 'address' (an IR expression): (text, signed, is RAM) or None. The
@@ -631,11 +1371,13 @@ class Memory:
         if base == VARIABLES and isinstance(loaded, ir.Load):
             # R25 plus an offset the code reads from a table (direction_to_player_offsets): the variable
             # that many bytes into the variables
-            return f"RAM{bits}(GAME_VARIABLES + {index_text(rest)})", False, True
+            return f"RAM{bits}(GAME_VARIABLES + {added(index_text(rest))})", False, True
         if centered and (base in items or self.element(items, base) is None):
             return None    # (a signed number only from an element past an array's first, below)
         if base not in items:
             found = self.element(items, base)
+            if found is not None and found[0].count is None:
+                return None if centered else (self.read_within(base, bits, index_text(rest)), False, False)
             following = items.get(base + bits // 8)
             if found is None and following is not None and following.bits == bits and index is not None:
                 # one element before an array, where the code counts from 1 (car_numbers[players_left - 1])
@@ -648,23 +1390,23 @@ class Memory:
             array, number, byte = found
             if byte == 0 and index is not None and array.bits == bits:
                 text = (signed_text or index_text)(index) if centered else index_text(index)
-                return f"{array.c}[{number} + {text}]", array.signed, lvalue
+                return f"{array.c}[{number} + {added(text)}]", array.signed, lvalue
             if centered:
                 return None
             narrow = element_index(rest, array.bits) if byte == 0 and array.bits < bits and lvalue else None
             if narrow is not None:
                 # several elements at once, as the original's one wider access (AS32(video_registers[32 +
                 # index * 2u]): two halfword registers cleared together)
-                return (cprint.part(bits, f"{array.c}[{number} + {index_text(narrow)}]", 0, array.bits, array.signed),
+                return (cprint.part(bits, f"{array.c}[{number} + {added(index_text(narrow))}]", 0, array.bits, array.signed),
                         False, lvalue)
             if LOADED_TABLES and not lvalue:
-                return f"TABLE{bits}({array.name}, 0x{base - array.address:X}u + {index_text(rest)})", False, False
+                return f"TABLE{bits}({array.name}, 0x{base - array.address:X}u + {added(index_text(rest))})", False, False
             macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
-            return f"{macro}({array.name}_ADDRESS + 0x{base - array.address:X}u + {index_text(rest)})", False, lvalue
+            return f"{macro}({array.name}_ADDRESS + 0x{base - array.address:X}u + {added(index_text(rest))})", False, lvalue
         item = items[base]
         if base == VARIABLES:
             macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
-            return f"{macro}(GAME_VARIABLES + {index_text(rest)})", False, lvalue
+            return f"{macro}(GAME_VARIABLES + {added(index_text(rest))})", False, lvalue
         if index is not None and item.bits == bits:
             return f"{item.c}[{index_text(index)}]", item.signed, lvalue
         narrow = element_index(rest, item.bits) if item.bits < bits and lvalue else None
@@ -677,14 +1419,15 @@ class Memory:
             return f"TABLE{bits}({item.name}, {index_text(rest)})", False, False
         macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
         start = "GAME_VARIABLES" if base == VARIABLES else f"{item.name}_ADDRESS"
-        return f"{macro}({start} + {index_text(rest)})", False, lvalue
+        return f"{macro}({start} + {added(index_text(rest))})", False, lvalue
 
     def register(self, value):
         """Name of a hardware register at 'value' (NAME_ADDRESS for a variable of the board's plain
         memories), or None."""
         item = self.hardware.get(value)
         if item is not None:
-            return item.name
+            # (by its number, DEVICE_NUMBERS: its address as the code works places out from it)
+            return f"{DEVICE_ADDRESS}({item.name})" if DEVICE_NUMBERS else item.name
         item = self.board.get(value)
         return f"{item.name}_ADDRESS" if item is not None else None
 
@@ -692,6 +1435,23 @@ class Memory:
         """Name of the register of a device at 'value' (none of the plain memories'), or None."""
         item = self.hardware.get(value)
         return item.name if item is not None else None
+
+    def device_windows(self):
+        """projection.c's lines for DEVICE_PLACES: where each device of the board is on its bus, and how many bytes."""
+        lines = [f"/* where each device of the board is on its bus and how many bytes it has, by its number (enum",
+                 f"   {DEVICE_PLACE_ENUM}): the only place it is */",
+                 f"const uint32_t {DEVICE_WINDOWS}[{DEVICE_PLACE_ENUM.upper()}_COUNT][2] =", "{", "\t{0, 0},"]
+        lines += [f"\t{{0x{start:0{ADDRESS_DIGITS}X}u, 0x{size:X}u}},    /* {name} */" for start, size, name in DEVICES]
+        return lines + ["};", f"const uint32_t {DEVICE_WINDOWS}_count = {DEVICE_PLACE_ENUM.upper()}_COUNT;", ""]
+
+    def device_table(self):
+        """projection.c's lines for DEVICE_NUMBERS: the address of each register of the board, by its number."""
+        lines = [f"/* where each register of the board is on its bus, by its number (enum {DEVICE_ENUM}): the only",
+                 "   place its address is */",
+                 f"const uint32_t {DEVICE_TABLE}[{DEVICE_ENUM.upper()}_COUNT] =", "{", "\t0,"]
+        lines += [f"\t0x{address:0{ADDRESS_DIGITS}X}u,    /* {item.name} */"
+                  for address, item in sorted(self.hardware.items())]
+        return lines + ["};", ""]
 
     # ---- the header ----
 
@@ -720,7 +1480,25 @@ class Memory:
                 continue    # (a table of code is C data of function numbers: table.c)
             lines += self.declare(item, ROM_MACRO, ROM_FUNCTION)
         lines += [""] + NOTES["hardware"]
-        for address, item in sorted(self.hardware.items()):
+        if DEVICE_NUMBERS:
+            # (by number: the address of each is projection.c's, board_register_addresses)
+            unnamed = [item.name for item in self.hardware.values() if item.unnamed]
+            if unnamed:
+                raise SystemExit("DEVICE_NUMBERS: registers of the board with no name in symbols.txt: "
+                                 + ", ".join(sorted(unnamed)))
+            lines += [f"enum {DEVICE_ENUM}", "{", f"\t{DEVICE_NONE},"]
+            lines += [f"\t{item.name}," for _address, item in sorted(self.hardware.items())]
+            lines += [f"\t{DEVICE_ENUM.upper()}_COUNT", "};"]
+        if DEVICE_PLACES and DEVICES:
+            # (the devices by their numbers, a place in one DEVICE_PLACE(DEVICE, offset): where each is, projection.c's)
+            lines += ["",
+                      "/* the board's devices by their numbers: a place in one is DEVICE_PLACE(DEVICE, offset), read and",
+                      "   written through device_read8_at(place)...; where each is on the bus is projection.c's",
+                      f"   ({DEVICE_WINDOWS}), the only place it is */",
+                      f"enum {DEVICE_PLACE_ENUM}", "{", f"\t{DEVICE_PLACE_NONE},"]
+            lines += [f"\t{name}," for _start, _size, name in DEVICES]
+            lines += [f"\t{DEVICE_PLACE_ENUM.upper()}_COUNT", "};"]
+        for address, item in sorted(self.hardware.items()) if not DEVICE_NUMBERS else ():
             lines.append(f"#define {item.name} 0x{address:0{ADDRESS_DIGITS}X}u")
         if self.board:
             lines += [""] + NOTES.get("board", ["/* the board's plain memories, by name */"])
@@ -736,9 +1514,15 @@ class Memory:
         if item.signed:
             kind = kind[1:]
         constness = "const " if macro == ROM_MACRO else ""
+        if macro == ROM_MACRO and item.name in pointers.LINK_TABLES:
+            pointed = pointers.LINK_TABLES[item.name] + "const *"    # (an array of the loader's pointers)
+            cast = f"({pointed}){item.name}_data"
+            return [f"#define {item.name}_ADDRESS 0x{item.address:0{ADDRESS_DIGITS}X}u",
+                    f"extern const void *{item.name}_data;",
+                    f"#define {item.name} " + (f"({cast})" if item.indexed else f"(*{cast})")]
         lines = [f"#define {item.name}_ADDRESS 0x{item.address:0{ADDRESS_DIGITS}X}u"]
-        if item.state:
-            return lines    # (a field of the game's state: state_declaration())
+        if item.state or item.area is not None:
+            return lines    # (a field of the game's state or of an area of the board: state_declaration(), areas())
         if macro == ROM_MACRO and LOADED_TABLES:
             lines.append(f"extern const void *{item.name}_data;")
             if item.indexed:
@@ -771,70 +1555,81 @@ class Memory:
             else:
                 blocks.append((address, pointers.STRUCTS[struct] * count,
                                f"struct {struct} {member}" + (f"[{count}]" if count > 1 else "") + ";", member))
-        items = self.state_items()
-        starts = sorted({block[0] for block in blocks} | {item.address for item in items})
-        members = list(blocks)
-        for item in items:
-            kind = TYPES[item.bits][1:] if item.signed else TYPES[item.bits]
-            count = item.count
-            if item.indexed and count is None:
-                limit = next((address for address in starts if address > item.address), end)
-                for address, size, _, _ in blocks:
-                    if address <= item.address < address + size:
-                        limit = min(limit, address + size)
-                count = max((limit - item.address) // (item.bits // 8), 1)
-            members.append((item.address, item.bits // 8 * (count if item.indexed else 1),
-                            f"{kind} {item.name}" + (f"[0x{count:X}]" if item.indexed else "") + ";", item.name))
+        members = list(blocks) + item_members(self.state_items(), blocks, end)
         names = [member[3] for member in members]
         if len(set(names)) != len(names):
             raise SystemExit("the game's state has two places of one name: " +
                              ", ".join(sorted({name for name in names if names.count(name) > 1})))
-        clusters = []    # [first, end, members]: places that share bytes
-        for member in sorted(members, key=lambda member: (member[0], -member[1])):
-            if clusters and member[0] < clusters[-1][1]:
-                clusters[-1][1] = max(clusters[-1][1], member[0] + member[1])
-                clusters[-1][2].append(member)
-            else:
-                clusters.append([member[0], member[0] + member[1], [member]])
-        lines = ["#pragma pack(push, 1)", f"struct {STATE}", "{"]
-        position = start
-        for first, last, found in clusters:
-            if first > position:
-                lines.append(f"\tuint8_t pad_{position:0{ADDRESS_DIGITS}X}[0x{first - position:X}];")
-            if len(found) == 1:
-                lines.append("\t" + found[0][2])
-            else:
-                # the union's ways of reading those bytes: each the places that follow one another without
-                # sharing any (an array, and beside it the names of its bytes one after another)
-                ways = []
-                for member in found:
-                    way = next((way for way in ways if member[0] >= way[-1][0] + way[-1][1]), None)
-                    if way is None:
-                        ways.append([member])
-                    else:
-                        way.append(member)
-                lines += ["\tunion", "\t{"]
-                for way in ways:
-                    if len(way) == 1 and way[0][0] == first:
-                        lines.append("\t\t" + way[0][2])
-                        continue
-                    lines += ["\t\tstruct", "\t\t{"]
-                    place = first
-                    for address, size, declaration, name in way:
-                        if address > place:
-                            lines.append(f"\t\t\tuint8_t pad_to_{name}[0x{address - place:X}];")
-                        lines.append("\t\t\t" + declaration)
-                        place = address + size
-                    lines.append("\t\t};")
-                lines.append("\t};")
-            position = last
-        if position < end:
-            lines.append(f"\tuint8_t pad_{position:0{ADDRESS_DIGITS}X}[0x{end - position:X}];")
-        lines += ["};", "#pragma pack(pop)",
-                  f"_Static_assert(sizeof(struct {STATE}) == 0x{end - start:X}, \"struct {STATE} is the work RAM\");"]
+        lines = laid_out(STATE, start, end, members)
+        lines += [f"_Static_assert(sizeof(struct {STATE}) == 0x{end - start:X}, \"struct {STATE} is {STATE_MEMORY}\");"]
         lines += [f"_Static_assert(offsetof(struct {STATE}, {member}) == 0x{address - start:X}, "
-                  f"\"{member} at its place in the work RAM\");" for address, _, _, member in blocks]
-        return lines + [f"extern struct {STATE} *{STATE};"]
+                  f"\"{member} at its place in {STATE_MEMORY}\");" for address, _, _, member in blocks]
+        return lines + [f"extern struct {STATE} *{STATE};"] + below_functions()
+
+    def area_declarations(self):
+        """C lines for the areas of the board's plain memories (BOARD_AREAS): for each, a structure that is the
+        memory, its variables at their places as in state_declaration(), and its pointer. In a memory that keeps
+        16-bit words in the host's order (LANE_AREAS) a byte is one of the two of its word, at its lane."""
+        lines = []
+        for area, (pointer, struct, _storage) in sorted(BOARD_AREAS.items(), key=lambda pair: pair[1][0]):
+            start, end = next((start, end) for start, end, name in HARDWARE if name == area)
+            items = sorted((item for item in self.board.values() if item.area == pointer),
+                           key=lambda item: item.address)
+            blocks = []
+            for address, member, block_struct, count in BOARD_BLOCKS:
+                if hardware_area(address) != area:
+                    continue
+                if block_struct in pointers.ELEMENTS:
+                    # (an array of plain values: of 16 bits in a memory of lanes, which decompile.py checks)
+                    size = element_bytes(block_struct)
+                    inside = sorted(item.name for item in items if address <= item.address < address + size * count)
+                    if inside:
+                        raise SystemExit(f"BOARD_BLOCKS: the array {member} has names of symbols.txt inside it: " +
+                                         ", ".join(inside))
+                    named = sorted((place, name) for place, name in array_names.items()
+                                   if address <= place < address + size * count)
+                    if named:
+                        # (the values symbols.txt names: their numbers, which the C indexes the array by)
+                        lines += [f"enum {struct}_{member} {{"] + \
+                            [f"\t{name} = 0x{(place - address) // size:X}," for place, name in named] + ["};", ""]
+                    ctype = pointers.element_ctype(block_struct, self.layouts.TYPES)
+                    blocks.append((address, size * count, f"{ctype} {member}[0x{count:X}];", member))
+                    continue
+                if area in LANE_AREAS:
+                    # (a structure's bytes there would each sit at its lane: none yet)
+                    raise SystemExit(f"BOARD_BLOCKS: {member} is in a memory of 16-bit words in the host's order "
+                                     f"(LANE_AREAS)")
+                blocks.append((address, pointers.STRUCTS[block_struct] * count,
+                               f"struct {block_struct} {member}" + (f"[{count}]" if count > 1 else "") + ";", member))
+            if area in HALF_AREAS:
+                # (a byte for each halfword of address: the arrays of bytes there are all it keeps, each laid out at
+                # half its offset, its bytes as many as its values)
+                if items:
+                    raise SystemExit(f"HALF_AREAS: {', '.join(item.name for item in items)} of {pointer} outside its "
+                                     "arrays of bytes (BOARD_BLOCKS)")
+                blocks = [(start + (address - start) // 2, size // 2, text, member)
+                          for address, size, text, member in blocks]
+                end = start + (end - start) // 2
+            members = item_members(items, blocks, end)
+            if area in LANE_AREAS:
+                members = byte_lanes(members, items)
+            members = blocks + members
+            names = [member[3] for member in members]
+            if len(set(names)) != len(names):
+                raise SystemExit(f"BOARD_AREAS: the area {pointer} has two places of one name: " +
+                                 ", ".join(sorted({name for name in names if names.count(name) > 1})))
+            lines += laid_out(struct, start, end, members)
+            lines += [f"_Static_assert(sizeof(struct {struct}) == 0x{end - start:X}, "
+                      f"\"struct {struct} is the board's memory\");"]
+            lines += [f"_Static_assert(offsetof(struct {struct}, {member}) == 0x{address - start:X}, "
+                      f"\"{member} at its place in the board's memory\");" for address, _, _, member in blocks]
+            lines += [f"extern struct {struct} *{pointer};", ""]
+        return lines[:-1]
+
+    def area_definitions(self):
+        """C lines that point each area of the board's memories (BOARD_AREAS) at the board's bytes: projection.c's."""
+        return [f"struct {struct} *{pointer} = (struct {struct} *){storage};"
+                for _area, (pointer, struct, storage) in sorted(BOARD_AREAS.items(), key=lambda pair: pair[1][0])]
 
     def host_items(self):
         return sorted((item for item in self.state_items() if item.host), key=lambda item: item.address)
@@ -888,6 +1683,7 @@ class Memory:
             return []
         found = [(address, item.name) for address, item in self.tables.items() if address not in self.code_tables]
         found += [(address, name) for address, (name, _) in pointers.RECORD_TABLES.items()]
+        found += [(address, name) for address, (name, _) in pointers.STATE_RECORDS.items()]
         return sorted(found)
 
 
@@ -900,6 +1696,175 @@ def table_registry(tables, digits, prefix="game"):
               f"const {prefix}_table {prefix}_tables[] =", "{"]
     lines += [f"\t{{ \"{name}\", 0x{address:0{digits}X}u, &{name}_data }}," for address, name in tables]
     lines += ["};", "", f"const size_t {prefix}_table_count = {len(tables)};"]
+    links = [name for _, name in tables if name in pointers.LINK_TABLES]
+    if links:
+        lines += ["", "/* those of them that hold links into the program's data, which the loader makes arrays of",
+                  "   pointers of (memory.ROM_LINK_TABLES) */",
+                  f"const void **const {prefix}_link_tables[] =", "{"]
+        lines += [f"\t&{name}_data," for name in links]
+        lines += ["};", "", f"const size_t {prefix}_link_table_count = {len(links)};"]
+    if pointers.LINK_RECORDS:
+        lines += record_kinds(links, tables, prefix)
+    places = [name for _, name in tables if name in DEVICE_FIELDS]
+    if prefix == "game" and DEVICE_FIELDS:
+        lines += ["", "/* those of them that hold the addresses of the board's devices, which the loader makes arrays of",
+                  "   their places of (memory.DEVICE_FIELDS: DEVICE_PLACE, 0 as it is) */",
+                  f"const void **const {prefix}_device_tables[] =", "{"]
+        lines += [f"\t&{name}_data," for name in places] or ["\tNULL,"]
+        lines += ["};", "", f"const size_t {prefix}_device_table_count = {len(places)};"]
+    return lines
+
+
+def record_kinds(links, tables, prefix):
+    """The C of the registry of the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS,
+    pointers.LINK_RECORDS): the kind each table of links leads to, a descriptor for each kind (its members: where
+    each lies in the V70's record and in the struct, what it is, the kind its link leads to), and the tables of
+    records of those kinds."""
+    def kind_name(kind):
+        return f"ROM_RECORD_{kind}" if kind in pointers.LINK_RECORDS else "ROM_RECORD_NONE"
+
+    lines = ["", "/* the kinds those tables lead to: the loader makes pointers to native records (game_record_kinds)",
+             "   where the kind is one, to the pieces' bytes elsewhere (ROM_RECORD_NONE) */",
+             f"const unsigned {prefix}_link_table_kinds[] =", "{"]
+    lines += [f"\t{kind_name(pointers.LINK_TABLE_KINDS.get(name))}," for name in links]
+    lines += ["};", "",
+              "/* the record kinds the loader makes native records of (memory.ROM_LINK_RECORDS): each member's place",
+              "   in the record as the V70 holds it and in the struct, what it is (a value, a link, the links after",
+              "   the record, the words after it in place), its width and count, and the kind its link leads to */"]
+    counts = {}
+    for kind, members in sorted(pointers.LINK_RECORDS.items()):
+        if kind in pointers.LINK_VARIANTS:
+            lines += variant_kind(kind, members, kind_name)
+            continue
+        rows = []
+        for name, offset, what, detail, count in members:
+            # (a list of functions: one member, the function's number, at the start of a 4-byte element)
+            place = f"offsetof(struct {kind}, {name})" if kind not in pointers.ELEMENTS else "0u"
+            if what == "function":
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_FUNCTION, 4u, 1u, ROM_RECORD_NONE }},")
+                continue
+            if what == "device":
+                # (a device's address: the loader puts its place there, DEVICE_FIELDS)
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_DEVICE, 4u, 1u, ROM_RECORD_NONE }},")
+                continue
+            if what == "records":
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_RECORDS_AFTER, 4u, 0u, {kind_name(detail)} }},")
+                continue
+            if what == "inside":
+                rows += [f"\t{{ 0x{at:02X}u, offsetof(struct {kind}, {path}), ROM_MEMBER_VALUE, {bits // 8}u, 1u, "
+                         "ROM_RECORD_NONE }," for path, at, bits in detail[1]]
+                continue
+            if what in ("closed", "word", "top", "object", "self"):
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, {special_member(members, what, detail, kind_name)}"
+                            f"{object_place(kind, offset) if what == 'object' else ''} }},")
+                continue
+            if what == "link" and count == 0:
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINKS_AFTER, 4u, 0u, {kind_name(detail)} }},")
+                number = pointers.LINK_MIXED.get((kind, name))
+                if number is not None:
+                    rows.append(f"\t{{ 0x{offset:02X}u, offsetof(struct {kind}, {number}), ROM_MEMBER_WORDS_AFTER, 4u, 0u, "
+                                "ROM_RECORD_NONE },")
+                continue
+            if what == "link" and (kind, name) in pointers.LINK_STATE:
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_STATE_LINK, 4u, 1u, ROM_RECORD_NONE }},")
+                continue
+            if what == "link":
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_LINK, 4u, {count or 1}u, {kind_name(detail)} }},")
+                if count is None and (kind, name) in pointers.LINK_MIXED:
+                    rows.append(f"\t{{ 0x{offset:02X}u, offsetof(struct {kind}, {pointers.LINK_MIXED[(kind, name)]}), "
+                                "ROM_MEMBER_VALUE, 4u, 1u, ROM_RECORD_NONE },")
+                continue
+            rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_VALUE, {detail[0] // 8}u, {count or 1}u, ROM_RECORD_NONE }},")
+        lines += [f"static const rom_record_member {kind}_members[] =", "{"] + rows + ["};", ""]
+        counts[kind] = len(rows)
+    lines += [f"const rom_record_kind {prefix}_record_kinds[ROM_RECORD_COUNT] =", "{"]
+    for kind in sorted(pointers.LINK_RECORDS):
+        count = counts.get(kind)
+        host_size = f"sizeof(struct {kind})" if kind not in pointers.ELEMENTS \
+            else f"sizeof({pointers.element_ctype(kind, pointers.Layouts.TYPES)})"
+        size = pointers.STRUCTS[kind]
+        cases = ", NULL" if pointers.LINK_VARIANTS else ""    # (the cases of a kind of records of several sizes)
+        if kind in pointers.LINK_VARIANTS:
+            size, count = pointers.LINK_VARIANTS[kind].size, len(pointers.LINK_VARIANTS[kind].head)
+            cases = f", &{kind}_variants"
+        lines.append(f"\t[ROM_RECORD_{kind}] = {{ \"{kind}\", 0x{size:X}u, {host_size}, "
+                     f"{kind}_members, {count}u{cases} }},")
+    lines += ["};", "", f"const size_t {prefix}_record_kind_count = ROM_RECORD_COUNT;"]
+    records = [(name, struct) for _address, (name, struct) in sorted(pointers.RECORD_TABLES.items())
+               if struct in pointers.LINK_RECORDS and any(name == other for _a, other in tables)]
+    lines += ["", "/* the tables of records of those kinds (table NAME KIND): the loader sets their pointers to the",
+              "   native records */"]
+    if records:
+        lines += [f"const game_record_table {prefix}_record_tables[] =", "{"]
+        lines += [f"\t{{ &{name}_data, ROM_RECORD_{struct} }}," for name, struct in records]
+        lines += ["};"]
+    else:
+        lines.append(f"const game_record_table {prefix}_record_tables[1] = {{ {{ NULL, ROM_RECORD_NONE }} }};")
+    lines += ["", f"const size_t {prefix}_record_table_count = {len(records)};"]
+    return lines
+
+
+def object_place(kind, offset):
+    """What the descriptor of the link an object takes also says: its place in struct object (ROM_OBJECT_PLACES)."""
+    return f", offsetof(struct object, {pointers.OBJECT_LINK_PLACES[(kind, offset)]})" if ROM_OBJECT_PLACES else ""
+
+
+def special_member(members, what, detail, kind_name):
+    """What record_kinds()'s C says of a member of one of the kinds of its own: what it is, its width, its count and
+    its kind (of the link an object takes, where the record's function lies)."""
+    if what == "object":
+        function = next(offset for _name, offset, other, _detail, _count in members if other == "function")
+        return f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u"
+    if what == "top":
+        return "ROM_MEMBER_TOP_BYTE, 4u, 1u, ROM_RECORD_NONE"
+    if what == "self":
+        return f"ROM_MEMBER_LINK_SELF, 2u, 1u, {kind_name(detail)}"
+    if what == "word":
+        return f"ROM_MEMBER_LINK_24, 4u, 1u, {kind_name(detail)}"
+    return f"ROM_MEMBER_LINKS_CLOSED, 4u, 0u, {kind_name(detail)}"
+
+
+def variant_kind(kind, members, kind_name):
+    """record_kinds()'s C for a kind of records of several sizes (pointers.LINK_VARIANTS): the members every record
+    has, those of each case, and the cases, each with the numbers that pick it and what follows its records."""
+    records = pointers.LINK_VARIANTS[kind]
+    described = {offset: (what, detail, count) for _name, offset, what, detail, count in members if what != "object"}
+    objects = {offset: name for name, offset, what, _detail, _count in members if what == "object"}
+
+    def rows(found):
+        lines = []
+        for member in found:
+            if member.place in objects:
+                # (the link an object takes from the member, beside its number or in its place)
+                function = next(other.offset for other in found if described.get(other.place, ("",))[0] == "function")
+                lines.append(f"\t{{ 0x{member.offset:02X}u, offsetof(struct {kind}, {objects[member.place]}), "
+                             f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u{object_place(kind, member.place)} }},")
+            if member.place not in described:
+                continue
+            what, detail, count = described[member.place]
+            width = 4 if what != "value" else detail[0] // 8
+            lines.append(f"\t{{ 0x{member.offset:02X}u, offsetof(struct {kind}, {member.name}), "
+                         f"ROM_MEMBER_{what.upper()}, {width}u, {count or 1}u, "
+                         f"{kind_name(detail) if what == 'link' else 'ROM_RECORD_NONE'} }},")
+        return lines
+    lines = [f"static const rom_record_member {kind}_members[] =", "{"] + rows(records.head) + ["};", ""]
+    cases = []
+    for case, variant in records.cases.items():
+        own = rows([member for member in records.members[case] if member.name != "next"])
+        if own:
+            lines += [f"static const rom_record_member {kind}_{case}_members[] =", "{"] + own + ["};", ""]
+        follows = "ROM_NEXT_NONE, 0u" if variant.end else \
+            f"ROM_NEXT_LINK, 0x{records.jumps[case]:02X}u" if case in records.jumps else \
+            f"ROM_NEXT_CASE, {list(records.cases).index(records.after[case])}u" if case in records.after else \
+            "ROM_NEXT_RECORD, 0u"
+        low, high = (variant.low, variant.high) if variant.after is None else (1, 0)    # (no number picks it)
+        cases.append(f"\t{{ {low}, {high}, 0x{variant.size:X}u, {follows}, "
+                     + (f"{kind}_{case}_members, {len(own)}u }},    /* {case} */" if own else f"NULL, 0u }},    /* {case} */"))
+    selector = records.selector
+    lines += [f"static const rom_record_case {kind}_cases[] =", "{"] + cases + ["};", "",
+              f"static const rom_record_variants {kind}_variants =", "{",
+              f"\t0x{selector.offset:02X}u, {selector.bits // 8}u, {int(selector.kind[0] == 's')}, "
+              f"offsetof(struct {kind}, next), {kind}_cases, {len(cases)}u", "};", ""]
     return lines
 
 
@@ -913,6 +1878,27 @@ def index_limit(rest):
 
 
 BYTE_INDEXES = False    # whether index_limit() looks at the index (the V60's program never needed it)
+# whether an index or an offset that is written after a + goes in parentheses when an operator of it binds less than
+# the + does: without them the C of 64 + (x & 3) is 64 + x & 3, which is (64 + x) & 3
+ADDED_IN_PARENTHESES = False
+# the operators that bind less than + (a & that starts the text takes an address, and -> is another operator)
+BINDS_LESS = {"<<", ">>", "<", "<=", ">", ">=", "==", "!=", "&", "^", "|", "&&", "||", "?", ":", ","}
+C_TOKEN = re.compile(r"\w+|->|<<|>>|<=|>=|==|!=|&&|\|\||\S")
+
+
+def added(text):
+    """The text of a value to write after a + (ADDED_IN_PARENTHESES)."""
+    if not ADDED_IN_PARENTHESES:
+        return text
+    depth = 0
+    for number, token in enumerate(C_TOKEN.findall(text)):
+        if token in ("(", "["):
+            depth += 1
+        elif token in (")", "]"):
+            depth -= 1
+        elif depth == 0 and number and token in BINDS_LESS:
+            return f"({text})"
+    return text
 
 
 def accesses_of(functions):

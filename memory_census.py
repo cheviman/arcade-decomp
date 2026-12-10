@@ -3,11 +3,15 @@ Name:        memory_census.py
 Description: what memory each mem_read and mem_write of the game's C reaches, over the scenarios
 Version:     0.1.0
 Created:     15-10-2026
-Modified:    26-10-2026
+Modified:    05-12-2026
 Author:      Sebastian Toyos
 
-Usage: python tools/memory_census.py run [--jobs N]    run every script of tests/controls on the headless game
-                                                       built with GAME_MEMORY_CENSUS (build/bin-census)
+Usage: python tools/memory_census.py run [--jobs N] [--sound]
+                                                       run every script of tests/controls on the headless game
+                                                       built with GAME_MEMORY_CENSUS (build/bin-census); with
+                                                       --sound the sound board runs too (--sound-hashes), and the
+                                                       sound program's z80_read8 and z80_write8 are counted, in
+                                                       the Z80's map (z80_rom, z80_bank, z80_pcm, z80_shared_ram)
        python tools/memory_census.py report            sum the counts: build/census/memory.txt
 
 A development aid for typing the C's pointers: the census says, for each line of src/ that reads or writes
@@ -32,20 +36,23 @@ GAME = ROOT / "build" / "bin-census" / (f"{game_profile.BINARY}_game_headless" +
 OUT = ROOT / "build" / "census"
 
 
-def run_one(script):
+def run_one(script, sound=False):
     target = OUT / "scenarios" / f"{script.stem}.txt"
     if not GAME.exists():
         return f"{GAME}: missing"
-    result = subprocess.run([str(GAME), "--script", str(script), "--memory-census", str(target)],
-                            capture_output=True, text=True, timeout=1800)
+    extra = ["--sound-hashes", str(OUT / "sound_hashes" / f"{script.stem}.txt")] if sound else []
+    result = subprocess.run([str(GAME), "--script", str(script), "--memory-census", str(target)] + extra,
+                            capture_output=True, text=True, timeout=3600)
     return None if result.returncode == 0 else f"{script.stem}: {result.stderr.strip()[:200]}"
 
 
-def run(jobs):
+def run(jobs, sound=False):
     (OUT / "scenarios").mkdir(parents=True, exist_ok=True)
+    if sound:
+        (OUT / "sound_hashes").mkdir(parents=True, exist_ok=True)
     scripts = sorted((ROOT / "tests" / "controls").glob("*.txt"))
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for problem in pool.map(run_one, scripts):
+        for problem in pool.map(lambda script: run_one(script, sound), scripts):
             if problem:
                 print(problem)
     print(f"{len(scripts)} scenarios: {OUT / 'scenarios'}")
@@ -76,7 +83,7 @@ def main():
     arguments = sys.argv[1:]
     if arguments[:1] == ["run"]:
         jobs = int(arguments[arguments.index("--jobs") + 1]) if "--jobs" in arguments else 4
-        run(jobs)
+        run(jobs, "--sound" in arguments)
     elif arguments[:1] == ["report"]:
         report()
     else:

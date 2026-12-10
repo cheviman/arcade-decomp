@@ -5,14 +5,24 @@ Description: what the C leans on of the processor it runs on, from the census of
              state a big-endian processor gives another value, the program's data read at more than one width,
              and the accesses at an address out of line with their width, which a processor like the SH-2 does
              not take
-Version:     0.1.0
+Version:     0.2.0
 Created:     05-11-2026
-Modified:    05-11-2026
+Modified:    30-11-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/width_census.py run [--jobs N]   run every script of tests/controls on the reference with
                                                     --access-widths (build/access_widths/NAME.txt)
        python tools/width_census.py report          read them: build/access_widths/report.txt
+       python tools/width_census.py check [--assets DIR]
+                                                    the loader's widths against the census: the game's headless
+                                                    program run once (its GUARD_DUMP_UNITS writes where the
+                                                    loader lays out the program's data's values,
+                                                    build/access_widths/units.txt; --assets DIR when it takes
+                                                    other assets), then the report; exits with 1 when any read
+                                                    of the census cuts across a value the loader lays out wider
+                                                    or narrower, which a big-endian processor reads the other
+                                                    way round, and prints those tables. It needs the census
+                                                    (run), which is the original's and does not change with the C
 
 The census lists every access the program makes of memory as data, by the address it starts at, its width,
 whether it writes and the kind of instruction (a string move's, a string compare's or search's, a bit's of a
@@ -33,6 +43,7 @@ the memory test, a copy), and so are the ones the board puts its own in place of
 them a byte, a halfword and a word at a time, which their accessors take in the V70's order on any processor.
 """
 import bisect
+import os
 import re
 import subprocess
 import sys
@@ -396,6 +407,47 @@ def report():
     for what, places, function_count in summary:
         print(f"{what:<40} {places:8} {function_count:10}")
     print(f"\n{len(files)} scenarios, {compared[0]} reads of the work RAM compared: {OUT / 'report.txt'}")
+    return summary
+
+
+def check(arguments):
+    """The loader's widths against the census's reads of the program's data: the game's headless program run
+    once, with the environment's GUARD_DUMP_UNITS, writes where the loader lays out every value wider than a
+    byte (OUT/units.txt); the report then lists the reads that cut across one of those values, which a
+    big-endian processor reads the other way round (the PC reads the bytes as the V70 held them whatever the
+    width, so only that processor shows it). 0 when there is none, else 1 and the tables."""
+    folder = ROOT / "build" / "bin"
+    game = next((folder / name for name in (f"{game_profile.BINARY}_game_headless.exe", f"{game_profile.BINARY}_game_headless")
+                 if (folder / name).exists()), None)
+    if game is None:
+        raise SystemExit(f"{folder / game_profile.BINARY}_game_headless: no such executable")
+    scripts = sorted((ROOT / "tests" / "controls").glob("*.txt"))
+    if not scripts:
+        raise SystemExit(f"{ROOT / 'tests' / 'controls'}: no script to run the game with")
+    OUT.mkdir(parents=True, exist_ok=True)
+    units = OUT / "units.txt"
+    units.unlink(missing_ok=True)
+    guard = getattr(game_profile, "GUARD", game_profile.BINARY.upper())
+    command = [str(game), "--script", str(scripts[0]), "--frames", "2", "--hashes", os.devnull]
+    if "--assets" in arguments:
+        command += ["--assets", str(Path(arguments[arguments.index("--assets") + 1]).resolve())]
+    result = subprocess.run(command, capture_output=True, text=True, cwd=ROOT,
+                            env={**os.environ, f"{guard}_DUMP_UNITS": str(units)})
+    if result.returncode != 0 or not units.exists():
+        raise SystemExit(f"{game.name} wrote no {units.name}: {(result.stderr or result.stdout).strip()[-400:]}")
+    summary = report()
+    across = next((places for what, places, _ in summary if what == "program data across the loader's values"), None)
+    if across is None:
+        raise SystemExit(f"the report read no {units}")
+    if across:
+        lines = (OUT / "report.txt").read_text(encoding="utf-8").splitlines()
+        start = next(index for index, line in enumerate(lines) if "reads that cut across" in line)
+        end = next((index for index in range(start + 1, len(lines)) if not lines[index]), len(lines))
+        print("\n" + "\n".join(lines[start:end]))
+        print(f"\nFAILED: {across} reads the loader lays out at another width than the program reads them; on a "
+              "big-endian processor they read the other way round")
+        return 1
+    print("\nthe loader lays out every value the census reads at the width it is read")
     return 0
 
 
@@ -405,7 +457,10 @@ def main():
         jobs = int(arguments[arguments.index("--jobs") + 1]) if "--jobs" in arguments else 6
         return run(jobs)
     if arguments[:1] == ["report"]:
-        return report()
+        report()
+        return 0
+    if arguments[:1] == ["check"]:
+        return check(arguments[1:])
     print(__doc__.split("\n\n")[1])
     return 1
 

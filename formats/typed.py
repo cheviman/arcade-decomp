@@ -51,6 +51,9 @@ _TARGETS = {}   # what a 32-bit value points at, as symbols.txt says: (structure
 _FLEXIBLE = {}  # structure -> the value type of the array that goes on past its record (field NAME TYPE[]),
                 # or the structure of the records that follow it (field NAME STRUCT[])
 _ARRAYS = set()  # the keys of _TARGETS that point at an array of their structure's records (u32 STRUCT[])
+_ELEMENTS = set()  # the kinds that are values a pointer walks (elements NAME TYPE): a table of one has no records,
+                   # so the next table of the kind is a table of its own, not an element of it
+_UNLAID = {}    # structure -> why it has no layout (a field of a kind with no size): no piece of it can be typed
 
 
 def _load():
@@ -58,16 +61,21 @@ def _load():
         return
     import disassemble
     names = disassemble.load_names(common.ROOT / "symbols.txt")
+    _ELEMENTS.update(names.arrays)
     for _, (name, kind) in names.tables.items():
         _TYPES[name] = kind
     for _, (name, kind) in names.record_tables.items():
         _TYPES[name] = kind
     for structure, size in names.structs.items():
+        if structure in names.variants:
+            continue    # (records of several sizes: no layout of theirs holds where they lie)
         columns = _columns(names, structure, size)
         if columns is not None:
             _LAYOUTS[structure] = (size, columns)
+        else:
+            _UNLAID[structure] = "a field of a kind that has no size, or deeper than four structures"
     for (owner, offset), (pointed, bits) in names.targets.items():
-        if bits == 32:
+        if bits == 32 and pointed not in names.variants:
             _TARGETS[(owner, offset)] = pointed
     _ARRAYS.update(key for key in (names.target_arrays or ()) if key in _TARGETS)
     for (structure, offset), count in names.field_arrays.items():
@@ -82,14 +90,20 @@ def _load():
 
 def _columns(names, structure, size, prefix="", base=0, depth=0):
     """[(name, offset, value type)] that tile a structure of 'size' bytes: its fields in the order of their
-    offsets (the first of fields that overlap), arrays as as many columns as they hold, nested structures as
-    their own columns, and the bytes no field covers as at_OO:u8; None when a field cannot be laid out."""
-    fields = sorted((offset, field) for (owner, offset), field in names.fields.items() if owner == structure)
+    offsets (the first of fields that overlap), arrays as as many columns as they hold, nested structures (a
+    field of a structure's kind, or a member: 'member STRUCT OFFSET NAME INNER[COUNT]', the structures the C
+    declares inside another one, item_hit_box in a road row's record) as their own columns, and the bytes no
+    field covers as at_OO:u8; None when a field cannot be laid out. A member left out here was written as
+    bytes, which the C reads as its structure's values: right on the PC, the other way round on a big-endian
+    processor."""
+    fields = [(offset, name, kind, names.field_arrays.get((structure, offset), 1) or 1)
+              for (owner, offset), (name, kind) in names.fields.items() if owner == structure]
+    fields += [(offset, name, kind, count or 1)
+               for (owner, offset), (name, kind, count) in (names.members or {}).items() if owner == structure]
     columns, at = [], 0
-    for offset, (name, kind) in fields:
+    for offset, name, kind, count in sorted(fields):
         if offset < at:
             continue    # a field over another one (a narrower view of the same bytes)
-        count = names.field_arrays.get((structure, offset), 1) or 1
         if kind in VALUE_TYPES:
             width = struct.calcsize(VALUE_TYPES[kind])
             if offset + width * count > size:
@@ -495,13 +509,18 @@ def inner_places(places, crossings=()):
     across them): a place inside the first record of a table of records (a field the code also reads as a
     table of its own); the place right after a table of records of the same structure, on a record's
     boundary (an element the code names, sprite_animations' fork_branch_piece_animation); and the places
-    'crossings' gives ([(address, name)]: where the game's reads run on from the piece before)."""
+    'crossings' gives ([(address, name)]: where the game's reads run on from the piece before). A table of
+    values (an elements kind) has no records: the next table of its kind is a table of its own, inside it only
+    when 'crossings' says so (OutRunners' test mode texts, each a piece the code reads by name, with the code
+    that draws it between one and the next; taken as elements of the one before, the texts after a stretch of
+    code started a piece with no name, which the assets wrote as halfwords: a big-endian processor then read
+    their bytes the other way round)."""
     _load()
     inner = set(crossings)
     ordered = sorted(places)
     for index, (address, name) in enumerate(ordered):
         kind = _TYPES.get(name)
-        if kind not in _LAYOUTS or kind in _FLEXIBLE:
+        if kind not in _LAYOUTS or kind in _FLEXIBLE or kind in _ELEMENTS:
             continue
         size = _LAYOUTS[kind][0]
         for other, other_name in ordered[index + 1:]:
@@ -524,8 +543,8 @@ def inner_places(places, crossings=()):
             kind = _TYPES.get(name)
             other, other_name = ordered[index + 1]
             size = element_size(kind)
-            if kind in _LAYOUTS and _TYPES.get(other_name) == kind and (other - address) % size == 0 \
-                    and (other, other_name) not in inner:
+            if kind in _LAYOUTS and kind not in _ELEMENTS and _TYPES.get(other_name) == kind \
+                    and (other - address) % size == 0 and (other, other_name) not in inner:
                 inner.add((other, other_name))
                 changed = True
     return inner
@@ -784,13 +803,19 @@ def segmented_text(data, own, segments):
 
 
 def format_for(name):
-    """The format of the piece 'name' (its key in FORMATS), when symbols.txt types it; else None."""
+    """The format of the piece 'name' (its key in FORMATS), when symbols.txt types it; else None. A piece of
+    a structure's kind that has no layout (a field of it cannot be laid out) stops the extraction: written in
+    the plain format it would hold halfwords, which the C reads as the structure's values, the other way round
+    on a big-endian processor."""
     _load()
     kind = _TYPES.get(name)
     if kind in VALUE_TYPES:
         return f"typed {kind}"
     if kind in _LAYOUTS:
         return f"typed {kind}"
+    if kind in _UNLAID:
+        raise SystemExit(f"{name} is a table of {kind}, which cannot be laid out ({_UNLAID[kind]}): the C reads "
+                         "it by its fields, and a plain piece would hold its bytes at another width")
     return None
 
 
