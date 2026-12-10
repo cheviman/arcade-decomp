@@ -542,6 +542,12 @@ TYPED_TABLE_COPIES = False
 # (test_mode_menu_cursor_cells[cursor], not ARRAY_LINK(video->text_layer, ...)); a read of one as a number stops
 # the decompile. Empty: none
 BOARD_LINK_TABLES = {}
+# step 7, ring (sixth round): the functions in which a pointer into an array of values of the board's areas
+# (BOARD_MOVED_POINTERS) moved back by a variable that every assignment reaching there makes a multiple of a value's
+# bytes is the pointer less the variable's quotient (road_surface_lines: scroll_place - line_count / 2u, not
+# pointer_to(address_of(scroll_place) - line_count)). A function named where no such move is written stops the
+# decompile. Empty: none
+BOARD_SCALED_MOVES = frozenset()
 # step 7, ring: True: a field of a record of a ring of the state's (STATE_RINGS) that the code reads or writes at the
 # ring's start plus a number of bytes it works out, a whole number of records (STATE_FIELD_INDEXES' element_index),
 # is the record by its index and the field by its name (screen->road_segments[(segment_offset & 0x7FFu) * 2u /

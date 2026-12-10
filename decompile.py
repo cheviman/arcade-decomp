@@ -3397,6 +3397,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                          ("POINTER_SELF_MOVES", "no pointer is moved from itself")):
         if getattr(memory, option) and option not in emitter.step7_used:
             raise SystemExit(f"{option}: {what}")
+    for name in sorted(memory.BOARD_SCALED_MOVES - emitter.scaled_moves_used):
+        raise SystemExit(f"BOARD_SCALED_MOVES: {name} moves no pointer into the board back by a variable's quotient")
     for struct, offset, _count in sorted(set(pointers.RINGS.values()) - emitter.rings_used):
         raise SystemExit(f"STATE_RINGS: no pointer into {struct}'s member at {offset:X} is masked as a ring's")
     for function, kind in sorted(pointers.SLOTS - emitter.slots_used):
