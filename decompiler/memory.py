@@ -542,6 +542,13 @@ TYPED_TABLE_COPIES = False
 # (test_mode_menu_cursor_cells[cursor], not ARRAY_LINK(video->text_layer, ...)); a read of one as a number stops
 # the decompile. Empty: none
 BOARD_LINK_TABLES = {}
+# step 7, ring (sixth round): {function: (register, bytes)}: in the function the register holds, all along, the start
+# of a record of 'bytes' bytes that lies inside one 64 KB page (OutRunners' race_car_draw: R20, current_object, an
+# object of 0x100 bytes at a multiple of 0x100). A copy of the low half of one pointer into that record over the low
+# half of another ("xch.h", "mov.h"), each proved by the definitions that reach it to hold an address inside the
+# record, is a copy of the whole pointer: second_rider = first_rider, not pointer_to(LINKED(...))
+# (decompiler/page_locals.py). A function named where nothing is rewritten stops the decompile. Empty: none
+PAGE_LOCAL_POINTERS = {}
 # step 7, ring (sixth round): the functions in which a pointer into an array of values of the board's areas
 # (BOARD_MOVED_POINTERS) moved back by a variable that every assignment reaching there makes a multiple of a value's
 # bytes is the pointer less the variable's quotient (road_surface_lines: scroll_place - line_count / 2u, not
