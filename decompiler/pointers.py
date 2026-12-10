@@ -2060,13 +2060,17 @@ class Layouts:
             if REVERSED and struct in ELEMENTS:
                 # (a value at an address, one at a time, as the structures' copies run: NAME(p); one of another
                 # width at that address, NAME_16(p))
+                # the program ROM's values are read only; the work RAM's ("elements NAME TYPE ram") and the
+                # board's are written too, through the function that gives their structures
                 bits, signed = self.TYPES[ELEMENTS[struct]]
                 kind = f"{'' if signed else 'u'}int{bits}_t"
-                lines.append(f"#define {struct.upper()}(address) (*(const {kind} *){ROM_FUNCTION}((address), {bits // 8}))")
+                const, function = ("const ", ROM_FUNCTION) if struct in ROM_STRUCTS else \
+                    ("", BOARD_FUNCTION if struct in BOARD_STRUCTS else STRUCT_FUNCTION)
+                lines.append(f"#define {struct.upper()}(address) (*({const}{kind} *){function}((address), {bits // 8}))")
                 for other in (8, 16, 32):
                     if other != bits:
                         lines.append(f"#define {struct.upper()}_{other}(address) "
-                                     f"(*(const uint{other}_t *){ROM_FUNCTION}((address), {other // 8}))")
+                                     f"(*({const}uint{other}_t *){function}((address), {other // 8}))")
                 continue
             lines.append(f"#define {struct.upper()}(address) {self.pointer_macro(struct)}")
         if RECORD_TABLES and REVERSED and not RECORDS_LOADED_WHOLE:
