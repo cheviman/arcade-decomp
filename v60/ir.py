@@ -4,9 +4,9 @@
 Name:        ir.py
 Description: intermediate representation of V60 code: expressions over registers, flags, memory and
              temporaries, and the statements that change them
-Version:     0.3.0
+Version:     0.3.1
 Created:     11-10-2026
-Modified:    01-12-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 Every value is an unsigned integer of a known width in bits (1 for flags and conditions, 8, 16, 32,
@@ -30,6 +30,9 @@ class Const:
     # None. It is no field of the dataclass: a marked constant compares, hashes and prints as the plain one, so
     # every pass decides as it does without it, and copies and pickles keep it (it is in the instance's __dict__)
     mark = None
+    # True for a number the printer made by folding parts of a value (cprint.lane_whole: 0x40 added to a byte's
+    # high half is 0x4000 added to the word), which is no address whatever its value. Like 'mark', no field
+    number = False
 
     def __post_init__(self):
         object.__setattr__(self, "value", self.value & MASKS[self.bits])
@@ -47,6 +50,13 @@ class Mark:
     offset: int
     part: str
     instruction: int
+
+
+def number(value, bits):
+    """Const(value, bits) that is a number, never named as an address (Const.number)."""
+    node = Const(value, bits)
+    object.__setattr__(node, "number", True)
+    return node
 
 
 def marked(value, bits, mark):

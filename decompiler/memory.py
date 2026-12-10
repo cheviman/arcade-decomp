@@ -3,9 +3,9 @@ Name:        memory.py
 Description: the game's variables, tables and hardware registers by name: work RAM variables as C
              lvalues laid over the original RAM, program ROM tables as arrays, the board's registers as
              named addresses
-Version:     0.1.0
+Version:     0.2.0
 Created:     12-10-2026
-Modified:    06-11-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 Work RAM (0x200000-0x20FFFF) keeps the layout the board gives it, so the state compares byte for byte with
@@ -63,6 +63,14 @@ ROM_NAMES_FROM = 0x1000                      # constants below are numbers, neve
 # that the runtime sets from the game's table registry (table.c: game_tables), read by name (NAME[i]),
 # never through ROM_FUNCTION and the table's address
 LOADED_TABLES = False
+# a read of the program ROM at a table's or data label's address plus an offset worked out ("NAME_ADDRESS + x") that no
+# NAME[i] takes is TABLE{bits}(NAME, offset) (emit.py's table_offset): by the program's address, so past the table it
+# is what the cartridge has there, as the original reads. TABLE reads by data_at, which stops where the bus gives a byte
+# (the work RAM, a register, nothing there): a read that is by data_at already (DATA16(...)) is a TABLE whatever its
+# offset; one over the bus only where its address cannot leave one of these areas, [(start, end)], where the two give
+# the same byte (offset_range). Empty: off. With LOADED_TABLES; the generator defines the NAME_ADDRESS of the labels in
+# emitter.table_labels
+TABLE_OFFSETS = ()
 # write a variable's, table's or data label's #define NAME_ADDRESS 0x... in ram.h even when no C text reads it
 # (False: only those the C reads by address)
 UNREAD_ADDRESSES = True
@@ -1093,6 +1101,7 @@ class Memory:
                 indexed.add(value)
         self.add_unnamed(self.variables, widths["variables"], lambda address: f"unk_{address:0{ADDRESS_DIGITS}X}")
         data_names = data_names or {}
+        self.data_names = data_names    # (labelled())
         self.add_unnamed(self.tables, widths["tables"],
                          lambda address: data_names.get(address, f"rom_{address:0{ADDRESS_DIGITS}X}"),
                          lambda address, counts: self.add_within(address, counts, data_names))
@@ -1251,6 +1260,22 @@ class Memory:
         found = self.element(self.tables, address) if LABEL_ENDS is not None else None
         if found is not None:
             self.within[address] = found[0].address
+
+    def labelled(self, address):
+        """(name, start) of the program ROM's table or data label that 'address' starts, or falls inside the data of;
+        None else (also for a table of code and for a table of the loader's pointers, which are not the ROM's bytes)."""
+        item, start = self.tables.get(address), address
+        if item is None and address not in self.data_names:
+            found = self.element(self.tables, address)    # (inside an array, or a label's data: place_within)
+            if found is not None:
+                item, start = found[0], found[0].address
+            else:
+                start = max((label for label, end in self.label_ends.items() if label <= address < end), default=None)
+                item = self.tables.get(start)
+        name = item.name if item is not None else self.data_names.get(start)
+        if name is None or start in self.code_tables or name in pointers.LINK_TABLES:
+            return None
+        return name, start
 
     def place_within(self, address):
         """(table, how many bytes into it) for an address read inside a label's data or inside a table with a number

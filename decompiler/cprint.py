@@ -1,9 +1,9 @@
 """
 Name:        cprint.py
 Description: prints IR expressions as plain C, with casts and parentheses only where the value needs them
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    01-12-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 An IR value has a width; C has its integer types and promotions. Every printed value says whether it
@@ -160,6 +160,126 @@ def bitwise_merge(node):
         if operation.name == "and":
             other = ir.op("or", (other, ir.Const(full & ~low_mask, bits)), bits)
         return ir.op(operation.name, (whole, other), bits)
+    return None
+
+
+# a write to a part of a value (a byte or a word at a shift) of an operation on that same part, said of the whole
+# value: and, or and xor for any part, as no bit goes from one to another; a sum or a difference where nothing the
+# use keeps is above the part, as its carry would reach it. Off, as it was
+LANE_OPS = False
+
+
+def lane_of(node, shift, width):
+    """The value whose part of 'width' bits at 'shift' (not 0) 'node' is; None where it is no such part."""
+    while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc") and node.bits >= width:
+        node = node.args[0]
+    if isinstance(node, ir.Op) and node.name == "shr" and isinstance(node.args[1], ir.Const) \
+            and node.args[1].value == shift:
+        return node.args[0]
+    return None
+
+
+def is_lane(node, value, shift, width):
+    """True where 'node' is the part of 'width' bits at 'shift' of 'value'."""
+    while True:
+        if node == value if not shift else lane_of(node, shift, width) == value:
+            return True
+        if not (isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc") and node.bits >= width):
+            return False
+        node = node.args[0]
+
+
+def lane_whole(node, kept):
+    """For 'node' used for its low 'kept' bits: (x & ~(M << shift)) | (operation << shift), where the operation is on
+    that part of x and M is the part's mask, as the same operation on all of x; None for anything else."""
+    if not (LANE_OPS and isinstance(node, ir.Op) and node.name == "or" and node.bits <= 64):
+        return None
+    bits = node.bits
+    full = (1 << bits) - 1
+    for keep, moved in (node.args, node.args[::-1]):
+        if not (isinstance(keep, ir.Op) and keep.name == "and" and isinstance(keep.args[1], ir.Const)):
+            continue
+        shift = 0
+        if isinstance(moved, ir.Op) and moved.name == "shl" and isinstance(moved.args[1], ir.Const):
+            moved, shift = moved.args[0], moved.args[1].value
+        while isinstance(moved, ir.Op) and moved.name in ("zext", "fits"):
+            moved = moved.args[0]
+        width = getattr(moved, "bits", bits)
+        if isinstance(moved, ir.Op) and moved.name == "trunc":
+            moved = moved.args[0]
+        if width not in (8, 16) or shift + width > bits or not isinstance(moved, ir.Op) \
+                or moved.name not in ("or", "and", "xor", "add", "sub"):
+            continue
+        part_mask = (1 << width) - 1
+        lane = part_mask << shift
+        if keep.args[1].value != full & ~lane or moved.name in ("add", "sub") and shift + width < kept:
+            continue
+        value = keep.args[0]
+        first, second = moved.args
+        if is_lane(first, value, shift, width):
+            other = second
+        elif moved.name != "sub" and is_lane(second, value, shift, width):
+            other = first
+        else:
+            continue
+        if isinstance(other, ir.Const):
+            number = (other.value & part_mask) << shift
+            if moved.name == "and":
+                number |= full & ~lane
+            return ir.op(moved.name, (value, ir.number(number, bits)), bits)
+        source = lane_of(other, shift, width) if shift else None
+        if source is not None and source.bits == bits:
+            part = ir.op("and", (source, ir.const(lane, bits)), bits)    # (the same part of another value)
+        else:
+            part = ir.zext(ir.trunc(other, width), bits)
+            if shift:
+                part = ir.op("shl", (part, ir.const(shift, bits)), bits)
+        if moved.name == "and":
+            part = ir.op("or", (part, ir.const(full & ~lane, bits)), bits)
+        return ir.op(moved.name, (value, part), bits)
+    return None
+
+
+def lane_cut(node, kept):
+    """'node' for a use that keeps only its low 'kept' bits: the writes of parts inside the operations that take
+    nothing from above them said of the whole value (lane_whole)."""
+    if not (LANE_OPS and isinstance(node, ir.Op)):
+        return node
+    if node.name == "or":
+        whole = lane_whole(node, kept)
+        if whole is not None:
+            return whole
+    if node.name in ("add", "sub", "mul", "and", "or", "xor", "not", "neg") \
+            or node.name == "trunc" and node.bits >= kept:
+        args = tuple(lane_cut(arg, kept) for arg in node.args)
+        if any(new is not old for new, old in zip(args, node.args)):
+            return ir.Op(node.name, args, node.bits)
+    return node
+
+
+# a byte put back at the place it was read from, said as a mask of what holds it: a field's high byte shifted back
+# is "field & 0xFF00u", and a 16-bit read given a new high byte is "(word & 0xFFu) | ...". Off, as it was
+LANE_PACKS = False
+
+
+def pack_whole(node):
+    """For (word & ~0xFF00u) | (byte << 8) with 'word' a 16-bit read: (word & 0xFFu) | (byte << 8); else None."""
+    if not (LANE_PACKS and isinstance(node, ir.Op) and node.name == "or" and node.bits == 32):
+        return None
+    for keep, moved in (node.args, node.args[::-1]):
+        if not (isinstance(keep, ir.Op) and keep.name == "and" and isinstance(keep.args[1], ir.Const)
+                and keep.args[1].value == 0xFFFF00FF):
+            continue
+        word = keep.args[0]
+        while isinstance(word, ir.Op) and word.name in ("zext", "fits"):
+            word = word.args[0]
+        if not (isinstance(word, ir.Load) and word.bits == 16):
+            continue
+        if not (isinstance(moved, ir.Op) and moved.name == "shl" and isinstance(moved.args[1], ir.Const)
+                and moved.args[1].value == 8 and fits8(moved.args[0])):
+            continue
+        low = ir.Op("and", (keep.args[0], ir.Const(0xFF, 32)), 32)    # (not simplified: the read stays 16 bits)
+        return ir.Op("or", (low, moved), 32)
     return None
 
 
@@ -398,7 +518,7 @@ class Printer:
             return self.emit(floats.complement(args[0]) if name == "eq" else args[0])
         if name == "trunc":
             # the low bits are the value; exact() cuts it where that matters
-            value = self.any(args[0])
+            value = self.any(lane_cut(args[0], bits))
             return Value(value.text, value.prec, False, value.ctype)
         if name == "fits":
             # known to be within 'bits' already (knownbits.py): nothing to cut
@@ -631,11 +751,17 @@ class Printer:
             # at): IN_PAGE(base, low) in game/support.h
             base = self.any(left_node.args[0])
             return Value(f"IN_PAGE({base.text}, {self.any(right_node).text})", PRIMARY, True, "u32")
+        packed = pack_whole(node)
+        if packed is not None:
+            return self.any(packed)
         merged = bitwise_merge(node)
         if merged is not None:
             # (x & ~0xFFu) | (uint8_t)(x | y) is x | (y & 0xFFu): what the original does to the low byte
             # alone, said of the whole (bitwise operations carry nothing from one bit to another)
             return self.any(merged)
+        whole = lane_whole(node, bits)
+        if whole is not None:
+            return self.any(whole)
         if name == "or" and bits == 32 and ir.Const(0x200000, 32) in (left_node, right_node):
             link = right_node if left_node == ir.Const(0x200000, 32) else left_node
             while isinstance(link, ir.Op) and link.name in ("zext", "fits"):
@@ -657,10 +783,29 @@ class Printer:
             exact = (left.exact and right.exact) or (bits == 32 and ctype == "u32")
         return Value(f"{self.wrap(left, prec)} {symbol} {self.wrap(right, prec)}", prec, exact, ctype)
 
+    def high_byte_of(self, node):
+        """The C of the field or variable whose second byte 'node' reads (AT8(x, 1)); None for anything else."""
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits"):
+            node = node.args[0]
+        if not (isinstance(node, ir.Load) and node.bits == 8):
+            return None
+        named = self.names.memory(node)
+        if named is None or part_read(named[0]) is None:
+            return None
+        match = PART.match(named[0])
+        if match.group(1) != "T" or match.group(4) != "1":
+            return None
+        field = named[0][4:-1].rsplit(", ", 1)[0]
+        return field if one_operand(field) or re.fullmatch(r"[\w>().\-\[\]]+", field) else f"({field})"
+
     def shift(self, node):
         name, (value_node, count_node), bits = node.name, node.args, node.bits
         constant = count_node.value if isinstance(count_node, ir.Const) else None
         limit = 64 if bits == 64 else 32
+        if name == "shl" and LANE_PACKS and constant == 8 and 16 <= bits <= 32:
+            field = self.high_byte_of(value_node)
+            if field is not None:
+                return Value(f"{field} & 0xFF00u", BIT_AND, True, "u32")
         if name == "shl":
             value = self.any(value_node)
             if value.ctype == "int":

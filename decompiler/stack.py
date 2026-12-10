@@ -1,9 +1,9 @@
 """
 Name:        stack.py
 Description: follows the V60 stack pointer through each function and turns stack memory into slots
-Version:     0.2.0
+Version:     0.2.1
 Created:     11-10-2026
-Modified:    29-11-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 The game passes nothing on the stack: it saves registers there (PUSH, PUSHM) and the V60 keeps return
@@ -35,6 +35,11 @@ COUNT_LEFT_CALLER = False
 LEFT_CALLER = 33         # a register the V60 does not have: set when the function just called returned for
                          # its caller too (link_caller_exits)
 FRAME_ADDRESS = "frame_address"   # an ir.Op: the address of the stack slot at its offset (analyse's 'addresses')
+# a temporary that holds a stack address is followed in the loads and stores that go through it too, not only where
+# SP itself is read: a pop whose value an operation reads (the TLCS-900/H's "SUB BC,(XSP+)", lifted as "t = SP;
+# SP = t + 2" and a load at t) is the slot's read, and the function's stack can be C variables (off: such a function's
+# stack stays in memory, as before)
+TEMP_ADDRESSES = False
 
 
 class StackError(Exception):
@@ -244,7 +249,7 @@ def slots(function, taken=None, frame_registers=None):
         statements = []
         temps = {}
         regs = dict(start_regs[label])
-        known = temps if taken is not None else None     # stack temporaries followed in addresses too
+        known = temps if taken is not None or TEMP_ADDRESSES else None    # stack temporaries followed in addresses too
         for statement in block.statements:
             if isinstance(statement, ir.SetTemp):
                 offset = offset_of(statement.value, sp, temps, regs)

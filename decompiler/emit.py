@@ -2,9 +2,9 @@
 Name:        emit.py
 Description: writes the decompiled functions as C: one C function per V60 function, registers as C
              variables, results through pointers
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    13-11-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 Every function becomes "void name(parameters)", or returns the one value it hands back. Its parameters
@@ -257,6 +257,9 @@ def switch_index(value, keys, read32, read16=None):
 # never makes). A build for the checks (decompile.py --checks) has one, which stops the program with the
 # address the original would have jumped to.
 CHECKED_JUMPS = False
+# The target sets a switch is known to be complete for (the game's code can put no other address in the register):
+# a switch whose cases are one of them has no default even with CHECKED_JUMPS.
+CLOSED_SWITCHES = set()
 
 
 # a tail call's returned register that is a global variable of the C in the function that makes the jump, and a
@@ -362,9 +365,10 @@ def name_faults(texts):
     return faults
 
 
-def checked_default(pad, target):
-    """The lines of a switch's default for a jump past its table: none, or the check (CHECKED_JUMPS)."""
-    if not CHECKED_JUMPS:
+def checked_default(pad, target, keys=None):
+    """The lines of a switch's default for a jump past its table: none, or the check (CHECKED_JUMPS), but for a
+    switch that has every target it can have ('keys', its cases' addresses, in CLOSED_SWITCHES)."""
+    if not CHECKED_JUMPS or keys is not None and frozenset(keys) in CLOSED_SWITCHES:
         return []
     return [pad + "default:", pad + f"\t{cpu.current.invalid_jump}({target});"]
 
@@ -414,6 +418,9 @@ def largest_value(node):
 # program's address, which the runtime checks (a table's copy ends where it does: past it the C would read whatever
 # the host has there). Off, every read of a named table is by its name
 CHECKED_TABLES = False
+# ... and a table's offset is bounded by what the registers in it were set to as well (way = way & 3u, a statement
+# before the read), not by the read's own expression alone. Off, as it was
+BOUNDS_THROUGH_DEFINITIONS = False
 
 
 def largest_offset(node):
@@ -436,6 +443,67 @@ def largest_offset(node):
         found = inner * node.args[1].value if node.name == "mul" else inner << node.args[1].value
         return found if found <= width else None
     return None
+
+
+def offset_range(node):
+    """(lowest, highest) of 'node' read as a signed offset: true integers, one of which the value is mod 2^bits (so
+    that x + FFFFFFFFh is x - 1); every value of its width where nothing says less (memory.TABLE_OFFSETS)."""
+    top = (1 << node.bits) - 1
+    every = (0, top)
+    if isinstance(node, ir.Const):
+        value = node.value & top
+        value -= top + 1 if value > top >> 1 else 0
+        return value, value
+    if not isinstance(node, ir.Op):
+        return every
+    name, args = node.name, node.args
+    if name in ("zext", "sext"):
+        width = args[0].bits
+        low, high = offset_range(args[0])
+        if name == "zext":
+            return (low, high) if low >= 0 else (0, (1 << width) - 1)
+        half = 1 << (width - 1)
+        return (low, high) if -half <= low and high < half else (-half, half - 1)
+    if name in ("trunc", "fits"):
+        low, high = offset_range(args[0])
+        return (low, high) if 0 <= low and high <= top else every
+    found = None
+    if name == "add":
+        ranges = [offset_range(arg) for arg in args]
+        found = sum(low for low, _ in ranges), sum(high for _, high in ranges)
+    elif name == "sub":
+        (low, high), (less, more) = offset_range(args[0]), offset_range(args[1])
+        found = low - more, high - less
+    elif name == "and" and isinstance(args[1], ir.Const):
+        found = 0, args[1].value & top
+    elif name in ("mul", "shl", "shr") and isinstance(args[1], ir.Const) and (name == "mul" or args[1].value < node.bits):
+        low, high = offset_range(args[0])
+        if name == "mul":
+            found = low * args[1].value, high * args[1].value
+        elif name == "shl":
+            found = low << args[1].value, high << args[1].value
+        else:
+            found = (low >> args[1].value, high >> args[1].value) if low >= 0 else (0, top >> args[1].value)
+    # (a result that does not fit in its width wraps: every value)
+    return found if found is not None and -(top >> 1) - 1 <= found[0] and found[1] <= top else every
+
+
+LEADING_CASTS = re.compile(r"^(?:\((?:const )?(?:u?int(?:8|16|32|64)_t|bool)\))+")
+
+
+def table_offset_text(text):
+    """The offset of TABLE{bits}(NAME, offset) with no (uint32_t) in front of one term: the macro takes its offset
+    as a uint32_t, so (uint32_t)(int8_t)x and (int8_t)x are the same offset (the C's operators are written with a
+    space on each side: a term has none outside its parentheses)."""
+    if not text.startswith("(uint32_t)"):
+        return text
+    rest = text[len("(uint32_t)"):]
+    depth = 0
+    for char in LEADING_CASTS.sub("", rest):
+        depth += 1 if char in "([" else -1 if char in ")]" else 0
+        if char == " " and depth == 0:
+            return text
+    return rest
 
 
 def offset_switch(value, keys):
@@ -593,7 +661,13 @@ class Names:
     def memory(self, load):
         """(C text, signed) for memory with a name, or None. A read of several fields' bytes at once is
         those fields put together (composed_read)."""
+        seen = len(self.writer.new_marks)
         found = self.writer.memory(load.address, load.bits, id(load))
+        if memory.TABLE_OFFSETS and (found is None or found[0].startswith(f"{memory.ROM_MACRO}{load.bits}(")):
+            # (a read only: nothing a store writes to is a TABLE)
+            place = self.writer.table_place(load.address, load.bits, found is None)
+            if place is not None:
+                return self.writer.table_offset(load.address, load.bits, place, seen), False
         if found is None and memory.ROM_QUEUES and self.writer.queue_place(load.address) is not None:
             raise SystemExit(f"ROM_QUEUES: {self.writer.function.name}: "
                              f"{self.writer.queue_place(load.address)[1]} read by its address")
@@ -740,7 +814,7 @@ class Printer(cprint.Printer):
             test = self.writer.bit_test(node.args[0]) or self.writer.all_zero(node.args[0])
             if test is not None:
                 return cprint.Value(f"({test}) {'==' if node.name == 'eq' else '!='} 0u", cprint.EQUALITY, True, "int")
-        if isinstance(node, ir.Const) and node.bits == cpu.current.address_bits and id(node) not in self.writer.numbers():
+        if isinstance(node, ir.Const) and node.bits == cpu.current.address_bits and id(node) not in self.writer.numbers()                 and not node.number:
             if node.value in self.writer.emitter.code_addresses and id(node) not in self.writer.sum_operands():
                 if memory.CODE_FIELDS:
                     # (only a store into a code field holds a function's number, which the store prints itself:
@@ -1129,6 +1203,7 @@ class FunctionWriter:
         # which a function with no such access needs too for memory.ROM_OWN_POINTERS)
         self.fields = fields if fields or fields is not None and (memory.ROM_OWN_POINTERS or memory.STATE_PAGE_STEPS) \
             else {}
+        self.new_marks = []    # the keys marked_name added to emitter.printed_marks, in order (table_offset)
         self.function = function
         self.entry = function.entry
         self.signature = emitter.signatures[function.entry]
@@ -4255,6 +4330,57 @@ class FunctionWriter:
             found = min(values) if values else None
         return found if found is not None and found < 1 << getattr(node, "bits", 32) else None
 
+    def low_bound(self, node, bits, seen=()):
+        """The largest value the low 'bits' bits of 'node' can have, through what its registers were set to
+        (BOUNDS_THROUGH_DEFINITIONS); their mask where nothing bounds them."""
+        mask = (1 << bits) - 1
+        if isinstance(node, ir.Const):
+            return node.value & mask
+        if isinstance(node, ir.Load):
+            return min((1 << node.bits) - 1, mask)
+        if isinstance(node, ir.Reg):
+            definitions = self.vars.uses.get(id(node), ())
+            values = [self.vars.statement_of(each[1]) if each[0] == "def" else None for each in definitions]
+            if not values or not all(isinstance(each, ir.SetReg) and id(each) not in seen for each in values):
+                return mask
+            return max(self.low_bound(each.value, bits, seen + (id(each),)) for each in values)
+        if not isinstance(node, ir.Op):
+            return mask
+        if node.name in ("zext", "fits", "trunc"):
+            return self.low_bound(node.args[0], min(bits, node.bits, node.args[0].bits), seen)
+        if node.name == "or":
+            # (a part written over a value: the value's bits kept by the mask are none of the low ones)
+            for kept, other in (node.args, node.args[::-1]):
+                if isinstance(kept, ir.Op) and kept.name == "and" and isinstance(kept.args[1], ir.Const) \
+                        and not kept.args[1].value & mask:
+                    return self.low_bound(other, bits, seen)
+            width = max(self.low_bound(arg, bits, seen).bit_length() for arg in node.args)
+            return min((1 << width) - 1, mask)
+        if node.name == "and":
+            return min(self.low_bound(arg, bits, seen) for arg in node.args)
+        if node.name == "shr" and isinstance(node.args[1], ir.Const):
+            count = node.args[1].value
+            return min(self.low_bound(node.args[0], min(bits + count, node.args[0].bits), seen) >> count, mask)
+        if node.name == "shl" and isinstance(node.args[1], ir.Const):
+            count = node.args[1].value
+            if count >= bits:
+                return 0
+            return min(self.low_bound(node.args[0], bits - count, seen) << count, mask)
+        if node.name in ("add", "mul"):
+            left, right = (self.low_bound(arg, bits, seen) for arg in node.args)
+            return min(left + right if node.name == "add" else left * right, mask)
+        return mask
+
+    def reached_offset(self, node):
+        """largest_offset(node), and with BOUNDS_THROUGH_DEFINITIONS what its registers' values bound it to."""
+        bound = largest_offset(node)
+        if not BOUNDS_THROUGH_DEFINITIONS:
+            return bound
+        reached = self.low_bound(node, node.bits)
+        if reached >= (1 << node.bits) - 1:
+            return bound
+        return reached if bound is None else min(bound, reached)
+
     def rom_local_moved(self, base, offset, struct):
         """C for a pointer of the ROM fields' closure (a variable of the function's own that holds a ROM field's
         pointer, rom_closure_locals) moved by counts of bytes, 'base' the sum of it and the counts, 'offset'
@@ -4744,8 +4870,10 @@ class FunctionWriter:
             return "return_address"
         if node.offset > 0:
             raise EmitError(f"{self.function.name}: reads its caller's stack at {node.offset:+d}")
+        # (function.slot_names: the names a frontend gives the offsets it made up, a place of the stack used at two
+        # widths kept in two variables; no function has it unless a frontend sets it)
         name = self.slots.get(node.offset) or self.slot_chosen(node.offset) or self.slot_hint(node.offset) \
-            or f"stack_{-node.offset:X}"
+            or getattr(self.function, "slot_names", {}).get(node.offset) or f"stack_{-node.offset:X}"
         self.slots[node.offset] = name
         bits = self.slot_widths.setdefault(node.offset, node.bits)
         if bits != node.bits:
@@ -4848,7 +4976,7 @@ class FunctionWriter:
             item = tables.get(memory.own_copy(field[1]))
             if item is None:
                 return None
-            bound = largest_offset(field[2])
+            bound = self.reached_offset(field[2])
             return item.name, None if bound is None else bound + size, length_of(item), None
         value = memory.constant_address(address)
         if value is not None:
@@ -4873,11 +5001,47 @@ class FunctionWriter:
         if item is None:
             following = tables.get(value + size)
             return None if following is None else (following.name, None, length_of(following), "it starts before its table")
-        bound = largest_offset(rest)
+        bound = self.reached_offset(rest)
         length = length_of(item)
         if length is None and isinstance(rest, ir.Const):
             length = item.bits // 8    # (one element, at its own address)
         return item.name, None if bound is None else start + bound + size, length, None
+
+    def table_place(self, address, bits, bus):
+        """memory.TABLE_OFFSETS: (name, its address, the offset) for a read of the program ROM at a table's or data
+        label's address plus an offset worked out; None for any other read, which stays as it is, as does one over the
+        'bus' whose address can leave TABLE_OFFSETS' areas."""
+        parts = memory.based(address)
+        if parts is None or bits not in memory.TYPES:
+            return None
+        base, rest = memory.own_copy(parts[0]), parts[1]
+        # (the last 256 bytes of the space hold no table: a constant there added to a register is a small negative
+        # number, x + 0xFFFFFFh for x - 1)
+        if not memory.program_rom(base) or base > memory.ADDRESS_MASK - 0x100:
+            return None
+        found = self.emitter.memory.labelled(base)
+        if found is None:
+            return None
+        name, start = found
+        if bus:
+            low, high = offset_range(rest)
+            if not any(first <= base + low and base + high + bits // 8 <= end for first, end in memory.TABLE_OFFSETS):
+                return None
+        if base != start:
+            rest = ir.op("add", (rest, ir.Const(base - start, rest.bits)), rest.bits)
+        return name, start, rest
+
+    def table_offset(self, address, bits, place, seen):
+        """TABLE{bits}(NAME, offset) for a read at table_place's 'place', which reads by the address (past the table
+        it is what the cartridge has there). 'seen' is how many new_marks there were before the read's text by its
+        address was made: the names that text recorded are taken back, as it is not in the C."""
+        name, start, rest = place
+        for key in self.new_marks[seen:]:
+            self.emitter.printed_marks.pop(key, None)
+        del self.new_marks[seen:]
+        self.emitter.table_labels[name] = start
+        self.emitter.offset_reads.add((self.entry, id(address)))
+        return f"TABLE{bits}({name}, {table_offset_text(self.exact(rest))})"
 
     def named_memory(self, address, bits, key):
         """memory(), with every table the game loads read by its name."""
@@ -5718,6 +5882,20 @@ class FunctionWriter:
                 # which would step past the memory's end where the bus goes round)
                 count = index.value & 0xFFFFFFFF
                 distance += (count - (1 << 32) if count & 0x80000000 else count) * pointers.STRUCTS[struct]
+                index = None
+            elif pointers.RECORDS_BY_ADDRESS and struct in pointers.ROM_STRUCTS and index is not None:
+                # a record of the cartridge by its number, through a number the C does not keep: the record at
+                # the address the code works out (ROMBYTE(entry - 0x1u)->Value, not ROMBYTE(entry)[-1].Value),
+                # as each record is found by its own address in the game's assets, which keep no neighbours
+                size = pointers.STRUCTS[struct]
+                if isinstance(index, ir.Const):
+                    count = index.value & 0xFFFFFFFF
+                    distance += (count - (1 << 32) if count & 0x80000000 else count) * size
+                else:
+                    scaled = index if size == 1 else ir.op("mul", (index, ir.Const(size, index.bits)), index.bits)
+                    if scaled.bits < base.bits:
+                        scaled = ir.op("zext", (scaled,), base.bits)
+                    base = ir.op("add", (base, scaled), base.bits)
                 index = None
             moved_base, moved_by = base, 0
             if memory.STATE_BELOW and isinstance(base, ir.Op) and base.name in ("add", "sub") \
@@ -6582,6 +6760,7 @@ class FunctionWriter:
     def stored(self, value, bits):
         """C for a value written to memory of 'bits' bits: a variable or a halfword that is wider than the
         destination (but narrower than an int, which converts silently) says the cut with a cast."""
+        value = cprint.lane_cut(value, bits)
         inner = value
         while isinstance(inner, ir.Op) and inner.name in ("zext", "fits", "trunc"):
             inner = inner.args[0]
@@ -6610,6 +6789,7 @@ class FunctionWriter:
             if bits == cpu.current.address_bits and value.bits == bits:
                 return self.expr(value)    # a variable as wide as an address may hold one: named if it is
             return cprint.literal(value.value & ir.MASKS[bits], bits)
+        value = cprint.lane_cut(value, bits)    # (the same as for a write to memory: stored)
         inner = value
         while isinstance(inner, ir.Op) and inner.name in ("zext", "fits", "trunc"):
             if inner.name == "trunc" and inner.bits <= bits:
@@ -6813,6 +6993,8 @@ class FunctionWriter:
         and its width: what tools/check_marks.py checks; None otherwise."""
         text = mark_text(node)
         if text is not None:
+            if (self.function.name, id(node)) not in self.emitter.printed_marks:
+                self.new_marks.append((self.function.name, id(node)))
             self.emitter.printed_marks[self.function.name, id(node)] = (node.mark, node.bits, node.value)
         return text
 
@@ -6830,7 +7012,7 @@ class FunctionWriter:
 
     def rom_address_name_of(self, node):
         """rom_address_name's name, by the value."""
-        if not isinstance(node, ir.Const) or node.bits != cpu.current.address_bits or id(node) in self.numbers():
+        if not isinstance(node, ir.Const) or node.bits != cpu.current.address_bits or id(node) in self.numbers()                 or node.number:
             return None
         value = node.value
         if value < 0x10000 or not value & 0xFFFF or not memory.program_rom(value):
@@ -7523,7 +7705,7 @@ class FunctionWriter:
             lines = [f"{target} = {value};", f"switch ({target})", "{"]
         for choice in statement.choices:
             lines += [f"case {labels[choice]}:", "\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
-        lines += checked_default("", target) + ["}"]
+        lines += checked_default("", target, statement.choices) + ["}"]
         return lines
 
     def ending(self, end):
@@ -7789,7 +7971,7 @@ class FunctionWriter:
             for values, body in node.cases:
                 lines += [pad + f"case {labels[value]}:" for value in values]
                 lines += self.nodes(body, depth + 1)
-            lines += checked_default(pad, target) + [pad + "}"]
+            lines += checked_default(pad, target, [value for values, _ in node.cases for value in values]) + [pad + "}"]
             return lines
         raise EmitError(f"{self.function.name}: tree node {node!r}")
 
@@ -7987,6 +8169,9 @@ class Emitter:
         # (function, key of the read) -> (the function's name, the table's, the read by its name, None where it is
         # known to end inside the table, else why not): what CHECKED_TABLES found, read by its name or not
         self.table_reads = {}
+        # {name: address} of the labels and tables the C reads as TABLE{bits}(NAME, offset) (memory.TABLE_OFFSETS)
+        self.table_labels = {}
+        self.offset_reads = set()    # {(function, id of the address)} of those reads
         self.register_names = {}    # context register -> its name (symbols.txt)
         self.param_widths = {}      # entry -> {register: width of the parameter} (FunctionWriter)
         self.order = None           # entry -> its place among the functions written, with them on threads (in_order)

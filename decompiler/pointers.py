@@ -2,9 +2,9 @@
 Name:        pointers.py
 Description: works out which registers point at which of the game's structures, so that a memory access
              through them reads as a field: OBJECT(r20)->unk_30 instead of mem_read32(r20 + 0x30u)
-Version:     0.1.1
+Version:     0.2.0
 Created:     12-10-2026
-Modified:    09-12-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 The structures (STRUCTS) are OutRunners': the game objects (0x100 bytes, 124 of them below each screen's
@@ -134,6 +134,10 @@ ARRAYS = {}                    # struct -> (first, count): structures one after 
 STRUCT_FUNCTION = "ram"        # what gives a pointer to a structure from its address (game/support.h)
 ROM_STRUCTS = set()            # structures that are records of the program ROM: read through ROM_FUNCTION
 ROM_FUNCTION = "rom"           # ... and what gives a pointer to one of those (const)
+RECORDS_BY_ADDRESS = False      # a record of those by its number through a number the C does not keep is the one at
+                               # the address the code works out, STRUCT(p - 0x1u)->field, not STRUCT(p)[-1].field
+                               # (emit.py: ROM_FUNCTION finds each record in the game's assets by its own address,
+                               # and a record past or before it may be in another of them)
 BOARD_STRUCTS = set()          # structures (and arrays of values) in a memory of the board the code uses as
                                # plain memory (the video RAM, the sprite RAM, the sound program's RAM)
 BOARD_FUNCTION = "board"       # ... and what gives a pointer to one of those
@@ -145,6 +149,11 @@ PAGE_MOVES = False             # ... and the moves within a page and onto the ne
                                # kept: page_parts), memory.STATE_PAGED_WALKS
 PAGE_STEPS = False             # ... and by a number of pages worked out: ((p >> 8) + n) << 8, n any byte
                                # (memory.STATE_PAGE_STEPS)
+WIDENED_BASES = False          # a base register widened again from 16 bits it is known to fit, or a link read as 16
+                               # bits and widened, is the pointer it was: type the access by what it points at
+                               # (a constant address of a record that the cleaning keeps in a register)
+FUNCTION_TARGETS = {}          # {function: {(struct, offset): (what it points at, bits)}}: what a field points at in
+                               # that function only, over TARGETS and the families' SCOPED_TARGETS (while it is analysed)
 # addresses that are a structure of the game: the blocks of the two screens (R25 of each task)
 BASE_KINDS = {}
 # the arrays of values of the board's areas the C keeps typed pointers into (memory.BOARD_POINTERS): (start, end,
@@ -1116,6 +1125,9 @@ def access(address, state, zeros=None):
         displacement = address.args[1].value if address.name == "add" else -address.args[1].value
     while isinstance(base, ir.Op) and base.name in ("zext", "fits") and records_kind(kind_of(base.args[0], state, {})):
         base = base.args[0]    # (a pointer to a record in the ROM's first 64 KB, known to fit 16 bits: the pointer)
+    while WIDENED_BASES and isinstance(base, ir.Op) and base.name == "zext" and isinstance(base.args[0], ir.Op) \
+            and base.args[0].name == "fits":
+        base = base.args[0].args[0]    # (a pointer known to fit 16 bits, widened again: still that pointer)
     if isinstance(base, ir.Reg):
         kind = state.get(base.index)
     elif isinstance(base, ir.Temp):
@@ -1124,6 +1136,9 @@ def access(address, state, zeros=None):
         kind = kind_of(base, state, {})
     elif isinstance(base, ir.Load):
         kind = kind_of(base, state, {})    # a pointer read where it is used (22[4[R20]])
+    elif WIDENED_BASES and TYPED_LINKS and isinstance(base, ir.Op) and base.name == "zext" \
+            and base.args[0].bits == 16 and isinstance(stripped(base), ir.Load):
+        kind = kind_of(base, state, {})    # a 16-bit link read where it is used, widened (SUB XIY,XIY; LD IY,(XIZ+8))
     else:
         kind = None
     if kind is None or kind[0] in ("global", "const", "to", "rel") or kind[0] in REGIONS or kind == OFFSET:
@@ -1977,6 +1992,25 @@ class Program:
                         found[id(node)] = hit
 
     def analyse(self, entry, record):
+        own = FUNCTION_TARGETS.get(entry)
+        if not own:
+            return self.walk_blocks(entry, record)
+        kept = {key: TARGETS.get(key) for key in own}
+        scoped = {key: value for key, value in SCOPED_TARGETS.items() if (key[0], key[2]) in own}
+        TARGETS.update(own)
+        for key in scoped:
+            del SCOPED_TARGETS[key]
+        try:
+            return self.walk_blocks(entry, record)
+        finally:
+            for key, value in kept.items():
+                if value is None:
+                    del TARGETS[key]
+                else:
+                    TARGETS[key] = value
+            SCOPED_TARGETS.update(scoped)
+
+    def walk_blocks(self, entry, record):
         global GLOBAL_FAMILY
         GLOBAL_FAMILY = self.global_families.get(entry)
         function = self.functions[entry]

@@ -1,9 +1,9 @@
 """
 Name:        decompile.py
 Description: decompiles the game's V70 program into readable C, one C function per original function
-Version:     0.1.0
+Version:     0.1.1
 Created:     11-10-2026
-Modified:    01-12-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--trace] [--checks] [--out DIR] [--symbols FILE]
@@ -1008,6 +1008,11 @@ def twin(function, notes, made=None):
 WRITE_BACK = re.compile(r"^\t+\*p_(\w+) = (?:\w+|\(\*p_\1 & 0x[0-9A-F]+u\) \| (?:\w+|\(\w+ & 0x[0-9A-F]+u\)));$")
 
 
+# Whether fewer_write_backs takes a way with more control variables where it leaves fewer lines of the two kinds
+# together (noise_report.py counts a control variable's line as it counts a copy back).
+CONTROLS_FOR_COPIES = False
+
+
 def write_backs(text):
     """(results written back before an early return, control variables, lines) of a function's C: the
     lines noise_report.py counts as copy_backs and control_variables."""
@@ -1030,6 +1035,8 @@ def fewer_write_backs(text, other):
     mine, theirs = write_backs(text), write_backs(other)
     if set(re.findall(r"\br\d+\b", text)) - set(re.findall(r"\br\d+\b", other)):
         return False    # (a register the copy's notes do not find a variable for: not the same C)
+    if CONTROLS_FOR_COPIES and mine[1] > theirs[1]:
+        return mine[0] + mine[1] < theirs[0] + theirs[1]
     return mine[1] <= theirs[1] and (mine[0] < theirs[0] or mine[0] == theirs[0] and mine[2] < theirs[2])
 
 
