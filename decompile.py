@@ -62,6 +62,7 @@ from decompiler import kept_bits
 from decompiler import link_arrays  # noqa: E402
 from decompiler import loop_clears  # noqa: E402
 from decompiler import object_host_slots  # noqa: E402
+from decompiler import row_places  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import repeated_tests  # noqa: E402
 from decompiler import task_starts  # noqa: E402
@@ -2792,6 +2793,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             link_arrays.setup(emitter, rom_fields, rom_families)
         if memory.STATE_OBJECT_SLOTS:
             object_host_slots.setup(emitter, rom_fields)
+        if memory.ROW_PLACES:
+            row_places.setup(emitter)
     else:
         rom_fields = []
         rom_families = []
@@ -3871,6 +3874,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = loop_clears.loop_clears(texts[entry], names[entry], emitter)
         if memory.STATE_LINK_ARRAYS:
             texts[entry] = link_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), set(link_arrays.arrays(emitter)))
+        if names.get(entry) in row_places.functions():
+            texts[entry] = row_places.rewrite(texts[entry], names[entry], emitter)
         if memory.STATE_OBJECT_SLOTS:
             texts[entry] = object_host_slots.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
         if names.get(entry) in memory.STATE_RECORD_COPIES:
@@ -3884,6 +3889,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         link_arrays.check_used(emitter, texts)
     if memory.STATE_OBJECT_SLOTS:
         object_host_slots.check_used(emitter, texts)
+    if memory.ROW_PLACES:
+        row_places.check_used(emitter, texts, names)
     order_texts(texts, names)
     write_sources(out_dir, files, texts, "game.h", keep=("sound",))
 

@@ -803,6 +803,12 @@ STATE_LINK_ARRAYS = {}
 # read there, stored through STATE_OBJECT_SETTERS' host_set_MEMBER (the bytes at once), any other store into their
 # bytes followed by object_sync_field. Empty: none
 STATE_OBJECT_SLOTS = frozenset()
+# step 7, views (sixth round): the walks over the sprite places of the frame before that the original keeps as an
+# address into the screen's ring of places or into the program's table of blank places (decompiler/row_places.py):
+# "local": (the base's name, (the functions), "struct.ring", the ring's halfwords' field, the table, the object's
+# member of STATE_OBJECT_SLOTS that keeps the first place). The C keeps the base (the table, or the ring's halfwords)
+# and the index of a halfword in it, stepped and wrapped in halfwords, read as &base[index]. Empty: the address
+ROW_PLACES = {}
 # step 7, blocks: True: a fill with 0 out of the ROM's block of zeros (ZERO_BLOCK) of whole values of one array the C
 # names, one after the other (of the state's, or a member of a structure a register points at), is a memset of
 # them (memset(&screen->road_segments[0], 0, 0x400u)); and one of a whole record with a host part, which the C
