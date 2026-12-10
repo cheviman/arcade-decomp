@@ -105,8 +105,12 @@ class Variables:
                  entry_names=None, chosen=None, really_reads=None, fresh=None, split=False, passes_only=None,
                  reads_input=None, scratch_context=None, context_effects=None, context_names=None,
                  returned_value=None, new_kind=None, own_values=None, scratch_handed=None, low_part=None,
-                 parts_read=None):
+                 parts_read=None, wide_entries=None):
         self.function = function
+        # the registers whose entry web (the parameter) is as wide as the register, whatever the function reads of
+        # it (memory.CALLER_WIDE_PARAMETERS); register -> the bits it reads of them
+        self.wide_entries = set(wide_entries or ())
+        self.entry_reads = {}
         # statement -> (the parts it writes, what it writes them with, the register read it keeps the rest from) for a
         # partial write of a scratch context register that writes only parts no boundary function's end keeps
         # (emit.FunctionWriter.low_part, with memory.SCRATCH_LOW_PARTS; None without it); (statement, register, what
@@ -721,12 +725,18 @@ class Variables:
     def width(self, register, items):
         """Bits of the web anyone reads: 8, 16 or 32, at most the register's own. A variable a call or an
         effect writes through a pointer keeps the whole register, and one a call returns a value into is
-        as wide as that value (the C assigns it as it is)."""
+        as wide as that value (the C assigns it as it is). A parameter of memory.CALLER_WIDE_PARAMETERS keeps the whole
+        register too (entry_reads: the bits it would have)."""
         whole = cpu.current.register_bits.get(register, 32)
         if any(item in self.through_pointer for item in items):
-            return whole
-        returned = max((self.returned_bits.get(item, 8) for item in items), default=8)
-        return max(returned, self.live_width(register, items, whole))
+            width = whole
+        else:
+            returned = max((self.returned_bits.get(item, 8) for item in items), default=8)
+            width = max(returned, self.live_width(register, items, whole))
+        if register in self.wide_entries and ("entry", register) in items:
+            self.entry_reads[register] = width    # (a parameter as wide as its callers' values:
+            return whole                          # memory.CALLER_WIDE_PARAMETERS)
+        return width
 
     def live_width(self, register, items, whole):
         """width()'s bits that anyone reads."""

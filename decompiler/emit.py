@@ -1278,7 +1278,8 @@ class FunctionWriter:
                                         {index: emitter.context_name(index) for index in self.scratch_context},
                                         self.returned_value, self.new_kind, self.typed_handbacks,
                                         self.scratch_handed if memory.SCRATCH_HANDED else None,
-                                        self.low_part if memory.SCRATCH_LOW_PARTS else None, self.parts_read)
+                                        self.low_part if memory.SCRATCH_LOW_PARTS else None, self.parts_read,
+                                        memory.CALLER_WIDE_PARAMETERS.get(emitter.names.get(function.entry), ()))
         if self.vars.handed_locals:
             emitter.scratch_handed_used.add(self.entry)
         if self.vars.low_parts:
@@ -1295,6 +1296,8 @@ class FunctionWriter:
         emitter.param_widths[function.entry] = {
             value[1]: self.widths.get(self.vars.entry_name(value[1]) or "", 32)
             for value in self.params if value[0] == "r"}
+        if self.vars.entry_reads:
+            emitter.param_reads[function.entry] = dict(self.vars.entry_reads)    # (memory.CALLER_WIDE_PARAMETERS)
 
     def typed_bases(self):
         """The C names of the variables the function reads fields through (the base of an access that is a
@@ -9225,6 +9228,9 @@ class FunctionWriter:
             elif name in self.local_pointers or self.kept_pointer(value[1]) is not None:
                 name = f"address_of({name})"    # (the callee takes the address the original passes)
             width = widths.get(value[1], 32)
+            reads = self.emitter.param_reads.get(target, {}).get(value[1])
+            if reads is not None and self.widths.get(name, 32) > reads:
+                self.emitter.wide_params_used.add((target, value[1]))    # (memory.CALLER_WIDE_PARAMETERS)
             # a parameter narrower than the variable takes its low bits, and says so
             values.append(name if self.widths.get(name, 32) <= width else f"({cprint.UNSIGNED[width]}){name}")
         for value in self.emitter.by_pointer(target):
@@ -9864,6 +9870,8 @@ class Emitter:
         self.table_reads = {}
         self.register_names = {}    # context register -> its name (symbols.txt)
         self.param_widths = {}      # entry -> {register: width of the parameter} (FunctionWriter)
+        self.param_reads = {}       # entry -> {register: the bits it reads of a parameter of CALLER_WIDE_PARAMETERS}
+        self.wide_params_used = set()    # (entry, register) of those a call passes a wider value
         self.param_pointers = {}    # entry -> the registers symbols.txt says it takes pointers to a structure in
         self.result_bits = {}       # entry -> bits of the register it returns, where narrower (cleanup.RESULT_BITS)
         self.second_entries = {}    # entry -> its other ways in (decompile.py), taken by entry_point
@@ -9911,7 +9919,7 @@ class Emitter:
         self.device_copies_used = set()   # the functions with a copy memory.COPIES_INTO_DEVICES writes from an array
         self.board_link_tables = {}       # memory.BOARD_LINK_TABLES' tables -> their array's member (decompile.py)
         self.board_links_used = set()     # those of them whose pointers the C reads
-        self.state_bytes_used = set()     # (function, instruction) where a byte of STATE_BYTE_MEMBERS is read as its place
+        self.state_bytes_used = set()     # (function, instruction): a byte of STATE_BYTE_MEMBERS read as its place
         self.ring_records_used = set()    # the functions with a record of a ring memory.STATE_RING_RECORDS names
         self.ring_offset_places = set()   # the functions with a ring's record by a byte offset (STATE_RING_OFFSETS)
         self.ring_offset_stores = set()   # the fields of STATE_RING_OFFSETS with a store proved
@@ -10406,6 +10414,28 @@ class Emitter:
     def by_pointer(self, entry):
         """The results a function hands back through pointers: all but the one it returns."""
         return ordered(self.signatures[entry].results - {self.returned(entry)})
+
+    def check_wide_parameters(self):
+        """Stops the decompile at an entry of memory.CALLER_WIDE_PARAMETERS that is no parameter by value (a number) the
+        function reads."""
+        entries = {name: entry for entry, name in self.names.items()}
+        for function, registers in sorted(memory.CALLER_WIDE_PARAMETERS.items()):
+            entry = entries.get(function)
+            for register in registers:
+                if entry is None or ("r", register) not in self.by_value(entry) \
+                        or self.param_structs.get(entry, {}).get(register) is not None \
+                        or register not in self.param_reads.get(entry, {}):
+                    raise SystemExit(f"CALLER_WIDE_PARAMETERS: {function} takes no value in R{register}")
+
+    def wide_parameters_taken(self):
+        """Stops the decompile at an entry of memory.CALLER_WIDE_PARAMETERS no call passes a value wider than the
+        function reads of it."""
+        entries = {name: entry for entry, name in self.names.items()}
+        for function, registers in sorted(memory.CALLER_WIDE_PARAMETERS.items()):
+            for register in registers:
+                if (entries[function], register) not in self.wide_params_used:
+                    raise SystemExit(f"CALLER_WIDE_PARAMETERS: {function}: no call passes R{register} a value wider "
+                                     "than the function reads of it")
 
     def check_any_parameters(self):
         """Stops the decompile at a pair of memory.ANY_PARAMETERS that is no parameter by value that points at bytes."""

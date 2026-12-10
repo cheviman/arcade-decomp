@@ -948,6 +948,13 @@ SCRATCH_QUIET_INTERRUPTS = frozenset()
 # that reads or writes it, takes the sum at once (state_bytes.py). Any other read of it as a number stops the
 # decompile. Empty: none
 STATE_BYTE_MEMBERS = {}
+# step 7, context (sixth round): function -> (R, ...): the function's parameter in R, a register of the original's, is as
+# wide as the register (uint32_t), not the bits the function reads of it, where a caller passes it a variable wider than
+# those bits: the C narrows it once, where the function reads it, not at each such call (OutRunners'
+# test_mode_memory_test_draw(rom_check), which hands it on to test_mode_draw_texts((uint16_t)cell_value, ...), not
+# test_mode_memory_test_draw((uint16_t)rom_check) at three calls). A function that takes no value in R, or that no
+# caller passes a wider value in R, stops the decompile. Empty: none
+CALLER_WIDE_PARAMETERS = {}
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk

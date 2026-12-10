@@ -1888,8 +1888,8 @@ def state_byte_member(emitter, kind, name, offset, bits, signed, count, target):
             or elements not in pointers.ELEMENTS or elements in pointers.ROM_STRUCTS \
             or elements in pointers.BOARD_STRUCTS or not isinstance(page, int) or page & 0xFF \
             or not memory.WORK_RAM[0] <= page < memory.WORK_RAM[1]:
-        raise SystemExit(f"STATE_BYTE_MEMBERS: {kind}.{name}: no single unsigned byte of a record of one size that holds "
-                         "the low byte of a value of an elements kind of the state's in a page of the work RAM")
+        raise SystemExit(f"STATE_BYTE_MEMBERS: {kind}.{name}: no single unsigned byte of a record of one size that "
+                         "holds the low byte of a value of an elements kind of the state's in a page of the work RAM")
     return name, offset, "state_byte", (elements, page, emitter.pointer_ctype(elements)), None
 
 
@@ -3211,6 +3211,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         device_places.choose_all(emitter, writers, set(code_table(program, flow)) | set(signatures.OPEN)
                                  | set(program.second_entries) | {RESET_ADDRESS})
     emitter.check_any_parameters()
+    emitter.check_wide_parameters()
     stage("the writers' setup")
     for entry, writer in writers.items():
         try:
@@ -3355,6 +3356,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STATE_RING_RECORDS and not emitter.ring_records_used:
         raise SystemExit("STATE_RING_RECORDS: no record of a ring of the state's is reached by its index")
     state_bytes_taken(emitter)
+    emitter.wide_parameters_taken()
     if set(memory.BOARD_LINK_TABLES) - emitter.board_links_used:
         raise SystemExit("BOARD_LINK_TABLES: no pointer of "
                          f"{', '.join(sorted(set(memory.BOARD_LINK_TABLES) - emitter.board_links_used))} is read")
