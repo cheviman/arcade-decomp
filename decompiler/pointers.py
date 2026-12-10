@@ -2476,6 +2476,9 @@ class Layouts:
                     if what == "board":
                         lines.append(f"\t{detail[2]}{name};")    # (a value of the board's, memory.BOARD_LINK_MEMBERS)
                         continue
+                    if what == "state_byte":
+                        lines.append(f"\t{detail[2]}{name};")    # (a value of the state's, memory.STATE_BYTE_MEMBERS)
+                        continue
                     if what == "step":
                         lines.append(f"\tuint32_t {name};")    # (a number of values, memory.BOARD_STEP_MEMBERS)
                         continue

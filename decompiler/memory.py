@@ -939,6 +939,15 @@ SCRATCH_SLOT_ENDS = {}
 # them, and a handler's end leaves them to nothing. A handler that is a global user of one is refused (the C's handler
 # would leave the global changed). Empty: an interrupt reads all the context registers
 SCRATCH_QUIET_INTERRUPTS = frozenset()
+# step 7, context (sixth round): "KIND.MEMBER" of a kind of ROM_LINK_RECORDS, an unsigned 8-bit member that holds the
+# low byte of the address of a value of an elements kind of the state's in one 256-byte page of the work RAM -> (that
+# elements kind, the page's address) (OutRunners' output_test_output.variable: the output test's output byte, from
+# 20E000): the loader puts the pointer to the value there (ram(page | byte), a ROM_MEMBER_STATE_LINK of one byte), and
+# the C reads it where the original adds the page to the byte (output_bits = output->variable, not output->variable +
+# 0x20E000u); a register that takes the byte and then, in the same block, the page added to it, with nothing between
+# that reads or writes it, takes the sum at once (state_bytes.py). Any other read of it as a number stops the
+# decompile. Empty: none
+STATE_BYTE_MEMBERS = {}
 # True: a pointer that walks its records may point past its record (into the next one, or before it): the C pointer
 # is at the start of the record the V70's pointer is in, steps move it by records, and a field read behind it is
 # name[-k].field (time_digits_draw's digit_record). Empty: such a pointer is no walk
@@ -2331,6 +2340,12 @@ def record_kinds(links, tables, prefix):
                 # page's high half, BOARD_LINK_MEMBERS)
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BOARD, 2u, 1u, ROM_RECORD_NONE, 0u, "
                             f"0x{detail[1]:08X}u{board_closing(detail)} }},")
+                continue
+            if what == "state_byte":
+                # (the low byte of a value of the state's in a page of the work RAM: the loader puts the pointer there,
+                # ram(page | byte), STATE_BYTE_MEMBERS)
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_STATE_LINK, 1u, 1u, ROM_RECORD_NONE, 0u, "
+                            f"0x{detail[1]:08X}u }},")
                 continue
             if what == "values":
                 continue    # (the values closed by 0 after the record: the kind's 'closed', CLOSED_RECORDS)

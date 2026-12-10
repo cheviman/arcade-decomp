@@ -624,6 +624,8 @@ class Names:
             raise SystemExit(f"BOARD_LINK_WALKS: {self.writer.function.name}: {found[0]} read as a number")
         if found is not None and self.writer.board_member(load) is not None:
             raise SystemExit(f"BOARD_LINK_MEMBERS: {self.writer.function.name}: {found[0]} read as a number")
+        if found is not None and self.writer.state_byte_member(load) is not None:
+            raise SystemExit(f"STATE_BYTE_MEMBERS: {self.writer.function.name}: {found[0]} read as a number")
         if found is not None and self.writer.board_step_member(load) is not None:
             raise SystemExit(f"BOARD_STEP_MEMBERS: {self.writer.function.name}: {found[0]} read as a number of bytes")
         table = self.writer.link_table_of(found[0]) if found is not None else None
@@ -5018,6 +5020,36 @@ class FunctionWriter:
                 return (detail[0], place[0]) if place is not None else None
         return None
 
+    def state_byte_member(self, node):
+        """(the elements kind, the page's address, C) of the member of a native record that holds a pointer to a value
+        of the state's by its low byte (memory.STATE_BYTE_MEMBERS) that the 8-bit load 'node' reads (output->variable);
+        None for any other node."""
+        if not memory.STATE_BYTE_MEMBERS or not isinstance(node, ir.Load) or node.bits != 8:
+            return None
+        field = self.fields.get(id(node))
+        if field is None:
+            return None
+        for _name, offset, what, detail, _count in self.emitter.link_records.get(field[0], ()):
+            if what == "state_byte" and offset == field[1]:
+                place = self.memory(node.address, node.bits, id(node))
+                return (detail[0], detail[1], place[0]) if place is not None else None
+        return None
+
+    def state_byte_place(self, node, struct):
+        """C for the pointer to a value of the elements kind 'struct' where 'node' adds the page's address to the byte
+        a member of memory.STATE_BYTE_MEMBERS holds (output->variable, not output->variable + 0x20E000u); None for any
+        other node."""
+        if not memory.STATE_BYTE_MEMBERS or not isinstance(node, ir.Op) or node.name != "add" or len(node.args) != 2:
+            return None
+        for page, byte in (node.args, node.args[::-1]):
+            while isinstance(byte, ir.Op) and byte.name in ("zext", "fits"):
+                byte = byte.args[0]
+            held = self.state_byte_member(byte) if isinstance(page, ir.Const) else None
+            if held is not None and held[0] == struct and held[1] == page.value:
+                self.emitter.state_bytes_used.add((self.function.name, getattr(self.current, "origin", None)))
+                return held[2]
+        return None
+
     def board_address_member(self, node, struct):
         """C for the pointer a native record's 32-bit member of the whole address of a value of an array of the board's
         areas holds (memory.BOARD_LINK_ADDRESSES), where the 32-bit load 'node' reads it whole and the array's values
@@ -5278,6 +5310,9 @@ class FunctionWriter:
                                  f"{kept and kept[1]} kept as a {struct}")
             return f"{kept[0]}->{node.name[len('record_next:'):]}"    # (the record the loader made to follow:
             # memory.CLOSED_RECORD_NEXTS)
+        state_byte = self.state_byte_place(node, struct) if memory.STATE_BYTE_MEMBERS and not shift else None
+        if state_byte is not None:
+            return state_byte    # (a value of the state's by its byte: memory.STATE_BYTE_MEMBERS)
         if memory.STATE_RING_SHIFTS and not shift and self.ring_shift_text(node) is not None:
             return self.ring_shift_text(node)    # (a ring's record moved by whole records: memory.STATE_RING_SHIFTS)
         if memory.STATE_RING_EVIDENCE_PLACES and not shift and self.ring_evidence_place(node, struct) is not None:
@@ -9876,6 +9911,7 @@ class Emitter:
         self.device_copies_used = set()   # the functions with a copy memory.COPIES_INTO_DEVICES writes from an array
         self.board_link_tables = {}       # memory.BOARD_LINK_TABLES' tables -> their array's member (decompile.py)
         self.board_links_used = set()     # those of them whose pointers the C reads
+        self.state_bytes_used = set()     # (function, instruction) where a byte of STATE_BYTE_MEMBERS is read as its place
         self.ring_records_used = set()    # the functions with a record of a ring memory.STATE_RING_RECORDS names
         self.ring_offset_places = set()   # the functions with a ring's record by a byte offset (STATE_RING_OFFSETS)
         self.ring_offset_stores = set()   # the fields of STATE_RING_OFFSETS with a store proved

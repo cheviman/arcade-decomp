@@ -82,6 +82,7 @@ from decompiler import block_numbers  # noqa: E402
 from decompiler import made_places  # noqa: E402
 from decompiler import structure  # noqa: E402
 from decompiler import stack  # noqa: E402
+from decompiler import state_bytes  # noqa: E402
 from decompiler import table_places  # noqa: E402
 from decompiler import variants  # noqa: E402
 from v60 import ir  # noqa: E402
@@ -1863,6 +1864,35 @@ def board_link_member(emitter, kind, name, offset, bits, signed, count, target):
     return name, offset, "board", (member, start & 0xFFFF0000, emitter.pointer_ctype(each)), None
 
 
+def state_bytes_taken(emitter):
+    """Stops the decompile where memory.STATE_BYTE_MEMBERS takes nothing, or where a byte and the page added to it that
+    state_bytes.py made one value is no member's place in the C."""
+    for name, origins in sorted(state_bytes.MERGED.items()):
+        for origin in sorted(origins, key=lambda each: each or 0):
+            if (name, origin) not in emitter.state_bytes_used:
+                raise SystemExit(f"STATE_BYTE_MEMBERS: {name}: a byte with the page added to it (at {origin or 0:06X}) "
+                                 "that is no member's place")
+    if memory.STATE_BYTE_MEMBERS and not emitter.state_bytes_used:
+        raise SystemExit("STATE_BYTE_MEMBERS: no member read as a place of the state")
+
+
+def state_byte_member(emitter, kind, name, offset, bits, signed, count, target):
+    """The member of a native record that member 'name' of 'kind' is when it is one of memory.STATE_BYTE_MEMBERS: (name,
+    offset, "state_byte", (the elements kind, the page's address, the C type of a pointer to its values), None); None
+    for any other."""
+    held = memory.STATE_BYTE_MEMBERS.get(f"{kind}.{name}")
+    if held is None:
+        return None
+    elements, page = held
+    if bits != 8 or signed or count is not None or target is not None or kind in variants.RECORDS \
+            or elements not in pointers.ELEMENTS or elements in pointers.ROM_STRUCTS \
+            or elements in pointers.BOARD_STRUCTS or not isinstance(page, int) or page & 0xFF \
+            or not memory.WORK_RAM[0] <= page < memory.WORK_RAM[1]:
+        raise SystemExit(f"STATE_BYTE_MEMBERS: {kind}.{name}: no single unsigned byte of a record of one size that holds "
+                         "the low byte of a value of an elements kind of the state's in a page of the work RAM")
+    return name, offset, "state_byte", (elements, page, emitter.pointer_ctype(elements)), None
+
+
 def board_link_closing(kind, name, start, number):
     """memory.BOARD_LINK_CLOSINGS: the value of member 'name' of 'kind' that stands for no value, or None; one that is
     a link into its array (from 'start', 'number' halfwords), or no 16-bit value, stops the decompile."""
@@ -1992,7 +2022,8 @@ def object_board_guards(emitter):
 def board_link_members_taken(emitter):
     """Stops the decompile where an entry of memory.BOARD_LINK_MEMBERS or BOARD_STEP_MEMBERS is no member of a native
     record's."""
-    for option, what in (("BOARD_LINK_MEMBERS", "board"), ("BOARD_STEP_MEMBERS", "step")):
+    for option, what in (("BOARD_LINK_MEMBERS", "board"), ("BOARD_STEP_MEMBERS", "step"),
+                         ("STATE_BYTE_MEMBERS", "state_byte")):
         for entry in sorted(getattr(memory, option)):
             kind, _dot, name = entry.partition(".")
             if not any(member[0] == name and member[2] == what for member in emitter.link_records.get(kind, ())):
@@ -2111,6 +2142,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if function.name in memory.FOLDED_STEP_PLACES \
                 and expressions.fold_step_places(function, signatures.CONTEXT):
             # (a register moved on from a kept pointer plus a constant: memory.FOLDED_STEP_PLACES)
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
+        if memory.STATE_BYTE_MEMBERS and state_bytes.merge(function.name, function):
+            # (a byte of a native record and the page added to it, one value: memory.STATE_BYTE_MEMBERS)
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
         results_of_calls = call_results(function, found, flow)
@@ -2917,6 +2952,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     raise SystemExit(f"DEVICE_FIELDS: {kind}.{name} is no single 32-bit value of a record of one size")
                 members.append((name, offset, "device", None, None))
                 continue
+            state_byte = state_byte_member(emitter, kind, name, offset, bits, signed, count, target)
+            if state_byte is not None:
+                members.append(state_byte)
+                continue
             board = board_link_member(emitter, kind, name, offset, bits, signed, count, target)
             if board is not None:
                 members.append(board)
@@ -3315,6 +3354,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"STATE_RING_OFFSETS: {name}: {function} makes no store of it the code does not prove")
     if memory.STATE_RING_RECORDS and not emitter.ring_records_used:
         raise SystemExit("STATE_RING_RECORDS: no record of a ring of the state's is reached by its index")
+    state_bytes_taken(emitter)
     if set(memory.BOARD_LINK_TABLES) - emitter.board_links_used:
         raise SystemExit("BOARD_LINK_TABLES: no pointer of "
                          f"{', '.join(sorted(set(memory.BOARD_LINK_TABLES) - emitter.board_links_used))} is read")
