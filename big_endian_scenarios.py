@@ -4,10 +4,11 @@ Description: runs control scripts on the game built for a big-endian processor, 
              its picture and its sound with the reference's, frame by frame
 Version:     0.3.0
 Created:     11-11-2026
-Modified:    30-11-2026
+Modified:    12-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/big_endian_scenarios.py [NAME ...] [--state] [--frames N] [--jobs N] [--bin DIR] [--out DIR]
+       [--against DIR]
   NAME       scripts of tests/controls to run (file names without .txt); all of them by default
   --state    compare the state too: a build that hashes the memories as the V70 holds them (the game's
              BIG_ENDIAN_STATE_BIN, build/bin-ppc-order by default, unless --bin)
@@ -17,6 +18,8 @@ Usage: python tools/big_endian_scenarios.py [NAME ...] [--state] [--frames N] [-
   --jobs N   run N scripts at a time (half the processors by default)
   --bin DIR  the big-endian game's folder (build/bin-ppc by default)
   --out DIR  where the runs go (build/big-endian by default)
+  --against DIR  what they are compared with, the same files by scenario (build/scenarios by default): the
+             game's own on the PC, where its sound is not the reference's sample for sample (SOUND_CHECK)
 
 The game is the headless one of the big-endian build (cmake/powerpc-linux-gnu.cmake: GAME_game_headless in
 build/bin-ppc), which the emulator runs (qemu-ppc, or the profile's BIG_ENDIAN_EMULATOR; on Windows through
@@ -107,7 +110,7 @@ def compare(reference_file, game_file, count):
 
 
 def main():
-    global BIN, OUT, FRAMES
+    global BIN, OUT, FRAMES, REFERENCE
     arguments = sys.argv[1:]
     state = "--state" in arguments
     if state:
@@ -119,12 +122,14 @@ def main():
         if FRAMES < 1:
             raise SystemExit("--frames: at least 1")
         del arguments[position:position + 2]
-    for option in ("--bin", "--out"):
+    for option in ("--bin", "--out", "--against"):
         if option in arguments:
             position = arguments.index(option)
             folder = Path(arguments[position + 1]).resolve()
             if option == "--bin":
                 BIN = folder
+            elif option == "--against":
+                REFERENCE = folder
             else:
                 OUT = folder
             del arguments[position:position + 2]
