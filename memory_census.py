@@ -9,9 +9,7 @@ Author:      Sebastian Toyos
 Usage: python tools/memory_census.py run [--jobs N] [--sound]
                                                        run every script of tests/controls on the headless game
                                                        built with GAME_MEMORY_CENSUS (build/bin-census); with
-                                                       --sound the sound board runs too (--sound-hashes), and the
-                                                       sound program's z80_read8 and z80_write8 are counted, in
-                                                       the Z80's map (z80_rom, z80_bank, z80_pcm, z80_shared_ram)
+                                                       --sound the sound runs too (--sound-hashes)
        python tools/memory_census.py report            sum the counts: build/census/memory.txt
 
 A development aid for typing the C's pointers: the census says, for each line of src/ that reads or writes
