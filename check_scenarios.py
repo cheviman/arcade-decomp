@@ -24,7 +24,8 @@ Usage: python tools/check_scenarios.py [NAME ...] [--reference-only] [--native-o
                   own sound program and chips; per frame, the samples and the sound board's memory
                   (sound_hashes.txt against game_sound_hashes.txt); the reference also lists the Z80
                   addresses it executed (sound_executed.txt). With --reference-only the reference's Z80
-                  runs cycle by cycle
+                  runs cycle by cycle. A game whose sound runs at its own rates has a check of its own
+                  (the profile's SOUND_CHECK)
   --jobs N        run N scripts at a time (half the processors by default)
   --bin DIR       the executables to run (build/bin by default): another build of the game
   --out DIR       where the runs go (build/scenarios by default)
@@ -36,8 +37,8 @@ and every address the reference executed in any scenario has to be among the ins
 the ones that are not are listed by the place they are entered from, which is where symbols.txt or the
 analysis falls short.
 """
-import os
 import importlib
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -61,6 +62,7 @@ CONTROLS = ROOT / "tests" / "controls"
 RESULTS = ROOT / "build" / "scenarios"
 BIN = ROOT / "build" / "bin"
 SOUND_TIMING = ROOT / "build" / "sound" / "timing.txt"
+SOUND_CHECK = getattr(game_profile, "SOUND_CHECK", None)
 
 
 def executable(name):
@@ -93,6 +95,7 @@ GAMES = {"decompiled": (f"{game_profile.BINARY}_game_headless", "game_hashes.txt
 
 def run_native(script, out, game, video, sound=False):
     name, hashes = GAMES[game]
+    sound = sound and not SOUND_CHECK
     extra = ["--video-hashes", str(out / "game_video_hashes.txt")] if video else []
     if sound:
         extra += ["--sound-hashes", str(out / "game_sound_hashes.txt")]
@@ -108,6 +111,16 @@ def run_native(script, out, game, video, sound=False):
     problems = [line for line in result.stderr.splitlines()
                 if not line.startswith("[s32] unmapped write E")]
     return problems[0] if problems else None
+
+
+def sound_problem(name, out):
+    """Where the game's sound is not the reference's, or None: frame by frame or, for a game whose sound runs at its own
+    rates, with the profile's check (SOUND_CHECK: a module with check(name), its problem as text)."""
+    if SOUND_CHECK:
+        found = importlib.import_module(SOUND_CHECK).check(name)
+        return f"the sound: {found}" if isinstance(found, str) else None
+    differs = compare(out / "sound_hashes.txt", out / "game_sound_hashes.txt")[1]
+    return None if differs is None else f"the sound differs from frame {differs}"
 
 
 def compare(reference_file, native_file):
@@ -232,7 +245,7 @@ def main():
         problem = run_native(script, out, game, video, sound)
         frames, differs = compare(out / "hashes.txt", out / GAMES[game][1])
         video_differs = compare(out / "video_hashes.txt", out / "game_video_hashes.txt")[1] if video else None
-        sound_differs = compare(out / "sound_hashes.txt", out / "game_sound_hashes.txt")[1] if sound else None
+        sound_differs = sound_problem(name, out) if sound else None
         # (the EEPROM's words at the run's end, where the reference wrote them: references older than --eeprom have none)
         eeprom_differs = (out / "eeprom.bin").exists() and (out / "game_eeprom.bin").exists() \
             and (out / "eeprom.bin").read_bytes() != (out / "game_eeprom.bin").read_bytes()
@@ -243,7 +256,7 @@ def main():
         elif video_differs is not None:
             verdict = f"the picture differs from frame {video_differs}"
         elif sound_differs is not None:
-            verdict = f"the sound differs from frame {sound_differs}"
+            verdict = sound_differs
         elif eeprom_differs:
             verdict = "the EEPROM's words differ at the end"
         else:

@@ -376,7 +376,7 @@ def field_store(writer, statement):
         raise SystemExit(f"SOUND_HOST_FIELD_LINKS: {writer.function.name}: a store of {statement.bits} bits "
                          f"over {struct}.{member}")
     text = writer.pointer_value(statement.value, kind)
-    if text.startswith(("pointer_to(", "record_in_page(", "rom_pointer(", "sound_rom_at(")) \
+    if text.startswith(("pointer_to(", "record_in_page(", "rom_pointer(", "sound_data_at(")) \
             or text.startswith(f"{kind.upper()}("):
         raise SystemExit(f"SOUND_HOST_FIELD_LINKS: {writer.function.name}: {struct}.{member} stored from a "
                          f"number ({text})")

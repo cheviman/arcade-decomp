@@ -107,10 +107,10 @@ KINDS = {
     "raw_rom_addresses": ("ROM addresses printed as numbers (build/decompile/unnamed_addresses.txt)", None),
     "uncommented": ("functions without a comment above them", None),
     "rom_reads": ("data read through an address (DATA8/16/32, data_at(), ROM8/16/32, rom(), SOUND_ROM8/16, "
-                  "sound_rom_at)",
-                  re.compile(r"\b(?:DATA(?:8|16|32)S?|data_at|ROM(?:8|16|32)S?|SOUND_ROM(?:8|16)|rom|sound_rom_at)\(")),
+                  "sound_data_at)",
+                  re.compile(r"\b(?:DATA(?:8|16|32)S?|data_at|ROM(?:8|16|32)S?|SOUND_ROM(?:8|16)|rom|sound_data_at)\(")),
     "rom_table_reads": ("reads of a table the C names over an address (src/ram.h: rom(...); src/sound/sound.h: "
-                        "sound_rom_at(...))", None),
+                        "sound_data_at(...))", None),
     "board_replaced": ("functions the board puts its own in place of (BOARD_ORIGINAL, runtime/replaced.txt)", None),
     "ram_structures": ("structures reached by casting an address of the work RAM (OBJECT(x)->field)", None),
     "ram_variables": ("variables and arrays src/ram.h keeps at a fixed address of the work RAM (RAM16(NAME_ADDRESS))",
@@ -570,7 +570,7 @@ def main():
     # the tables src/ram.h and src/sound/sound.h define over an address ("#define NAME ((const uint16_t
     # *)rom(NAME_ADDRESS))"): every use of one reads by the address, which the game has to read by name
     tables = []
-    for header, function in ((source / "ram.h", "rom"), (source / "sound" / "sound.h", "sound_rom_at")):
+    for header, function in ((source / "ram.h", "rom"), (source / "sound" / "sound.h", "sound_data_at")):
         if header.exists():
             tables += re.findall(r"^#define (\w+) \(\(const (?:struct )?\w+ \*\)\(?" + function + r"\(",
                                  header.read_text(encoding="ascii"), re.M)

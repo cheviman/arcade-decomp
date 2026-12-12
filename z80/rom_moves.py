@@ -10,9 +10,9 @@ Author:      Sebastian Toyos
 
 A move_block (the Z80's LDIR: source HL, destination DE, count BC, upward) whose source is a pointer the C keeps into
 bytes of the program ROM's data (an elements kind of u8 of the ROM's, such as the sound sets that part_templates,
-a table of links, leads to) is a copy of those bytes into the state: move_from_rom(&sound->midi_parts[0],
+a table of links, leads to) is a copy of those bytes into the state: copy_from_data(&sound->midi_parts[0],
 sound_set, 0x50u), the destination the start of a record of an array of the state (struct sound's), the count a
-constant. The runtime's move_from_rom takes the LDIR's time (move_block's). memory.STATE_ROM_MOVES turns it on;
+constant. The runtime's copy_from_data takes the LDIR's time (move_block's). memory.STATE_ROM_MOVES turns it on;
 FunctionWriter.pointer_locals counts the source as a read through the pointer (sources), so that a variable only
 an LDIR reads is a pointer too (init_parts' sound set).
 """
@@ -85,10 +85,10 @@ def text(writer, statement):
         raise SystemExit(f"{where} to no record of the state's arrays")
     source = kept[0] + (f" + 0x{found[1]:X}u" if found[1] >= 10 else f" + {found[1]}u" if found[1] else "")
     writer.emitter.rom_moves_used += 1
-    return f"move_from_rom({place}, {source}, 0x{count.value:X}u);"
+    return f"copy_from_data({place}, {source}, 0x{count.value:X}u);"
 
 
 def check(emitter):
-    """The guard: with memory.STATE_ROM_MOVES, at least one move written as move_from_rom, else SystemExit."""
+    """The guard: with memory.STATE_ROM_MOVES, at least one move written as copy_from_data, else SystemExit."""
     if memory.STATE_ROM_MOVES and not emitter.rom_moves_used:
         raise SystemExit("STATE_ROM_MOVES: no move of the ROM's data into the state")

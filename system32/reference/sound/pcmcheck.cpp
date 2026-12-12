@@ -20,7 +20,12 @@
  *    Usage: pcmcheck [--synthetic SEEDS] [--steps N] [LOG ...]
  */
 #include "s32/machine.h"
+#include "sound_board.h"
+#ifdef S32_SOUND_BOARD_HEADER
+#include "multipcm.h"
+#else
 #include "s32/multipcm.h"
+#endif
 
 #include "game/data.h"
 #include "game/extract.h"
@@ -147,7 +152,7 @@ bool set_bank(pcm_pair &pair, uint64_t time, uint8_t data)
 {
 	if (!catch_up(pair, time))
 		return false;
-	s32_board.pcm_bank = data;
+	S32_SOUND_BOARD.pcm_bank = data;
 	return true;
 }
 
@@ -161,7 +166,7 @@ bool replay(const char *path)
 		return false;
 	}
 	pcm_pair pair;
-	s32_board.pcm_bank = 0;
+	S32_SOUND_BOARD.pcm_bank = 0;
 	std::string line;
 	uint64_t last = 0;
 	while (std::getline(log, line))
@@ -207,7 +212,7 @@ bool synthetic(uint32_t seed, int steps)
 		return uint32_t(state % range);
 	};
 	uint64_t time = 0;
-	s32_board.pcm_bank = 0;
+	S32_SOUND_BOARD.pcm_bank = 0;
 	for (int step = 0; step < steps; step++)
 	{
 		time += random(4) == 0 ? random(40000) : random(2000);
@@ -272,7 +277,7 @@ int main(int argc, char **argv)
 		std::fprintf(stderr, "rom: %s\n", problem);
 		return 1;
 	}
-	s32_board.pcm_rom = game_pcm;
+	S32_SOUND_BOARD.pcm_rom = game_pcm;
 	for (const char *path : logs)
 		if (!replay(path))
 			break;

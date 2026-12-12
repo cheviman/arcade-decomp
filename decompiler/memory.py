@@ -1080,7 +1080,7 @@ STATE_DATA_LINKS = {}
 # the runtime's) and the set of the high byte to the window's start goes. Needs STATE_HOST_FIELD_LINKS. Empty: none
 STATE_BANK_WRAPS = {}
 # the sound program's LDIRs from its ROM's data (bytes a pointer the C keeps points at: a sound set of part_templates)
-# into the start of a record of the state's arrays, as copies (z80/rom_moves.py: move_from_rom). False: move_block
+# into the start of a record of the state's arrays, as copies (z80/rom_moves.py: copy_from_data). False: move_block
 STATE_ROM_MOVES = False
 # the sound program's variables that walk bytes over an array of 16-bit values of the state (a constant address
 # in the array, then one added at a time, read only as the address of a store of a byte: CC 50's bend_byte) as

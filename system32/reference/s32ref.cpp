@@ -65,6 +65,7 @@
 #include "s32/machine.h"
 #include "s32/script.h"
 #include "s32sound.h"
+#include "sound_board.h"
 #include "s32video.h"
 
 #include <algorithm>
@@ -936,7 +937,7 @@ int main(int argc, char **argv)
 	if (g_sound)
 	{
 		s32_board.sound_rom = game_sound;
-		s32_board.pcm_rom = game_pcm;
+		S32_SOUND_BOARD.pcm_rom = game_pcm;
 		s32s_attach();
 		if (!sound_timing_path.empty() && !s32s_use_timing(sound_timing_path.c_str()))
 		{
