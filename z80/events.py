@@ -17,19 +17,23 @@ cycles the program did):
         name, the stores and reads of the board's devices, the waits on them), and its time (every block that starts in
         it: the layer's function spends it, so that each write and each interrupt falls where it did); what it keeps
         in its own state stays, before the call. The call goes where the run ends. An argument is what a register holds
-        after the instruction at an address of the run (or right before it), or a constant (screen=1)
+        after the instruction at an address of the run's blocks, two of them as the bytes of one value (a:l, the high one
+        first), the byte a pointer reaches then ([iy+1]), or a constant (screen=1)
     event_quiet START-END
         a chip's voice selected, which the event after it does itself: the stores and the waits go, the time stays
     event_value ADDRESS REGISTER VALUE
         the constant an instruction loads is another: the screen, where the register held the chip's value for it
     event_set ADDRESS REGISTER VALUE
-        the constant a register the code has no use for there takes before an instruction: the screen, for the event of a
-        function both screens call
+        what a register the code has no use for there takes before an instruction, a constant or another register: the
+        screen, for the event of a function both screens call; the voice an event_quiet's code selected
     event_writer NAME ...
         the functions that write a chip's register
+    event_helper NAME ...
+        the functions a run calls for a value only its chip writes take: the layer works it out, at the time it took
 
 A run has one way through it once its waits are gone; anything else stops the decompile, and so does a register the
-chip's functions change that the code after the run reads: the layer's functions leave none. (What the function hands
+chip's functions change that the code after the run reads, or that the run stores in the program's state: the layer's
+functions leave none. (What the function hands
 back to its callers is not looked at: the scenarios are what says it.)
 """
 import re
@@ -60,6 +64,7 @@ class Lines:
     values: dict = field(default_factory=dict)    # {address: (register, value, where)}
     sets: list = field(default_factory=list)      # [(address, register, value, where)]
     writers: set = field(default_factory=set)
+    helpers: set = field(default_factory=set)
 
 
 EVENTS = []    # the events applied, which the Effects number (z80/emit.py writes their names)
@@ -78,6 +83,20 @@ def register(text, where):
     return text.lower()
 
 
+def held_value(text, where):
+    """What an event line's argument says before its @: the IR of it."""
+    pointer = re.match(r"\[(ix|iy|hl)(?:\+([0-9A-F]+))?\]$", text)
+    if pointer:
+        base = lift.reg(lift.PAIRS[pointer[1]])
+        return ir.Load(ir.op("add", (base, lift.c16(int(pointer[2], 16))), 16) if pointer[2] else base, 8)
+    if ":" in text:
+        high, low = (read_register(register(part, where)) for part in text.split(":", 1))
+        if high.bits != 8 or low.bits != 8:
+            raise SystemExit(f"{where}: '{text}' is no pair of bytes")
+        return ir.op("or", (ir.op("shl", (ir.zext(high, 16), lift.c16(8)), 16), ir.zext(low, 16)), 16)
+    return read_register(register(text, where))
+
+
 def load(path):
     """The event lines of a symbols file."""
     lines = Lines()
@@ -93,7 +112,7 @@ def load(path):
                 held, at, address = value.partition("@")
                 if not equals or not name.isidentifier():
                     raise SystemExit(f"{where}: expected ARGUMENT=REGISTER@ADDRESS or ARGUMENT=VALUE, not '{argument}'")
-                event.arguments.append((name, register(held, where), int(address, 16)) if at
+                event.arguments.append((name, held_value(held, where), int(address, 16)) if at
                                        else (name, None, int(value, 0)))
             lines.events.append(event)
         elif parts[0] == "event_quiet" and len(parts) == 2:
@@ -101,13 +120,16 @@ def load(path):
         elif parts[0] == "event_value" and len(parts) == 4:
             lines.values[int(parts[1], 16)] = (register(parts[2], where), int(parts[3], 0), where)
         elif parts[0] == "event_set" and len(parts) == 4:
-            lines.sets.append((int(parts[1], 16), register(parts[2], where), int(parts[3], 0), where))
+            value = lift.c8(int(parts[3], 0)) if parts[3][0].isdigit() else read_register(register(parts[3], where))
+            lines.sets.append((int(parts[1], 16), register(parts[2], where), value, where))
         elif parts[0] == "event_writer" and len(parts) > 1:
             lines.writers |= set(parts[1:])
+        elif parts[0] == "event_helper" and len(parts) > 1:
+            lines.helpers |= set(parts[1:])
         else:
             raise SystemExit(f"{where}: expected 'event START-END NAME ARGUMENT=...', 'event_quiet START-END', "
-                             "'event_value ADDRESS REGISTER VALUE', 'event_set ADDRESS REGISTER VALUE' or "
-                             "'event_writer NAME ...'")
+                             "'event_value ADDRESS REGISTER VALUE', 'event_set ADDRESS REGISTER VALUE', "
+                             "'event_writer NAME ...' or 'event_helper NAME ...'")
     runs = sorted([(event.start, event.end, event.where) for event in lines.events] + lines.quiet)
     for (_, end, where), (start, _, other) in zip(runs, runs[1:]):
         if start < end:
@@ -176,12 +198,6 @@ def registers_read(statement):
 
 def check_left(function, last, changed, event):
     """Stops where the code after the run reads a register the chip's functions change."""
-    for statement in last.statements:
-        if isinstance(statement, ir.Effect) and statement.name == NAME:
-            break
-        after = getattr(statement, "after", frozenset())    # (kept after a chip write of the run)
-        if registers_read(statement) & after:
-            raise SystemExit(f"{event.where}: the run's code at {origin(statement):04X} reads what its chip writes change")
     ways, seen = [(target, frozenset(changed)) for target in targets(last.end)], set()
     while ways:
         label, left = ways.pop()
@@ -242,7 +258,7 @@ def set_value(built, address, name, value, where):
 
 
 def set_free(built, address, name, value, where):
-    """A constant in a register before the instruction at 'address'."""
+    """A constant or another register's value in a register before the instruction at 'address'."""
     blocks = [block for function in built.values() for block in function.blocks.values() if address in block.addresses]
     if len(blocks) != 1:
         raise SystemExit(f"{where}: {address:04X} is in {len(blocks)} blocks")
@@ -250,7 +266,7 @@ def set_free(built, address, name, value, where):
     at = next((at for at, statement in enumerate(statements) if origin(statement) == address and not is_time(statement)),
               len(statements))    # (a jump has no statement: the block's end)
     wanted = lift.Lifter(None)
-    wanted.write8(name, lift.c8(value))
+    wanted.write8(name, value)
     for statement in wanted.statements:
         statement.origin = address
     statements[at:at] = wanted.statements
@@ -280,7 +296,7 @@ def quieten(built, start, end, where, device):
         raise SystemExit(f"{where}: no chip access from {start:04X} to {end:04X}")
 
 
-def outline(built, event, writers, device, writes):
+def outline(built, event, writers, helpers, device, writes):
     """One event's run in the function that holds it: the call in its place."""
     holders = [function for function in built.values() if event.start in
                {address for block in function.blocks.values() for address in block.addresses}]
@@ -291,9 +307,9 @@ def outline(built, event, writers, device, writes):
                      if any(event.start <= address < event.end for address in block.addresses)),
                     key=lambda block: block.addresses[0])
     labels = [block.label for block in blocks]
-    temps = [ir.Temp(f"event{event.start:04X}_{name}", read_register(held).bits) if held else None
+    temps = [ir.Temp(f"event{event.start:04X}_{name}", held.bits) if held else None
              for name, held, _ in event.arguments]
-    taken, written, changed, left = set(), 0, set(), set()
+    taken, written, left = set(), 0, set()
     with_places(blocks, event.start, event.end)
     for position, block in enumerate(blocks):
         block.end = without_wait(block, event.where, device)
@@ -310,17 +326,28 @@ def outline(built, event, writers, device, writes):
             random = isinstance(statement, ir.Effect) and statement.name == "refresh_read"
             if random and inside and any(held and address == origin(statement) for _, held, address in event.arguments):
                 raise SystemExit(f"{event.where}: an argument is the refresh register, read in the run's time")
-            gone = inside and (is_time(statement) or random or is_writer(statement, writers)
+            called = inside and is_writer(statement, writers | helpers)
+            gone = inside and (is_time(statement) or random or called
                                or isinstance(statement, ir.Store) and device_place(statement.address, device))
-            if inside and is_writer(statement, writers):
-                written += 1
-                changed |= writes[statement.target]
-                left |= writes[statement.target]
-            elif inside and isinstance(statement, ir.SetReg):
-                statement.after = frozenset(left)
-                left.discard(statement.index)
-            elif inside:
-                statement.after = frozenset(left)
+            if called:
+                # (what it leaves in the registers is the layer's, and so is what the run works out of it)
+                written += is_writer(statement, writers)
+                left |= {("r", index) for index in writes[statement.target]}
+            elif inside and not gone:
+                kind = {ir.SetReg: "r", ir.SetFlag: "f", ir.SetTemp: "t"}.get(type(statement))
+                place = kind and (kind, statement.index if kind == "r" else statement.name if kind == "f"
+                                  else statement.temp.name)
+                of_layer = any((isinstance(node, ir.Reg) and ("r", node.index) or isinstance(node, ir.Flag)
+                                and ("f", node.name) or isinstance(node, ir.Temp) and ("t", node.name)) in left
+                               for expression in ir.statement_expressions(statement) for node in ir.walk(expression))
+                if of_layer and place is None:
+                    raise SystemExit(f"{event.where}: the run's code at {origin(statement):04X} keeps what its chip "
+                                     "writes leave")
+                if of_layer:
+                    left.add(place)
+                    gone = True
+                elif place is not None:
+                    left.discard(place)
             if isinstance(statement, ir.Call) and inside and not gone:
                 raise SystemExit(f"{event.where}: the run calls {statement.target:04X}, which writes no chip")
             if not gone:
@@ -331,7 +358,9 @@ def outline(built, event, writers, device, writes):
                 continue
             for index, (_, held, address) in enumerate(event.arguments):
                 if held and index not in taken and address == origin(statement) and not is_time(statement):
-                    kept.append(ir.SetTemp(temps[index], read_register(held)))
+                    if any(isinstance(node, ir.Reg) and ("r", node.index) in left for node in ir.walk(held)):
+                        raise SystemExit(f"{event.where}: {event.arguments[index][0]} is what its chip writes leave")
+                    kept.append(ir.SetTemp(temps[index], held))
                     kept[-1].origin = address
                     taken.add(index)
         block.statements = kept
@@ -360,7 +389,7 @@ def outline(built, event, writers, device, writes):
         del function.blocks[block.label]
     first.end = last.end
     first.statements.append(call)
-    check_left(function, first, changed, event)
+    check_left(function, first, {index for kind, index in left if kind == "r"}, event)
 
 
 def apply(built, program, path, device, writes_of):
@@ -370,19 +399,19 @@ def apply(built, program, path, device, writes_of):
     EVENTS.clear()
     lines = load(path)
     entries = {name: entry for entry, name in program.names.items()}
-    unknown = sorted(lines.writers - set(entries))
+    unknown = sorted((lines.writers | lines.helpers) - set(entries))
     if unknown:
-        raise SystemExit(f"{Path(path).name}: event_writer names no function: {', '.join(unknown)}")
-    writers = {entries[name] for name in lines.writers}
+        raise SystemExit(f"{Path(path).name}: event_writer or event_helper names no function: {', '.join(unknown)}")
+    writers, helpers = ({entries[name] for name in names} for names in (lines.writers, lines.helpers))
     for address, (name, value, where) in sorted(lines.values.items()):
         set_value(built, address, name, value, where)
     for address, name, value, where in lines.sets:
         set_free(built, address, name, value, where)
     for start, end, where in lines.quiet:
         quieten(built, start, end, where, device)
-    writes = writes_of(writers) if lines.events else {}
+    writes = writes_of(writers | helpers) if lines.events else {}
     for event in lines.events:
-        outline(built, event, writers, device, writes)
+        outline(built, event, writers, helpers, device, writes)
     return len(lines.events)
 
 
