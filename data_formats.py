@@ -258,6 +258,18 @@ def load_formats(formats_path):
     return chosen, groups, descriptions
 
 
+def kept_pieces(formats_path, places, size):
+    """[(start, end, name)] of the pieces the formats file keeps out of the assets ("kept": {piece name: why}): what
+    only the original's hardware takes, which the game's C does not read."""
+    names = json.loads(formats_path.read_text(encoding="utf-8")).get("kept", {}) if formats_path.exists() else {}
+    ends = [address for address, _ in places[1:]] + [size]
+    found = [(address, end, name) for (address, name), end in zip(places, ends) if name in names]
+    if len(found) != len(names):
+        raise SystemExit(f"{formats_path.name}: kept pieces that are none: "
+                         + ", ".join(sorted(set(names) - {name for _, _, name in found})))
+    return found
+
+
 def _wrap(text, prefix="# ", width=110):
     lines, line = [], prefix
     for word in text.split():
@@ -272,7 +284,7 @@ def export(region, base, places, formats_path, folder, kept=(), movable=None, de
            segments=None):
     """Every piece of 'region' (which starts at address 'base') into 'folder', and layout.json, the pieces in
     order. 'places' are [(address, name)] where pieces start (pieces() for the program ROM); 'kept' are (start,
-    end) ranges the asset does not hold (code): pieces of their own that build() takes from the ROM; 'movable',
+    end) ranges the asset does not hold (code; with a name of its own, kept_pieces'): pieces of their own that build() takes from the ROM; 'movable',
     (start, end), a range whose pieces build() may lay out anew (see build()). The formats file (load_formats)
     gives each piece its format and its file: a text file by subject holds its pieces as sections; a piece
     in a binary format is a file of its own in the folder of its subject; a run of one byte (padding) is
@@ -285,9 +297,11 @@ def export(region, base, places, formats_path, folder, kept=(), movable=None, de
     cuts = dict(places)
     if base not in cuts:
         cuts[base] = f"data_{base:06X}"
+    names = {start: name[0] for start, _, *name in kept if name}
+    kept = [span[:2] for span in kept]
     kept_starts = {start for start, _ in kept}
     for start, finish in kept:
-        cuts[start] = f"code_{start:06X}"
+        cuts[start] = names.get(start, f"code_{start:06X}")
         cuts.setdefault(finish, f"data_{finish:06X}")
     inside_kept = {address for address in cuts for start, finish in kept if start < address < finish}
     ordered = sorted((address, name) for address, name in cuts.items()

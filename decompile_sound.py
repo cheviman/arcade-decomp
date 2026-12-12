@@ -161,7 +161,7 @@ def configure():
     memory.ARRAY_NAMES = frozenset()
     # the sound board's registers by their numbers (game_profile.SOUND_DEVICE_NUMBERS: the MultiPCM's), with names
     # of their own beside the game's, as one program holds both: their addresses in tables.c alone
-    memory.DEVICE_NUMBERS = getattr(game_profile, "SOUND_DEVICE_NUMBERS", False)
+    memory.DEVICE_NUMBERS = TIMED and getattr(game_profile, "SOUND_DEVICE_NUMBERS", False)
     memory.DEVICE_ENUM, memory.DEVICE_NONE, memory.DEVICE_TABLE, memory.DEVICE_ADDRESS = \
         "sound_register", "NO_SOUND_REGISTER", "sound_register_addresses", "sound_register_address"
     memory.DEVICE_READ, memory.DEVICE_WRITE = "sound_device_read", "sound_device_write"
@@ -305,7 +305,7 @@ def file_header(name, description):
             f" *    Modified:    {time.strftime('%d-%m-%Y')}\n"
             " *    Author:      Sebastian Toyos\n"
             " *\n"
-            f" *    {game_profile.GAME}: the Z80 sound program decompiled into C by\n"
+            f" *    {game_profile.GAME}: the {'Z80 ' if TIMED else ''}sound program decompiled into C by\n"
             " *    tools/decompile_sound.py, with the names of sound_symbols.txt.\n"
             " */\n")
 
@@ -628,26 +628,34 @@ def write_c(program, out_dir, variables_path=None):
     files = sound_files(entries)
     prototypes = grouped_prototypes(files, emitter.prototype)
     emitter.layouts.drop_unread(texts.values())
-    (out_dir / "sound.h").write_text(
-        file_header("sound.h", "the sound program's ports, variables, tables, structures and functions")
+    header = (
+        file_header("sound.h", f"the sound program's {'ports, ' if TIMED else ''}variables, tables, structures and functions")
         + f"#ifndef {game_profile.GUARD}_SOUND_H\n#define {game_profile.GUARD}_SOUND_H\n\n"
         + ("#include \"sound/support.h\"\n" if not TIMED or not events.EVENTS else "#include \"timed.h\"\n") + "#include \"sound/layer.h\"\n" * bool(events.EVENTS) + "\n"
-        + "/* the board's I/O ports the program uses */\n" + "\n".join(emitter.port_declarations()) + "\n\n"
+        + ("/* the board's I/O ports the program uses */\n" + "\n".join(emitter.port_declarations()) + "\n\n"
+           if TIMED else "")
         + "\n".join(named.declarations()) + "\n\n/* data in the program ROM sound_symbols.txt labels */\n"
         + "\n".join(f"#define {name}_ADDRESS 0x{address:04X}u" for address, name in sorted(emitter.data_labels.items()))
-        + "\n\n/* the sound program's structures in the shared RAM */\n"
+        + "\n\n/* the sound program's structures */\n"
         + "\n".join(emitter.layouts.declarations()) + "\n\n"
         + ("\n".join(memory.NOTES.get("state", []) + named.state_declaration()) + "\n\n" if memory.STATE else "")
         + "".join(line + "\n" for line in emit.host_links.declarations() + [""] * bool(emit.host_links.LINKS))
-        + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
+        + "\n".join(prototypes) + "\n\n#endif\n")
+    loaded = named.loaded_tables()
+    if not TIMED:
+        # (the tables and the macros only the chips' runs and the Z80's bus used)
+        code = "\n".join(texts.values()) + (emit.host_links.source(file_header) if emit.host_links.LINKS else "")
+        code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+        loaded = [(address, name) for address, name in loaded if re.search(rf"\b{name}\b", code)]
+        header = without_unused(header, code, [name for _, name in loaded])
+    (out_dir / "sound.h").write_text(header, encoding="ascii")
     write_sources(out_dir, files, texts, "sound.h", header=file_header)
     if emit.host_links.LINKS:
         (out_dir / "host.c").write_text(emit.host_links.source(file_header), encoding="ascii")
-    loaded = named.loaded_tables()
     if loaded or memory.DEVICE_NUMBERS:
         # (and with DEVICE_NUMBERS where each register of the sound board is on the Z80's bus)
         (out_dir / "tables.c").write_text(
-            file_header("tables.c", "the tables the sound program reads by name, which the board sets"
+            file_header("tables.c", f"the tables the sound program reads by name, which {'the board' if TIMED else 'runtime/src/sound_data.c'} sets"
                         + (", and where its registers are" if memory.DEVICE_NUMBERS else ""))
             + "#include \"sound.h\"\n\n"
             + ("\n".join(memory.table_registry(loaded, 4, "sound") + links.registry(emitter, loaded)) + "\n"
@@ -661,6 +669,35 @@ def write_c(program, out_dir, variables_path=None):
     print(f"branches:   {flow.conditions_recovered} now compare values instead of flags")
     print(f"gotos:      {gotos}")
     return 0
+
+
+def without_unused(header, code, tables):
+    """sound.h's text without the macros and the tables (but 'tables') that neither 'code' nor the rest of it uses,
+    the structures of none of them, and the comments over what is left empty."""
+    lines = header.split("\n")
+    while True:
+        text = "\n".join(lines)
+        words = Counter(re.findall(r"\w+", re.sub(r"/\*.*?\*/", "", text, flags=re.S)))
+        used = set(re.findall(r"\w+", code)) | set(tables)
+        kept = []
+        for line in lines:
+            name = re.match(r"#define (\w+)", line)
+            data = re.match(r"extern const void \*(\w+)_data;", line)
+            if name and not name[1].endswith("_SOUND_H") and name[1] not in used and words[name[1]] == 1 \
+                    or data and data[1] not in tables:
+                continue
+            kept.append(line)
+        if kept == lines:
+            break
+        lines = kept
+    text = "\n".join(lines)
+    for record in re.findall(r"^struct (\w+)\n\{", text, re.M):
+        if not re.search(rf"\bstruct {record}\b", code) and len(re.findall(rf"\bstruct {record}\b", re.sub(
+                r"_Static_assert.*", "", text))) == 1:
+            text = re.sub(rf"(/\*(?:(?!\*/).)*\*/\n)?^struct {record}\n\{{.*?^\}};\n\n?", "", text, flags=re.M | re.S)
+            text = re.sub(rf"^_Static_assert\([^\n]*\bstruct {record}\b[^\n]*\n", "", text, flags=re.M)
+    text = re.sub(r"/\*(?:(?!\*/).)*\*/\n(?=\n)", "", text, flags=re.S)    # (a comment over nothing)
+    return re.sub(r"\n{3,}", "\n\n", text).replace("the program ROM's", "the program's data's")
 
 
 def write_reports(program, built, flow, names, out_dir):

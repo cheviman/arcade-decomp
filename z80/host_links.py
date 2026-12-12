@@ -220,7 +220,7 @@ def record_bank(writer, member, switch):
 def bank_end_test(writer, node):
     """A cprint.Value or None: in a function of WRAPS, the test of its pair's high byte against the window's end
     (P >> 8 == 0xC0, either order, eq or ne) as the pointer against the end of the bank its record's member holds
-    (position == sound_bank_end(player->bank)), marked as used."""
+    (position == sound_page_end(player->bank)), marked as used."""
     pair = WRAPS.get(writer.function.name)
     if pair is None or not isinstance(node, ir.Op) or node.name not in ("eq", "ne") or len(node.args) != 2:
         return None
@@ -236,7 +236,7 @@ def bank_end_test(writer, node):
                                  f"link holds in the pair it tests")
             pointer = writer.pointer_value(high.args[0], kind)    # (the IR's own node, for its variable)
             writer.emitter.host_links_used.add((writer.function.name, "bank wrap"))
-            return cprint.Value(f"{pointer} {'==' if node.name == 'eq' else '!='} sound_bank_end({bank})",
+            return cprint.Value(f"{pointer} {'==' if node.name == 'eq' else '!='} sound_page_end({bank})",
                                 cprint.EQUALITY, True, "int")
     return None
 
@@ -628,8 +628,8 @@ def declarations():
         lines += ["};", ""]
     lines += [
         "/* the links into the state the C keeps as pointers where the original holds an address",
-        f"   (memory.STATE_HOST_LINKS): {state}_project puts their addresses into the state's bytes, where the board",
-        f"   and the V70 read them, and {state}_unproject takes them back (runtime/src/sound_cpu.c, around each run",
+        f"   (memory.STATE_HOST_LINKS): {state}_project puts their addresses into the state's bytes, where the",
+        f"   game reads them, and {state}_unproject takes them back (runtime/src/sound_schedule.c, around each run",
         "   of the program) */",
         f"struct {state}_host",
         "{",
@@ -736,8 +736,8 @@ def source(header):
         text += "\t\treturn (uint8_t *)first + offset;\n"
         text += "\treturn NULL;\n"
         text += "}\n\n"
-        text += ("/* Puts each link's pointer's address into the state's bytes, where the board and the V70 "
-                 "read it (none: the\n")
+        text += ("/* Puts each link's pointer's address into the state's bytes, where the game "
+                 "reads it (none: the\n")
         text += "   bytes stay as they are) */\n"
         text += f"void {state}_project(void)\n"
         text += "{\n"
@@ -767,12 +767,12 @@ def source(header):
         text += "}\n\n"
         if FIELDS:
             # (the place an address stands for, with a bank for the window: the field links' and link_record's)
-            text += ("/* the place of the program's memory 'address' stands for: the RAM it shares, its data, or "
-                     "the window of the\n")
-            text += "   bank 'bank'; none for 0 or a place that holds none */\n"
-            text += "static const void *link_place(uint16_t address, uint8_t bank)\n"
+            text += ("/* the place of the program's memory 'address' stands for: the RAM it shares, or its data, "
+                     "past the first pages in\n")
+            text += "   page 'page'; none for 0 or a place that holds none */\n"
+            text += "static const void *link_place(uint16_t address, uint8_t page)\n"
             text += "{\n"
-            text += "\treturn sound_place(address, bank);\n"
+            text += "\treturn sound_place(address, page);\n"
             text += "}\n\n"
         text += ("/* the record of the array at 'first' ('count' records of 'size' bytes) whose start is 'bias' "
                  "bytes before\n")
@@ -789,8 +789,8 @@ def source(header):
         text += "\t\treturn (uint8_t *)first + offset;\n"
         text += "\treturn NULL;\n"
         text += "}\n\n"
-        text += ("/* Puts each link's pointer's address into the state's bytes, where the board and the V70 "
-                 "read it (none: the\n")
+        text += ("/* Puts each link's pointer's address into the state's bytes, where the game "
+                 "reads it (none: the\n")
         text += "   bytes stay as they are) */\n"
         text += f"void {state}_project(void)\n"
         text += "{\n"
