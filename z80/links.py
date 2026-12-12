@@ -129,12 +129,16 @@ def kept_pointer(writer, node, struct):
     return held[0][1], [term for term in terms if term is not held[0][0]]
 
 
+# the tables the sound layer reads in the program's place (game_profile.SOUND_LAYER_TABLES: z80/events.py)
+LAYER_TABLES = frozenset()
+
+
 def check_used(emitter, texts):
     """Stops the decompile at a table of SOUND_LINK_TABLES no function reads ('texts': entry -> the C of each), and at
     a pair of SOUND_LINK_MOVES no move took. A read is the table indexed, NAME[, in the code (a comment that names it
     is none)."""
     codes = [re.sub(r"/\*.*?\*/", "", text, flags=re.S) for text in texts.values()]
-    for name in sorted(emitter.link_tables):
+    for name in sorted(set(emitter.link_tables) - LAYER_TABLES):
         if not any(re.search(rf"\b{name}\[", code) for code in codes):
             raise SystemExit(f"SOUND_LINK_TABLES: no function reads {name}")
     left = sorted(set(MOVES) - USED)

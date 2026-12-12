@@ -184,6 +184,7 @@ def configure():
     memory.STATE_PAIR_ACCESSES = frozenset(getattr(game_profile, "SOUND_PAIR_ACCESSES", ()))
     # ... and the links of its data its functions read a byte at a time (memory.STATE_DATA_LINKS: z80/host_links.py)
     memory.STATE_DATA_LINKS = dict(getattr(game_profile, "SOUND_DATA_LINKS", {}))
+    links.LAYER_TABLES = frozenset(getattr(game_profile, "SOUND_LAYER_TABLES", ()))
     memory.STATE_BANK_WRAPS = dict(getattr(game_profile, "SOUND_BANK_WRAPS", {}))
     if memory.STATE_QUEUE_PAIRS:
         cpu.use(queues.profile(cpu.Z80))
@@ -340,13 +341,13 @@ def write_c(program, out_dir, variables_path=None):
     built, failures = build_functions(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:04X} {failures[0][1]}")
+    # (the reads of a table through a function, written in the caller: game_profile.SOUND_TABLE_READERS)
+    links.inline_reads(built, program, disassemble.load_names(SYMBOLS, REGISTERS))
     # the runs that write the sound chips, as the events of the layer (sound_symbols.txt's event lines: z80/events.py)
     chips = [(first, end) for first, end, name in getattr(game_profile, "SOUND_HARDWARE", ()) if name in
              getattr(game_profile, "SOUND_EVENT_DEVICES", ())]
     events.apply(built, program, SYMBOLS, lambda address: any(first <= address < end for first, end in chips),
                  lambda entries: registers_written(program, entries))
-    # (the reads of a table through a function, written in the caller: game_profile.SOUND_TABLE_READERS)
-    links.inline_reads(built, program, disassemble.load_names(SYMBOLS, REGISTERS))
     # ... and the two byte accesses of a 16-bit place through a pair as one (memory.STATE_PAIR_ACCESSES)
     joined = pair_accesses.apply(built, disassemble.load_names(SYMBOLS, REGISTERS))
     # ... and a link the program's data holds read a byte at a time into its pair, as one (memory.STATE_DATA_LINKS)

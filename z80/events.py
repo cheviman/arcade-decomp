@@ -18,7 +18,10 @@ cycles the program did):
         it: the layer's function spends it, so that each write and each interrupt falls where it did); what it keeps
         in its own state stays, before the call. The call goes where the run ends. An argument is what a register holds
         after the instruction at an address of the run's blocks, two of them as the bytes of one value (a:l, the high one
-        first), the byte a pointer reaches then ([iy+1]), or a constant (screen=1)
+        first), the byte a pointer or an address reaches then ([iy+1], [E01E]), or a constant (screen=1)
+    event_whole START-END NAME ARGUMENT=REGISTER ...
+        the same for code that does nothing but play: all of it goes, its loops and its ways too, and the call is in its
+        place. The arguments are what their places hold where it starts; it can't store in the program's state
     event_quiet START-END
         a chip's voice selected, which the event after it does itself: the stores and the waits go, the time stays
     event_value ADDRESS REGISTER VALUE
@@ -55,6 +58,7 @@ class Event:
     name: str
     arguments: list = field(default_factory=list)    # [(name, register or None, address or value)]
     where: str = ""
+    whole: bool = False
 
 
 @dataclass
@@ -89,6 +93,9 @@ def held_value(text, where):
     if pointer:
         base = lift.reg(lift.PAIRS[pointer[1]])
         return ir.Load(ir.op("add", (base, lift.c16(int(pointer[2], 16))), 16) if pointer[2] else base, 8)
+    place = re.match(r"\[([0-9A-F]{4})\]$", text)
+    if place:
+        return ir.Load(ir.const(int(place[1], 16), 16), 8)
     if ":" in text:
         high, low = (read_register(register(part, where)) for part in text.split(":", 1))
         if high.bits != 8 or low.bits != 8:
@@ -105,14 +112,15 @@ def load(path):
         where = f"{Path(path).name}:{number}"
         if not parts or not parts[0].startswith("event"):
             continue
-        if parts[0] == "event" and len(parts) >= 3:
-            event = Event(*span(parts[1], where), parts[2], where=where)
+        if parts[0] in ("event", "event_whole") and len(parts) >= 3:
+            event = Event(*span(parts[1], where), parts[2], where=where, whole=parts[0] == "event_whole")
             for argument in parts[3:]:
                 name, equals, value = argument.partition("=")
                 held, at, address = value.partition("@")
-                if not equals or not name.isidentifier():
+                at = at or (event.whole and not held[:1].isdigit())
+                if not equals or not name.isidentifier() or bool(address) and event.whole:
                     raise SystemExit(f"{where}: expected ARGUMENT=REGISTER@ADDRESS or ARGUMENT=VALUE, not '{argument}'")
-                event.arguments.append((name, held_value(held, where), int(address, 16)) if at
+                event.arguments.append((name, held_value(held, where), int(address or "0", 16)) if at
                                        else (name, None, int(value, 0)))
             lines.events.append(event)
         elif parts[0] == "event_quiet" and len(parts) == 2:
@@ -127,7 +135,8 @@ def load(path):
         elif parts[0] == "event_helper" and len(parts) > 1:
             lines.helpers |= set(parts[1:])
         else:
-            raise SystemExit(f"{where}: expected 'event START-END NAME ARGUMENT=...', 'event_quiet START-END', "
+            raise SystemExit(f"{where}: expected 'event START-END NAME ARGUMENT=...', "
+                             "'event_whole START-END NAME ARGUMENT=...', 'event_quiet START-END', "
                              "'event_value ADDRESS REGISTER VALUE', 'event_set ADDRESS REGISTER VALUE', "
                              "'event_writer NAME ...' or 'event_helper NAME ...'")
     runs = sorted([(event.start, event.end, event.where) for event in lines.events] + lines.quiet)
@@ -377,9 +386,8 @@ def outline(built, event, writers, helpers, device, writes):
         raise SystemExit(f"{event.where}: no instruction of the run where {', '.join(missing)} is taken")
     if not written:
         raise SystemExit(f"{event.where}: the run writes no chip")
-    EVENTS.append(event)
-    call = ir.Effect(NAME, (ir.const(len(EVENTS) - 1, 32), *(temp if temp is not None else ir.const(value, 8)
-                                                            for temp, (_, _, value) in zip(temps, event.arguments))))
+    call = call_of(event, [temp if temp is not None else ir.const(value, 8)
+                           for temp, (_, _, value) in zip(temps, event.arguments)])
     call.origin = last.addresses[-1]
     # (one block: a temporary is its block's)
     first = blocks[0]
@@ -392,10 +400,80 @@ def outline(built, event, writers, helpers, device, writes):
     check_left(function, first, {index for kind, index in left if kind == "r"}, event)
 
 
+def call_of(event, arguments):
+    EVENTS.append(event)
+    return ir.Effect(NAME, (ir.const(len(EVENTS) - 1, 32), *arguments))
+
+
+def replace_whole(built, event, writers, writes):
+    """A run that only plays, with whatever ways through it, as its call."""
+    holders = [(function, block) for function in built.values() for block in function.blocks.values()
+               if event.start in block.addresses]
+    if len(holders) != 1:
+        raise SystemExit(f"{event.where}: {event.start:04X} is in {len(holders)} functions")
+    function, first = holders[0]
+    labels, ways, left, changed, written = set(), list(targets(first.end)), False, set(), 0
+    from_start = [statement for statement in first.statements if origin(statement) is not None
+                  and event.start <= origin(statement) < event.end and (statement is not first.statements[0] or first.label == event.start)]
+    played = [*from_start, first.end]
+    while ways:
+        label = ways.pop()
+        if label in labels:
+            continue
+        if label == event.end:
+            left = True
+            continue
+        block = function.blocks[label]
+        if any(not event.start <= address < event.end for address in block.addresses):
+            raise SystemExit(f"{event.where}: the run goes on at {block.addresses[0]:04X}, out of it")
+        labels.add(label)
+        played += [*block.statements, block.end]
+        ways += targets(block.end)
+    for statement in played:
+        if isinstance(statement, (ir.Call, ir.TailCall)):
+            written += statement.target in writers
+            changed |= writes[statement.target] if statement.target in writes else {lift.A, lift.HL, lift.BC, lift.DE}
+        elif isinstance(statement, ir.SetReg):
+            changed.add(statement.index)
+        elif isinstance(statement, ir.Store) and not any(isinstance(node, ir.Reg) and node.index == lift.SP
+                                                         for node in ir.walk(statement.address)):
+            raise SystemExit(f"{event.where}: the run stores in the program's state at {origin(statement):04X}")
+    if not written:
+        raise SystemExit(f"{event.where}: the run writes no chip")
+    for block in function.blocks.values():
+        if block is not first and block.label not in labels and targets(block.end) & labels:
+            raise SystemExit(f"{event.where}: the run is entered in its middle")
+    for label in labels:
+        del function.blocks[label]
+    first.statements = [statement for statement in first.statements if statement not in from_start]
+    call = call_of(event, [held if held is not None else ir.const(value, 8) for _, held, value in event.arguments])
+    call.origin = event.start
+    first.statements.append(call)
+    first.end = ir.Goto(event.end) if left else ir.Return()
+    first.end.origin = event.start
+    check_left(function, first, changed - {lift.SP}, event)
+
+
+def called(built):
+    return {statement.target for function in built.values() for block in function.blocks.values()
+            for statement in [*block.statements, block.end]
+            if isinstance(statement, (ir.Call, ir.TailCall)) and statement.target is not None}
+
+
+def drop_played(built, before):
+    """The functions only the runs called, the layer's now, out of the program ('before': what it called with them)."""
+    dropped = set()
+    while gone := [entry for entry in built if entry in before and entry not in called(built)]:
+        for entry in gone:
+            del built[entry]
+        dropped |= set(gone)
+    return dropped
+
+
 def apply(built, program, path, device, writes_of):
     """The event lines of 'path' over the functions just lifted, before their data flow; device(address) is true for
     the places of the board's chips, and writes_of(entries) says which registers each of the functions that write them
-    leaves changed. Returns how many events there are."""
+    leaves changed. Returns the entries of the functions only the events called, which it takes out of 'built'."""
     EVENTS.clear()
     lines = load(path)
     entries = {name: entry for entry, name in program.names.items()}
@@ -409,10 +487,14 @@ def apply(built, program, path, device, writes_of):
         set_free(built, address, name, value, where)
     for start, end, where in lines.quiet:
         quieten(built, start, end, where, device)
+    before = called(built)
     writes = writes_of(writers | helpers) if lines.events else {}
     for event in lines.events:
-        outline(built, event, writers, helpers, device, writes)
-    return len(lines.events)
+        if event.whole:
+            replace_whole(built, event, writers, writes)
+        else:
+            outline(built, event, writers, helpers, device, writes)
+    return drop_played(built, before)
 
 
 def text(args, written):
