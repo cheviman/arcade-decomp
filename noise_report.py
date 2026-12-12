@@ -155,6 +155,10 @@ SOUND_KINDS = {
     "sound_pointer_conversions": "pointers the C keeps turned back into the address the original holds, or made "
                                  "from one (address_of(voice), pointer_to(address), rom_pointer(address))",
 }
+if getattr(game_profile, "SOUND_EVENT_DEVICES", ()):    # (the chips are a sound layer's: z80/events.py)
+    SOUND_KINDS["sound_chips"] = "the sound chips' registers and the ports the sound program writes itself " \
+                                 "(sound_device_write8, port_out; the ROM's window, SOUND_PROGRAM_PORTS, is none)"
+    SOUND_KINDS["sound_time"] = "calls that keep the Z80's time in the sound program's C (z80_block, z80_cycles)"
 if SOUND_MODEL:
     KINDS.update({kind: (what, None) for kind, what in SOUND_KINDS.items()})
 INFORMATION = {
@@ -463,6 +467,15 @@ def sound_model(source):
                                                 r"|sound_place)\("),
     }
     patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
+    if "sound_chips" in SOUND_KINDS:    # (counted apart: they are no part of the memory's model)
+        kept = "|".join(re.findall(rf"^#define (\w+) +0x(?:{'|'.join(f'{port:02X}' for port in game_profile.SOUND_PROGRAM_PORTS)})u",
+                                   header, re.M)) or "NONE"
+        apart = {"sound_chips": re.compile(rf"\bsound_device_(?:read|write)8\(|\bport_out\((?!(?:{kept})\b)"),
+                 "sound_time": re.compile(r"\bz80_(?:block|cycles)\(")}
+        for path in sorted((source / "sound").glob("*.c")):
+            code = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="ascii", errors="replace"), flags=re.S)
+            for kind, pattern in apart.items():
+                counts[kind] += len(pattern.findall(code))
     numbers = re.compile(r"(?<!& )\b0x([0-9A-F]{4})u\b")
     written = sound_bus_routines(source, patterns["sound_bus"])
     for path in sorted((source / "sound").glob("*.c")):
@@ -632,7 +645,8 @@ def main():
         free = sound_model_measure(source, sound_patterns, sound_numbers)
         print(f"out of the sound board's memory model: {free[0]} of {free[1]} functions of the sound program "
               f"({free[0] * 100 / max(free[1], 1):.1f}%), {free[2]} of {free[3]} lines of code "
-              f"({free[2] * 100 / max(free[3], 1):.1f}%) with none of its {', '.join(SOUND_KINDS)}")
+              f"({free[2] * 100 / max(free[3], 1):.1f}%) with none of its "
+              f"{', '.join(kind for kind in SOUND_KINDS if kind not in ('sound_chips', 'sound_time'))}")
         for name, why in sorted(SOUND_BUS_ROUTINES.items()):
             print(f"  the bus as written in {name}: {why}")
     if "--files" in arguments:
