@@ -327,6 +327,15 @@ def sound_files(entries):
                         "the sound program's functions, part {number:02} (in the order of their Z80 addresses)")
 
 
+def registers_written(program, entries):
+    """{entry: the registers a call of it leaves changed}, from the program's data flow as it is (with no events)."""
+    built = build_functions(program)[0]
+    links.inline_reads(built, program, disassemble.load_names(SYMBOLS, REGISTERS))
+    flow = analyse(program, built)
+    return {entry: {variable[1] for variable in flow.call_effect(ir.Call(target=entry))[1] if variable[0] == "r"}
+            for entry in entries}
+
+
 def write_c(program, out_dir, variables_path=None):
     built, failures = build_functions(program)
     if failures:
@@ -334,7 +343,8 @@ def write_c(program, out_dir, variables_path=None):
     # the runs that write the sound chips, as the events of the layer (sound_symbols.txt's event lines: z80/events.py)
     chips = [(first, end) for first, end, name in getattr(game_profile, "SOUND_HARDWARE", ()) if name in
              getattr(game_profile, "SOUND_EVENT_DEVICES", ())]
-    events.apply(built, program, SYMBOLS, lambda address: any(first <= address < end for first, end in chips))
+    events.apply(built, program, SYMBOLS, lambda address: any(first <= address < end for first, end in chips),
+                 lambda entries: registers_written(program, entries))
     # (the reads of a table through a function, written in the caller: game_profile.SOUND_TABLE_READERS)
     links.inline_reads(built, program, disassemble.load_names(SYMBOLS, REGISTERS))
     # ... and the two byte accesses of a 16-bit place through a pair as one (memory.STATE_PAIR_ACCESSES)
