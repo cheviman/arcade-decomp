@@ -24,6 +24,7 @@ from decompiler import pointers
 from decompiler import state_arrays
 from v60 import ir
 from z80 import byte_walks
+from z80 import events
 from z80 import host_links
 from z80 import queues
 from z80 import rom_moves
@@ -451,6 +452,8 @@ class SoundWriter(emit.FunctionWriter):
             return ["interrupts_on_after_block();" if args[0].value else "interrupts_on();"]
         if name == "port_out":
             return [f"port_out({self.port(args[0])}, {self.exact(args[1])});"]
+        if name == events.NAME:
+            return [events.text(args, [self.exact(arg) for arg in args[1:]])]
         if name == "move_block":
             host_links.moved(self, statement)
             copied = rom_moves.text(self, statement)    # (from the ROM's data: memory.STATE_ROM_MOVES)

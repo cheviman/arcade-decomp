@@ -69,6 +69,7 @@ from decompiler import structure  # noqa: E402
 from v60 import ir  # noqa: E402
 from z80 import analysis  # noqa: E402
 from z80 import emit  # noqa: E402
+from z80 import events  # noqa: E402
 from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
 from z80 import host_links  # noqa: E402
@@ -330,6 +331,10 @@ def write_c(program, out_dir, variables_path=None):
     built, failures = build_functions(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:04X} {failures[0][1]}")
+    # the runs that write the sound chips, as the events of the layer (sound_symbols.txt's event lines: z80/events.py)
+    chips = [(first, end) for first, end, name in getattr(game_profile, "SOUND_HARDWARE", ()) if name in
+             getattr(game_profile, "SOUND_EVENT_DEVICES", ())]
+    events.apply(built, program, SYMBOLS, lambda address: any(first <= address < end for first, end in chips))
     # (the reads of a table through a function, written in the caller: game_profile.SOUND_TABLE_READERS)
     links.inline_reads(built, program, disassemble.load_names(SYMBOLS, REGISTERS))
     # ... and the two byte accesses of a 16-bit place through a pair as one (memory.STATE_PAIR_ACCESSES)
@@ -598,7 +603,7 @@ def write_c(program, out_dir, variables_path=None):
     (out_dir / "sound.h").write_text(
         file_header("sound.h", "the sound program's ports, variables, tables, structures and functions")
         + f"#ifndef {game_profile.GUARD}_SOUND_H\n#define {game_profile.GUARD}_SOUND_H\n\n"
-        + "#include \"sound/support.h\"\n\n"
+        + "#include \"sound/support.h\"\n" + "#include \"sound/layer.h\"\n" * bool(events.EVENTS) + "\n"
         + "/* the board's I/O ports the program uses */\n" + "\n".join(emitter.port_declarations()) + "\n\n"
         + "\n".join(named.declarations()) + "\n\n/* data in the program ROM sound_symbols.txt labels */\n"
         + "\n".join(f"#define {name}_ADDRESS 0x{address:04X}u" for address, name in sorted(emitter.data_labels.items()))

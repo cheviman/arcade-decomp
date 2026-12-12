@@ -59,7 +59,7 @@ Z80 = Profile(
     address_bits=16,
     flags=("z", "s", "ov", "cy", "z_alt", "s_alt", "ov_alt", "cy_alt"),
     return_address_bytes=2,
-    interrupt_effects=("z80_block",),
+    interrupt_effects=("z80_block", "sound_event"),
     result_register=None,
     register_bits={0: 16, 1: 16, 2: 16, 3: 16, 4: 16, 6: 8, 7: 16, 8: 16, 9: 16, 10: 8,
                    11: 8, 12: 8, 13: 8, 14: 8, 15: 8, 16: 8},
