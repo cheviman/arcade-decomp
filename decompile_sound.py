@@ -226,6 +226,8 @@ def declared_results(program, open_entries):
         entry = entries.get(function_name)
         if entry is None:
             raise SystemExit(f"{SYMBOLS.name}: a result of {function_name}, which is no function")
+        if entry in UNTIMED_GONE:
+            continue
         if entry not in open_entries:
             raise SystemExit(f"{SYMBOLS.name}: a result of {function_name}, whose callers say what it hands back")
         found.setdefault(entry, set()).add(register)
@@ -337,6 +339,12 @@ def registers_written(program, entries):
             for entry in entries}
 
 
+# the C with the processor's time in it (z80_block...); --timed makes it so where the profile's is without, for the
+# comparison with the reference, which is exact only at the original's cycles
+TIMED = getattr(game_profile, "SOUND_PROGRAM_TIME", True)
+UNTIMED_GONE = set()    # the entries of the functions the C without time leaves out
+
+
 def write_c(program, out_dir, variables_path=None):
     built, failures = build_functions(program)
     if failures:
@@ -348,6 +356,15 @@ def write_c(program, out_dir, variables_path=None):
              getattr(game_profile, "SOUND_EVENT_DEVICES", ())]
     events.apply(built, program, SYMBOLS, lambda address: any(first <= address < end for first, end in chips),
                  lambda entries: registers_written(program, entries), getattr(game_profile, "SOUND_PROGRAM_PORTS", ()))
+    emit.TIMED = TIMED
+    if not TIMED:
+        events.untimed(built, SYMBOLS, getattr(game_profile, "SOUND_TIME_EVENTS", ()),
+                       getattr(game_profile, "SOUND_PROGRAM_PORTS", ()))
+        for name in getattr(game_profile, "SOUND_TABLE_READERS", ()):    # (written in their callers: inline_reads)
+            entry = next(entry for entry, named in program.names.items() if named == name)
+            if entry in built and entry not in events.called(built):
+                del built[entry]
+                UNTIMED_GONE.add(entry)
     # ... and the two byte accesses of a 16-bit place through a pair as one (memory.STATE_PAIR_ACCESSES)
     joined = pair_accesses.apply(built, disassemble.load_names(SYMBOLS, REGISTERS))
     # ... and a link the program's data holds read a byte at a time into its pair, as one (memory.STATE_DATA_LINKS)
@@ -614,7 +631,7 @@ def write_c(program, out_dir, variables_path=None):
     (out_dir / "sound.h").write_text(
         file_header("sound.h", "the sound program's ports, variables, tables, structures and functions")
         + f"#ifndef {game_profile.GUARD}_SOUND_H\n#define {game_profile.GUARD}_SOUND_H\n\n"
-        + "#include \"sound/support.h\"\n" + "#include \"sound/layer.h\"\n" * bool(events.EVENTS) + "\n"
+        + ("#include \"sound/support.h\"\n" if not TIMED or not events.EVENTS else "#include \"timed.h\"\n") + "#include \"sound/layer.h\"\n" * bool(events.EVENTS) + "\n"
         + "/* the board's I/O ports the program uses */\n" + "\n".join(emitter.port_declarations()) + "\n\n"
         + "\n".join(named.declarations()) + "\n\n/* data in the program ROM sound_symbols.txt labels */\n"
         + "\n".join(f"#define {name}_ADDRESS 0x{address:04X}u" for address, name in sorted(emitter.data_labels.items()))
@@ -737,7 +754,11 @@ def write_timing(program, path):
 
 def main():
     global SYMBOLS
+    global TIMED
     arguments = sys.argv[1:]
+    if "--timed" in arguments:
+        arguments.remove("--timed")
+        TIMED = True
     out_dir = ROOT / "src" / "sound"
     if "--out" in arguments:
         position = arguments.index("--out")

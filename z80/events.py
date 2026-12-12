@@ -23,6 +23,7 @@ cycles the program did):
         the same for code that does nothing but play: all of it goes, its loops and its ways too, and the call is in its
         place. The arguments are what their places hold where it starts; it can't store in the program's state
     event_quiet START-END
+    event_timed START-END
         a chip's voice selected, which the event after it does itself: the stores and the waits go, the time stays
     event_value ADDRESS REGISTER VALUE
         the constant an instruction loads is another: the screen, where the register held the chip's value for it
@@ -65,6 +66,7 @@ class Event:
 class Lines:
     events: list = field(default_factory=list)
     quiet: list = field(default_factory=list)     # [(start, end, where)]
+    timed: list = field(default_factory=list)     # ... what only the original's time needs (events.untimed)
     values: dict = field(default_factory=dict)    # {address: (register, value, where)}
     sets: list = field(default_factory=list)      # [(address, register, value, where)]
     writers: set = field(default_factory=set)
@@ -125,6 +127,8 @@ def load(path):
             lines.events.append(event)
         elif parts[0] == "event_quiet" and len(parts) == 2:
             lines.quiet.append((*span(parts[1], where), where))
+        elif parts[0] == "event_timed" and len(parts) == 2:
+            lines.timed.append((*span(parts[1], where), where))
         elif parts[0] == "event_value" and len(parts) == 4:
             lines.values[int(parts[1], 16)] = (register(parts[2], where), int(parts[3], 0), where)
         elif parts[0] == "event_set" and len(parts) == 4:
@@ -137,7 +141,7 @@ def load(path):
         else:
             raise SystemExit(f"{where}: expected 'event START-END NAME ARGUMENT=...', "
                              "'event_whole START-END NAME ARGUMENT=...', 'event_quiet START-END', "
-                             "'event_value ADDRESS REGISTER VALUE', 'event_set ADDRESS REGISTER VALUE', "
+                             "'event_timed START-END', 'event_value ADDRESS REGISTER VALUE', 'event_set ADDRESS REGISTER VALUE', "
                              "'event_writer NAME ...' or 'event_helper NAME ...'")
     runs = sorted([(event.start, event.end, event.where) for event in lines.events] + lines.quiet)
     for (_, end, where), (start, _, other) in zip(runs, runs[1:]):
@@ -522,6 +526,43 @@ def apply(built, program, path, device, writes_of, ports=()):
     if lines.events:
         check_played(built, device, ports, Path(path).name)
     return dropped
+
+
+TIME = ("z80_block", "z80_cycles", "interrupts_on", "interrupts_off")
+
+
+def without_run(built, start, end, where):
+    """The run from 'start' to 'end' out of its function: what goes into it goes on at 'end'."""
+    function = next((function for function in built.values() if start in function.blocks and end in function.blocks),
+                    None)
+    if function is None:
+        raise SystemExit(f"{where}: no function has blocks at {start:04X} and {end:04X}")
+    gone = {label for label in function.blocks if start <= label < end}
+    for label in gone:
+        del function.blocks[label]
+    for block in function.blocks.values():
+        ways = set(targets(block.end))
+        if ways & gone:
+            if ways - gone - {end}:
+                raise SystemExit(f"{where}: block {block.label:04X} goes on somewhere else too")
+            onward = ir.Goto(end)
+            onward.origin = origin(block.end)
+            block.end = onward
+
+
+def untimed(built, path, names, ports=()):
+    """The program without its processor's time (game_profile.SOUND_PROGRAM_TIME): no cycles, no interrupts on and off
+    (the tick runs between two passes of the main loop, never inside one), and no write of the 'ports' it keeps, the
+    ROM's window, which its C reads nothing through (its pointers say their bank); without the runs of 'path''s
+    event_timed lines, the events of 'names', and the functions nothing calls any more."""
+    for start, end, where in load(path).timed:
+        without_run(built, start, end, where)
+    for function in built.values():
+        for block in function.blocks.values():
+            block.statements = [statement for statement in block.statements if not (
+                isinstance(statement, ir.Effect) and (
+                    statement.name in TIME or statement.name == "port_out" and statement.args[0].value in ports or
+                    statement.name == NAME and EVENTS[statement.args[0].value].name in names))]
 
 
 def argument_of(temp):

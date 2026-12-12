@@ -31,6 +31,7 @@ from z80 import rom_moves
 
 SHARED_RAM = (0xE000, 0x10000)
 PROGRAM_ROM = (0x0000, 0xA000)
+TIMED = True            # (decompile_sound.TIMED: without its time, the refresh register is a random number's)
 BLOCK_FETCHES = True    # a block's z80_block() says its opcode fetches too, which count R up (the game's runtime
                         # keeps R: game_profile.SOUND_BLOCK_FETCHES)
 
@@ -451,6 +452,8 @@ class SoundWriter(emit.FunctionWriter):
             if not BLOCK_FETCHES:
                 return [f"z80_block({args[0].value});"]
             return [f"z80_block({args[0].value}, {args[1].value});"]
+        if name == "refresh_read" and not TIMED:
+            return [f"{self.register_set(args[1].value)} = sound_random();"]
         if name == "refresh_read":
             return [f"{self.register_set(args[1].value)} = refresh_read({args[0].value});"]
         if name == "z80_cycles":
