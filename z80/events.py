@@ -14,7 +14,7 @@ cycles the program did):
 
     event START-END NAME ARGUMENT=REGISTER@ADDRESS ...
         the code from START up to END (not in it): its chip writes go (the calls of the functions 'event_writer' lines
-        name, the stores and reads of the board's devices, the waits on them), and its time (every block that starts in
+        name, the stores and reads of the board's devices, its ports' writes, the waits on them), and its time (every block that starts in
         it: the layer's function spends it, so that each write and each interrupt falls where it did); what it keeps
         in its own state stays, before the call. The call goes where the run ends. An argument is what a register holds
         after the instruction at an address of the run's blocks, two of them as the bytes of one value (a:l, the high one
@@ -216,11 +216,16 @@ def check_left(function, last, changed, event):
         block = function.blocks[label]
         for statement in [*block.statements, block.end]:
             read = registers_read(statement) & left
+            if isinstance(statement, ir.SetReg) and statement.index in read:
+                read -= {statement.index}    # (a byte of a pair set, the other as it is: it holds it still)
+                kept = {statement.index}
+            else:
+                kept = set()
             if read:
                 raise SystemExit(f"{event.where}: {', '.join(lift.NAMES[index] for index in sorted(read))} read at "
                                  f"{origin(statement):04X}, which the run's chip writes change")
             if isinstance(statement, ir.SetReg):
-                left = left - {statement.index}
+                left = left - {statement.index} | kept
         ways += [(target, left) for target in targets(block.end)]
 
 
@@ -335,8 +340,10 @@ def outline(built, event, writers, helpers, device, writes):
             random = isinstance(statement, ir.Effect) and statement.name == "refresh_read"
             if random and inside and any(held and address == origin(statement) for _, held, address in event.arguments):
                 raise SystemExit(f"{event.where}: an argument is the refresh register, read in the run's time")
+            port = inside and isinstance(statement, ir.Effect) and statement.name == "port_out"
+            written += port
             called = inside and is_writer(statement, writers | helpers)
-            gone = inside and (is_time(statement) or random or called
+            gone = inside and (is_time(statement) or random or called or port
                                or isinstance(statement, ir.Store) and device_place(statement.address, device))
             if called:
                 # (what it leaves in the registers is the layer's, and so is what the run works out of it)
@@ -376,8 +383,8 @@ def outline(built, event, writers, helpers, device, writes):
         if position + 1 < len(blocks) and not (isinstance(block.end, ir.Goto) and block.end.target == labels[position + 1]):
             raise SystemExit(f"{event.where}: the run does not go on from block {block.label:04X} to the next")
     last = blocks[-1]
-    if last.addresses[-1] >= event.end:
-        raise SystemExit(f"{event.where}: the run ends inside block {last.label:04X}")
+    if last.addresses[-1] >= event.end and last.addresses[0] >= event.start:
+        raise SystemExit(f"{event.where}: the run ends inside block {last.label:04X}, whose time it can't part")
     outside = {target for block in function.blocks.values() if block not in blocks for target in targets(block.end)}
     if outside & set(labels[1:]):
         raise SystemExit(f"{event.where}: the run is entered in its middle")
@@ -388,7 +395,7 @@ def outline(built, event, writers, helpers, device, writes):
         raise SystemExit(f"{event.where}: the run writes no chip")
     call = call_of(event, [temp if temp is not None else ir.const(value, 8)
                            for temp, (_, _, value) in zip(temps, event.arguments)])
-    call.origin = last.addresses[-1]
+    call.origin = max(address for address in last.addresses if address < event.end)
     # (one block: a temporary is its block's)
     first = blocks[0]
     for block in blocks[1:]:
@@ -396,7 +403,9 @@ def outline(built, event, writers, helpers, device, writes):
         first.addresses += block.addresses
         del function.blocks[block.label]
     first.end = last.end
-    first.statements.append(call)
+    at = next((at for at, statement in enumerate(first.statements) if origin(statement) is not None
+               and origin(statement) >= event.end), len(first.statements))
+    first.statements.insert(at, call)
     check_left(function, first, {index for kind, index in left if kind == "r"}, event)
 
 
