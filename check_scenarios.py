@@ -123,6 +123,13 @@ def sound_problem(name, out):
     return None if differs is None else f"the sound differs from frame {differs}"
 
 
+def through_sound(name):
+    """Whether the game's state parts from the reference's only in what its sound's own rates leave in it: the profile's
+    SOUND_CHECK compares the state as well, at the original's cycles with the reference's and at the game's rates with the
+    game's."""
+    return not isinstance(importlib.import_module(SOUND_CHECK).check(name), str)
+
+
 def compare(reference_file, native_file):
     """(frames compared, first frame whose hash differs or None)"""
     if not native_file.exists():
@@ -251,7 +258,7 @@ def main():
             and (out / "eeprom.bin").read_bytes() != (out / "game_eeprom.bin").read_bytes()
         if stopped:
             verdict = f"reference: {stopped}"
-        elif differs is not None:
+        elif differs is not None and not (SOUND_CHECK and through_sound(name)):
             verdict = f"differs from frame {differs}" + (f" ({problem})" if problem else "")
         elif video_differs is not None:
             verdict = f"the picture differs from frame {video_differs}"
