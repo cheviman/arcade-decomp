@@ -2,9 +2,9 @@
 Name:        handed_in.py
 Description: checks that the C gives each call what the function it calls needs: the bits it needs of each register
              and flag, worked out from the code before any cleaning, against the cleaned code and the text of the C
-Version:     0.1.0
+Version:     0.2.0
 Created:     30-11-2026
-Modified:    01-12-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 handed_back.py checks what a call gives back. This is the other half, and shares nothing with it but the reading of
@@ -65,6 +65,7 @@ from . import dataflow
 from . import needs
 from . import sameblocks
 from . import signatures
+from . import handed_back
 from .handed_back import calls_in, own_node
 from .needs import FULL, Space, register_bits, width
 
@@ -386,6 +387,21 @@ class Check:
                 for value, mask in wanted.items():
                     if value[0] == "r" and value[1] in signatures.SCRATCH_CONTEXT:
                         self.global_there(entry, statement, value, writer, "an interrupt or a slot's code")
+                continue
+            if isinstance(statement, ir.TailCall) and statement.target in handed_back.UNWRITTEN_TAIL_CALLS:
+                # (no line hands it anything: what it needs has to be in the global variables, as for an interrupt)
+                self.counts["tail calls the game writes as its own"] += 1
+                for value in wanted if reached else ():
+                    name = self.emitter.context_name(value[1]) if value[0] == "r" else None
+                    if value[0] != "r" or not self.is_global(entry, value[1]):
+                        self.fault(entry, f"its tail call of {self.emitter.names[statement.target]}, which the game "
+                                          f"writes as its own, needs {name or value}, and it is no global variable here")
+                        continue
+                    # (a definition of a global variable is a write of the global itself: it has no name of its own)
+                    found, _ = self.names_reaching(entry, statement, value[1], writer)
+                    if found - {name, None}:
+                        self.fault(entry, f"{name}, which a tail call the game writes as its own needs, is in",
+                                   ", ".join(sorted(map(str, found))))
                 continue
             # (the writer's own statement, in the way it writes the function: a jump on into a function may be a call)
             written = own_node(writer, statement)

@@ -2,9 +2,9 @@
 Name:        variables.py
 Description: splits each register of a function into the variables it really holds (one per web of
              definitions and uses), each with the width its uses need
-Version:     0.1.0
+Version:     0.1.1
 Created:     12-10-2026
-Modified:    30-10-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 Hand-written assembly reuses a register for one thing after another. A definition (an assignment, a call
@@ -60,6 +60,9 @@ from . import cpu
 from . import dataflow
 
 FULL_PARTS = (0, 1, 2)
+# Whether a register that an address reads only through an operation of 16 bits or fewer ((int8_t)x added to a
+# table: an index) points at nothing, and so does not keep the two variables of a partial write apart (record).
+INDEXES_ARE_NO_POINTERS = False
 
 
 def outside_loads(expression):
@@ -73,11 +76,23 @@ def outside_loads(expression):
 
 
 def address_reads(statement):
-    """The ids of the register reads in the address of a memory access 'statement' makes."""
+    """The ids of the register reads in the address of a memory access 'statement' makes (with
+    INDEXES_ARE_NO_POINTERS, but for those that read an index)."""
     addresses = [statement.address] if isinstance(statement, ir.Store) else []
     for expression in ir.statement_expressions(statement):
         addresses += [node.address for node in ir.walk(expression) if isinstance(node, ir.Load)]
-    return {id(node) for address in addresses for node in ir.walk(address) if isinstance(node, ir.Reg)}
+    walk = pointing_nodes if INDEXES_ARE_NO_POINTERS else ir.walk
+    return {id(node) for address in addresses for node in walk(address) if isinstance(node, ir.Reg)}
+
+
+def pointing_nodes(address):
+    """The nodes of an address that may hold its base: nothing under an operation of 16 bits or fewer."""
+    stack = [address]
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, ir.Op) and node.bits > 16:
+            stack.extend(node.args)
 
 
 class Union:

@@ -28,6 +28,7 @@ from v60 import ir
 
 from . import floats
 from . import memory
+from . import scoped
 
 # The statements, expressions and blocks the notes about a function know by their id (id(statement), ("end",
 # id(block))), kept alive while the program runs: the id of one that is freed (a way of writing a function that is
@@ -2113,10 +2114,23 @@ CASE_STOPS = False          # a case of a switch stops where another case starts
                             # into it when it goes just before it: fall_into_cases), rather than writing that case's
                             # code as its own (structured tries it)
 LARGER_GROWTH = 30          # statements a function may grow by for that
+MODES = scoped.Gate()       # the modes above are the module's, which a call of structure() that sets them (and puts
+                            # them back) has to itself while others on threads read them: see structure()
 
 
 def structure(function, control_name=None, copies=None, meet_follow=False, case_stops=False, latches=True,
               leave_shared=False):
+    """_structure() with the modes as they are (the tree of the C: many at once, on threads) or with
+    others, which are set in the module while it works (one alone)."""
+    if copies is None and not meet_follow and not case_stops and latches and not leave_shared:
+        with MODES.together():
+            return _structure(function, control_name)
+    with MODES.alone():
+        return _structure(function, control_name, copies, meet_follow, case_stops, latches, leave_shared)
+
+
+def _structure(function, control_name=None, copies=None, meet_follow=False, case_stops=False, latches=True,
+               leave_shared=False):
     """The tree for 'function', and the labels gotos still need: none when 'control_name' (label -> the name
     of a control variable for it) is given, as gotos.py then takes the gotos out. 'copies' are other
     (TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS); 'meet_follow' lets a loop go on where its other ways out meet past its

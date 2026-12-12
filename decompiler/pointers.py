@@ -2,9 +2,9 @@
 Name:        pointers.py
 Description: works out which registers point at which of the game's structures, so that a memory access
              through them reads as a field: OBJECT(r20)->unk_30 instead of mem_read32(r20 + 0x30u)
-Version:     0.1.0
+Version:     0.2.0
 Created:     12-10-2026
-Modified:    01-12-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 The structures (STRUCTS) are OutRunners': the game objects (0x100 bytes, 124 of them below each screen's
@@ -93,6 +93,14 @@ NO_CALLER_OBJECTS = ()     # (first, end) of the entries that take no OBJECT fro
                            # buffer in one, is no object (the BIOS's clock writes into the one InitializeRNG gives)
 KEPT_REGISTERS = ()        # registers whose kind stays after a call to functions that put them back (keeps) and
                            # after an effect (the interrupts' handlers it lets in push and pop what they use)
+KEEPS_CYCLES = False       # True: keeps is worked out for every function at once, the greatest fixed point (calls that
+                           # go round, as an interpreter's commands jumping to each other, put the register back when
+                           # none of them writes it), and a copy saved on the stack is followed from block to block;
+                           # False: a call back into itself, and a copy restored in another block, are not known
+ENDING_EFFECTS = ()        # (with KEEPS_CYCLES) the effects after which a function never comes back to its caller: an
+                           # object's end, from which the runtime leaves the object's routine however deep it is. A
+                           # way out through one, or through a call of a function that never comes back, puts back
+                           # whatever it likes
 OBJECT_REGISTERS = ()      # what the game keeps here it reads as objects, wherever it put them
 OWN_REGISTERS = ()         # what points at the object a function runs on when it starts (the object loop's)
 HANDLER_FIELD = None  # where an object keeps the code the object loop runs for it: set to a function of a
@@ -126,6 +134,10 @@ ARRAYS = {}                    # struct -> (first, count): structures one after 
 STRUCT_FUNCTION = "ram"        # what gives a pointer to a structure from its address (game/support.h)
 ROM_STRUCTS = set()            # structures that are records of the program ROM: read through ROM_FUNCTION
 ROM_FUNCTION = "rom"           # ... and what gives a pointer to one of those (const)
+RECORDS_BY_ADDRESS = False      # a record of those by its number through a number the C does not keep is the one at
+                               # the address the code works out, STRUCT(p - 0x1u)->field, not STRUCT(p)[-1].field
+                               # (emit.py: ROM_FUNCTION finds each record in the game's assets by its own address,
+                               # and a record past or before it may be in another of them)
 BOARD_STRUCTS = set()          # structures (and arrays of values) in a memory of the board the code uses as
                                # plain memory (the video RAM, the sprite RAM, the sound program's RAM)
 BOARD_FUNCTION = "board"       # ... and what gives a pointer to one of those
@@ -137,6 +149,11 @@ PAGE_MOVES = False             # ... and the moves within a page and onto the ne
                                # kept: page_parts), memory.STATE_PAGED_WALKS
 PAGE_STEPS = False             # ... and by a number of pages worked out: ((p >> 8) + n) << 8, n any byte
                                # (memory.STATE_PAGE_STEPS)
+WIDENED_BASES = False          # a base register widened again from 16 bits it is known to fit, or a link read as 16
+                               # bits and widened, is the pointer it was: type the access by what it points at
+                               # (a constant address of a record that the cleaning keeps in a register)
+FUNCTION_TARGETS = {}          # {function: {(struct, offset): (what it points at, bits)}}: what a field points at in
+                               # that function only, over TARGETS and the families' SCOPED_TARGETS (while it is analysed)
 # addresses that are a structure of the game: the blocks of the two screens (R25 of each task)
 BASE_KINDS = {}
 # the arrays of values of the board's areas the C keeps typed pointers into (memory.BOARD_POINTERS): (start, end,
@@ -1202,6 +1219,9 @@ def access(address, state, zeros=None):
         displacement = address.args[1].value if address.name == "add" else -address.args[1].value
     while isinstance(base, ir.Op) and base.name in ("zext", "fits") and records_kind(kind_of(base.args[0], state, {})):
         base = base.args[0]    # (a pointer to a record in the ROM's first 64 KB, known to fit 16 bits: the pointer)
+    while WIDENED_BASES and isinstance(base, ir.Op) and base.name == "zext" and isinstance(base.args[0], ir.Op) \
+            and base.args[0].name == "fits":
+        base = base.args[0].args[0]    # (a pointer known to fit 16 bits, widened again: still that pointer)
     if isinstance(base, ir.Reg):
         kind = state.get(base.index)
     elif isinstance(base, ir.Temp):
@@ -1210,6 +1230,9 @@ def access(address, state, zeros=None):
         kind = kind_of(base, state, {})
     elif isinstance(base, ir.Load):
         kind = kind_of(base, state, {})    # a pointer read where it is used (22[4[R20]])
+    elif WIDENED_BASES and TYPED_LINKS and isinstance(base, ir.Op) and base.name == "zext" \
+            and base.args[0].bits == 16 and isinstance(stripped(base), ir.Load):
+        kind = kind_of(base, state, {})    # a 16-bit link read where it is used, widened (SUB XIY,XIY; LD IY,(XIZ+8))
     else:
         kind = None
     if kind is None or kind[0] in ("global", "const", "to", "rel", RING_OFFSET) or kind[0] in REGIONS or kind == OFFSET:
@@ -1749,6 +1772,8 @@ class Program:
         """True when the function gives its caller back register 'index' as it came in on every way out:
         it never writes it, or puts back what it saved (a context register it saves on the stack while
         what it calls changes it). Then the caller's kind for it holds after the call."""
+        if KEEPS_CYCLES:
+            return self.kept_by(index).get(entry, False)
         if not hasattr(self, "_keeps"):
             self._keeps = {}
         key = (entry, index)
@@ -1790,6 +1815,118 @@ class Program:
                     pending.append(successor)
         self._keeps[key] = kept
         return kept
+
+    def kept_by(self, index):
+        """{entry: True when the function puts register 'index' back} for every function (KEEPS_CYCLES): all of them
+        do to start with, and one that does not (keeps_once) makes its callers be looked at again, until none
+        changes. A cycle of calls none of which writes the register keeps it: each way out of the cycle has gone
+        through it only a finite number of times."""
+        if not hasattr(self, "_kept_by"):
+            self._kept_by = {}
+        if index in self._kept_by:
+            return self._kept_by[index]
+        callers = self.callers
+        kept = dict.fromkeys(self.functions, True)
+        pending = sorted(self.functions, reverse=True)
+        while pending:
+            entry = pending.pop()
+            if kept[entry] and not self.keeps_once(entry, index, kept):
+                kept[entry] = False
+                pending.extend(sorted(callers.get(entry, ()), reverse=True))
+        self._kept_by[index] = kept
+        return kept
+
+    def comes_back(self):
+        """{entry: True when some way out of the function comes back to its caller} (ENDING_EFFECTS): none does to
+        start with, and one found to makes its callers be looked at again, until none changes (a recursion with no
+        way out of its own never comes back). A call whose functions are not known comes back."""
+        if hasattr(self, "_comes_back"):
+            return self._comes_back
+        back = dict.fromkeys(self.functions, False)
+        callers = self.callers
+        pending = sorted(self.functions, reverse=True)
+        while pending:
+            entry = pending.pop()
+            if not back[entry] and self.comes_back_once(entry, back):
+                back[entry] = True
+                pending.extend(sorted(callers.get(entry, ()), reverse=True))
+        self._comes_back = back
+        return back
+
+    def gone(self, statement, back):
+        """True when the function does not go on after 'statement': an ending effect, or a call of functions none of
+        which comes back."""
+        if isinstance(statement, ir.Effect):
+            return statement.name in ENDING_EFFECTS
+        if isinstance(statement, ir.Call):
+            targets = self.targets_of(statement)
+            return bool(targets) and all(target in back and not back[target] for target in targets)
+        return False
+
+    def comes_back_once(self, entry, back):
+        function = self.functions[entry]
+        seen = {function.entry}
+        pending = [function.entry]
+        while pending:
+            block = function.blocks[pending.pop()]
+            if any(self.gone(statement, back) for statement in block.statements):
+                continue
+            if isinstance(block.end, (ir.Return, ir.InterruptReturn)):
+                return True
+            if isinstance(block.end, ir.TailCall) and back.get(block.end.target, True):
+                return True
+            for successor in block.successors():
+                if successor not in seen:
+                    seen.add(successor)
+                    pending.append(successor)
+        return False
+
+    def keeps_once(self, entry, index, kept):
+        """keeps for one function, with what 'kept' says of the functions it calls: along each way, whether the
+        register holds what came in, and which slots of the stack hold that (a copy pushed in one block and popped
+        in another). A way that never comes back (comes_back) keeps it."""
+        function = self.functions[entry]
+        back = self.comes_back()
+        start = {function.entry: (True, frozenset())}
+        pending = [function.entry]
+        while pending:
+            label = pending.pop()
+            same, saved = start[label]
+            saved = set(saved)
+            block = function.blocks[label]
+            ended = False
+            for statement in block.statements:
+                if self.gone(statement, back):
+                    ended = True
+                    break
+                if isinstance(statement, ir.SetStack):
+                    if statement.value == ir.Reg(index) and same:
+                        saved.add(statement.offset)
+                    else:
+                        saved.discard(statement.offset)
+                elif isinstance(statement, ir.SetReg) and statement.index == index:
+                    value = statement.value
+                    same = isinstance(value, ir.Stack) and value.offset in saved
+                elif isinstance(statement, (ir.Call, ir.Effect)):
+                    written = {variable[1] for variable in self.flow.statement_writes(statement) if variable[0] == "r"}
+                    if index in written and not (isinstance(statement, ir.Effect) and index in KEPT_REGISTERS):
+                        targets = self.targets_of(statement) if isinstance(statement, ir.Call) else []
+                        same = same and bool(targets) and all(kept.get(target, False) for target in targets)
+            if ended:
+                continue
+            if isinstance(block.end, (ir.Return, ir.InterruptReturn)) and not same:
+                return False
+            if isinstance(block.end, ir.TailCall) and back.get(block.end.target, True) \
+                    and not (same and kept.get(block.end.target, False)):
+                return False
+            state = (same, frozenset(saved))
+            for successor in block.successors():
+                old = start.get(successor)
+                new = state if old is None else (old[0] and same, old[1] & state[1])
+                if new != old:
+                    start[successor] = new
+                    pending.append(successor)
+        return True
 
     def after_call(self, targets, state, context_only=False):
         """The kinds after a call that may go to any of 'targets': a register a target writes has the kind
@@ -1955,6 +2092,25 @@ class Program:
                         found[id(node)] = hit
 
     def analyse(self, entry, record):
+        own = FUNCTION_TARGETS.get(entry)
+        if not own:
+            return self.walk_blocks(entry, record)
+        kept = {key: TARGETS.get(key) for key in own}
+        scoped = {key: value for key, value in SCOPED_TARGETS.items() if (key[0], key[2]) in own}
+        TARGETS.update(own)
+        for key in scoped:
+            del SCOPED_TARGETS[key]
+        try:
+            return self.walk_blocks(entry, record)
+        finally:
+            for key, value in kept.items():
+                if value is None:
+                    del TARGETS[key]
+                else:
+                    TARGETS[key] = value
+            SCOPED_TARGETS.update(scoped)
+
+    def walk_blocks(self, entry, record):
         global GLOBAL_FAMILY
         GLOBAL_FAMILY = self.global_families.get(entry)
         function = self.functions[entry]

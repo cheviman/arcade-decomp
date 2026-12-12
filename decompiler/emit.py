@@ -2,9 +2,9 @@
 Name:        emit.py
 Description: writes the decompiled functions as C: one C function per V60 function, registers as C
              variables, results through pointers
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    13-11-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 Every function becomes "void name(parameters)", or returns the one value it hands back. Its parameters
@@ -31,6 +31,7 @@ that make the C exact on any compiler.
 import bisect
 import math
 import re
+import threading
 
 from v60 import ir
 
@@ -40,6 +41,7 @@ from . import cpu
 from . import cprint
 from . import dataflow
 from . import device_places
+from . import expressions
 from . import floats
 from . import made_places
 from . import memory
@@ -62,6 +64,20 @@ NEXT_RECORD = "next record"
 
 class EmitError(Exception):
     pass
+
+
+# A register set once and read once, by the call or the return after it, goes into that call or return
+# ("x = 4u; f(x);" is "f(4u);"): an option of the games that turn it on (decompile.py), where the C
+# reads better so and what the games share is left as it was.
+INLINE_SINGLE_USE = False
+INLINE_WHY = {}     # why a value was not put into its use, and how many times (plan_inlines)
+INLINE_WHY_LOCK = threading.Lock()     # (the functions are written on threads)
+SIMPLE_ASSIGNMENT = re.compile(r"(\w+) = (.+);")
+
+
+def partial_keeps(statement):
+    """True if a register write keeps bits of the register as they were: (r & keep) | value."""
+    return bool(dataflow.partial_write(statement)[2])
 
 
 def register_name(index):
@@ -245,6 +261,9 @@ def switch_index(value, keys, read32, read16=None):
 # never makes). A build for the checks (decompile.py --checks) has one, which stops the program with the
 # address the original would have jumped to.
 CHECKED_JUMPS = False
+# The target sets a switch is known to be complete for (the game's code can put no other address in the register):
+# a switch whose cases are one of them has no default even with CHECKED_JUMPS.
+CLOSED_SWITCHES = set()
 
 
 # a tail call's returned register that is a global variable of the C in the function that makes the jump, and a
@@ -350,9 +369,10 @@ def name_faults(texts):
     return faults
 
 
-def checked_default(pad, target):
-    """The lines of a switch's default for a jump past its table: none, or the check (CHECKED_JUMPS)."""
-    if not CHECKED_JUMPS:
+def checked_default(pad, target, keys=None):
+    """The lines of a switch's default for a jump past its table: none, or the check (CHECKED_JUMPS), but for a
+    switch that has every target it can have ('keys', its cases' addresses, in CLOSED_SWITCHES)."""
+    if not CHECKED_JUMPS or keys is not None and frozenset(keys) in CLOSED_SWITCHES:
         return []
     return [pad + "default:", pad + f"\t{cpu.current.invalid_jump}({target});"]
 
@@ -402,6 +422,9 @@ def largest_value(node):
 # program's address, which the runtime checks (a table's copy ends where it does: past it the C would read whatever
 # the host has there). Off, every read of a named table is by its name
 CHECKED_TABLES = False
+# ... and a table's offset is bounded by what the registers in it were set to as well (way = way & 3u, a statement
+# before the read), not by the read's own expression alone. Off, as it was
+BOUNDS_THROUGH_DEFINITIONS = False
 
 
 def largest_offset(node):
@@ -424,6 +447,67 @@ def largest_offset(node):
         found = inner * node.args[1].value if node.name == "mul" else inner << node.args[1].value
         return found if found <= width else None
     return None
+
+
+def offset_range(node):
+    """(lowest, highest) of 'node' read as a signed offset: true integers, one of which the value is mod 2^bits (so
+    that x + FFFFFFFFh is x - 1); every value of its width where nothing says less (memory.TABLE_OFFSETS)."""
+    top = (1 << node.bits) - 1
+    every = (0, top)
+    if isinstance(node, ir.Const):
+        value = node.value & top
+        value -= top + 1 if value > top >> 1 else 0
+        return value, value
+    if not isinstance(node, ir.Op):
+        return every
+    name, args = node.name, node.args
+    if name in ("zext", "sext"):
+        width = args[0].bits
+        low, high = offset_range(args[0])
+        if name == "zext":
+            return (low, high) if low >= 0 else (0, (1 << width) - 1)
+        half = 1 << (width - 1)
+        return (low, high) if -half <= low and high < half else (-half, half - 1)
+    if name in ("trunc", "fits"):
+        low, high = offset_range(args[0])
+        return (low, high) if 0 <= low and high <= top else every
+    found = None
+    if name == "add":
+        ranges = [offset_range(arg) for arg in args]
+        found = sum(low for low, _ in ranges), sum(high for _, high in ranges)
+    elif name == "sub":
+        (low, high), (less, more) = offset_range(args[0]), offset_range(args[1])
+        found = low - more, high - less
+    elif name == "and" and isinstance(args[1], ir.Const):
+        found = 0, args[1].value & top
+    elif name in ("mul", "shl", "shr") and isinstance(args[1], ir.Const) and (name == "mul" or args[1].value < node.bits):
+        low, high = offset_range(args[0])
+        if name == "mul":
+            found = low * args[1].value, high * args[1].value
+        elif name == "shl":
+            found = low << args[1].value, high << args[1].value
+        else:
+            found = (low >> args[1].value, high >> args[1].value) if low >= 0 else (0, top >> args[1].value)
+    # (a result that does not fit in its width wraps: every value)
+    return found if found is not None and -(top >> 1) - 1 <= found[0] and found[1] <= top else every
+
+
+LEADING_CASTS = re.compile(r"^(?:\((?:const )?(?:u?int(?:8|16|32|64)_t|bool)\))+")
+
+
+def table_offset_text(text):
+    """The offset of TABLE{bits}(NAME, offset) with no (uint32_t) in front of one term: the macro takes its offset
+    as a uint32_t, so (uint32_t)(int8_t)x and (int8_t)x are the same offset (the C's operators are written with a
+    space on each side: a term has none outside its parentheses)."""
+    if not text.startswith("(uint32_t)"):
+        return text
+    rest = text[len("(uint32_t)"):]
+    depth = 0
+    for char in LEADING_CASTS.sub("", rest):
+        depth += 1 if char in "([" else -1 if char in ")]" else 0
+        if char == " " and depth == 0:
+            return text
+    return rest
 
 
 def offset_switch(value, keys):
@@ -482,7 +566,13 @@ class Names:
                 raise SystemExit(f"ROM_SLOTS: {self.writer.function.name}: {name}, a pointer into its record, read as "
                                  "a number")
             return f"address_of({name})", 32    # (a slot that holds a pointer, read as the address the original holds)
+        if node.offset in self.writer.float_slots():
+            name = f"float_to_bits({name})"     # (a float's slot read for its bits: floats.py reads it as a float)
         return name, (32 if node.offset == 0 else self.writer.slot_bits(node))
+
+    def float_slot(self, node):
+        """The C name of a stack slot that holds a float, or None (FunctionWriter.float_slots)."""
+        return self.writer.slot_name(node) if node.offset in self.writer.float_slots() else None
 
     def pointer(self, node):
         """True if 'node' reads a variable the function reads fields through (FunctionWriter.typed_bases), or
@@ -593,7 +683,13 @@ class Names:
     def memory(self, load):
         """(C text, signed) for memory with a name, or None. A read of several fields' bytes at once is
         those fields put together (composed_read)."""
+        seen = len(self.writer.new_marks)
         found = self.writer.memory(load.address, load.bits, id(load))
+        if memory.TABLE_OFFSETS and (found is None or found[0].startswith(f"{memory.ROM_MACRO}{load.bits}(")):
+            # (a read only: nothing a store writes to is a TABLE)
+            place = self.writer.table_place(load.address, load.bits, found is None)
+            if place is not None:
+                return self.writer.table_offset(load.address, load.bits, place, seen), False
         if found is None and memory.ROM_QUEUES and self.writer.queue_place(load.address) is not None:
             raise SystemExit(f"ROM_QUEUES: {self.writer.function.name}: "
                              f"{self.writer.queue_place(load.address)[1]} read by its address")
@@ -768,7 +864,7 @@ class Printer(cprint.Printer):
             test = self.writer.bit_test(node.args[0]) or self.writer.all_zero(node.args[0])
             if test is not None:
                 return cprint.Value(f"({test}) {'==' if node.name == 'eq' else '!='} 0u", cprint.EQUALITY, True, "int")
-        if isinstance(node, ir.Const) and node.bits == cpu.current.address_bits and id(node) not in self.writer.numbers():
+        if isinstance(node, ir.Const) and node.bits == cpu.current.address_bits and id(node) not in self.writer.numbers()                 and not node.number:
             if node.value in self.writer.emitter.code_addresses and id(node) not in self.writer.sum_operands():
                 if memory.CODE_FIELDS:
                     # (only a store into a code field holds a function's number, which the store prints itself:
@@ -1216,12 +1312,17 @@ def ring_evaluate(node, index, address, constants):
 
 
 class FunctionWriter:
-    def __init__(self, emitter, function, after, fields=None, live_in=frozenset()):
+    def __init__(self, emitter, function, after, fields=None, live_in=frozenset(), inline=None):
         self.emitter = emitter
+        self.inline = INLINE_SINGLE_USE if inline is None else inline
+        self.inline_plan = {}      # id(an assignment) -> (the call or return that reads it, the register)
+        self.inlined = {}          # (id(that call or return), register) -> the C of the value, put there
+        self.inlined_used = set()  # the keys of inlined something took
         # pointers.py: memory accesses that are fields of a structure (with its notes of where the registers point,
         # which a function with no such access needs too for memory.ROM_OWN_POINTERS)
         self.fields = fields if fields or fields is not None and (memory.ROM_OWN_POINTERS or memory.STATE_PAGE_STEPS) \
             else {}
+        self.new_marks = []    # the keys marked_name added to emitter.printed_marks, in order (table_offset)
         self.function = function
         self.entry = function.entry
         self.signature = emitter.signatures[function.entry]
@@ -1248,6 +1349,7 @@ class FunctionWriter:
         self.forwarded = set()     # variables of results whose caller's pointer goes straight on (forward_results)
         self.not_copied = set()    # results some way out of the function does not copy back (copy_out)
         self.written = None        # the body as the tree gives it, before forward_results (write)
+        self.tree = None           # structure.structured's (tree, labels): another writer of the function may take it
         self.returned = emitter.returned(function.entry)
         self.results = emitter.by_pointer(function.entry)
         self.params = emitter.by_value(function.entry)
@@ -1298,6 +1400,144 @@ class FunctionWriter:
             for value in self.params if value[0] == "r"}
         if self.vars.entry_reads:
             emitter.param_reads[function.entry] = dict(self.vars.entry_reads)    # (memory.CALLER_WIDE_PARAMETERS)
+        emitter.published(function.entry)
+        if self.inline:
+            self.inline_plan = self.plan_inlines()
+
+    def plan_inlines(self):
+        """{id(an assignment of a register): (the call or return that reads it, the register)} for each
+        register a statement sets and one call or return reads, as an argument or as what the function hands
+        back, with nothing between them that writes what the value reads (and no write of memory or call, if
+        it reads memory): where the value can go into that call or return. Whether it does is for the writer
+        (hold): the assignment has to come out as a plain "x = value;"."""
+        found = {}
+        flow = self.emitter.flow
+        if flow is None:
+            return found
+
+        def why(reason):
+            with INLINE_WHY_LOCK:
+                INLINE_WHY[reason] = INLINE_WHY.get(reason, 0) + 1
+        webs = {}
+        for item in list(self.vars.webs.parent):
+            webs.setdefault(self.vars.webs.find(item), []).append(item)
+        readers = {}    # definition -> [(statement, register of an implicit read, or None)]
+        for block in self.function.blocks.values():
+            for statement in block.statements + [block.end]:
+                for expression in ir.statement_expressions(statement):
+                    for node in ir.walk(expression):
+                        if isinstance(node, ir.Reg):
+                            for definition in self.vars.uses.get(id(node), ()):
+                                readers.setdefault(definition, []).append((statement, None))
+        for (statement_id, register), definitions in self.vars.implicit.items():
+            for definition in definitions:
+                readers.setdefault(definition, []).append((self.vars.statement_of(statement_id), register))
+        for block in self.function.blocks.values():
+            statements = block.statements
+            everything = statements + [block.end]
+            position_of = {id(statement): position for position, statement in enumerate(everything)}
+            for position, statement in enumerate(statements):
+                if isinstance(statement, ir.Call) and self.returned is not None and self.returned[0] == "r":
+                    register = self.returned[1]    # (what a call hands back, into the return after it)
+                elif isinstance(statement, ir.SetReg):
+                    register = statement.index
+                else:
+                    continue
+                definition = self.vars.defined.get((id(statement), register))
+                if definition is None or cpu.current.register_bits.get(register, 32) != 32:
+                    why("no definition, or not 32 bits")
+                    continue
+                found_readers = readers.get(definition, [])
+                if len(found_readers) != 1 or found_readers[0][1] != register:
+                    why("not one reader" if len(found_readers) != 1 else "its reader is an expression")
+                    continue
+                user = found_readers[0][0]
+                after = position_of.get(id(user))
+                if after is None or after <= position:
+                    why("its reader is in another block")
+                    continue
+                root = self.vars.webs.find(definition)
+                if webs.get(root) != [definition]:
+                    why("its variable has other definitions")
+                    continue
+                if self.vars.widths.get(root) != 32 or self.vars.chosen_name(register, [definition]) is not None:
+                    why("its variable is named or not 32 bits")
+                    continue
+                if isinstance(user, ir.Return):
+                    if self.returned is None or self.returned[0] != "r" or self.returned[1] != register \
+                            or self.emitter.result_structs.get(self.entry) is not None:
+                        why("a return of another register")
+                        continue
+                elif isinstance(user, ir.Call) and user.slot is None and user.target is not None \
+                        or isinstance(user, ir.TailCall):
+                    arguments, handed = self.call_registers(user)
+                    target = self.emitter.resolve(user.target & 0xFFFFFF if isinstance(user, ir.Call) else user.target,
+                                                  getattr(user, "entry", None))[0]
+                    if register not in arguments or register in handed \
+                            or self.emitter.param_structs.get(target, {}).get(register) is not None:
+                        why("a call that does not take it as an argument")
+                        continue
+                else:
+                    why("a reader that is not a call or a return")
+                    continue
+                if isinstance(statement, ir.Call):
+                    # the call is the last statement, and the return the one that reads its value
+                    if not isinstance(user, ir.Return) or after != position + 1 \
+                            or definition not in self.vars.returned_bits:
+                        why("a call's value that is not returned next")
+                        continue
+                    reads, memory = set(), False
+                elif partial_keeps(statement):
+                    why("a partial write")
+                    continue
+                else:
+                    reads, memory, effect = expressions.direct_reads(statement.value)
+                    if effect:
+                        why("its value has an effect")
+                        continue
+                name = self.vars.def_name(statement, register)
+                if name is None or name in self.walks or name in self.local_pointers \
+                        or self.kept_pointer(register) is not None:
+                    why("a pointer the C keeps")
+                    continue
+                movable = True
+                for between in everything[position + 1:after]:
+                    written, writes_memory = expressions.writes_of(between, flow)
+                    if reads & written or memory and writes_memory:
+                        movable = False
+                        break
+                if movable:
+                    found[id(statement)] = (user, register)
+                    why("put into its use")
+                else:
+                    why("something in between writes what it reads")
+        return found
+
+    def printed(self, statement):
+        """The lines of a statement; one that goes into the call or the return that reads it is held back
+        (plan_inlines): its value is what that call or return writes."""
+        lines = [line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)]
+        planned = self.inline_plan.get(id(statement))
+        if planned is not None and len(lines) == 1:
+            found = SIMPLE_ASSIGNMENT.fullmatch(lines[0])
+            if found is not None and found.group(1) == self.vars.def_name(statement, planned[1]) \
+                    and "ignored" not in found.group(2):
+                self.inlined[(id(planned[0]), planned[1])] = found.group(2)
+                return []
+        return lines
+
+    def inlined_value(self, user, register):
+        """The C of the value put into the call or return 'user' for the register, or None."""
+        key = (id(user), register)
+        if key in self.inlined:
+            self.inlined_used.add(key)
+            return self.inlined[key]
+        return None
+
+    def unused_inlines(self):
+        """True if a value held back for a call or a return went into none: the function has to be written
+        again without them."""
+        return any(key not in self.inlined_used for key in self.inlined)
 
     def typed_bases(self):
         """The C names of the variables the function reads fields through (the base of an access that is a
@@ -5820,6 +6060,57 @@ class FunctionWriter:
             found = min(values) if values else None
         return found if found is not None and found < 1 << getattr(node, "bits", 32) else None
 
+    def low_bound(self, node, bits, seen=()):
+        """The largest value the low 'bits' bits of 'node' can have, through what its registers were set to
+        (BOUNDS_THROUGH_DEFINITIONS); their mask where nothing bounds them."""
+        mask = (1 << bits) - 1
+        if isinstance(node, ir.Const):
+            return node.value & mask
+        if isinstance(node, ir.Load):
+            return min((1 << node.bits) - 1, mask)
+        if isinstance(node, ir.Reg):
+            definitions = self.vars.uses.get(id(node), ())
+            values = [self.vars.statement_of(each[1]) if each[0] == "def" else None for each in definitions]
+            if not values or not all(isinstance(each, ir.SetReg) and id(each) not in seen for each in values):
+                return mask
+            return max(self.low_bound(each.value, bits, seen + (id(each),)) for each in values)
+        if not isinstance(node, ir.Op):
+            return mask
+        if node.name in ("zext", "fits", "trunc"):
+            return self.low_bound(node.args[0], min(bits, node.bits, node.args[0].bits), seen)
+        if node.name == "or":
+            # (a part written over a value: the value's bits kept by the mask are none of the low ones)
+            for kept, other in (node.args, node.args[::-1]):
+                if isinstance(kept, ir.Op) and kept.name == "and" and isinstance(kept.args[1], ir.Const) \
+                        and not kept.args[1].value & mask:
+                    return self.low_bound(other, bits, seen)
+            width = max(self.low_bound(arg, bits, seen).bit_length() for arg in node.args)
+            return min((1 << width) - 1, mask)
+        if node.name == "and":
+            return min(self.low_bound(arg, bits, seen) for arg in node.args)
+        if node.name == "shr" and isinstance(node.args[1], ir.Const):
+            count = node.args[1].value
+            return min(self.low_bound(node.args[0], min(bits + count, node.args[0].bits), seen) >> count, mask)
+        if node.name == "shl" and isinstance(node.args[1], ir.Const):
+            count = node.args[1].value
+            if count >= bits:
+                return 0
+            return min(self.low_bound(node.args[0], bits - count, seen) << count, mask)
+        if node.name in ("add", "mul"):
+            left, right = (self.low_bound(arg, bits, seen) for arg in node.args)
+            return min(left + right if node.name == "add" else left * right, mask)
+        return mask
+
+    def reached_offset(self, node):
+        """largest_offset(node), and with BOUNDS_THROUGH_DEFINITIONS what its registers' values bound it to."""
+        bound = largest_offset(node)
+        if not BOUNDS_THROUGH_DEFINITIONS:
+            return bound
+        reached = self.low_bound(node, node.bits)
+        if reached >= (1 << node.bits) - 1:
+            return bound
+        return reached if bound is None else min(bound, reached)
+
     def rom_local_moved(self, base, offset, struct):
         """C for a pointer of the ROM fields' closure (a variable of the function's own that holds a ROM field's
         pointer, rom_closure_locals) moved by counts of bytes, 'base' the sum of it and the counts, 'offset'
@@ -6358,8 +6649,10 @@ class FunctionWriter:
             return "return_address"
         if node.offset > 0:
             raise EmitError(f"{self.function.name}: reads its caller's stack at {node.offset:+d}")
+        # (function.slot_names: the names a frontend gives the offsets it made up, a place of the stack used at two
+        # widths kept in two variables; no function has it unless a frontend sets it)
         name = self.slots.get(node.offset) or self.slot_chosen(node.offset) or self.slot_hint(node.offset) \
-            or f"stack_{-node.offset:X}"
+            or getattr(self.function, "slot_names", {}).get(node.offset) or f"stack_{-node.offset:X}"
         self.slots[node.offset] = name
         bits = self.slot_widths.setdefault(node.offset, node.bits)
         if bits != node.bits:
@@ -6368,6 +6661,26 @@ class FunctionWriter:
 
     def slot_bits(self, node):
         return self.slot_widths.get(node.offset, node.bits)
+
+    def float_slots(self):
+        """The offsets of the stack slots that hold a float: each is written only with a float stored as its
+        bits (f.bits32, floats.py), and at least once. A slot like that is a float in the C, not the word of
+        a float's bits: written rounded to a float, read as the double the floating-point unit loads, or, by
+        the code that moves words, as its bits."""
+        if getattr(self, "_float_slots", None) is None and not cpu.current.slot_values:
+            self._float_slots = set()       # (the slots of a profile that has none keep their words)
+        if getattr(self, "_float_slots", None) is None:
+            floating, other = set(), set()
+            for block in self.function.blocks.values():
+                for statement in block.statements:
+                    if isinstance(statement, ir.SetStack):
+                        if statement.bits == 32 and isinstance(statement.value, ir.Op) \
+                                and statement.value.name == "f.bits32":
+                            floating.add(statement.offset)
+                        else:
+                            other.add(statement.offset)
+            self._float_slots = floating - other
+        return self._float_slots
 
     def memory(self, address, bits, key):
         """(C text, signed, an lvalue in work RAM) for an access of 'bits' at 'address' that has a name:
@@ -6442,7 +6755,7 @@ class FunctionWriter:
             item = tables.get(memory.own_copy(field[1]))
             if item is None:
                 return None
-            bound = largest_offset(field[2])
+            bound = self.reached_offset(field[2])
             return item.name, None if bound is None else bound + size, length_of(item), None
         value = memory.constant_address(address)
         if value is not None:
@@ -6467,11 +6780,47 @@ class FunctionWriter:
         if item is None:
             following = tables.get(value + size)
             return None if following is None else (following.name, None, length_of(following), "it starts before its table")
-        bound = largest_offset(rest)
+        bound = self.reached_offset(rest)
         length = length_of(item)
         if length is None and isinstance(rest, ir.Const):
             length = item.bits // 8    # (one element, at its own address)
         return item.name, None if bound is None else start + bound + size, length, None
+
+    def table_place(self, address, bits, bus):
+        """memory.TABLE_OFFSETS: (name, its address, the offset) for a read of the program ROM at a table's or data
+        label's address plus an offset worked out; None for any other read, which stays as it is, as does one over the
+        'bus' whose address can leave TABLE_OFFSETS' areas."""
+        parts = memory.based(address)
+        if parts is None or bits not in memory.TYPES:
+            return None
+        base, rest = memory.own_copy(parts[0]), parts[1]
+        # (the last 256 bytes of the space hold no table: a constant there added to a register is a small negative
+        # number, x + 0xFFFFFFh for x - 1)
+        if not memory.program_rom(base) or base > memory.ADDRESS_MASK - 0x100:
+            return None
+        found = self.emitter.memory.labelled(base)
+        if found is None:
+            return None
+        name, start = found
+        if bus:
+            low, high = offset_range(rest)
+            if not any(first <= base + low and base + high + bits // 8 <= end for first, end in memory.TABLE_OFFSETS):
+                return None
+        if base != start:
+            rest = ir.op("add", (rest, ir.Const(base - start, rest.bits)), rest.bits)
+        return name, start, rest
+
+    def table_offset(self, address, bits, place, seen):
+        """TABLE{bits}(NAME, offset) for a read at table_place's 'place', which reads by the address (past the table
+        it is what the cartridge has there). 'seen' is how many new_marks there were before the read's text by its
+        address was made: the names that text recorded are taken back, as it is not in the C."""
+        name, start, rest = place
+        for key in self.new_marks[seen:]:
+            self.emitter.printed_marks.pop(key, None)
+        del self.new_marks[seen:]
+        self.emitter.table_labels[name] = start
+        self.emitter.offset_reads.add((self.entry, id(address)))
+        return f"TABLE{bits}({name}, {table_offset_text(self.exact(rest))})"
 
     def named_memory(self, address, bits, key):
         """memory(), with every table the game loads read by its name."""
@@ -7331,6 +7680,20 @@ class FunctionWriter:
                 count = index.value & 0xFFFFFFFF
                 distance += (count - (1 << 32) if count & 0x80000000 else count) * pointers.STRUCTS[struct]
                 index = None
+            elif pointers.RECORDS_BY_ADDRESS and struct in pointers.ROM_STRUCTS and index is not None:
+                # a record of the cartridge by its number, through a number the C does not keep: the record at
+                # the address the code works out (ROMBYTE(entry - 0x1u)->Value, not ROMBYTE(entry)[-1].Value),
+                # as each record is found by its own address in the game's assets, which keep no neighbours
+                size = pointers.STRUCTS[struct]
+                if isinstance(index, ir.Const):
+                    count = index.value & 0xFFFFFFFF
+                    distance += (count - (1 << 32) if count & 0x80000000 else count) * size
+                else:
+                    scaled = index if size == 1 else ir.op("mul", (index, ir.Const(size, index.bits)), index.bits)
+                    if scaled.bits < base.bits:
+                        scaled = ir.op("zext", (scaled,), base.bits)
+                    base = ir.op("add", (base, scaled), base.bits)
+                index = None
             moved_base, moved_by = base, 0
             if memory.STATE_BELOW and isinstance(base, ir.Op) and base.name in ("add", "sub") \
                     and isinstance(base.args[1], ir.Const) and isinstance(base.args[0], ir.Reg):
@@ -7855,6 +8218,8 @@ class FunctionWriter:
             if kind is not None:    # (a slot that holds a pointer)
                 inside = self.slot_record(statement.offset)[1] if pointers.SLOTS else 0
                 return [f"{name} = {self.pointer_value(statement.value, kind, -inside)};"]
+            if statement.offset in self.float_slots():
+                return [f"{name} = {self.expr(ir.op('f.round32', (statement.value.args[0],), 64))};"]
             return [f"{name} = {self.stored(statement.value, statement.bits)};"]
         if isinstance(statement, ir.Store) and isinstance(statement.value, ir.Op)                 and statement.value.name in ("f.bits32", "f.bits64"):
             # a float or a double written to memory (floats.py): rounded to a float for a float's bytes
@@ -8230,6 +8595,7 @@ class FunctionWriter:
     def stored(self, value, bits):
         """C for a value written to memory of 'bits' bits: a variable or a halfword that is wider than the
         destination (but narrower than an int, which converts silently) says the cut with a cast."""
+        value = cprint.lane_cut(value, bits)
         inner = value
         while isinstance(inner, ir.Op) and inner.name in ("zext", "fits", "trunc"):
             inner = inner.args[0]
@@ -8258,6 +8624,7 @@ class FunctionWriter:
             if bits == cpu.current.address_bits and value.bits == bits:
                 return self.expr(value)    # a variable as wide as an address may hold one: named if it is
             return cprint.literal(value.value & ir.MASKS[bits], bits)
+        value = cprint.lane_cut(value, bits)    # (the same as for a write to memory: stored)
         inner = value
         while isinstance(inner, ir.Op) and inner.name in ("zext", "fits", "trunc"):
             if inner.name == "trunc" and inner.bits <= bits:
@@ -8461,6 +8828,8 @@ class FunctionWriter:
         and its width: what tools/check_marks.py checks; None otherwise."""
         text = mark_text(node)
         if text is not None:
+            if (self.function.name, id(node)) not in self.emitter.printed_marks:
+                self.new_marks.append((self.function.name, id(node)))
             self.emitter.printed_marks[self.function.name, id(node)] = (node.mark, node.bits, node.value)
         return text
 
@@ -8478,7 +8847,7 @@ class FunctionWriter:
 
     def rom_address_name_of(self, node):
         """rom_address_name's name, by the value."""
-        if not isinstance(node, ir.Const) or node.bits != cpu.current.address_bits or id(node) in self.numbers():
+        if not isinstance(node, ir.Const) or node.bits != cpu.current.address_bits or id(node) in self.numbers()                 or node.number:
             return None
         value = node.value
         if value < 0x10000 or not value & 0xFFFF or not memory.program_rom(value):
@@ -9209,7 +9578,7 @@ class FunctionWriter:
                 values.append("return_address")
             else:
                 values.append(f"0x{return_address:06X}u")
-        widths = self.emitter.param_widths.get(target, {})
+        widths = self.emitter.widths_before(target, self.entry)
         for value in self.emitter.by_value(target):
             if value[0] != "r":
                 values.append(self.use(value))
@@ -9217,6 +9586,10 @@ class FunctionWriter:
             if self.never_set(value[1]):
                 # nothing in this function sets the register, and it is no parameter of its own: 0
                 values.append("NULL" if self.emitter.param_structs.get(target, {}).get(value[1]) else "0u")
+                continue
+            held = self.inlined_value(self.current, value[1])
+            if held is not None:
+                values.append(held)     # (the value set for it, put here)
                 continue
             name = self.implicit_value(value[1])
             wanted = self.emitter.param_structs.get(target, {}).get(value[1])
@@ -9399,7 +9772,7 @@ class FunctionWriter:
             lines = [f"{target} = {value};", f"switch ({target})", "{"]
         for choice in statement.choices:
             lines += [f"case {labels[choice]}:", "\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
-        lines += checked_default("", target) + ["}"]
+        lines += checked_default("", target, statement.choices) + ["}"]
         return lines
 
     def ending(self, end):
@@ -9473,7 +9846,10 @@ class FunctionWriter:
         return f"address_of({name})" if name in self.local_pointers else name
 
     def return_text(self):
-        return f"return {self.out_value(self.returned)};" if self.returned is not None else "return;"
+        if self.returned is None:
+            return "return;"
+        held = self.inlined_value(self.current, self.returned[1]) if self.returned[0] == "r" else None
+        return f"return {held};" if held is not None else f"return {self.out_value(self.returned)};"
 
     # ---- the tree of structure.py ----
 
@@ -9497,7 +9873,7 @@ class FunctionWriter:
         variable, does nothing and is left out)"""
         lines = []
         for statement in self.written_statements(node):
-            lines += [line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)]
+            lines += self.printed(statement)
         return lines
 
     def written_statements(self, node):
@@ -9575,7 +9951,7 @@ class FunctionWriter:
             texts = []
             for statement in self.written_statements(node):
                 # an assignment of a variable to itself (two registers that hold one variable) does nothing
-                texts.append([line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)])
+                texts.append(self.printed(statement))
             if self.emitter.reroll_statements:
                 lines += self.rerolled_statements(self.written_statements(node), texts)
             else:
@@ -9662,7 +10038,7 @@ class FunctionWriter:
             for values, body in node.cases:
                 lines += [pad + f"case {labels[value]}:" for value in values]
                 lines += self.nodes(body, depth + 1)
-            lines += checked_default(pad, target) + [pad + "}"]
+            lines += checked_default(pad, target, [value for values, _ in node.cases for value in values]) + [pad + "}"]
             return lines
         raise EmitError(f"{self.function.name}: tree node {node!r}")
 
@@ -9708,7 +10084,9 @@ class FunctionWriter:
             self.refuse_cut_links()
             if memory.ROM_BACK_LISTS and self.emitter.link_mixed:
                 self.refuse_back_numbers()
-            tree, self.labels = structure.structured(self.function, self.control_name)
+            if self.tree is None:
+                self.tree = structure.structured(self.function, self.control_name)
+            tree, self.labels = self.tree
             if tested_calls.ENABLED or tested_calls.DROP_UNREAD:
                 self.tested_calls, self.tested_blocks, self.unread_calls, self.tested_counts = tested_calls.find(
                     tree, self.returned_flag, self.flag_life, self.flag_end)
@@ -9850,11 +10228,17 @@ class FunctionWriter:
         for struct, names in sorted(typed_slots.items()):
             kind = self.emitter.pointer_ctype(struct)[:-1]
             lines.append(kind + ", ".join(f"*{name} = NULL" for name in names) + ";")
-        for bits in (8, 16, 32):
+        floating_slots = self.float_slots()
+        for bits in (8, 16, 32, 64):
             names = [name for offset, name in sorted(self.slots.items(), reverse=True)
-                     if self.slot_widths[offset] == bits and name in words and self.slot_kind(offset) is None]
+                     if self.slot_widths[offset] == bits and name in words and offset not in floating_slots
+                     and self.slot_kind(offset) is None]
             if names:
                 lines.append(f"{cprint.UNSIGNED[bits]} " + ", ".join(f"{name} = 0" for name in names) + ";")
+        names = [name for offset, name in sorted(self.slots.items(), reverse=True)
+                 if offset in floating_slots and name in words]
+        if names:
+            lines.append("float " + ", ".join(f"{name} = 0" for name in names) + ";")
         typed_temps = {}
         for key, name in self.temps.items() if memory.ROM_TEMPS else ():
             kind = self.temp_kind(ir.Temp(key, 32))
@@ -9892,10 +10276,15 @@ class Emitter:
         # (function, key of the read) -> (the function's name, the table's, the read by its name, None where it is
         # known to end inside the table, else why not): what CHECKED_TABLES found, read by its name or not
         self.table_reads = {}
+        # {name: address} of the labels and tables the C reads as TABLE{bits}(NAME, offset) (memory.TABLE_OFFSETS)
+        self.table_labels = {}
+        self.offset_reads = set()    # {(function, id of the address)} of those reads
         self.register_names = {}    # context register -> its name (symbols.txt)
         self.param_widths = {}      # entry -> {register: width of the parameter} (FunctionWriter)
         self.param_reads = {}       # entry -> {register: the bits it reads of a parameter of CALLER_WIDE_PARAMETERS}
         self.wide_params_used = set()    # (entry, register) of those a call passes a wider value
+        self.order = None           # entry -> its place among the functions written, with them on threads (in_order)
+        self.ready = {}             # entry -> the event that says its param_widths is there (in_order)
         self.param_pointers = {}    # entry -> the registers symbols.txt says it takes pointers to a structure in
         self.result_bits = {}       # entry -> bits of the register it returns, where narrower (cleanup.RESULT_BITS)
         self.second_entries = {}    # entry -> its other ways in (decompile.py), taken by entry_point
@@ -10472,6 +10861,29 @@ class Emitter:
             if entry is None or ("r", register) not in self.by_value(entry) or struct not in pointers.ROM_STRUCTS \
                     or pointers.ELEMENTS.get(struct) != "u8":
                 raise SystemExit(f"ANY_PARAMETERS: {function} takes no pointer to bytes in R{register}")
+
+    def in_order(self, entries):
+        """The functions 'entries', in this order, are written on threads at the same time (the first of each
+        FunctionWriter is made, and its param_widths is there, before the rest of it is written): a call
+        is written with the widths of the parameters of the callee as they are when the functions are
+        written one after the other, those of the ones written before it (widths_before)."""
+        self.order = {entry: number for number, entry in enumerate(entries)}
+        self.ready = {entry: threading.Event() for entry in self.order}
+
+    def published(self, entry):
+        """'entry's param_widths is there (or its function will not be written): those that wait for it go on."""
+        if entry in self.ready:
+            self.ready[entry].set()
+
+    def widths_before(self, target, caller):
+        """param_widths of 'target' as the writer of 'caller' finds them: those of the functions written
+        before it, its own, and none of the ones written after (they were not there yet). With the functions
+        written on threads (in_order) it waits for the one written before it to have them."""
+        if self.order is not None and target != caller:
+            if target not in self.order or self.order[target] > self.order[caller]:
+                return {}
+            self.ready[target].wait()
+        return self.param_widths.get(target, {})
 
     def prototype(self, entry):
         params = []

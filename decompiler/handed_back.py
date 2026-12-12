@@ -2,9 +2,9 @@
 Name:        handed_back.py
 Description: checks that the C keeps what each call hands back and something reads: the data flow's account of
              every call and tail call against the text of the C
-Version:     0.1.0
+Version:     0.2.0
 Created:     29-11-2026
-Modified:    01-12-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 A result the C drops is a fault no structure test sees, and that only a run that reads it shows (a tail call's
@@ -50,6 +50,12 @@ from v60 import ir
 
 from . import cleanup
 from . import signatures
+
+# the functions a tail call goes on to that the game's writer writes as something of its own, with no call of them (a
+# restart: the runtime goes back to where the program started, and runs it again, so nothing comes back from there).
+# Such a way out has no line and copies nothing back; handed_in.py checks that what the function needs there is in
+# the global variables. Empty by default: every tail call has its line
+UNWRITTEN_TAIL_CALLS = frozenset()
 
 
 class Ways:
@@ -237,6 +243,9 @@ class Check:
             return
         for end in self.ends[entry]:
             self.counts["ways out"] += 1
+            if isinstance(end, ir.TailCall) and end.target in UNWRITTEN_TAIL_CALLS:
+                self.counts["ways out that never come back"] += 1
+                continue
             lines = [line.strip() for line in writer.ending(end)]
             last = lines[-1] if lines else ""
             if (returned is not None) != bool(re.match(r"return .", last)):
