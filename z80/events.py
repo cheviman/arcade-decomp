@@ -479,10 +479,25 @@ def drop_played(built, before):
     return dropped
 
 
-def apply(built, program, path, device, writes_of):
+def check_played(built, device, ports, where):
+    """Stops at a chip's place or port the program still reaches itself: 'ports' are those that are no chip's."""
+    for entry, function in sorted(built.items()):
+        for block in function.blocks.values():
+            for statement in [*block.statements, block.end]:
+                reached = isinstance(statement, ir.Effect) and statement.name == "port_out" and \
+                    statement.args[0].value not in ports or isinstance(statement, ir.Store) and \
+                    device_place(statement.address, device) or \
+                    any(isinstance(node, ir.Load) and device_place(node.address, device)
+                        for expression in ir.statement_expressions(statement) for node in ir.walk(expression))
+                if reached:
+                    raise SystemExit(f"{where}: the code at {origin(statement):04X} reaches a chip in no event's run")
+
+
+def apply(built, program, path, device, writes_of, ports=()):
     """The event lines of 'path' over the functions just lifted, before their data flow; device(address) is true for
     the places of the board's chips, and writes_of(entries) says which registers each of the functions that write them
-    leaves changed. Returns the entries of the functions only the events called, which it takes out of 'built'."""
+    leaves changed; 'ports' are the ports the program keeps. Returns the entries of the functions only the events
+    called, which it takes out of 'built'."""
     EVENTS.clear()
     lines = load(path)
     entries = {name: entry for entry, name in program.names.items()}
@@ -503,7 +518,16 @@ def apply(built, program, path, device, writes_of):
             replace_whole(built, event, writers, writes)
         else:
             outline(built, event, writers, helpers, device, writes)
-    return drop_played(built, before)
+    dropped = drop_played(built, before)
+    if lines.events:
+        check_played(built, device, ports, Path(path).name)
+    return dropped
+
+
+def argument_of(temp):
+    """The argument a temporary of outline's keeps, or None for any other."""
+    match = re.fullmatch(r"event[0-9A-F]{4}_(\w+)", temp.name)
+    return match[1] if match else None
 
 
 def text(args, written):

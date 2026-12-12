@@ -347,7 +347,7 @@ def write_c(program, out_dir, variables_path=None):
     chips = [(first, end) for first, end, name in getattr(game_profile, "SOUND_HARDWARE", ()) if name in
              getattr(game_profile, "SOUND_EVENT_DEVICES", ())]
     events.apply(built, program, SYMBOLS, lambda address: any(first <= address < end for first, end in chips),
-                 lambda entries: registers_written(program, entries))
+                 lambda entries: registers_written(program, entries), getattr(game_profile, "SOUND_PROGRAM_PORTS", ()))
     # ... and the two byte accesses of a 16-bit place through a pair as one (memory.STATE_PAIR_ACCESSES)
     joined = pair_accesses.apply(built, disassemble.load_names(SYMBOLS, REGISTERS))
     # ... and a link the program's data holds read a byte at a time into its pair, as one (memory.STATE_DATA_LINKS)

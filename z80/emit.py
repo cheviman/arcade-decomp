@@ -263,6 +263,16 @@ class SoundWriter(emit.FunctionWriter):
             state_arrays.pair_stores(self, statements)    # (one of its values stored a byte at a time)
         return statements
 
+    def chosen_temp(self, temp):
+        """An event's argument kept to the call (events.outline): event_ and the argument's name."""
+        name = events.argument_of(temp)
+        if name is None:
+            return super().chosen_temp(temp)
+        taken, count = set(self.temps.values()), 1
+        while (found := f"event_{name}" + (f"_{count}" if count > 1 else "")) in taken:
+            count += 1
+        return found
+
     def fill(self, statements, at):
         """The fill_block for statements[at - 1:at + 1] when they are a fill: a store of a byte, then a move_block that
         starts at it and writes up from the byte after, of a constant count; or None."""
