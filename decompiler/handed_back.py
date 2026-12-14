@@ -193,8 +193,20 @@ class Check:
 
     def __init__(self, built, flow, found, emitter):
         self.built, self.flow, self.found, self.emitter = built, flow, found, emitter
-        self.after = {entry: live_after_calls(flow, function, found[entry].results)
-                      for entry, function in built.items()}
+        # a register a target writes and does not hand back has no passes, and the liveness would take such a call to
+        # read all that the target reads (a value not handed back yet): nothing the C's caller reads, so for this check
+        # it reads only what it reads anyway
+        solved = flow.part_passes
+        flow.part_passes = {**{(target, variable): summary.base for target, summary in flow.summaries.items()
+                               if target in found for variable in summary.writes
+                               if variable[0] == "r" and variable[1] not in signatures.CONTEXT
+                               and (variable[0], variable[1]) not in found[target].results
+                               and (variable[0], variable[1]) not in summary.passes}, **solved}
+        try:
+            self.after = {entry: live_after_calls(flow, function, found[entry].results)
+                          for entry, function in built.items()}
+        finally:
+            flow.part_passes = solved
         self.before_ends = {entry: written_before_ends(flow, function, found, emitter.resolve)
                             for entry, function in built.items()}
         # the ends of each function, as they are before structure.py goes over its blocks
