@@ -1843,6 +1843,8 @@ class FunctionWriter:
         was (a callee that leaves it so on some way back, or one of the functions a computed call may go to
         that does not touch it): the register is live before the call, by the data flow's own rules."""
         flow = self.emitter.flow
+        # (a global variable is live after any call: what a callee passes on into one is read)
+        shared = {("r", index, part) for index in self.scratch_context for part, _ in dataflow.PARTS}
         if isinstance(statement, ir.TailCall):
             # what is live after a tail call is what is live where the function ends
             if not hasattr(self, "_ending"):
@@ -1852,13 +1854,13 @@ class FunctionWriter:
             if live is None:
                 return True
             _, _, always = flow.combine([statement.target])
-            before = (set(live) - always) | flow.target_reads([statement.target], live)
+            before = (set(live) - always) | flow.target_reads([statement.target], set(live) | shared)
         else:
             live = self.after.get(id(statement))
             if live is None:
                 return True
             _, _, always = flow.call_effect(statement)
-            before = (set(live) - always) | flow.call_reads(statement, live)
+            before = (set(live) - always) | flow.call_reads(statement, set(live) | shared)
         return any(variable[0] == "r" and variable[1] == register for variable in before)
 
     def really_reads(self, statement, register):
@@ -5055,7 +5057,7 @@ class FunctionWriter:
             if item is not None and item.bits == bits and field[3] % size == 0:
                 # (the register's read in this address: a copy of the code has reads of its own)
                 read = next((node for node in ir.walk(address) if node == field[2]), field[2])
-                register = self.printer.any(read).text
+                register = self.printer.exact(read).text    # (an index: not only the read's low bits)
                 return (f"{item.name}[{register}]" if size == 1 else f"{item.name}[{register} / {size}u]"), item.signed, False
             field = ("rom", 0, address, 0, None)
         if self.half_bus(key):
@@ -8179,6 +8181,10 @@ class Emitter:
         self.param_pointers = {}    # entry -> the registers symbols.txt says it takes pointers to a structure in
         self.result_bits = {}       # entry -> bits of the register it returns, where narrower (cleanup.RESULT_BITS)
         self.second_entries = {}    # entry -> its other ways in (decompile.py), taken by entry_point
+        # entry -> {value: a number}: what call_code()'s wrapper gives a value the function takes instead of 0, where
+        # the slot's call leaves one there; and what the wrapper's comment says it is
+        self.slot_values = {}
+        self.slot_note = None
         self.code_addresses = {}    # address of code calls through memory slots reach -> NAME_ADDRESS (with
                                     # memory.CODE_FIELDS: FUNCTION_name, its number in the state)
         self.rom_fields = []        # (family, member, offset, ctype, bias) of memory.ROM_FIELDS (decompile.py)
@@ -8753,14 +8759,18 @@ class Emitter:
         return prototype.replace(f" {name}(", f" {self.replaced[name]}({name})(", 1)
 
     def wrapper(self, entry):
-        """A function of no parameters that calls 'entry' with zeros, for call_code()."""
+        """A function of no parameters that calls 'entry' with zeros, or with what the slot's call leaves it
+        (slot_values), for call_code()."""
         if entry in self.needs_return_address:
             raise EmitError(f"{self.names[entry]}: called through a slot, but reads its return address")
         by_value, by_pointer = self.by_value(entry), self.by_pointer(entry)
         if not by_value and not by_pointer and self.returned(entry) is None and not self.second_entries.get(entry):
             return None
-        lines = comment_lines(f"How call_code() runs {self.names[entry]} from a slot that holds its address: with 0 "
-                              "for what it takes, and what it hands back dropped.")
+        given = {value: number for value, number in self.slot_values.get(entry, {}).items()
+                 if value in by_value or value in by_pointer}
+        takes = f"with {self.slot_note}, 0 for the rest it takes" if given else "with 0 for what it takes"
+        lines = comment_lines(f"How call_code() runs {self.names[entry]} from a slot that holds its address: {takes}, "
+                              "and what it hands back dropped.")
         if memory.CODE_FIELDS:
             # (the number the state holds names it: game.h declares it, table.c's game_functions[] holds it)
             lines += [f"void call_{self.names[entry]}(void)", "{"]
@@ -8769,12 +8779,18 @@ class Emitter:
         # what it hands back goes into variables named as the function names its result pointers
         numbers = [value for value in by_pointer if value[0] != "r" or self.handback_struct(entry, value[1]) is None]
         if numbers:
-            lines.append("\tuint32_t " + ", ".join(f"{self.result_name(entry, value)} = 0" for value in numbers) + ";")
+            lines.append("\tuint32_t " + ", ".join(
+                f"{self.result_name(entry, value)} = " + (f"0x{given[value]:06X}u" if value in given else "0")
+                for value in numbers) + ";")
         for value in by_pointer:
             if value not in numbers:    # (a result a handback line types: a pointer of its own)
                 struct = self.handback_struct(entry, value[1])
                 lines.append(f"\t{self.pointer_ctype(struct)}{self.result_name(entry, value)} = NULL;")
         values = ["0"] * len(by_value) + [f"&{self.result_name(entry, value)}" for value in by_pointer]
+        for index, value in enumerate(by_value):
+            if value in given:    # (cut to the width the function takes)
+                width = self.param_widths.get(entry, {}).get(value[1], register_bits(value[1]))
+                values[index] = ("" if width == 32 else f"(uint{width}_t)") + f"0x{given[value]:06X}u"
         if self.second_entries.get(entry):
             values.insert(0, "0u")
         lines.append(f"\t{self.names[entry]}({', '.join(values)});")

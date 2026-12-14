@@ -42,6 +42,9 @@ PARTS = (0x000000FF, 0x0000FF00, 0xFFFF0000)
 FLAGS_AT = 32 * 64          # the registers are 0 to 63
 LOCALS_AT = FLAGS_AT + 32   # each function's stack slots and temporaries, from here on
 SHARED = (1 << LOCALS_AT) - 1
+# the bits of its address a memory access reads: the profile's, where the CPU's addresses are narrower than its
+# registers (24 bits on the TLCS-900/H). A computed call's or jump's address is read whole: the C switches on it
+ADDRESS = FULL
 
 
 def below(mask):
@@ -166,7 +169,7 @@ class Reader:
 
     def worked_out(self, node, mask):
         if isinstance(node, ir.Load):
-            return self.demand(node.address, FULL)
+            return self.demand(node.address, ADDRESS)
         if not isinstance(node, ir.Op):
             raise RuntimeError(f"needs.py: {node!r}")
         name, args = node.name, node.args
@@ -861,7 +864,7 @@ class Needs:
             wanted = live >> at & written
             return live & ~(written << at) | reader.demand(statement.value, wanted) if wanted else live
         if isinstance(statement, ir.Store):
-            return live | reader.demand(statement.address, FULL) | reader.demand(statement.value, width(statement.bits))
+            return live | reader.demand(statement.address, ADDRESS) | reader.demand(statement.value, width(statement.bits))
         if isinstance(statement, ir.Call):
             need = self.call_need(statement, live, look)
             live = live & ~self.call_always(statement) | need

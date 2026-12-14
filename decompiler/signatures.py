@@ -60,6 +60,9 @@ OPEN = set()
 # entry -> register numbers the function reads before setting them only on a path the game never takes
 # (symbols.txt's unread lines, decompile.py): no input of it, they start at 0 as an unset input does
 UNREAD = {}
+# entry -> the values that what calls it through a slot leaves in them (decompile_program: the object loop's CALL T,XWA
+# leaves XWA the routine's address): a routine that reads one takes it, though no call in the C sets it
+SLOT_GIVES = {}
 
 
 def register_of(variable):
@@ -134,7 +137,7 @@ def provided_inputs(flow, written):
     changed = True
     while changed:
         changed = False
-        provided = {entry: set() for entry in flow.functions}
+        provided = {entry: set(SLOT_GIVES.get(entry, ())) for entry in flow.functions}
         for entry, calls in written.items():
             for call, before in calls:
                 if call.slot is not None:

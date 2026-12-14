@@ -347,6 +347,7 @@ class Compare:
                         state.assign(statement)
                     else:
                         address, value = state.of(statement.address), state.of(statement.value)
+                        address = [each & needs.ADDRESS for each in address]
                         value = [each & width(statement.bits) for each in value]
                         state.memory.write(address, value, statement.bits // 8)
                         found.append((statement.bits, address, value))
