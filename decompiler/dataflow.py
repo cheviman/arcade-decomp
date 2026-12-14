@@ -1193,6 +1193,18 @@ class Program:
                     if before is None:
                         before = self.summaries[entry].passes[variable[0], variable[1]]
                     # (what it reads with nothing handed back is read anyway)
+                    if not reads <= before | self.summaries[entry].base and (variable[0], variable[1]) not in \
+                            {(v[0], v[1]) for v in self.context}:
+                        # a register out of the context has its passes from when its summary was made, before
+                        # 'through' took what is live at its callees' ends (THROUGH_CALLS): worked out again for
+                        # all the parts it hands back, they are the passes as the solve leaves them
+                        handed = frozenset(v for v in self.exit_live.get(entry, frozenset()) | self.through.get(entry, set())
+                                           if (v[0], v[1]) == (variable[0], variable[1]))
+                        found, _ = self.liveness(entry, exit_live=handed)
+                        whole = {read for read in found[self.functions[entry].entry] if read[0] in ("r", "f")
+                                 and (read[0], read[1]) not in zeroed}
+                        if reads <= whole | self.summaries[entry].base:
+                            before = frozenset(whole)
                     if not reads <= before | self.summaries[entry].base:
                         raise RuntimeError(f"{entry:06X}: what it reads for {variable} grew: {sorted(reads - before)}")
                     if before - reads:

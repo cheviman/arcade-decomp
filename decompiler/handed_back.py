@@ -263,7 +263,10 @@ class Check:
 
     def changed(self, entry, end, value):
         """Whether 'value' may not be as it came in where the function ends at 'end': something on the way there may
-        have written it, or the function a tail call goes on in hands it back."""
+        have written it, or the function a tail call goes on in hands it back. A way out that never comes back
+        (UNWRITTEN_TAIL_CALLS) hands nothing back, as in own_results' second loop."""
+        if isinstance(end, ir.TailCall) and end.target in UNWRITTEN_TAIL_CALLS:
+            return False
         if value in self.before_ends[entry][id(end)]:
             return True
         if not isinstance(end, ir.TailCall):
