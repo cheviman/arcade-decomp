@@ -29,18 +29,20 @@ from v60 import ir
 
 from . import context_constants
 from . import cprint
+from . import device_scopes
 from . import memory
 from . import pointers
 
 WRAPPERS = ("zext", "fits", "trunc")
 
 
-def device_of(value):
+def device_of(value, function=None):
     """(name, offset) of the device of memory.DEVICES the bus address 'value' is in, or None: the offset is the low
-    half of the address, the device lying in one 64 KB page (check_devices)."""
+    half of the address, the device lying in one 64 KB page (check_devices). With 'function', None for a device whose
+    constant addresses are no places there (memory.DEVICE_SCOPES)."""
     for start, size, name in memory.DEVICES:
         if start <= value < start + size:
-            return name, value & 0xFFFF
+            return (name, value & 0xFFFF) if function is None or device_scopes.allows(name, function) else None
     return None
 
 
@@ -269,7 +271,7 @@ class Places:
         if isinstance(node, (ir.Reg, ir.Temp)):
             return [node] if self.key(node) in places else None
         if isinstance(node, ir.Const):
-            return [] if device_of(node.value & 0xFFFFFFFF) is not None else None
+            return [] if device_of(node.value & 0xFFFFFFFF, self.writer.function.name) is not None else None
         if isinstance(node, ir.Load):
             return [node] if self.device_field(node) is not None else None    # (DEVICE_FIELDS: a place)
         if not isinstance(node, ir.Op) or node.bits != 32:
@@ -300,6 +302,8 @@ class Places:
                         and kept.args[1].value & 0xFFFF0000 == 0xFFFF0000 and not self.carries(low, places) \
                         and self.narrow(low):
                     return self.leaves(kept.args[0], places)
+            if device_scopes.or_place(self, node) is not None:
+                return []    # (a scoped device's address or'd with an offset: memory.DEVICE_SCOPES)
         return None
 
     def devices(self, node, places, seen=frozenset()):
@@ -307,7 +311,7 @@ class Places:
         run, a web's from all of its definitions), or None where it does not (a parameter, a call's result)."""
         node = unwrap(node)
         if isinstance(node, ir.Const):
-            found = device_of(node.value & 0xFFFFFFFF)
+            found = device_of(node.value & 0xFFFFFFFF, self.writer.function.name)
             return {found[0]} if found is not None else None
         if isinstance(node, (ir.Reg, ir.Temp)):
             key = self.key(node)
@@ -359,7 +363,7 @@ class Places:
         if isinstance(node, (ir.Reg, ir.Temp)):
             return self.key(node) in places
         if isinstance(node, ir.Const):
-            return node.bits == 32 and device_of(node.value & 0xFFFFFFFF) is not None
+            return node.bits == 32 and device_of(node.value & 0xFFFFFFFF, self.writer.function.name) is not None
         if isinstance(node, ir.Load) and self.device_field(node) is not None:
             return True
         if isinstance(node, ir.Op) and node.name in ("trunc", "fits") and node.bits <= low_bits():
@@ -560,6 +564,7 @@ class Places:
             if name is not None:
                 return f"{memory.DEVICE_REGISTER_PLACE}({name})"
             device, offset = device_of(address)
+            device_scopes.note(device, self.writer.function.name)    # (memory.DEVICE_SCOPES' guard)
             return f"DEVICE_PLACE({device}, {cprint.literal(offset, 32)})"
         found = unit(node)
         if found is not None:
@@ -585,6 +590,10 @@ class Places:
         first = unit_clear(node)
         if first is not None:
             return f"PLACE_IN({first}, {self.place(node.args[0])})"
+        scoped = device_scopes.or_place(self, node)
+        if scoped is not None:    # (a scoped device's address or'd with an offset: memory.DEVICE_SCOPES)
+            device_scopes.note(scoped[0], self.writer.function.name)
+            return f"DEVICE_PLACE({scoped[0]}, {self.writer.printer.any(scoped[1]).text})"
         paged = self.paged_place(node) if memory.DEVICE_PAGE_PLACES else None
         if paged is not None:
             return paged
@@ -621,7 +630,7 @@ class Places:
         say (a parameter, a call's result, a sum)."""
         node = unwrap(node)
         if isinstance(node, ir.Const):
-            found = device_of(node.value & 0xFFFFFFFF)
+            found = device_of(node.value & 0xFFFFFFFF, self.writer.function.name)
             return {(found[0], found[1] & 0xFF00)} if found is not None else None
         if isinstance(node, (ir.Reg, ir.Temp)):
             key = self.key(node)

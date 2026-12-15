@@ -41,6 +41,7 @@ from . import cpu
 from . import cprint
 from . import dataflow
 from . import device_calls
+from . import device_offsets, device_reads, device_scopes, slot_elements
 from . import device_places
 from . import expressions
 from . import floats
@@ -58,6 +59,7 @@ from . import text_sprites
 from . import board_jumps
 from . import draw_handed
 from . import split_params
+from . import text_cells
 from . import rom_copies
 from . import signatures
 from . import state_arrays
@@ -576,6 +578,8 @@ class Names:
             if pointers.SLOTS and self.writer.slot_record(node.offset)[1]:
                 raise SystemExit(f"ROM_SLOTS: {self.writer.function.name}: {name}, a pointer into its record, read as "
                                  "a number")
+            if memory.SLOT_ELEMENT_POINTERS:
+                slot_elements.number_read(self.writer, name)    # (memory.SLOT_ELEMENT_POINTERS: refused)
             return f"address_of({name})", 32    # (a slot that holds a pointer, read as the address the original holds)
         if node.offset in self.writer.float_slots():
             name = f"float_to_bits({name})"     # (a float's slot read for its bits: floats.py reads it as a float)
@@ -1910,6 +1914,8 @@ class FunctionWriter:
         record of a kind the loader makes native from a number (its index: &stage_roadside_surface_lists[stage]),
         or the records that follow a record from the record (RECORD_ARRAYS: frame + 2 is frame->pieces). The
         value is a variable of its own, not the one the register held changed (variables.Variables)."""
+        if device_offsets.offset_place(self, statement):
+            return True    # (an offset, then the device's place it picks: memory.DEVICE_OFFSET_PLACES)
         if state_tables.new_record(self, statement):
             return True    # (a number, then the state's record it picks: memory.STATE_SHIFTED_NUMBERS)
         if made_places.number_place(self, statement):
@@ -6674,6 +6680,10 @@ class FunctionWriter:
         kind = kinds.pop() if len(kinds) == 1 else None
         if kind is None and pointers.SLOTS:
             kind = self.slot_record(offset)[0]
+        elements = slot_elements.kind(self, offset) if kind is None and memory.SLOT_ELEMENT_POINTERS else None
+        if elements is not None:
+            self.slot_kinds[offset] = elements    # (a pointer into an array of values: memory.SLOT_ELEMENT_POINTERS)
+            return elements
         self.slot_kinds[offset] = kind if kind in pointers.ROM_STRUCTS \
             or (self.function.name, kind) in memory.STATE_SLOTS else None
         return self.slot_kinds[offset]
@@ -7062,6 +7072,9 @@ class FunctionWriter:
         if field is not None and field[0] == "io":
             # through a pointer into a device of the board: the bus, at the address the code works out (a
             # register by its name where that address is one)
+            called = device_reads.call(self, f"read{bits}_at", field[2]) if memory.DEVICE_PLACES else None
+            if called is not None:    # (memory.DEVICE_READ_CALLS: a read of the layer's)
+                return f"{called}({self.device_places.text(field[2])})", False, False
             device_calls.read(self, place=field[2])    # (memory.DEVICE_CALLS: the layer's devices are only written)
             device = self.named_device(field[2])
             if device is not None:
@@ -7936,6 +7949,10 @@ class FunctionWriter:
                 # (through the pointer the number was made from, screen->accepted_players[player], or in the record
                 # it was the address of, game->race_copies[racer].state.stage)
                 pointer, below_member = made_places.pointer(self, base, struct, base_offset)
+            elif memory.SLOT_ELEMENT_POINTERS and slot_elements.number(self, base, distance, struct) is not None:
+                # (through a stack slot that keeps a pointer into the array: scroll_bottom[-1], SLOT_ELEMENT_POINTERS)
+                number = slot_elements.number(self, base, distance, struct)
+                pointer, index = self.slot_name(base), ir.Const(number & 0xFFFFFFFF, 32)
             elif distance:
                 start = self.printer.wrap(self.printer.any(base), cprint.ADD)
                 pointer = f"{struct.upper()}({start} {'+' if distance > 0 else '-'} 0x{abs(distance):X}u)"
@@ -8376,6 +8393,9 @@ class FunctionWriter:
             drawn = draw_calls.set_temp(self, statement) if memory.DRAW_CALLS else None
             if drawn is not None:
                 return drawn    # (a temporary only a sprite's call took: memory.DRAW_CALLS)
+            celled = text_cells.assignment(self, statement) if memory.TEXT_CELL_CALLS else None
+            if celled is not None:
+                return celled    # (a text cell's character only: memory.TEXT_CELL_CALLS)
             # a temporary narrower than what it takes says the cut, as a store does (stored)
             kind = self.temp_kind(statement.temp) if memory.ROM_TEMPS else None
             if kind is not None:
@@ -8397,6 +8417,9 @@ class FunctionWriter:
             drawn = draw_calls.set_reg(self, statement) if memory.DRAW_CALLS else None
             if drawn is not None:
                 return drawn    # (what a sprite's call takes: memory.DRAW_CALLS)
+            celled = text_cells.assignment(self, statement) if memory.TEXT_CELL_CALLS else None
+            if celled is not None:
+                return celled    # (a text cell's character only: memory.TEXT_CELL_CALLS)
             name = self.register_set(statement.index)
             low = self.vars.low_parts.get(id(statement))
             if low is not None:
@@ -8459,6 +8482,9 @@ class FunctionWriter:
             drawn = draw_calls.store(self, statement) if memory.DRAW_CALLS else None
             if drawn is not None:
                 return drawn    # (a sprite's stores as one call of the layer's: memory.DRAW_CALLS)
+            celled = text_cells.store(self, statement) if memory.TEXT_CELL_CALLS else None
+            if celled is not None:
+                return celled    # (a text cell's value as the layer's call: memory.TEXT_CELL_CALLS)
             value = statement.value
             field = self.fields.get(id(statement))
             if self.half_bus(id(statement)):
@@ -8880,6 +8906,9 @@ class FunctionWriter:
 
     def assignment(self, lvalue, statement, signed=False):
         """'lvalue = value;', or 'lvalue op= x;' when the value is the lvalue itself and something."""
+        placed = device_scopes.stored_place(self, statement) if memory.DEVICE_SCOPES else None
+        if placed is not None:
+            return f"{lvalue} = {placed};"    # (a place worked out into a field: memory.DEVICE_SCOPES)
         value = statement.value
         while isinstance(value, ir.Op) and value.name in ("trunc", "fits") and value.bits == statement.bits:
             value = value.args[0]

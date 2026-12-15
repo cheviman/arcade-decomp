@@ -56,9 +56,11 @@ from decompiler import context_masks  # noqa: E402
 from decompiler import constants  # noqa: E402
 from decompiler import context_constants  # noqa: E402
 from decompiler import device_calls  # noqa: E402
+from decompiler import device_offsets, device_reads, device_scopes, slot_elements  # noqa: E402
 from decompiler import record_links  # noqa: E402
 from decompiler import block_calls  # noqa: E402
 from decompiler import draw_calls  # noqa: E402
+from decompiler import text_cells  # noqa: E402
 from decompiler import text_sprites  # noqa: E402
 from decompiler import board_jumps  # noqa: E402
 from decompiler import counted_places  # noqa: E402
@@ -79,6 +81,9 @@ from decompiler import read_tables  # noqa: E402
 from decompiler import nested_records  # noqa: E402
 from decompiler import halfword_copies  # noqa: E402  (step 9, r9b)
 from decompiler import count_heads  # noqa: E402  (step 9, r9b)
+from decompiler import pair_links  # noqa: E402  (step 9, r9c)
+from decompiler import whole_copies  # noqa: E402  (step 9, r9c)
+from decompiler import offset_params  # noqa: E402  (step 9, r9c)
 from decompiler import link_temps  # noqa: E402
 from decompiler import list_cursors  # noqa: E402
 from decompiler import scratch_carriers  # noqa: E402
@@ -2688,10 +2693,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for struct in sorted(set(memory.BOARD_RECORD_DISTANCES) - {block[2] for block in memory.board_record_arrays()}):
         raise SystemExit(f"BOARD_RECORD_DISTANCES: {struct} is no kind of BOARD_RECORD_ARRAYS")
     device_calls.check_options()    # (memory.DEVICE_CALLS, step 9 v9b)
+    device_reads.check_options()    # (memory.DEVICE_READ_CALLS, step 9 v9h)
+    device_scopes.check_options()    # (memory.DEVICE_SCOPES, step 9 v9h)
+    slot_elements.check_options()    # (memory.SLOT_ELEMENT_POINTERS, step 9 v9h)
     record_links.check_options()    # (memory.RECORD_LINKS, step 9 v9b)
     block_calls.check_options()    # (memory.BLOCK_CALLS, step 9 v9c)
     draw_calls.check_options()    # (memory.DRAW_CALLS, step 9 v9d)
     board_jumps.check_options()    # (memory.BOARD_JUMP_MEMBERS, step 9 v9f)
+    text_cells.check_options()    # (memory.TEXT_CELL_CALLS, step 9 t9)
     if memory.BOARD_RECORD_ADDRESSES and not (memory.BOARD_LINK_ADDRESSES and memory.board_record_arrays()):
         raise SystemExit("BOARD_RECORD_ADDRESSES: needs BOARD_LINK_ADDRESSES and an array of BOARD_RECORD_ARRAYS")
     for member in sorted(memory.ARRAY_NAMES & set(memory.ARRAY_INDEXES)):
@@ -2991,6 +3000,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 name, kind, " || ".join(f"object->{what} == {value}" for value in values))
         if memory.STATE_LINK_ARRAYS:
             link_arrays.setup(emitter, rom_fields, rom_families)
+        if memory.STATE_PAIR_LINKS:    # (step 9, r9c)
+            pair_links.setup(emitter, rom_fields, rom_families)
         if memory.STATE_OBJECT_SLOTS:
             object_host_slots.setup(emitter, rom_fields)
         if memory.ROW_PLACES:
@@ -3647,10 +3658,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             if (struct, distance) not in memory.record_distances_used:
                 raise SystemExit(f"BOARD_RECORD_DISTANCES: no {struct} is written {name} records on")
     device_calls.check_used()    # (memory.DEVICE_CALLS, step 9 v9b)
+    device_reads.check_used()    # (memory.DEVICE_READ_CALLS, step 9 v9h)
+    device_offsets.check_used()    # (memory.DEVICE_OFFSET_PLACES, step 9 v9h)
+    device_scopes.check_used()    # (memory.DEVICE_SCOPES, DEVICE_PARAMETERS, step 9 v9h)
+    slot_elements.check_used()    # (memory.SLOT_ELEMENT_POINTERS, step 9 v9h)
     record_links.check_used()    # (memory.RECORD_LINKS, step 9 v9b)
     block_calls.check_used()    # (memory.BLOCK_CALLS, step 9 v9c)
     draw_calls.check_used()    # (memory.DRAW_CALLS, step 9 v9d)
     board_jumps.check_used()    # (memory.BOARD_JUMP_MEMBERS, step 9 v9f)
+    text_cells.check_used()    # (memory.TEXT_CELL_CALLS, step 9 t9)
     if memory.BOARD_RECORD_ADDRESSES and not memory.record_addresses_used:
         raise SystemExit("BOARD_RECORD_ADDRESSES: no member of BOARD_LINK_MEMBERS holds the address of a record of an "
                          "array of the board's areas")
@@ -3917,6 +3933,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         for family in rom_families:
             family_fields = sorted(((m, o, c) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1])
             family_fields = link_arrays.host_fields(emitter, family, family_fields)
+            family_fields = pair_links.host_fields(emitter, family, family_fields)
             union_lines.append("\tstruct")
             union_lines.append("\t{")
             prev_end = 0
@@ -3959,9 +3976,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                     f"{indent}\t{ctype}{member};", f"{indent}}};"]
                 elif (family, member) in link_arrays.arrays(emitter):
                     union_lines += link_arrays.host_lines(emitter, family, member, ctype, indent, rom_fields)
+                elif pair_links.host_slots(emitter, family, member):    # (step 9, r9c)
+                    union_lines.append(f"{indent}{ctype}{member}[0x{pair_links.host_slots(emitter, family, member):X}];")
                 else:
                     union_lines.append(f"{indent}{ctype}{member};")
-                prev_end = slot + link_arrays.slots(emitter, family, member)
+                prev_end = slot + (pair_links.host_slots(emitter, family, member)
+                                   or link_arrays.slots(emitter, family, member))
             if shared is not None:
                 union_lines += shared[1]
             union_lines.append("\t} " + family + ";")
@@ -4128,6 +4148,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         order_lines += found_lines
         end = ram_h.rindex("\n#endif")
         ram_h = ram_h[:end] + "\n" + "\n".join(found_prototypes) + "\n" + ram_h[end:]
+    if memory.STATE_PAIR_LINKS:    # (the setters of the links of halfword pairs: step 9 r9c)
+        found_prototypes, found_lines = pair_links.setters(emitter)
+        order_lines += found_lines
+        end = ram_h.rindex("\n#endif")
+        ram_h = ram_h[:end] + "\n" + "\n".join(found_prototypes) + "\n" + ram_h[end:]
     if memory.BOARD_ARRAY_NUMBERS:    # (the arrays table.c's descriptors name by number: step 9 v9c)
         end = ram_h.rindex("\n#endif")
         ram_h = ram_h[:end] + "\n" + "\n".join(board_array_enum()) + "\n" + ram_h[end:]
@@ -4184,8 +4209,18 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = halfword_copies.rewrite(texts[entry], names.get(entry, hex(entry)), ram_h)
         if names.get(entry) in memory.STATE_COUNT_HEADS:
             texts[entry] = count_heads.rewrite(texts[entry], names[entry], ram_h)
+        if memory.STATE_PAIR_LINKS:    # (step 9, r9c)
+            texts[entry] = pair_links.rewrite_all(emitter, texts[entry], names.get(entry, hex(entry)))
+        if names.get(entry) in memory.STATE_WHOLE_RECORD_COPIES:    # (step 9, r9c)
+            texts[entry] = whole_copies.rewrite_function(texts[entry], names[entry], ram_h)
     if memory.STATE_HALFWORD_COPIES:
         halfword_copies.check_used()
+    if memory.STATE_PAIR_LINKS:
+        pair_links.check_used(emitter, texts)
+    if memory.STATE_WHOLE_RECORD_COPIES:
+        whole_copies.check_used({names.get(entry) for entry in texts})
+    if memory.STATE_OFFSET_PARAMETERS:    # (a parameter that is an offset into a record, a pointer: step 9 r9c)
+        offset_params.apply(texts, names, out_dir / "game.h", ram_h)
     missing = sorted(set(memory.STATE_COUNT_HEADS) - {names.get(entry) for entry in texts})
     if missing:
         raise SystemExit("STATE_COUNT_HEADS: no function " + ", ".join(missing))
@@ -4610,6 +4645,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("\tboard_outside(address_of(place));")
                 proj_block.append("}")
                 proj_block.append("")
+                proj_block += pair_links.helpers(emitter)    # (step 9, r9c)
                 proj_block.append("/* the family of an object's handler (OBJECT_FAMILY_NONE for a number that is no function's) */")
                 proj_block.append("static unsigned object_family(const struct object *object)")
                 proj_block.append("{")
@@ -4651,6 +4687,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             continue
                         proj_block.append(f"\t\tobject->{family}.{member} = rom_address(host->{family}.{member}, {bias}u);")
                     proj_block += link_arrays.projected(emitter, family)
+                    proj_block += pair_links.projected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")
@@ -4671,6 +4708,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             ((m, o, c, b) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1]):
                         proj_block += unprojected(family, member, offset, bias, "\t\t")
                     proj_block += link_arrays.unprojected(emitter, family)
+                    proj_block += pair_links.unprojected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")

@@ -191,6 +191,52 @@ STATE_KEPT_COPIES = {}
 # own: the local may change in a body after its last read there while later bodies give the copy back (z80/copies.py:
 # OutRunners' playlist_command, saved_playlist). Needs STATE_OWN. Empty: one line of statements, as before
 STATE_KEPT_COPY_CASES = frozenset()
+# step 9 (v9h): the reads of a device's places the C prints as a layer's calls: a device of DEVICES -> {"read8_at",
+# "read16_at" or "read32_at": the call, with the place as its one argument} (OutRunners' tile pages:
+# video_tile_byte_at, the bytes the unpacker copies a match from); refused where a place may be in devices of which
+# some have no call or whose calls differ (device_reads.py). Empty: none
+DEVICE_READ_CALLS = {}
+# step 9 (v9h): the functions where an assignment that moves an offset by a device's place (copy_source +=
+# destination) starts a variable of its own, the place, which device_places.py then keeps as one (device_offsets.py);
+# refused where a function of it moves no offset so. Empty: none
+DEVICE_OFFSET_PLACES = frozenset()
+# step 9 (v9h): a device of DEVICES that lies inside an area of BOARD_AREAS -> the functions where its constant
+# addresses are its places (OutRunners' tile pages, the video RAM's first 0x18000 bytes: the unpacker's and the road
+# tiles' functions); everywhere else such an address is the area's (device_scopes.py). Empty: every device's
+# constant addresses are its places everywhere
+DEVICE_SCOPES = {}
+# step 9 (v9h): a function -> the devices of DEVICES (a tuple) the places its parameters hold are in, for the calls of
+# DEVICE_CALLS and DEVICE_READ_CALLS its writes and reads at them are (OutRunners' unpack: the tile pages its callers
+# give it); without it such a place's device is untold and the write stays the device's (device_scopes.py).
+# Empty: none
+DEVICE_PARAMETERS = {}
+# step 9 (v9h): (function, the name of a stack slot of it) whose stores all keep a pointer into an array of plain
+# values (an elements kind: OutRunners' road_surface_lines' scroll_bottom, into the line scroll table): the slot is
+# that pointer in the C, and a value at whole elements from it that element (slot_elements.py); refused where the
+# slot keeps no such pointer or is read as a number. Empty: a stack slot holds a link to a record only
+SLOT_ELEMENT_POINTERS = frozenset()
+# step 9, t9: an "elements" kind of an array of BOARD_BLOCKS whose values are the text layer's cells (OutRunners'
+# text_layer_cells) -> {"call": the layer's call a store of a cell becomes (video_text: the cell, its character, its
+# colour), "functions": the functions whose stores into cells all become it, "shift": the colour's first bit in the
+# chip's halfword}: the C passes the character and the colour apart, and a variable that held the packed value holds the
+# character (text_cells.py). Empty: none
+TEXT_CELL_CALLS = {}
+# step 9, r9c: "object.FAMILY.MEMBER" -> (host member, the links' structure, the object's member they go through,
+# the setter, the walker): a family's array of halfword pairs, each the low half of the address of a record of the
+# state in the object's own 64 KB page (0: none) and a number. The C keeps the links in the family's host part, one
+# pointer a pair; the projection writes their low halves, the way back takes the page from the object's address
+# (pair_links.py: OutRunners' turntable_scenery item_places, each item's previous_place and flags). Empty: none
+STATE_PAIR_LINKS = {}
+# step 9, r9c: functions whose runs of lines that copy every byte of a record from another of its structure, field by
+# field, several fields at once (AS32) or through a temporary, are one assignment of the record (whole_copies.py:
+# OutRunners' player_car_project_road, a projected segment copied from the one before). Empty: none
+STATE_WHOLE_RECORD_COPIES = frozenset()
+# step 9, r9c: function -> (its parameter, a record of the state's, the new parameter's name): the parameter is an
+# offset into game->RECORD that every caller gives as a constant, and the function reads and writes only the value
+# there (AT8(game->eeprom, setting_offset)): it takes a pointer to that value instead, each caller the member's
+# address (offset_params.py: OutRunners' test_mode_coin_assignments_step_value, a coin setting by its place in the
+# settings). Empty: none
+STATE_OFFSET_PARAMETERS = {}
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}

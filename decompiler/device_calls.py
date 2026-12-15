@@ -16,6 +16,7 @@ guard."""
 from v60 import ir
 
 from . import device_places
+from . import device_scopes
 from . import memory
 
 taken = set()      # ((device, helper)) the C prints as a call: decompile.py's guard (a call that takes nothing)
@@ -39,6 +40,9 @@ def devices(writer, node, seen=frozenset()):
             return None
         if key in seen:
             return set()    # (a loop: the web's other definitions say)
+        told = device_scopes.parameter_devices(writer, key)
+        if told is not None:
+            return told    # (a parameter's place: memory.DEVICE_PARAMETERS)
         statements = places.definitions[key]
         if not statements:
             return None     # (a parameter, a callee's result)
