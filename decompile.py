@@ -46,6 +46,7 @@ ROOT = game_profile.ROOT
 import disassemble  # noqa: E402
 import recompile  # noqa: E402
 from decompiler import cleanup  # noqa: E402
+from decompiler.cleanup import result_widths
 from decompiler import closed_lists  # noqa: E402
 from decompiler import conditions  # noqa: E402
 from decompiler import context_masks  # noqa: E402
@@ -893,59 +894,6 @@ def code_table(program, flow):
             raise SystemExit(f"symbols.txt: task {name}, which is no function")
         addresses.add(entries[name])
     return sorted(address for address in addresses if address in flow.functions)
-
-
-def result_widths(built, found, flow, closed):
-    """({function: 8 or 16} for the functions that return one register, {function: {register: its parts}}
-    for those that hand back several), where no caller reads more of it after the call (a tail call: what
-    its own callers read of that register, all of it where they are not known; none when it does not hand
-    it back): the C returns that much, and works out that much of what it hands back through pointers
-    (cleanup.RESULT_BITS, cleanup.RESULT_PARTS). The ones in 'closed' (a second way in) and the ones nothing
-    calls hand back all of it; a call through a memory slot reads nothing back (signatures.py)."""
-    handed = {entry: {value[1] for value in signature.results if value[0] == "r"}
-              for entry, signature in found.items()}
-    read = {entry: {register: set() for register in registers}
-            for entry, registers in handed.items() if registers and entry not in closed}
-    called = set()
-    tails = {}
-    for caller, function in built.items():
-        for call, after in flow.live_after_calls(caller):
-            if call.slot is not None:
-                continue
-            for target in flow.call_targets(call):
-                called.add(target)
-                for register, parts in read.get(target, {}).items():
-                    parts |= {variable[2] for variable in after if variable[0] == "r" and variable[1] == register}
-        for block in function.blocks.values():
-            if isinstance(block.end, ir.TailCall):
-                called.add(block.end.target)
-                if block.end.target in read:
-                    tails.setdefault(block.end.target, set()).add(caller)
-    changed = True
-    while changed:
-        changed = False
-        for target, callers in tails.items():
-            for caller in callers:
-                for register, parts in read[target].items():
-                    # (a register the caller does not hand back: its callers read none of it after it)
-                    more = set() if register not in handed[caller] \
-                        else read[caller][register] if caller in read else {0, 1, 2}
-                    if not more <= parts:
-                        parts |= more
-                        changed = True
-    single, several = {}, {}
-    for entry, registers in read.items():
-        if entry not in called:
-            continue
-        if len(found[entry].results) == 1 and len(registers) == 1:
-            parts = next(iter(registers.values()))
-            if parts and 2 not in parts:
-                single[entry] = 8 if parts <= {0} else 16
-        else:
-            narrower = {register: parts for register, parts in registers.items() if parts != {0, 1, 2}}
-            if narrower:
-                several[entry] = narrower
-    return single, several
 
 
 def trampolines(built):

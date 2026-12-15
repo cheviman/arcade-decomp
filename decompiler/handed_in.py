@@ -155,10 +155,12 @@ class Check:
         for _, register in self.globals_of(entry):
             found |= register_bits(register)
         for value in self.emitter.by_pointer(entry):
-            found |= 1 << Space.flag(value[1]) if value[0] == "f" else register_bits(value[1]) & self.needs.may[entry]
+            found |= 1 << Space.flag(value[1]) if value[0] == "f" else \
+                register_bits(value[1], self.emitter.read_mask(entry, value[1])) & self.needs.may[entry]
         returned = self.emitter.returned(entry)
         if returned is not None:
-            found |= 1 << Space.flag(returned[1]) if returned[0] == "f" else register_bits(returned[1])
+            found |= 1 << Space.flag(returned[1]) if returned[0] == "f" else \
+                register_bits(returned[1], self.emitter.read_mask(entry, returned[1]))
         return found
 
     def callees(self, statement):

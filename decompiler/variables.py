@@ -120,7 +120,10 @@ class Variables:
                  entry_names=None, chosen=None, really_reads=None, fresh=None, split=False, passes_only=None,
                  reads_input=None, scratch_context=None, context_effects=None, context_names=None,
                  returned_value=None, new_kind=None, own_values=None, scratch_handed=None, low_part=None,
-                 parts_read=None):
+                 parts_read=None, pointed_bits=None):
+        # call -> {register it hands back through a pointer narrower than the register: the pointer's bits}
+        # (emit.NARROW_POINTERS): the variable needs that much, not the whole register
+        self.pointed_bits = pointed_bits or (lambda statement: {})
         self.function = function
         # statement -> (the parts it writes, what it writes them with, the register read it keeps the rest from) for a
         # partial write of a scratch context register that writes only parts no boundary function's end keeps
@@ -315,7 +318,11 @@ class Variables:
                 if index in returned:
                     self.returned_bits[definition] = returned[index]
                 elif not isinstance(statement, ir.SetReg):
-                    self.through_pointer.add(definition)
+                    pointed = self.pointed_bits(statement)
+                    if index in pointed:
+                        self.returned_bits[definition] = pointed[index]
+                    else:
+                        self.through_pointer.add(definition)
                 if isinstance(statement, (ir.Call, ir.TailCall)) and index in self.call_info(statement)[1] \
                         and index not in self.new_values(statement) \
                         or (isinstance(statement, ir.Effect) and statement.name in ("divx", "divux")):
@@ -597,8 +604,10 @@ class Variables:
             if positions:
                 firsts.append((min(positions), register))
         for _, register in sorted(firsts):
-            whole = cpu.current.register_bits.get(register, 32)
-            ignored[register] = self.unused("ignored" if whole == 32 else f"ignored{whole}")
+            for items in [items for _, items in by_register[register]
+                          if not (any(item == ("entry", register) for item in items) and register in self.entry_registers)
+                          and self.chosen_name(register, items) is None and self.ignored(items)]:
+                self.ignored_variable(ignored, register, items)
         for register, webs in by_register.items():
             # the web with the parameter or result keeps the parameter's name; the rest by where they
             # start. Webs of one register never hold their values at the same time (each read is where the
@@ -613,11 +622,7 @@ class Variables:
                 width = self.width(register, items)
                 entry = any(item == ("entry", register) for item in items) and register in self.entry_registers
                 if not entry and self.chosen_name(register, items) is None and self.ignored(items):
-                    whole = cpu.current.register_bits.get(register, 32)
-                    if register not in ignored:
-                        ignored[register] = self.unused("ignored" if whole == 32 else f"ignored{whole}")
-                    self.names[root] = ignored[register]
-                    self.widths[root] = whole
+                    self.names[root], self.widths[root] = self.ignored_variable(ignored, register, items)
                     continue
                 named = None if entry else self.chosen_name(register, items)
                 if named is None and not entry and self.hint is not None:
@@ -642,6 +647,18 @@ class Variables:
                         by_width[key] = self.unused(named)
                 self.names[root] = by_width[key]
                 self.widths[root] = width
+
+    def ignored_variable(self, found, register, items):
+        """(name, width) of the variable a web nothing reads goes to, one for each register and width: the whole
+        register, or what the pointers that write it hold."""
+        width = cpu.current.register_bits.get(register, 32)
+        if not any(item in self.through_pointer for item in items):
+            bits = [self.returned_bits[item] for item in items if item in self.returned_bits]
+            if bits:
+                width = max(bits)
+        if (register, width) not in found:
+            found[register, width] = self.unused("ignored" if width == 32 else f"ignored{width}")
+        return found[register, width], width
 
     def ignored(self, items):
         """True for a web nothing reads whose every value is what a call hands back without reading what

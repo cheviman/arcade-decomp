@@ -38,9 +38,88 @@ from . import signatures
 RESULT_BITS = {}
 # function -> {register it hands back through a pointer: the parts its callers read} where not all of them
 RESULT_PARTS = {}
+# function that hands back several registers and no one flag -> the register it returns by value, the others going
+# through pointers (returned_registers; emit.RETURN_MOST_USED): what it does not write of it is live where it ends
+# too, as the C returns the variable whole
+RETURNED = {}
 
 # address >> 20 of the areas where a read has no side effect
 PLAIN_MEMORY = {0x0, 0x1, 0x2, 0x3, 0x4, 0x6, 0x7, 0xF}
+
+
+def result_widths(built, found, flow, closed):
+    """({function: 8 or 16} for the functions that return one register, {function: {register: its parts}}
+    for those that hand back several), where no caller reads more of it after the call (a tail call: what
+    its own callers read of that register, all of it where they are not known; none when it does not hand
+    it back): the C returns that much, and works out that much of what it hands back through pointers
+    (cleanup.RESULT_BITS, cleanup.RESULT_PARTS). The ones in 'closed' (a second way in) and the ones nothing
+    calls hand back all of it; a call through a memory slot reads nothing back (signatures.py)."""
+    handed = {entry: {value[1] for value in signature.results if value[0] == "r"}
+              for entry, signature in found.items()}
+    read = {entry: {register: set() for register in registers}
+            for entry, registers in handed.items() if registers and entry not in closed}
+    called = set()
+    tails = {}
+    for caller, function in built.items():
+        for call, after in flow.live_after_calls(caller):
+            if call.slot is not None:
+                continue
+            for target in flow.call_targets(call):
+                called.add(target)
+                for register, parts in read.get(target, {}).items():
+                    parts |= {variable[2] for variable in after if variable[0] == "r" and variable[1] == register}
+        for block in function.blocks.values():
+            if isinstance(block.end, ir.TailCall):
+                called.add(block.end.target)
+                if block.end.target in read:
+                    tails.setdefault(block.end.target, set()).add(caller)
+    changed = True
+    while changed:
+        changed = False
+        for target, callers in tails.items():
+            for caller in callers:
+                for register, parts in read[target].items():
+                    # (a register the caller does not hand back: its callers read none of it after it)
+                    more = set() if register not in handed[caller] \
+                        else read[caller][register] if caller in read else {0, 1, 2}
+                    if not more <= parts:
+                        parts |= more
+                        changed = True
+    single, several = {}, {}
+    for entry, registers in read.items():
+        if entry not in called:
+            continue
+        if len(found[entry].results) == 1 and len(registers) == 1:
+            parts = next(iter(registers.values()))
+            if parts and 2 not in parts:
+                single[entry] = 8 if parts <= {0} else 16
+        else:
+            narrower = {register: parts for register, parts in registers.items() if parts != {0, 1, 2}}
+            if narrower:
+                several[entry] = narrower
+    return single, several
+
+
+def returned_registers(built, found, flow, return_flag):
+    """{function: the register it returns by value} for those with several results (RETURNED): the one most of its
+    calls read; none where one flag is what it returns ('return_flag', emit.RETURN_FLAG)."""
+    registers = {entry: {value[1] for value in signature.results if value[0] == "r"}
+                 for entry, signature in found.items()}
+    uses = {entry: {register: 0 for register in handed} for entry, handed in registers.items() if handed}
+    for caller in built:
+        for call, after in flow.live_after_calls(caller):
+            if call.slot is not None:
+                continue
+            read = {variable[1] for variable in after if variable[0] == "r"}
+            for target in flow.call_targets(call):
+                for register in read & registers.get(target, set()):
+                    uses[target][register] += 1
+    chosen = {}
+    for entry, handed in uses.items():
+        results = found[entry].results
+        if len(results) > 1 and not (return_flag and sum(value[0] == "f" for value in results) == 1):
+            chosen[entry] = max(sorted(handed), key=handed.get)
+    return chosen
 
 
 def variables_of(values):
@@ -237,6 +316,9 @@ def eliminate(flow, function, results, context, arguments=None):
         read = RESULT_PARTS.get(function.entry, {})
         exit_live = {variable for variable in written if (variable[0], variable[1]) in set(results)
                      and (variable[0] != "r" or variable[2] in read.get(variable[1], (0, 1, 2)))}
+        returned = RETURNED.get(function.entry)
+        if returned is not None:
+            exit_live |= {("r", returned, part) for part in read.get(returned, (0, 1, 2))}
     elif function.entry in RESULT_BITS and next(iter(results))[0] == "r":
         exit_live = dataflow.register_parts(next(iter(results))[1], ir.MASKS[RESULT_BITS[function.entry]])
     else:

@@ -276,6 +276,9 @@ RETURN_FLAG = False
 # a flag a function returns is a bool (it is 0 or 1: a value of one bit), and set right before a return of it, the
 # function returns the value itself. Off, it is a uint32_t, returned from its variable
 RETURN_BOOL = False
+# a result pointer is as wide as what the callers read of it and the callee takes in (Emitter.pointer_bits),
+# not as the register
+NARROW_POINTERS = False
 
 
 def returned_directly(body, name):
@@ -1261,7 +1264,8 @@ class FunctionWriter:
                                         {index: emitter.context_name(index) for index in self.scratch_context},
                                         self.returned_value, self.new_kind, self.typed_handbacks,
                                         self.scratch_handed if memory.SCRATCH_HANDED else None,
-                                        self.low_part if memory.SCRATCH_LOW_PARTS else None, self.parts_read)
+                                        self.low_part if memory.SCRATCH_LOW_PARTS else None, self.parts_read,
+                                        self.pointed_bits if NARROW_POINTERS else None)
         if self.vars.handed_locals:
             emitter.scratch_handed_used.add(self.entry)
         if self.vars.low_parts:
@@ -1275,8 +1279,11 @@ class FunctionWriter:
         self.pointer_names |= {self.vars.entry_name(index) for index in emitter.param_pointers.get(function.entry, ())
                                if self.vars.entry_live(index)}
         self.handled = self.handler_families()
+        # (a parameter whose value nothing reads is the variable of the register's own name, where the function has
+        # one: as wide as that one, which the C declares as the parameter)
         emitter.param_widths[function.entry] = {
-            value[1]: self.widths.get(self.vars.entry_name(value[1]) or "", 32)
+            value[1]: self.widths.get(self.vars.entry_name(value[1])
+                                      or (cpu.variable_name(value[1]) if NARROW_POINTERS else ""), 32)
             for value in self.params if value[0] == "r"}
         emitter.published(function.entry)
         if self.inline:
@@ -1602,6 +1609,54 @@ class FunctionWriter:
             found = returned[1]
             bits = max(bits, self.emitter.result_bits.get(target, register_bits(found)))
         return {found: bits} if found is not None else {}
+
+    def pointed_bits(self, statement):
+        """{register a call hands back through a pointer: the bits of the widest of those pointers, or of the value
+        a function it may call returns there} (NARROW_POINTERS); none of a register some function hands back
+        whole."""
+        if isinstance(statement, ir.TailCall):
+            targets = [statement.target]
+        elif not isinstance(statement, ir.Call) or statement.slot is not None:
+            return {}
+        else:
+            targets = [statement.target & 0xFFFFFF] if statement.target is not None else list(statement.choices)
+        found = {}
+        for target in targets:
+            target = self.emitter.resolve(target)[0]
+            if target not in self.emitter.signatures:
+                continue
+            for value in self.emitter.by_pointer(target):
+                if value[0] == "r":
+                    found[value[1]] = max(found.get(value[1], 0), self.emitter.pointer_bits(target, value[1]))
+            returned = self.emitter.returned(target)
+            if returned is not None and returned[0] == "r":
+                bits = self.emitter.result_bits.get(target, register_bits(returned[1]))
+                found[returned[1]] = max(found.get(returned[1], 0), bits)
+        return {register: bits for register, bits in found.items() if bits < register_bits(register)}
+
+    def note_pointer_needs(self):
+        """The result pointers a variable of this function is wider than, into Emitter.pointer_needs (the pointer
+        takes the variable's width: whoever writes the functions makes them again until none is added)."""
+        for block in self.function.blocks.values():
+            for statement in block.statements + [block.end]:
+                if isinstance(statement, ir.TailCall):
+                    targets = [statement.target]
+                elif not isinstance(statement, ir.Call) or statement.slot is not None:
+                    continue
+                else:
+                    targets = [statement.target & 0xFFFFFF] if statement.target is not None else statement.choices
+                for target in targets:
+                    target = self.emitter.resolve(target)[0]
+                    if target not in self.emitter.signatures:
+                        continue
+                    for value in self.emitter.by_pointer(target):
+                        if value[0] != "r" or value[1] in self.context:
+                            continue
+                        width = self.widths.get(self.vars.def_name(statement, value[1]) or "", 32)
+                        if width > self.emitter.pointer_bits(target, value[1]):
+                            with self.emitter.needs_lock:
+                                key = (target, value[1])
+                                self.emitter.pointer_needs[key] = max(width, self.emitter.pointer_needs.get(key, 8))
 
     def call_registers(self, statement):
         """(registers a call or tail call reads as arguments, registers it hands back) in C."""
@@ -6222,7 +6277,8 @@ class FunctionWriter:
             name = entry if entry is not None else names[0]
             # (a parameter taken by value keeps its own variable: text[0], text++, *p_text = text, not (*p_text)[0])
             parameters = {self.emitter.param_name(self.entry, value) for value in self.params}
-            if any(self.widths.get(each, 32) != 32 or each in parameters for each in names):
+            pointed_width = self.emitter.pointer_bits(self.entry, value[1])
+            if any(self.widths.get(each, 32) != pointed_width or each in parameters for each in names):
                 continue
             rest = [line for line in body if line not in copies]
             for other in names:
@@ -6244,11 +6300,11 @@ class FunctionWriter:
         for value in self.results:
             param = self.emitter.result_name(self.entry, value) if value[0] == "r" else None
             if param is not None and f"p_{param}" not in shared:
-                body = self.handed_on(body, param)
+                body = self.handed_on(body, param, self.widths, self.emitter.pointer_bits(self.entry, value[1]))
         return body
 
     @staticmethod
-    def handed_on(body, param):
+    def handed_on(body, param, widths, bits):
         """'body' with a call whose result is the function's own as the function ends ("callee(&x); *p_x = x;
         return;", the original's jump on into the callee): the caller's pointer goes to the call, with the
         value the callee may take written there first ("*p_x = x; callee(p_x); return;"). The same either
@@ -6274,7 +6330,8 @@ class FunctionWriter:
                 ends = flag is not None and found[last + 1] == f"{indent}return {flag.group(1)};" \
                     and flag.group(1) in {value_name(("f", name)) for name in cpu.current.flags}
             if not ends or not call.startswith(indent) or call[len(indent)] == "\t" or not call.endswith(");") \
-                    or len(re.findall(rf"&{name}\b", call)) != 1 or f"p_{param}" in call:
+                    or len(re.findall(rf"&{name}\b", call)) != 1 or f"p_{param}" in call \
+                    or widths.get(name, 32) != bits:    # (the call's pointer is of the variable's width)
                 continue
             found[first - 1:index + 1] = [found[index], re.sub(rf"&{name}\b", f"p_{param}", call)] + found[first:index]
         return found
@@ -7754,10 +7811,17 @@ class FunctionWriter:
                         and self.emitter.handback_struct(self.entry, value[1]) is not None:
                     lines.append(f"*p_{name} = {text};")
                     continue
+                pointed = (1 << self.emitter.pointer_bits(self.entry, value[1])) - 1
+                if pointed != 0xFFFFFFFF and mask & pointed == pointed:
+                    mask = 0xFFFFFFFF    # (all the pointer holds: nothing of the caller's to keep)
+                elif pointed != 0xFFFFFFFF and not mask & pointed:
+                    self.not_copied.add(value)
+                    continue    # (it writes none of what the pointer holds)
                 if mask != 0xFFFFFFFF:
+                    mask &= pointed
                     width = self.widths.get(text, 32)
                     part = text if width <= mask.bit_length() else f"({text} & 0x{mask:X}u)"
-                    lines.append(f"*p_{name} = (*p_{name} & 0x{~mask & 0xFFFFFFFF:X}u) | {part};")
+                    lines.append(f"*p_{name} = (*p_{name} & 0x{~mask & pointed:X}u) | {part};")
                     continue
             lines.append(f"*p_{name} = {text};")
         return lines
@@ -8179,6 +8243,11 @@ class Emitter:
         self.order = None           # entry -> its place among the functions written, with them on threads (in_order)
         self.ready = {}             # entry -> the event that says its param_widths is there (in_order)
         self.param_pointers = {}    # entry -> the registers symbols.txt says it takes pointers to a structure in
+        self.returned_registers = {}    # entry -> the register it returns among several results (cleanup.RETURNED)
+        # NARROW_POINTERS: entry -> {register: the parts its callers read} where not all (cleanup.RESULT_PARTS),
+        # entry -> the variables live at its start, and (entry, register) -> the width a caller's variable has
+        self.result_parts, self.start_live, self.pointer_needs = {}, {}, {}
+        self.needs_lock = threading.Lock()
         self.result_bits = {}       # entry -> bits of the register it returns, where narrower (cleanup.RESULT_BITS)
         self.second_entries = {}    # entry -> its other ways in (decompile.py), taken by entry_point
         # entry -> {value: a number}: what call_code()'s wrapper gives a value the function takes instead of 0, where
@@ -8555,7 +8624,36 @@ class Emitter:
         if len(results) == 1:
             return next(iter(results))
         flags = [value for value in results if value[0] == "f"] if RETURN_FLAG else []
-        return flags[0] if len(flags) == 1 else None
+        if len(flags) == 1:
+            return flags[0]
+        register = self.returned_registers.get(entry)
+        return ("r", register) if register is not None else None
+
+    def read_mask(self, entry, register):
+        """The bits of a result's register that some caller reads after a call of the function (cleanup.RESULT_PARTS,
+        RESULT_BITS): what the C hands back of it is that much."""
+        parts = self.result_parts.get(entry, {}).get(register)
+        if parts is not None:
+            return sum(bits for part, bits in dataflow.PARTS if part in parts)
+        if self.returned(entry) == ("r", register):
+            return (1 << self.result_bits.get(entry, 32)) - 1
+        return 0xFFFFFFFF
+
+    def pointer_bits(self, entry, register):
+        """The width of a function's result pointer for 'register' (NARROW_POINTERS): the parts some caller reads
+        after a call of it, the parts of the value that comes in that the function reads, and what a caller's
+        variable needs (pointer_needs); the register's own width where the callers are not all known, and for a
+        result a handback line types."""
+        whole = register_bits(register)
+        if not NARROW_POINTERS or register in self.handbacks.get(entry, {}):
+            return whole
+        read = self.result_parts.get(entry, {}).get(register)
+        if read is None:
+            return whole
+        parts = set(read) | {variable[2] for variable in self.start_live.get(entry, ())
+                             if variable[0] == "r" and variable[1] == register}
+        bits = 32 if 2 in parts else 16 if 1 in parts else 8
+        return min(whole, max(bits, self.pointer_needs.get((entry, register), 8)))
 
     def float_results(self, entry):
         """The values a function hands back in a floating-point register (floats.py): doubles in C."""
@@ -8738,7 +8836,7 @@ class Emitter:
                 # (a result a handback line types: a pointer to the pointer the C keeps)
                 params.append(f"{self.pointer_ctype(struct)}*p_{self.result_name(entry, value)}")
                 continue
-            width = register_bits(value[1]) if value[0] == "r" else 32
+            width = self.pointer_bits(entry, value[1]) if value[0] == "r" else 32
             params.append(f"{self.value_type(value, width)} *p_{self.result_name(entry, value)}")
         returned = self.returned(entry)
         kind = "void" if returned is None \
@@ -8778,10 +8876,12 @@ class Emitter:
             lines += [f"static void call_{entry:06X}(void)", "{"]
         # what it hands back goes into variables named as the function names its result pointers
         numbers = [value for value in by_pointer if value[0] != "r" or self.handback_struct(entry, value[1]) is None]
-        if numbers:
-            lines.append("\tuint32_t " + ", ".join(
-                f"{self.result_name(entry, value)} = " + (f"0x{given[value]:06X}u" if value in given else "0")
-                for value in numbers) + ";")
+        widths = {value: self.pointer_bits(entry, value[1]) if value[0] == "r" else 32 for value in numbers}
+        for width in sorted(set(widths.values()), reverse=True):
+            lines.append(f"\tuint{width}_t " + ", ".join(
+                f"{self.result_name(entry, value)} = "
+                + (f"0x{given[value] & ((1 << width) - 1):0{max(2, min(6, width // 4))}X}u" if value in given else "0")
+                for value in numbers if widths[value] == width) + ";")
         for value in by_pointer:
             if value not in numbers:    # (a result a handback line types: a pointer of its own)
                 struct = self.handback_struct(entry, value[1])
