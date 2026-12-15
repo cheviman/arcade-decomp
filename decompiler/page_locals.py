@@ -36,6 +36,7 @@ from . import scratch_webs
 from . import signatures
 
 DONE = set()    # the functions something was written in (decompile.py stops on one named where nothing was)
+KEPT = set()    # (function, register) of memory.PAGE_KEPT_WRITES written whole
 
 HIGH = 0xFFFF0000
 
@@ -207,3 +208,20 @@ def run(function, flow, signature, name):
             statement.value = ir.Temp(source.name, 32)
     DONE.add(name)
     return len(taken)
+
+
+def keep_page(function, name):
+    """memory.PAGE_KEPT_WRITES' rewrite in the function 'name': each write of the low half of one of its registers with
+    another register's, the high half left as whoever ran before left it, as the copy of the whole register (what the
+    profile's line says of that high half: it is the source's). The number of writes."""
+    written = 0
+    for register in sorted(register for where, register in memory.PAGE_KEPT_WRITES if where == name):
+        for block in function.blocks.values():
+            for statement in block.statements:
+                found = write_of(statement) if isinstance(statement, ir.SetReg) and statement.index == register else None
+                if found is None or not isinstance(found[2], ir.Reg) or found[2].index == register:
+                    continue
+                statement.value = ir.Reg(found[2].index)
+                KEPT.add((name, register))
+                written += 1
+    return written

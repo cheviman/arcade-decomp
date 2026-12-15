@@ -114,6 +114,8 @@ def configure_fields(names, arrays):
 
 def field_host(struct, base):
     """The C of the host record of the record 'base' (C) points at: sequence_player_host(player)."""
+    if memory.STATE_OWN:
+        return base    # (the record itself holds it: z80/own_state.py)
     return f"{struct}_host({base})"
 
 
@@ -448,7 +450,7 @@ def rom_place(writer, name, address, value):
 
 def host(name):
     """The C name of the pointer 'name' in the host part: sound_host->NAME."""
-    return f"{memory.STATE}_host->{name}"
+    return f"{memory.STATE}->{name}" if memory.STATE_OWN else f"{memory.STATE}_host->{name}"
 
 
 def covered(first, size):
@@ -664,6 +666,17 @@ def declarations():
         f"void {state}_unproject(void);",
     ]
     return lines
+
+
+def own_types():
+    """({struct: {member: pointer type}}, {name: pointer type}): the links of the records and of the state as the
+    members a state of the C's own has (z80/own_state.py)."""
+    fields, kept = {}, {}
+    for (struct, _), (member, kind, _) in FIELDS.items():
+        fields.setdefault(struct, {})[member] = f"const {TYPES[kind]} *"
+    for address, (name, struct, _) in LINKS.items():
+        kept[name] = f"const {TYPES[struct]} *" if address in ROM else f"struct {struct} *"
+    return fields, kept
 
 
 def number(value):

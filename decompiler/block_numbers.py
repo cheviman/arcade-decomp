@@ -180,6 +180,9 @@ def record(writer, node, struct):
     parts = sum_parts(node)
     found = _register(parts[1]) if parts is not None else None
     array = numbers(writer)[1].get(id(found[0])) if found is not None else None
+    counted = counted_record(writer, node) if array is None else None
+    if counted is not None and counted[1:] == (struct, 0):
+        return f"&{counted[0]}"
     if array is None or array[2] != struct or (parts[0] + array[4]) & 0xFFFFFFFF != array[0]:
         return None
     return f"&{memory.block_owner(array[0])}->{array[1]}[{number_text(writer, found[0])}]"
@@ -188,6 +191,9 @@ def record(writer, node, struct):
 def place(writer, address, bits):
     """(text, signed, True) for the value of 'bits' at 'address', an array's address and a place in its first record
     plus such a variable: shared->screen_sound_pages[command_offset].command; None for any other."""
+    counted = counted_value(writer, address, bits)
+    if counted is not None:
+        return counted
     parts = sum_parts(address)
     found = _register(parts[1]) if parts is not None else None
     array = numbers(writer)[1].get(id(found[0])) if found is not None else None
@@ -253,6 +259,78 @@ def counted_place(writer, parts, bits):
     return None
 
 
+def _product(node):
+    """(the factor, the multiplier) of a number worked out as a product by constants, cut or not: (n * 3) * 2 is (n, 6),
+    and a byte count halved and doubled again ((n >> 1) * 2) itself, as it is even where a multiple of its record's
+    even size (memory.STATE_COUNTED_RECORDS); (node, 1) for any other."""
+    multiplier = 1
+    while True:
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc"):
+            node = node.args[0]
+        if not isinstance(node, ir.Op) or node.name not in ("mul", "shl", "shr") or not isinstance(node.args[1], ir.Const):
+            return node, multiplier
+        amount = node.args[1].value
+        if node.name == "shr":
+            if multiplier % (1 << amount):
+                return node, multiplier
+            multiplier >>= amount
+        else:
+            multiplier *= amount if node.name == "mul" else 1 << amount
+        node = node.args[0]
+
+
+def _whole(writer, node, size, seen):
+    """Whether 'node' is a number times 'size' by its own expression, cut or not (memory.STATE_COUNTED_RECORDS: the
+    cut cuts nothing), or a register every definition of which reaching it is one."""
+    node, multiplier = _product(node)
+    if multiplier % size == 0:
+        return True
+    if not isinstance(node, ir.Reg) or multiplier != 1:
+        return False
+    definitions = writer.reaching(node)
+    if not definitions or any(definition[0] != "def" for definition in definitions):
+        return False
+    for definition in definitions:
+        statement = writer.vars.statement_of(definition[1])
+        if not isinstance(statement, ir.SetReg) or definition in seen \
+                or not _whole(writer, statement.value, size, seen | {definition}):
+            return False
+    return True
+
+
+def counted_record(writer, address):
+    """(C of the record, its structure, the offset in it) of the place 'address' reaches in an array of
+    memory.STATE_COUNTED_RECORDS: the address of its first record, or of a place in it, plus a number of records times
+    their size: (game->course_records[record_offset / 6u], kept_course_record, 4); None for any other."""
+    parts = sum_parts(address) if memory.STATE_COUNTED_RECORDS else None
+    if parts is None:
+        return None
+    constant, count = parts
+    for start, member, struct, _number in memory.STATE_BLOCKS:
+        size = pointers.STRUCTS.get(struct, 0) if struct is not None else 0
+        if member not in memory.STATE_COUNTED_RECORDS or not size or not start <= constant < start + size \
+                or not _whole(writer, count, size, frozenset()):
+            continue
+        number, multiplier = _product(count)
+        index = ir.op("udiv", (number, ir.Const(size, 32)), 32) if multiplier == 1 else number \
+            if multiplier == size else ir.op("mul", (number, ir.Const(multiplier // size, 32)), 32)
+        COUNTED.add(member)
+        return f"{memory.block_owner(start)}->{member}[{writer.expr(index)}]", struct, constant - start
+    return None
+
+
+def counted_value(writer, address, bits):
+    """(text, signed, True) for the value of 'bits' at 'address' where counted_record says it is a field's."""
+    found = counted_record(writer, address)
+    if found is None:
+        return None
+    text, struct, offset = found
+    place_ = writer.layout_lvalue(struct, offset, bits // 8, text + ".")
+    if place_ is None or place_[1][0] != "scalar" or place_[1][1] != bits:
+        raise SystemExit(f"STATE_COUNTED_RECORDS: {writer.function.name}: {bits} bits at {offset:X} of {text}, no field")
+    return place_[0], place_[1][2], True
+
+
 def tiling(writer, address, bits):
     """[(byte in the access, bits, C)] of the fields of a record of an array of memory.STATE_BLOCK_NUMBERS an access
     of 'bits' at 'address' covers exactly, one after the other, where 'address' is the array's address and a place
@@ -299,12 +377,16 @@ def read(writer, node):
                          f"as something else than a place of its records")
 
 
+COUNTED = set()    # (the arrays of memory.STATE_COUNTED_RECORDS a place reaches)
 USED = set()    # (the arrays of memory.STATE_BLOCK_NUMBERS a place reaches)
 
 
 def check_used():
     """Stops where an array of memory.STATE_BLOCK_NUMBERS is no array of records of STATE_BLOCKS, or no place
     reaches one by its number."""
+    uncounted = sorted(memory.STATE_COUNTED_RECORDS - COUNTED)
+    if uncounted:
+        raise SystemExit(f"STATE_COUNTED_RECORDS: no place reaches a record of {uncounted[0]} by a number of them")
     arrays = {member for _start, member, struct, count in memory.STATE_BLOCKS
               if struct is not None and count > 1 and struct in pointers.STRUCTS}
     for member in sorted(memory.STATE_BLOCK_NUMBERS):

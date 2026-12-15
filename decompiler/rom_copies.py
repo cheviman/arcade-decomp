@@ -36,6 +36,8 @@ import re
 
 from v60 import ir
 
+from . import block_calls
+from . import device_calls
 from . import memory
 from . import task_starts
 from . import pointers
@@ -207,7 +209,10 @@ def from_zeros(writer, address, dest, count, largest, unit, downward, ends):
                                        ir.Const(more, count.bits), more, unit, 0, ends)
     # (into a device's places: the helper takes the place and gives back the place past the fill, device_places.py)
     place = writer.device_places.move_place(dest)
-    line = (f"{helper}_at({place}, " if place is not None else f"{helper}({writer.address_argument(dest)}, ") \
+    called = device_calls.call(writer, f"{helper}_at", place=dest) if place is not None else None
+    if called is not None and more:
+        stop(writer, "a fill of a device of DEVICE_CALLS out of the block of zeros that goes on with a copy")
+    line = (f"{called or helper + '_at'}({place}, " if place is not None else f"{helper}({writer.address_argument(dest)}, ") \
         + f"{writer.exact(ir.Const(zeros, count.bits) if more else count)}, 0u)"
     syncs = writer.call_syncs(helper, line)
     if not more:
@@ -353,6 +358,10 @@ def values(writer, text, width, dest, count, unit, downward, ends):
             if width < unit or base is not None or offset % 2:
                 stop(writer, f"a copy from {text}, whose values are not its units, to a place that may not take them")
         count = ir.Const(count.value * unit // width, 32)
+    called = block_calls.table_copy(writer, text, width, dest, count, downward or ends) \
+        if memory.BLOCK_CALLS and not at and not isinstance(dest, (str, tuple)) else None
+    if called is not None:
+        return [called]    # (the program's values into the video's registers: memory.BLOCK_CALLS)
     if memory.TYPED_TABLE_COPIES and not at and not downward and not ends and isinstance(count, ir.Const) \
             and not isinstance(dest, (str, tuple)):
         values_at = writer.typed_slice(dest, count.value, width)
@@ -375,7 +384,8 @@ def values(writer, text, width, dest, count, unit, downward, ends):
     if looped is not None:
         return looped
     helper = ("copy_table_backward" if downward else "copy_table") + at
-    line = f"{helper}({place}, {text}, {writer.exact(count)});"
+    called = device_calls.call(writer, helper, place=dest) if at and not isinstance(dest, (str, tuple)) else None
+    line = f"{called or helper}({place}, {text}, {writer.exact(count)});"
     syncs = writer.call_syncs(helper, line)
     return [f"{writer.register_set(27)} = {line}" if 27 in ends else line] + syncs
 

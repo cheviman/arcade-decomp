@@ -63,6 +63,9 @@ RESULTS = ROOT / "build" / "scenarios"
 BIN = ROOT / "build" / "bin"
 SOUND_TIMING = ROOT / "build" / "sound" / "timing.txt"
 SOUND_CHECK = getattr(game_profile, "SOUND_CHECK", None)
+# scenario -> the frame the board's test of its chips runs in: the C has its own (memory.BOARD_TESTS), which leaves none of
+# what the board's leaves in the memories it copies, so the state is compared up to it
+BOARD_TEST_FRAMES = getattr(game_profile, "BOARD_TEST_FRAMES", {})
 
 
 def executable(name):
@@ -130,14 +133,19 @@ def through_sound(name):
     return not isinstance(importlib.import_module(SOUND_CHECK).check(name), str)
 
 
-def compare(reference_file, native_file):
-    """(frames compared, first frame whose hash differs or None)"""
+def compare(reference_file, native_file, until=None):
+    """(frames compared, first frame whose hash differs or None); with 'until', the frames from it on are not compared
+    (the board's test of its chips, game_profile.BOARD_TEST_FRAMES)"""
     if not native_file.exists():
         return 0, 0
     reference = reference_file.read_text(encoding="ascii").split("\n")
     native = native_file.read_text(encoding="ascii").split("\n")
     reference = [line for line in reference if line]
     native = [line for line in native if line]
+    if until is not None:
+        if len(native) != len(reference):
+            return len(reference), min(len(native), len(reference))
+        reference, native = reference[:until], native[:until]
     for index, (expected, actual) in enumerate(zip(reference, native)):
         if expected != actual:
             return len(reference), index
@@ -250,7 +258,8 @@ def main():
             and (not sound or (out / "sound_hashes.txt").exists())
         stopped = None if reused else run_reference(script, out, video, sound)
         problem = run_native(script, out, game, video, sound)
-        frames, differs = compare(out / "hashes.txt", out / GAMES[game][1])
+        # (the state up to the board's test of its chips, which the game has its own of: the picture and the sound whole)
+        frames, differs = compare(out / "hashes.txt", out / GAMES[game][1], BOARD_TEST_FRAMES.get(name))
         video_differs = compare(out / "video_hashes.txt", out / "game_video_hashes.txt")[1] if video else None
         sound_differs = sound_problem(name, out) if sound else None
         # (the EEPROM's words at the run's end, where the reference wrote them: references older than --eeprom have none)

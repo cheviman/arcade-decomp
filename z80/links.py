@@ -66,6 +66,12 @@ def set_up(emitter, known):
         and all(other in emitter.link_tables for other, its in known.record_tables.values() if its == kind)}
 
 
+def counts(emitter, loaded):
+    """{name: how many links it holds} of the tables 'loaded' ((address, name)) that hold links."""
+    held = getattr(emitter, "link_counts", {})
+    return {name: REACH.get(name, held[name]) for _, name in loaded if name in held}
+
+
 def registry(emitter, loaded):
     """The lines tables.c adds after memory.table_registry's ('loaded' its tables, (address, name)): how many links
     each of sound_link_tables holds, in its order."""

@@ -26,6 +26,7 @@ from v60 import ir
 from z80 import byte_walks
 from z80 import events
 from z80 import host_links
+from z80 import own_state
 from z80 import queues
 from z80 import rom_moves
 
@@ -146,6 +147,10 @@ def use_memory_map(names, arrays):
     pointers.UNALIGNED = set(names.unaligned or ())  # ... at addresses not a multiple of their width
     pointers.RECORD_TABLES = dict(names.record_tables)    # its tables of records, by name
     pointers.FIELD_ARRAYS = {key: (int(names.fields[key][1][1:]), count) for key, count in names.field_arrays.items()}
+    # ... and the records of another kind that follow a record of it, its flexible member (memory.STATE_RECORD_ARRAYS:
+    # an instrument's key splits after its flags, instrument->splits[n]): none without it
+    pointers.RECORD_ARRAYS = record_arrays(names) if memory.STATE_RECORD_ARRAYS else {}
+    pointers.RECORD_ARRAY_READS = bool(memory.STATE_RECORD_ARRAYS)
     pointers.ROM_FUNCTION = "sound_data_at"
     pointers.CONSTANTS = True
     pointers.PAGED = True    # the sequence players, one per page from E900
@@ -153,6 +158,21 @@ def use_memory_map(names, arrays):
     pointers.PAGE_STEPS = memory.STATE_PAGE_STEPS
     host_links.configure(names, arrays)
 
+
+
+def record_arrays(names):
+    """pointers.RECORD_ARRAYS from sound_symbols.txt's 'field STRUCT OFFSET NAME STRUCT2[]' lines: (struct, offset) ->
+    (name, records), the records the C reads through the record's flexible member. Stops the decompile where there
+    are none, and at a record a table holds whole (C has no array of records with a flexible member)."""
+    found = {key: (names.record_array_names[key], records) for key, records in names.record_arrays.items()}
+    if not found:
+        raise SystemExit("SOUND_RECORD_ARRAYS: sound_symbols.txt has no records that follow a record "
+                         "('field STRUCT OFFSET NAME STRUCT2[]')")
+    for table, struct in sorted(names.record_tables.values()):
+        if any(outer == struct for outer, _offset in found):
+            raise SystemExit(f"SOUND_RECORD_ARRAYS: the table {table} holds {struct} whole, and records follow {struct}: "
+                             "C has no array of records with a flexible member")
+    return found
 
 
 def page_step_pairs(names, arrays):
@@ -317,9 +337,16 @@ class SoundWriter(emit.FunctionWriter):
 
     def typed_fill_text(self, source, length, value):
         """fill_block of 'length' bytes from 'source' with 'value', as what it covers (or None)."""
+        own = memory.STATE_OWN    # (the records cleared, not their bytes: z80/own_state.py)
+        if own and value not in ("0", "0u"):
+            raise SystemExit(f"SOUND_OWN_STATE: {self.function.name}: a fill with {value}")
         whole = self.typed_lvalue(source, length)
         if whole is not None:
-            place, _, is_array = whole
+            place, kind, is_array = whole
+            if own:
+                if is_array or kind[0] != "struct":
+                    raise SystemExit(f"SOUND_OWN_STATE: {self.function.name}: a fill of {place}")
+                return own_state.record_fill(self.emitter.layouts, kind[1], place, length)
             return f"fill_block({place if is_array else '&' + place}, {value}, sizeof {place});"
         records = sorted({size for size in pointers.STRUCTS.values() if size}, reverse=True)
         for size in records:
@@ -338,6 +365,8 @@ class SoundWriter(emit.FunctionWriter):
                     continue
             except ValueError:
                 continue
+            if own:
+                return own_state.records_fill(first[1][1], head, index[:-1], length // size)
             return f"fill_block(&{first[0]}, {value}, {length // size}u * sizeof {first[0]});"
         for size in records:
             # a record's bytes from its start through a member
@@ -346,6 +375,8 @@ class SoundWriter(emit.FunctionWriter):
             record = self.typed_lvalue(source, size)
             if record is None or record[1][0] != "struct":
                 continue
+            if own:
+                return own_state.record_fill(self.emitter.layouts, record[1][1], record[0], length)
             pointer, prefix = (record[0][1:], record[0][1:] + "->") if record[0].startswith("*") \
                 else ("&" + record[0], record[0] + ".")
             for width in (1, 2):
@@ -358,6 +389,8 @@ class SoundWriter(emit.FunctionWriter):
         if isinstance(source, ir.Const) and memory.STATE is not None and source.value == memory.WORK_RAM[0] \
                 and length < memory.WORK_RAM[1] - memory.WORK_RAM[0]:
             # the state's bytes from its start
+            if own:
+                return own_state.state_fill(source.value + length)
             return f"fill_block({memory.STATE}, {value}, 0x{length:X}u);"
         return None
 
@@ -365,7 +398,10 @@ class SoundWriter(emit.FunctionWriter):
         if id(statement) in self.filled:
             return []
         if id(statement) in self.fills:
-            return [self.fills[id(statement)]] + self.fill_links.get(id(statement), [])    # (state_arrays.pair_stores: none)
+            fill = self.fills[id(statement)]
+            if isinstance(fill, list):
+                return fill    # (the records themselves, their links with them: z80/own_state.py)
+            return [fill] + self.fill_links.get(id(statement), [])    # (state_arrays.pair_stores: none)
         walked = byte_walks.statement(self, statement)    # (a byte offset into halfwords: memory.STATE_BYTE_WALKS)
         if walked is not None:
             return walked

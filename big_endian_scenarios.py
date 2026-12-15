@@ -51,6 +51,7 @@ STATE_BIN = ROOT / getattr(game_profile, "BIG_ENDIAN_STATE_BIN", "build/bin-ppc-
 OUT = ROOT / "build" / "big-endian"
 SECONDS_A_FRAME = 0.2      # past this a run is taken as stuck (the emulator runs a frame in about 25 ms)
 FRAMES = None              # --frames: how many frames of each script, else all of them
+BOARD_TEST_FRAMES = getattr(game_profile, "BOARD_TEST_FRAMES", {})    # (check_scenarios.py's: the state up to them)
 
 
 def run(name, game, out):
@@ -93,12 +94,14 @@ def columns(path, count):
     return [tuple(line.split()[:count]) for line in path.read_text(encoding="ascii").splitlines() if line]
 
 
-def compare(reference_file, game_file, count):
+def compare(reference_file, game_file, count, until=None):
     """(the reference's frames, the first frame whose first columns differ or None); None, None without a
-    reference"""
+    reference. With 'until', the frames from it on are not compared (BOARD_TEST_FRAMES)"""
     reference, game = columns(reference_file, count), columns(game_file, count)
     if reference is None:
         return None, None
+    if until is not None and game is not None and len(game) == len(reference[:FRAMES] if FRAMES else reference):
+        reference, game = reference[:until], game[:until]
     if FRAMES:
         reference = reference[:FRAMES]    # (the game ran that many: its lines have to be as many)
     if game is None:
@@ -160,7 +163,7 @@ def main():
         _, sound = compare(REFERENCE / name / "sound_hashes.txt", OUT / name / "game_sound_hashes.txt", 2)
         work = sound_board = None
         if state:
-            _, work = compare(REFERENCE / name / "hashes.txt", OUT / name / "game_hashes.txt", 2)
+            _, work = compare(REFERENCE / name / "hashes.txt", OUT / name / "game_hashes.txt", 2, BOARD_TEST_FRAMES.get(name))
             _, sound_board = compare(REFERENCE / name / "sound_hashes.txt", OUT / name / "game_sound_hashes.txt", 3)
         # (the EEPROM's words at the end, each low byte first, where the reference has them and the run went whole)
         eeprom = REFERENCE / name / "eeprom.bin"

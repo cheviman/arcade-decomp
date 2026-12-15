@@ -476,6 +476,8 @@ class Program:
         self.quiet = {}    # entry -> the scratch registers its end leaves to nothing
         self.quiet_slots = {}    # slot -> the scratch registers a call through it reads only as its code does
         self.quiet_interrupts = frozenset()    # the scratch registers an interrupt neither takes nor leaves
+        self.carried = frozenset()    # the scratch registers only carriers hand to a slot's code (scratch_carriers.py)
+        self.carrier_callers = {}    # register -> the functions that call one of its carriers (scratch_carriers.py)
         # entry -> the parts of the scratch context registers live after some call to it: live where it ends,
         # whether it writes them or not, as the global variable takes them through it to its caller (outputs)
         self.through = {}
@@ -555,10 +557,13 @@ class Program:
     def call_reads(self, call, live_after):
         """What a call reads, given what is live after it (see the module's notes)."""
         if self.quiet_slots.get(call.slot):
-            return self.quiet_reads(self.combine(self.call_targets(call))[0], self.quiet_slots[call.slot])
-        if call.slot is not None:
-            return set(self.context)
-        return self.target_reads(self.call_targets(call), live_after)
+            reads = self.quiet_reads(self.combine(self.call_targets(call))[0], self.quiet_slots[call.slot])
+        elif call.slot is not None:
+            reads = set(self.context)
+        else:
+            return self.target_reads(self.call_targets(call), live_after)
+        # (memory.SCRATCH_CARRIERS: of a carried register a slot's code reads only what a carrier left in the global)
+        return {variable for variable in reads if variable[0] != "r" or variable[1] not in self.carried}
 
     def target_reads(self, targets, live_after):
         reads = set()

@@ -32,6 +32,9 @@ from . import memory
 # type): such a register stays a variable where its one use is the address of a memory access, so that the
 # access reads as the structure's field (decompile.py)
 KEEP_SITES = set()
+# the functions where a read of a device goes straight into the statement after it (held_numbers.py's: the number they
+# keep makes such reads of what the rest of the program reads through a register)
+DEVICE_READS_INLINE = set()
 
 
 # ---- simplifying one expression ----
@@ -374,7 +377,19 @@ def temp_uses(statement, name):
     return count
 
 
-def inline_block(block, flow):
+def read_next(value, statements, index, name):
+    """True where 'value', one read of memory that may do something, set into temporary 'name' by statement 'index',
+    goes into the statement after it alone, once, and that one reads no other memory: the read stays where it is."""
+    following = statements[index + 1]
+    if following is None or isinstance(following, (ir.Call, ir.Effect)) \
+            or sum(isinstance(node, ir.Load) for node in ir.walk(value)) != 1 or temp_uses(following, name) != 1 \
+            or any(temp_uses(other, name) for other in statements[index + 2:] if other is not None):
+        return False
+    return not any(isinstance(node, ir.Load) for expression in ir.statement_expressions(following)
+                   for node in ir.walk(expression))
+
+
+def inline_block(block, flow, device_reads=False):
     """One pass over a block; returns True if a temporary went into its uses."""
     statements = block.statements
     everything = statements + [block.end]
@@ -384,7 +399,7 @@ def inline_block(block, flow):
         name = statement.temp.name
         value = statement.value
         reads, memory, effect = direct_reads(value)
-        if effect:
+        if effect and not (device_reads and read_next(value, everything, index, name)):
             continue
         uses = [(position, temp_uses(other, name)) for position, other in enumerate(everything)
                 if position > index]
@@ -418,7 +433,7 @@ def inline_block(block, flow):
 def inline_temporaries(function, flow):
     changed = 0
     for block in function.blocks.values():
-        while inline_block(block, flow):
+        while inline_block(block, flow, function.name in DEVICE_READS_INLINE):
             changed += 1
     return changed
 

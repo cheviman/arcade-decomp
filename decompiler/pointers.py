@@ -2632,6 +2632,9 @@ class Layouts:
                     if what == "board":
                         lines.append(f"\t{detail[2]}{name};")    # (a value of the board's, memory.BOARD_LINK_MEMBERS)
                         continue
+                    if what == "board_jump":
+                        lines.append(f"\t{detail[1]}{name};")    # (a record of the board's, BOARD_JUMP_MEMBERS, v9f)
+                        continue
                     if what == "state_byte":
                         lines.append(f"\t{detail[2]}{name};")    # (a value of the state's, memory.STATE_BYTE_MEMBERS)
                         continue
@@ -2643,6 +2646,11 @@ class Layouts:
                         continue
                     if what == "inside":
                         lines.append(f"\tstruct {detail[0]} {name};")
+                        continue
+                    if what == "records_in":
+                        # (records of a native kind held whole in it, memory.NESTED_LINK_RECORDS)
+                        lines.append(f"\tstruct {detail} {name}[0x{count:X}];" if count != 1 else
+                                     f"\tstruct {detail} {name};")
                         continue
                     if what == "object":
                         # (the link an object takes as its function's family keeps it: the kind is the function's)

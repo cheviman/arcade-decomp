@@ -40,13 +40,22 @@ from . import task_starts
 from . import cpu
 from . import cprint
 from . import dataflow
+from . import device_calls
 from . import device_places
 from . import expressions
 from . import floats
+from . import link_temps
+from . import held_records
 from . import made_places
 from . import memory
 from . import object_host_slots
 from . import pointers
+from . import record_links
+from . import block_calls
+from . import draw_branches
+from . import draw_calls
+from . import text_sprites
+from . import board_jumps
 from . import rom_copies
 from . import signatures
 from . import state_arrays
@@ -605,6 +614,11 @@ class Names:
                 return None
             count = offset // size    # (another of its values: the address of the pointer moved by values)
             return f"address_of({found[0]} {'+' if count > 0 else '-'} {abs(count)})"
+        if offset > 0 and not offset % size and memory.BOARD_RECORD_ARRAYS \
+                and found[1] in {block[2] for block in memory.board_record_arrays()}:
+            # (a record of BOARD_RECORD_ARRAYS that many on: the address of the pointer moved by records)
+            count = offset // size
+            return f"address_of({found[0]} + {memory.record_distance(found[1], count) or count})"
         if not 0 < offset < size:
             return None
         member = writer.walk_member(found[1], offset)
@@ -684,6 +698,7 @@ class Names:
         """(C text, signed) for memory with a name, or None. A read of several fields' bytes at once is
         those fields put together (composed_read)."""
         seen = len(self.writer.new_marks)
+        block_calls.read(self.writer, load)    # (memory.BLOCK_CALLS: the layer's values are never read)
         found = self.writer.memory(load.address, load.bits, id(load))
         if memory.TABLE_OFFSETS and (found is None or found[0].startswith(f"{memory.ROM_MACRO}{load.bits}(")):
             # (a read only: nothing a store writes to is a TABLE)
@@ -828,6 +843,9 @@ class Printer(cprint.Printer):
         return cprint.Value(text if inside else f"!{text}", cprint.PRIMARY if inside else cprint.UNARY, True, "int")
 
     def emit(self, node):
+        drawn = draw_branches.printed(self.writer, node) if memory.DRAW_CALLS else None
+        if drawn is not None:
+            return cprint.Value(drawn, cprint.PRIMARY, True, "int")    # (the image record's member: DRAW_CALLS)
         if isinstance(node, ir.Const):
             marked = self.writer.marked_name(node)
             if marked is not None:
@@ -852,6 +870,12 @@ class Printer(cprint.Printer):
                 self.writer.emitter.pointer_compares_used.add(self.writer.function.name)
                 return cprint.Value(f"{kept[0][0]} {'==' if node.name == 'eq' else '!='} {kept[1][0]}",
                                     cprint.EQUALITY, True, "int")
+        if memory.STATE_PAGE_WALKS and isinstance(node, ir.Op) and node.name in ("eq", "ne") \
+                and isinstance(node.args[0], ir.Reg) and isinstance(node.args[1], ir.Const):
+            view = self.writer.context_view_read(node.args[0])
+            page = self.writer.page_bytes(node.args[1].value, view[1]) if view is not None else None
+            if page is not None:    # (the page's start, which the walk stops at)
+                return cprint.Value(f"{view[0]} {'==' if node.name == 'eq' else '!='} {page}", cprint.EQUALITY, True, "int")
         if isinstance(node, ir.Op):
             framed = self.window(node)
             if framed is not None:
@@ -1046,7 +1070,7 @@ def nested_element_place(struct, offset, inner, layouts):
             break
         name, sub_struct, count, size, start = inside
         number, offset = divmod(offset - start, size)
-        path += name + (f"[{number}]" if count > 1 else "") + "."
+        path += name + (f"[{memory.record_index(name, number, sub_struct)}]" if count > 1 else "") + "."
         struct = sub_struct
     if not path:
         return None
@@ -1082,6 +1106,13 @@ def _nested_path(struct, offset, target, layouts):
     return layouts.names.get(struct, {}).get(offset)
 
 
+def pointer_declaration(ctype, names):
+    """The declaration of the pointers 'names' of the type 'ctype' ("const struct sound_cue *", "uint16_t *const *"):
+    everything from its first star on goes with each name."""
+    base, star, rest = ctype.partition("*")
+    return base + ", ".join(f"{star}{rest}{name} = NULL" for name in names) + ";"
+
+
 def state_place(value, struct, layouts):
     """C for a pointer to the 'struct' at the constant address 'value' when a block of the game's state is
     one there, or holds one (a structure inside it: &game->screen_2.car; for an array of values, a field
@@ -1094,7 +1125,7 @@ def state_place(value, struct, layouts):
         if not size or not address <= value < address + size * count:
             continue
         number, offset = divmod(value - address, size)
-        place = f"{memory.block_owner(address)}->{member}" + (f"[{number}]" if count > 1 else "")
+        place = f"{memory.block_owner(address)}->{member}" + (f"[{memory.record_index(member, number, block_struct)}]" if count > 1 else "")
         if offset == 0 and block_struct == struct:
             return f"&{place}" if count > 1 else f"&{place}"
         inside = layouts.member_at(block_struct, offset, struct)
@@ -1118,7 +1149,8 @@ def state_block(value, struct):
     for address, member, block_struct, count in memory.all_blocks():
         size = pointers.STRUCTS.get(block_struct) if block_struct == struct else None
         if size and address <= value < address + size * count and (value - address) % size == 0:
-            return f"{memory.block_owner(address)}->{member}", (value - address) // size if count > 1 else None
+            return f"{memory.block_owner(address)}->{member}", \
+                memory.record_index(member, (value - address) // size, block_struct) if count > 1 else None
     return None
 
 
@@ -1388,6 +1420,9 @@ class FunctionWriter:
             emitter.low_parts_used.add(self.entry)
         self.widths = self.vars.declarations()
         self.local_pointers = self.pointer_locals()
+        if memory.DRAW_CALLS:
+            draw_calls.plan(self)    # (a sprite written whole as one call of the layer's: memory.DRAW_CALLS)
+            draw_calls.typed(self)
         self.device_places = device_places.Places(self)
         self.pointer_names = self.typed_bases()
         # (and the parameters symbols.txt says point at a structure, though the function only puts an address
@@ -2106,7 +2141,7 @@ class FunctionWriter:
             return None
         text, kind = found
         shift = node.args[1].value
-        start, member, _kind, count = next(block for block in memory.board_arrays() if block[2] == kind)
+        start, member, _kind, count = memory.board_array_block(kind)
         size = memory.element_bytes(kind)
         step = 1 << shift
         mask = (1 << bits) - 1
@@ -2140,6 +2175,9 @@ class FunctionWriter:
             return None
         struct = self.kept_pointer(node.index)
         if struct is not None:
+            viewed = self.context_view_read(node) if memory.CONTEXT_VIEW_READS else None
+            if viewed is not None:
+                return viewed    # (memory.CONTEXT_VIEW_READS: current.settings)
             return self.emitter.context_name(node.index), struct
         if not self.own_web(node):
             return None    # (a global of the C here: its type is the program's)
@@ -2163,6 +2201,7 @@ class FunctionWriter:
         if memory.STATE is None:
             return {}
         found, mixed, walked = {}, set(), set()
+        results = {}    # (name -> the kinds of the calls that define it: memory.STATE_RESULT_LOCALS, held_records.py)
         interior = set()    # (the ones only a definition past their record's start makes walk: they may stay pointers)
         excluded = {self.vars.entry_name(value[1]) for value in self.params + self.results if value[0] == "r"}
         excluded |= {self.emitter.param_name(self.entry, value) for value in self.params + self.results}
@@ -2228,6 +2267,8 @@ class FunctionWriter:
                         continue
                     if field[3] or field[0] in pointers.ELEMENTS:
                         walked.add(name)    # (into the structure past its start, or along its values: it walks it)
+                    elif memory.BOARD_RECORD_ARRAYS and field[0] in {block[2] for block in memory.board_record_arrays()}:
+                        walked.add(name)    # (or along the records of a board's array: memory.BOARD_RECORD_ARRAYS)
                     found.setdefault(name, set()).add(field[0])
                 for name, kind in self.copied_sources(statement):
                     walked.add(name)    # (bytes of the ROM's data a copy reads: a pointer along them)
@@ -2263,15 +2304,23 @@ class FunctionWriter:
                         elif local and memory.STRING_END_POINTERS \
                                 and string_ends.end_of(self.fields, statement, index) is not None:
                             pass    # (the end a move of bytes leaves: walk_steps says where it points)
+                        elif local and held_records.result_kind(self, statement, index) is not None:
+                            # (a call that returns a pointer of a kind memory.STATE_RESULT_LOCALS names)
+                            results.setdefault(name, set()).add(held_records.result_kind(self, statement, index))
                         elif not self.rom_result_gone(statement, index):
                             other_definitions.add(name)
+            kinds.update(held_records.result_locals(self, results, kinds, mixed | excluded | other_definitions,
+                                                    definitions))
+            passed_kinds = memory.array_kinds() | (memory.STATE_ELEMENT_PARAMS if memory.STATE_PASSED_ELEMENTS
+                                                   else frozenset()) | memory.STATE_PASSED_RECORDS
             for name, places in pointed.items():
                 # (one every definition of which leaves it pointing at a value of an array of the board's areas,
-                # pointers.py's notes, whatever reads it: a pointer to those values, which walks them)
+                # pointers.py's notes, whatever reads it: a pointer to those values, which walks them; or at a value of
+                # the state's of a kind STATE_ELEMENT_PARAMS names, only handed to calls: memory.STATE_PASSED_ELEMENTS)
                 handed = [value[1] for value, _ in definitions.get(name, ())
                           if isinstance(value, tuple) and value[0] == "handback"]
                 if name in kinds or name in mixed or name in excluded or name in other_definitions \
-                        or not memory.array_kinds() or len(places) + len(handed) != len(definitions.get(name, ())):
+                        or not passed_kinds or len(places) + len(handed) != len(definitions.get(name, ())):
                     continue
                 # (a constant address of one of those values: pointers.py notes no place there)
                 values = [value for value, _ in definitions[name] if not isinstance(value, tuple)]
@@ -2285,13 +2334,24 @@ class FunctionWriter:
                          and self.own_web(value.args[0]) and self.vars.use_name(value.args[0]) == name
                          for value, place in zip(values, places)]
                 held = {place[0] for place in places if place is not None} | set(handed)
+                # (memory.ROM_PASSED_RECORDS: a link to a record of the program's read
+                # through a pointer that walks a table of links, or no record: 0)
+                linked = {kind for kind in held if memory.ROM_PASSED_RECORDS and kind in pointers.ROM_STRUCTS
+                          and kind not in pointers.ELEMENTS and any(isinstance(value, ir.Load) for value in values)
+                          and all(isinstance(value, ir.Load) and (self.fields.get(id(value)) or (None,))[0]
+                                  in self.emitter.link_elements
+                                  or isinstance(value, ir.Const) and value.value == 0 for value in values)}
                 if any(place is None and not step for place, step in zip(places, steps)) or len(held) != 1 \
-                        or not held <= memory.array_kinds() or all(steps):
+                        or not held <= passed_kinds | linked or all(steps):
                     continue
                 kind = held.pop()
+                if linked:
+                    self.emitter.passed_records_used.add((self.entry, name))
+                elif kind not in memory.array_kinds():
+                    self.emitter.passed_elements_used.add((self.entry, name, kind))
                 if self.half_unnamed(name, kind):
                     continue
-                size = memory.element_bytes(kind)
+                size = memory.element_bytes(kind) if kind in pointers.ELEMENTS else pointers.STRUCTS[kind]
                 if all(value.args[1].value % size == 0 if step else place[1] % size == 0
                        for value, place, step in zip(values, places, steps)):
                     kinds[name] = kind
@@ -2866,10 +2926,12 @@ class FunctionWriter:
                                 if self.vars.def_name(statement, index) == name]
                         # (a call that hands a value of an array of the board's areas back into it, a handback
                         # line's, or returns one: the callee's pointer)
-                        handed = (struct in memory.array_kinds() or memory.STATE_WALK_HANDED) and sets \
+                        # (memory.STATE_ARRAY_COUNTS: or a value of the state's, of a kind STATE_ELEMENT_PARAMS names)
+                        counted = memory.STATE_ARRAY_COUNTS and struct in memory.STATE_ELEMENT_PARAMS
+                        handed = (struct in memory.array_kinds() or memory.STATE_WALK_HANDED or counted) and sets \
                             and all(self.handed_struct(statement, index) == struct
                                     or self.rom_result(statement, index) == struct for index in sets)
-                        if handed and struct not in memory.array_kinds():
+                        if handed and struct not in memory.array_kinds() and not counted:
                             self.emitter.walk_handed_used.add((self.entry, name))
                         ended = memory.STRING_END_POINTERS and sets and all(
                             string_ends.end_of(self.fields, statement, index) == struct for index in sets)
@@ -3307,9 +3369,11 @@ class FunctionWriter:
             if number < 2:
                 self.emitter.field_indexes_used.add(self.entry)
                 return f"&{name}->{view}.{member}{inner}"
+            self.emitter.field_indexes_used.add(self.entry)
+            if count is None:
+                return f"&{name}->{view}.{member}[{first}]{inner}"
             if first:
                 index = ir.op("add", (index, ir.Const(first, index.bits)), index.bits)
-            self.emitter.field_indexes_used.add(self.entry)
             return f"&{name}->{view}.{member}[{self.expr(index)}]{inner}"
         if struct not in pointers.ELEMENTS:
             return None
@@ -4222,6 +4286,10 @@ class FunctionWriter:
     def pointer_moved(self, name, struct, text):
         """The assignment of the pointer 'text' to 'name', a pointer to 'struct': a move of its own where 'text' is
         that pointer plus a count of memory.ROM_BYTE_COUNTS (places += view_offset / 4u)."""
+        moved = re.fullmatch(r"(\w+) \+ (\d+)", text) if struct in memory.BOARD_RECORD_DISTANCES else None
+        if moved is not None and memory.record_distance(struct, int(moved.group(2))):
+            # (memory.BOARD_RECORD_DISTANCES: copy_entry = sprite_entry + SPRITE_HALFWAY)
+            text = f"{moved.group(1)} + {memory.record_distance(struct, int(moved.group(2)))}"
         if struct in memory.ROM_QUEUES or struct in memory.ROM_BACK_LISTS and struct in self.emitter.link_records:
             if text == f"{name} + 1":
                 return f"{name}++;"
@@ -4282,6 +4350,7 @@ class FunctionWriter:
     def retype(self):
         """The pointers again, once the emitter knows which parameters are (Emitter.param_structs)."""
         self.local_pointers = self.pointer_locals()
+        draw_calls.typed(self)    # (the image records' variables: memory.DRAW_CALLS)
         self.pointer_names = self.typed_bases()
         self.pointer_names |= {self.vars.entry_name(index) for index in self.emitter.param_pointers.get(self.entry, ())
                                if self.vars.entry_live(index)}
@@ -5301,7 +5370,8 @@ class FunctionWriter:
             return None
         held = self.board_member(node)
         if held is None or not any(array == held[0] and kind == struct for _start, array, kind, _count
-                                   in memory.board_arrays()):
+                                   in memory.board_arrays() + (memory.board_record_arrays()
+                                                               if memory.BOARD_RECORD_ADDRESSES else ())):
             return None
         return held[1]
 
@@ -5426,6 +5496,49 @@ class FunctionWriter:
         text = self.expr(index)
         return f"&{place[:place.index('[')]}[{text if not value[4] else first + ' + ' + text}]"
 
+    def state_array_count(self, node, struct):
+        """memory.STATE_ARRAY_COUNTS: C for a pointer to a value of an array of values of the state's ('struct', their
+        elements kind) where the original adds a number of them the code works out to the address of one (20E110 +
+        screen_turn * 4): &game->analog_raw[screen_turn * 4u]; None for any other value."""
+        if struct not in pointers.ELEMENTS or struct in pointers.ROM_STRUCTS or struct in memory.array_kinds() \
+                or not isinstance(node, ir.Op) or node.name != "add" or node.bits != pointers.POINTER_BITS:
+            return None
+        found = state_arrays.start_and_count(node.args)
+        if found is None:
+            return None
+        constant, count = found
+        address = constant.value & pointers.ADDRESS_MASK
+        page = self.page_bytes(address, struct)
+        if page is not None:
+            return f"{page} + {self.expr(count)}"
+        place = state_place(address, struct, self.emitter.layouts) or self.named_place(address, struct)
+        record = block_numbers.counted_record(self, node)
+        if record is not None:
+            found = element_place(record[1], record[2], struct, self.emitter.layouts)
+            return f"&{record[0]}.{found[0]}" if found is not None else None
+        if any(kind is not None and records > 1 and start <= address < start + records * pointers.STRUCTS.get(kind, 0)
+               for start, _member, kind, records in memory.STATE_BLOCKS):
+            return None    # (inside a record of an array of them: the number is no element's)
+        index = memory.element_index(count, memory.element_bytes(struct) * 8)
+        if place is None or not place.endswith("]") or index is None:
+            return None
+        array, _bracket, first = place[:-1].rpartition("[")
+        self.emitter.state_array_counts_used.add(self.entry)
+        text = self.expr(index)
+        return f"{array}[{text if first == '0' else first + ' + ' + text}]"
+
+    def page_bytes(self, address, struct):
+        """memory.STATE_PAGE_WALKS: C for the bytes ('struct': an elements kind of bytes) of the block of the state that
+        starts at 'address', the page the function walks by its places' numbers: (uint8_t *)&game->eeprom; None
+        elsewhere."""
+        walked = memory.STATE_PAGE_WALKS.get(self.function.name)
+        if walked is None or walked[1] != address or pointers.ELEMENTS.get(struct) != "u8":
+            return None
+        for start, member, _struct, count in memory.STATE_BLOCKS:
+            if start == address and count == 1:
+                return f"(uint8_t *)&{memory.block_owner(start)}->{member}"
+        raise SystemExit(f"STATE_PAGE_WALKS: {self.function.name}: no block of the state starts at {address:X}")
+
     def context_view(self, statement, text):
         """memory.CONTEXT_VIEWS: the assignment of a value to a register the whole program shares through the view
         of its union whose kind the C has a pointer of for it, where 'text', the register's own kind's, is none
@@ -5439,6 +5552,10 @@ class FunctionWriter:
         while isinstance(value, ir.Op) and value.name in ("trunc", "fits", "zext") and value.bits >= 32:
             value = value.args[0]
         held = {self.value_kind(value)}
+        if memory.STATE_PAGE_WALKS and not isinstance(value, ir.Const):
+            # (a place of the page the function walks, by its number)
+            held |= {kind for kind, _view in kinds if self.function.name in memory.STATE_PAGE_WALKS
+                     and (self.state_array_count(value, kind) or "").startswith("(uint8_t *)")}
         if isinstance(value, ir.Const):
             # (a place of the state at a constant address: a structure of a view's kind that starts there)
             address = value.value & pointers.ADDRESS_MASK
@@ -5453,6 +5570,35 @@ class FunctionWriter:
                 self.emitter.context_views_used.add((statement.index, view))
                 return f"{union}.{view} = {other};"
         return None
+
+    def context_view_read(self, node):
+        """memory.CONTEXT_VIEW_READS: (UNION.VIEW, the view's kind) for a read 'node' of a register of
+        memory.CONTEXT_VIEWS where every definition that reaches it is an assignment of the function's own that
+        context_view writes through that one view (current.settings = &game->eeprom); None for any other (the value
+        the function came in with, a call's, an assignment of the register's own kind or of two views)."""
+        views = memory.CONTEXT_VIEWS.get(node.index)
+        reaching = self.reaching(node) if views is not None else None
+        if not reaching:
+            return None
+        if not hasattr(self, "_statements_by_id"):
+            self._statements_by_id = {id(statement): statement for block in self.function.blocks.values()
+                                      for statement in block.statements}
+        places = set()
+        for each in reaching:
+            definition = self._statements_by_id.get(each[1]) if each[0] == "def" else None
+            if not isinstance(definition, ir.SetReg) or definition.index != node.index:
+                return None
+            written = self.context_view(definition, "pointer_to(")
+            if written is None:
+                return None
+            places.add(written[:written.index(" = ")])
+        if len(places) != 1:
+            return None
+        union, _member, kinds = views
+        place = places.pop()
+        view = place[len(union) + 1:]
+        self.emitter.context_view_reads_used.add((node.index, view))
+        return place, next(kind for kind, each in kinds if each == view)
 
     def held_count(self, count, size):
         """memory.BOARD_ARRAY_HELD_COUNTS: the number of values of 'size' bytes a register 'count' holds as a number
@@ -5560,6 +5706,9 @@ class FunctionWriter:
             return self.ring_shift_text(node)    # (a ring's record moved by whole records: memory.STATE_RING_SHIFTS)
         if memory.STATE_RING_EVIDENCE_PLACES and not shift and self.ring_evidence_place(node, struct) is not None:
             return self.ring_evidence_place(node, struct)    # (memory.STATE_RING_EVIDENCE_PLACES)
+        walked = self.record_walk(node, struct, shift) if memory.STATE_RECORD_WALKS else None
+        if walked is not None:
+            return walked
         linked = (self.board_address_member(node, struct) or self.array_link(node, struct) or self.array_step(node, struct) or self.array_count(node, struct)
                   or state_arrays.indexed_place(self, node, struct) or self.page_link_step(node, struct)
                   or self.board_link_walked(node, struct)) \
@@ -5720,6 +5869,12 @@ class FunctionWriter:
         counted = self.counted_move(node, shift, struct) or self.queue_record(node, struct, shift)
         if counted is not None:
             return counted
+        numbered = self.state_array_count(node, struct) if memory.STATE_ARRAY_COUNTS and not shift else None
+        if numbered is not None:
+            return numbered
+        record = block_numbers.counted_record(self, node) if memory.STATE_COUNTED_RECORDS and not shift else None
+        if record is not None and record[1:] == (struct, 0):
+            return f"&{record[0]}"    # (memory.STATE_COUNTED_RECORDS)
         native = state_tables.record(self, node, struct) if not shift else None
         if native is not None:
             return native    # (by its number: memory.STATE_OFFSET_TABLES, STATE_SHIFTED_NUMBERS)
@@ -5876,6 +6031,62 @@ class FunctionWriter:
         count = amount // size
         self.emitter.step7_used.add("STATE_LINK_STEPS")
         return f"{kept[0]} + {count}" if count > 0 else f"{kept[0]} - {-count}"
+
+    def record_walk(self, node, struct, shift):
+        """memory.STATE_RECORD_WALKS: C for the next record of the array the function walks, where the original moves
+        its pointer, at a member of the record ('shift' bytes back to its start), on by a record inside its page:
+        request + 1; None for any other value. Stops the decompile where the move leaves the page before the array's
+        last record, or something outside the loop reads the pointer moved."""
+        claim = memory.STATE_RECORD_WALKS.get(self.function.name)
+        if claim is None or claim[0] != struct or not isinstance(node, ir.Op) or node.name != "or" or node.bits != 32:
+            return None
+        bases = [part.args[0] for part in node.args if isinstance(part, ir.Op) and part.name == "and"
+                 and part.args[1] == ir.Const(0xFFFF0000, 32)]
+        if len(bases) != 1 or not isinstance(bases[0], ir.Reg):
+            return None
+        base = bases[0]
+        low = node.args[1] if isinstance(node.args[0], ir.Op) and node.args[0].name == "and" \
+            and node.args[0].args[0] is base else node.args[0]
+        amount, kept = cprint.page_offset(low, base), self.kept_node(base)
+        while isinstance(amount, ir.Op) and amount.name in ("zext", "fits", "trunc"):
+            amount = amount.args[0]
+        if isinstance(amount, ir.Reg):
+            amount = self.single_constant(amount)
+        elif isinstance(amount, ir.Const):
+            amount = amount.value
+        size = pointers.STRUCTS[struct]
+        if amount != size or kept is None or kept[1] != struct \
+                or kept[0] not in self.walks or self.walk_offset(base.index) != -shift:
+            return None
+        _struct, start, count = claim
+        where = f"STATE_RECORD_WALKS: {self.function.name}"
+        if (start, count) not in list(self.state_arrays_of(struct)):
+            raise SystemExit(f"{where}: no array of {count} {struct} records at {start:X}")
+        first, last = start - shift, start - shift + (count - 1) * size
+        if first >> 16 != last >> 16:
+            raise SystemExit(f"{where}: the array's records lie in two pages")
+        blocks = self.function.blocks
+        mine = next(label for label, block in blocks.items() if self.current in block.statements)
+
+        def reached(label):
+            seen, pending = set(), [label]
+            while pending:
+                for successor in blocks[pending.pop()].successors():
+                    if successor in blocks and successor not in seen:
+                        seen.add(successor)
+                        pending.append(successor)
+            return seen
+
+        for label, block in blocks.items():
+            for statement in block.statements + ([block.end] if block.end is not None else []):
+                for expression in ir.statement_expressions(statement):
+                    for each in ir.walk(expression):
+                        if isinstance(each, ir.Reg) and each.index == base.index \
+                                and any(definition[:2] == ("def", id(self.current)) for definition in self.reaching(each)) \
+                                and mine not in reached(label):
+                            raise SystemExit(f"{where}: {kept[0]} is read past its loop, at {label:X}")
+        self.emitter.record_walks_used.add(self.function.name)
+        return f"{kept[0]} + 1"
 
     def state_arrays_of(self, struct):
         """(address, count) of every array of 'struct' records in the state (a single record a count of 1): in its
@@ -6502,6 +6713,9 @@ class FunctionWriter:
                         # (a variable's number that holds a pointer into an array of the board's areas, read whole:
                         # the host's pointer, Emitter.mixed_links)
                         self._temp_kinds[statement.temp.name] = self.mixed_board_access(statement.value)[1]
+                    elif memory.STATE_LINK_TEMPS and link_temps.kind(self, statement.value) is not None:
+                        # (a native record's link into the state read whole: the pointer, memory.STATE_LINK_TEMPS)
+                        self._temp_kinds[statement.temp.name] = link_temps.kind(self, statement.value)
                     elif self.emitter.ram_fields and isinstance(statement.value, ir.Load) \
                             and statement.value.bits == pointers.POINTER_BITS:
                         # (a state link read whole: the pointer its host part keeps)
@@ -6838,6 +7052,7 @@ class FunctionWriter:
                 return (f"{item.name}[{register}]" if size == 1 else f"{item.name}[{register} / {size}u]"), item.signed, False
             field = ("rom", 0, address, 0, None)
         if self.half_bus(key):
+            device_calls.read(self, place=address)    # (memory.DEVICE_CALLS: the layer's devices are only written)
             place = self.device_places.text(address) if memory.DEVICE_PLACES else None
             if place is not None:
                 return f"{memory.DEVICE_READ_AT}{bits}_at({place})", False, False    # (at a place of a device)
@@ -6845,6 +7060,7 @@ class FunctionWriter:
         if field is not None and field[0] == "io":
             # through a pointer into a device of the board: the bus, at the address the code works out (a
             # register by its name where that address is one)
+            device_calls.read(self, place=field[2])    # (memory.DEVICE_CALLS: the layer's devices are only written)
             device = self.named_device(field[2])
             if device is not None:
                 return f"{self.printer.names.device_reader}{bits}({device})", False, False
@@ -7361,7 +7577,8 @@ class FunctionWriter:
                 if element_index >= count:
                     continue
                 prefix = (f"{memory.block_owner(block_addr)}->{member}." if count == 1
-                          else f"{memory.block_owner(block_addr)}->{member}[{element_index}].")
+                          else f"{memory.block_owner(block_addr)}->{member}"
+                               f"[{memory.record_index(member, element_index, structure)}].")
                 result = self.layout_lvalue(structure, element_offset, bits // 8, prefix)
                 if result is not None and result[1][0] == "scalar":
                     return result[0], result[1][1], result[1][2]
@@ -7768,7 +7985,9 @@ class FunctionWriter:
             member = "."
         elif kept:
             if index is not None:
-                pointer = f"{pointer}[{self.record_number(index)}]"
+                distance = memory.record_distance(struct, index.value & 0xFFFFFFFF) \
+                    if memory.BOARD_RECORD_DISTANCES and isinstance(index, ir.Const) else None
+                pointer = f"{pointer}[{distance or self.record_number(index)}]"
                 member = "."
             elif element:
                 pointer = f"{pointer}[0]"    # (a pointer to an array of values: the value it points at)
@@ -8152,6 +8371,9 @@ class FunctionWriter:
     def statement(self, statement):
         self.current = statement
         if isinstance(statement, ir.SetTemp):
+            drawn = draw_calls.set_temp(self, statement) if memory.DRAW_CALLS else None
+            if drawn is not None:
+                return drawn    # (a temporary only a sprite's call took: memory.DRAW_CALLS)
             # a temporary narrower than what it takes says the cut, as a store does (stored)
             kind = self.temp_kind(statement.temp) if memory.ROM_TEMPS else None
             if kind is not None:
@@ -8170,6 +8392,9 @@ class FunctionWriter:
         if isinstance(statement, ir.SetReg):
             if statement.index not in cpu.current.registers:
                 raise EmitError(f"{self.function.name}: writes register {statement.index}")
+            drawn = draw_calls.set_reg(self, statement) if memory.DRAW_CALLS else None
+            if drawn is not None:
+                return drawn    # (what a sprite's call takes: memory.DRAW_CALLS)
             name = self.register_set(statement.index)
             low = self.vars.low_parts.get(id(statement))
             if low is not None:
@@ -8229,6 +8454,9 @@ class FunctionWriter:
             macro = "MEMF" if statement.value.name == "f.bits32" else "MEMD"
             return [f"{macro}({self.expr(statement.address)}) = {self.expr(stored)};"]
         if isinstance(statement, ir.Store):
+            drawn = draw_calls.store(self, statement) if memory.DRAW_CALLS else None
+            if drawn is not None:
+                return drawn    # (a sprite's stores as one call of the layer's: memory.DRAW_CALLS)
             value = statement.value
             field = self.fields.get(id(statement))
             if self.half_bus(id(statement)):
@@ -8236,7 +8464,8 @@ class FunctionWriter:
                 # a device's place where the address is one)
                 place = self.device_places.text(statement.address) if memory.DEVICE_PLACES else None
                 if place is not None:
-                    return [f"{memory.DEVICE_WRITE_AT}{statement.bits}_at({place}, "
+                    called = device_calls.call(self, f"write{statement.bits}_at", place=statement.address)
+                    return [f"{called or memory.DEVICE_WRITE_AT + str(statement.bits) + '_at'}({place}, "
                             f"{self.stored(value, statement.bits)});"]
                 return [f"io_write{statement.bits}({self.printer.any(statement.address).text}, "
                         f"{self.stored(value, statement.bits)});"]
@@ -8246,11 +8475,13 @@ class FunctionWriter:
                 device = self.named_device(field[2])
                 if device is not None:
                     writer = memory.DEVICE_WRITE if memory.DEVICE_NUMBERS else "io_write"
-                    return [f"{writer}{statement.bits}({device}, {self.stored(value, statement.bits)});"]
+                    called = device_calls.call(self, f"write{statement.bits}", address=field[2].value & 0xFFFFFF)
+                    return [f"{called or writer + str(statement.bits)}({device}, {self.stored(value, statement.bits)});"]
                 place = self.device_places.text(field[2]) if memory.DEVICE_PLACES else None
                 if place is not None:
                     # (at a place of a device)
-                    return [f"{memory.DEVICE_WRITE_AT}{statement.bits}_at({place}, "
+                    called = device_calls.call(self, f"write{statement.bits}_at", place=field[2])
+                    return [f"{called or memory.DEVICE_WRITE_AT + str(statement.bits) + '_at'}({place}, "
                             f"{self.stored(value, statement.bits)});"]
                 return [f"io_write{statement.bits}({self.printer.any(field[2]).text}, "
                         f"{self.stored(value, statement.bits)});"]
@@ -8260,10 +8491,20 @@ class FunctionWriter:
             flags = self.flags_store(statement) if memory.ROM_QUEUES else None
             if flags is not None:
                 return flags    # (a queue's link and the bits beside it)
+            called = block_calls.store(self, statement) if memory.BLOCK_CALLS else None
+            if called is not None:
+                return called    # (a write of the video's registers as the layer's call: memory.BLOCK_CALLS)
             parts = self.array_parts_store(statement)
             if parts is not None:
                 return parts    # (a word written as the two halfwords of an array of the board's areas)
             target = self.memory(statement.address, statement.bits, id(statement))
+            jumped = board_jumps.store(self, statement, record_links.first_field_place) \
+                if memory.BOARD_JUMP_MEMBERS else None
+            if jumped is not None:
+                return jumped    # (a jump of the program's to a record of the board's: memory.BOARD_JUMP_MEMBERS)
+            linked = record_links.store(self, statement, target) if memory.RECORD_LINKS else None
+            if linked is not None:
+                return linked    # (a jump of the sprite list, a link to a group: memory.RECORD_LINKS)
             address = memory.constant_address(statement.address)
             if target is not None and self.half_access(statement.address, statement.bits, id(statement)):
                 # (a halfword written to a byte of a memory of HALF_AREAS: the byte keeps its low one)
@@ -8432,7 +8673,8 @@ class FunctionWriter:
             device = self.emitter.memory.device(address) if address is not None else None
             if device is not None:
                 writer = memory.DEVICE_WRITE if memory.DEVICE_NUMBERS else "io_write"
-                return [f"{writer}{statement.bits}({device}, {text});"]    # (a register of a device, by name)
+                called = device_calls.call(self, f"write{statement.bits}", address=address)
+                return [f"{called or writer + str(statement.bits)}({device}, {text});"]    # (a register, by name)
             where = self.emitter.memory.register(address) if address is not None else None
             return [f"mem_write{statement.bits}({where or self.expr(statement.address)}, {text});"]
         if isinstance(statement, ir.Effect):
@@ -8969,6 +9211,8 @@ class FunctionWriter:
     def effect(self, statement):
         name = statement.name
         args = statement.args
+        if name in text_sprites.CALLS:
+            return text_sprites.emit(self, statement)    # (memory.TEXT_SPRITE_CALLS, step 9 v9f)
         if name == "frame_wait":
             if memory.FRAME_WAIT_PLACES:
                 return [f"frame_wait({task_starts.frame_ready_place(self, args[0])});"]
@@ -9082,9 +9326,11 @@ class FunctionWriter:
                 values_at = self.typed_slice(source, length1.value, size.value)
                 if values_at is not None:
                     self.emitter.device_copies_used.add(self.entry)
-                    return f"copy_values_at({place}, {values_at}, {self.exact(length1)});"
+                    called = device_calls.call(self, "copy_values_at", place=dest)
+                    return f"{called or 'copy_values_at'}({place}, {values_at}, {self.exact(length1)});"
             if place is not None:    # (into a device's places, device_places.py)
-                return f"move_{unit}{backward}_at({place}, {self.address_argument(source)}, {self.exact(length1)});"
+                helper = device_calls.call(self, f"move_{unit}{backward}_at", place=dest) or f"move_{unit}{backward}_at"
+                return f"{helper}({place}, {self.address_argument(source)}, {self.exact(length1)});"
             return f"move_{unit}{backward}({self.address_argument(dest)}, {self.address_argument(source)}, " \
                    f"{self.exact(length1)});"
         if fill.value and not downward.value and length1 == ir.Const(0, length1.bits):
@@ -9097,7 +9343,8 @@ class FunctionWriter:
                 return typed
             place = self.device_places.move_place(dest)
             if place is not None:    # (into a device's places, device_places.py)
-                return f"set_{unit}_at({place}, {self.exact(length2)}, {self.fill_register()});"
+                helper = device_calls.call(self, f"set_{unit}_at", place=dest) or f"set_{unit}_at"
+                return f"{helper}({place}, {self.exact(length2)}, {self.fill_register()});"
             return f"set_{unit}({self.address_argument(dest)}, {self.exact(length2)}, {self.fill_register()});"
         return None
 
@@ -9236,6 +9483,9 @@ class FunctionWriter:
             found = memory.array_value(address, width * 8)
             if found is not None and memory.element_bytes(found[2]) == width and found[4] + count <= found[3]:
                 return f"&{memory.array_place(address, width * 8)}"
+            record = memory.record_array_place(address, count * width) if memory.BOARD_RECORD_ARRAYS else None
+            if record is not None:
+                return record
             sliced = state_slices.element(self, address, count, width) if memory.STATE_ARRAY_SLICES else None
             if sliced is not None:
                 return sliced
@@ -9309,7 +9559,8 @@ class FunctionWriter:
                 if element_offset == 0 and length == block_size:
                     if count == 1:
                         return f"{memory.block_owner(block_addr)}->{member}", ("struct", structure), False
-                    return f"{memory.block_owner(block_addr)}->{member}[{element_index}]", ("struct", structure), False
+                    return f"{memory.block_owner(block_addr)}->{member}[{memory.record_index(member, element_index, structure)}]", \
+                        ("struct", structure), False
                 if count == 1:
                     prefix = f"{memory.block_owner(block_addr)}->{member}."
                 else:
@@ -9418,6 +9669,9 @@ class FunctionWriter:
         if values_to is None or values_from is None:
             return None
         self.emitter.board_slices_used.add(self.entry)
+        called = block_calls.copy(self, dest, values_from, count, width) if memory.BLOCK_CALLS else None
+        if called is not None:
+            return called    # (values copied into the video's registers as the layer's call: memory.BLOCK_CALLS)
         return f"memcpy({values_to}, {values_from}, 0x{count * width:X}u);"
 
     def member_device_copies(self, statement):
@@ -9445,11 +9699,12 @@ class FunctionWriter:
                     return None
                 found = f"&{single[0]}", 1
             moved = offset + at * width
-            place = self.device_places.move_place(
-                base if not moved else ir.op("add", (base, ir.Const(moved & 0xFFFFFFFF, 32)), 32))
+            moved_to = base if not moved else ir.op("add", (base, ir.Const(moved & 0xFFFFFFFF, 32)), 32)
+            place = self.device_places.move_place(moved_to)
             if place is None:
                 return None
-            lines.append(f"copy_values_at({place}, {found[0]}, {self.exact(ir.Const(found[1], 32))});")
+            called = device_calls.call(self, "copy_values_at", place=moved_to) or "copy_values_at"
+            lines.append(f"{called}({place}, {found[0]}, {self.exact(ir.Const(found[1], 32))});")
             at += found[1]
         if len(lines) < 2:
             return None
@@ -10094,6 +10349,12 @@ class FunctionWriter:
         body = self.forward_results(list(self.written))
         if memory.STATE_UNREAD_TEMPS and self.unread_temp_lines:
             body = self.drop_unread_temps(body)
+        if memory.RECORD_LINKS and getattr(self, "link_step_names", None):
+            body = record_links.drop_steps(self, body)    # (a distance only the copies' jumps read: RECORD_LINKS)
+        if memory.DRAW_CALLS:
+            body = draw_calls.drop_unread(self, body)    # (the values only a sprite's call took: DRAW_CALLS)
+        if memory.BOARD_JUMP_MEMBERS:
+            board_jumps.check_function(self)    # (no jump of the program's read as a number: BOARD_JUMP_MEMBERS)
         if RETURN_BOOL and self.returned is not None and self.returned[0] == "f":
             body = returned_directly(body, value_name(self.returned))
         if body and body[-1] == "\treturn;":
@@ -10218,16 +10479,14 @@ class FunctionWriter:
             if name not in declared and name in words:
                 kept.setdefault(struct, []).append(name)
         for struct, names in sorted(kept.items()):
-            kind = self.emitter.pointer_ctype(struct)[:-1]    # ("const struct sound_cue *": its declarators')
-            lines.append(kind + ", ".join(f"*{name} = NULL" for name in sorted(names, key=variable_order)) + ";")
+            lines.append(pointer_declaration(self.emitter.pointer_ctype(struct), sorted(names, key=variable_order)))
         typed_slots = {}
         for offset, name in sorted(self.slots.items(), reverse=True):
             kind = self.slot_kind(offset)
             if kind is not None and name in words:
                 typed_slots.setdefault(kind, []).append(name)    # (a slot that holds a pointer: of its kind)
         for struct, names in sorted(typed_slots.items()):
-            kind = self.emitter.pointer_ctype(struct)[:-1]
-            lines.append(kind + ", ".join(f"*{name} = NULL" for name in names) + ";")
+            lines.append(pointer_declaration(self.emitter.pointer_ctype(struct), names))
         floating_slots = self.float_slots()
         for bits in (8, 16, 32, 64):
             names = [name for offset, name in sorted(self.slots.items(), reverse=True)
@@ -10245,8 +10504,7 @@ class FunctionWriter:
             if kind is not None and name in words:
                 typed_temps.setdefault(kind, []).append(name)    # (a temporary that is a pointer: of its kind)
         for struct, names in sorted(typed_temps.items()):
-            kind = self.emitter.pointer_ctype(struct)[:-1]
-            lines.append(kind + ", ".join(f"*{name} = NULL" for name in names) + ";")
+            lines.append(pointer_declaration(self.emitter.pointer_ctype(struct), names))
         typed_temps = {name for names in typed_temps.values() for name in names}
         for bits in (8, 16, 32, 64):
             names = [name for key, name in self.temps.items()
@@ -10326,10 +10584,15 @@ class Emitter:
         self.low_parts_used = set()       # the functions with a low part made local (memory.SCRATCH_LOW_PARTS)
         self.scratch_handed_used = set()  # the functions with a local web memory.SCRATCH_HANDED made
         self.field_indexes_used = set()   # the functions with an element memory.STATE_FIELD_INDEXES names
+        self.passed_elements_used = set()    # the (function, variable) memory.STATE_PASSED_ELEMENTS makes a pointer
+        self.passed_records_used = set()    # the (function, variable) memory.ROM_PASSED_RECORDS makes a pointer
+        self.record_walks_used = set()    # the functions of memory.STATE_RECORD_WALKS whose move is by a record
+        self.state_array_counts_used = set()    # the functions with a value memory.STATE_ARRAY_COUNTS names
         self.array_counts_used = set()    # the functions with a value memory.BOARD_ARRAY_COUNTS names
         self.array_parts_used = set()     # the functions with an access memory.BOARD_ARRAY_PARTS splits
         self.held_counts_used = set()     # the functions with a number memory.BOARD_ARRAY_HELD_COUNTS divides
         self.context_views_used = set()   # the (register, view) of memory.CONTEXT_VIEWS a value was written through
+        self.context_view_reads_used = set()    # the (register, view) a value was read through (CONTEXT_VIEW_READS)
         self.table_copies_used = set()    # the functions with a copy memory.TYPED_TABLE_COPIES writes as a memcpy
         self.device_copies_used = set()   # the functions with a copy memory.COPIES_INTO_DEVICES writes from an array
         self.board_link_tables = {}       # memory.BOARD_LINK_TABLES' tables -> their array's member (decompile.py)

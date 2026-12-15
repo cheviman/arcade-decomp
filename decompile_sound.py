@@ -74,9 +74,18 @@ from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
 from z80 import host_links  # noqa: E402
 from z80 import links  # noqa: E402
+from z80 import own_state  # noqa: E402
 from z80 import pair_accesses  # noqa: E402
 from z80 import pairs  # noqa: E402
 from z80 import queues  # noqa: E402
+from z80 import screens  # noqa: E402
+from z80 import carries  # noqa: E402
+from z80 import products  # noqa: E402
+from z80 import copies  # noqa: E402
+from z80 import handbacks  # noqa: E402
+from z80 import high_bytes  # noqa: E402
+from z80 import leftovers  # noqa: E402
+from z80 import record_walks  # noqa: E402
 
 SYMBOLS = ROOT / "sound_symbols.txt"
 ROM_SET = ROOT / "rom"
@@ -186,6 +195,29 @@ def configure():
     memory.STATE_DATA_LINKS = dict(getattr(game_profile, "SOUND_DATA_LINKS", {}))
     links.LAYER_TABLES = frozenset(getattr(game_profile, "SOUND_LAYER_TABLES", ()))
     memory.STATE_BANK_WRAPS = dict(getattr(game_profile, "SOUND_BANK_WRAPS", {}))
+    # ... and the records that follow a record as its flexible member (SOUND_RECORD_ARRAYS: z80/emit.record_arrays)
+    memory.STATE_RECORD_ARRAYS = getattr(game_profile, "SOUND_RECORD_ARRAYS", False)
+    memory.STATE_RECORD_WALKS = dict(getattr(game_profile, "SOUND_RECORD_WALKS", {}))    # (z80/record_walks.py)
+    # ... and, without the original's time, its state in structures of its own, the records the game asks through the
+    # runtime's (SOUND_OWN_STATE, SOUND_REQUESTS: z80/own_state.py)
+    memory.STATE_OWN = not TIMED and getattr(game_profile, "SOUND_OWN_STATE", False)
+    memory.STATE_REQUESTS = dict(getattr(game_profile, "SOUND_REQUESTS", {})) if memory.STATE_OWN else {}
+    memory.STATE_OWN_NAMES = frozenset(getattr(game_profile, "SOUND_OWN_NAMES", ()))
+    # ... and one function for every screen where the original has a copy for each (SOUND_SCREEN_*: z80/screens.py)
+    if memory.STATE_OWN:
+        memory.STATE_SCREEN_TWINS = tuple(getattr(game_profile, "SOUND_SCREEN_TWINS", ()))
+        memory.STATE_SCREEN_MEMBERS = tuple(getattr(game_profile, "SOUND_SCREEN_MEMBERS", ()))
+        memory.STATE_SCREEN_LINES = dict(getattr(game_profile, "SOUND_SCREEN_LINES", {}))
+        memory.STATE_SCREEN_COMMENTS = dict(getattr(game_profile, "SOUND_SCREEN_COMMENTS", {}))
+        memory.STATE_CARRY_RUNS = dict(getattr(game_profile, "SOUND_CARRY_RUNS", {}))    # (z80/carries.py)
+        memory.STATE_PRODUCTS = dict(getattr(game_profile, "SOUND_PRODUCTS", {}))    # (z80/products.py)
+        memory.STATE_KEPT_COPIES = {name: tuple(kept)    # (z80/copies.py)
+                                    for name, kept in getattr(game_profile, "SOUND_KEPT_COPIES", {}).items()}
+        memory.STATE_BYTE_HANDBACKS = dict(getattr(game_profile, "SOUND_BYTE_HANDBACKS", {}))    # (z80/handbacks.py)
+        memory.STATE_POINTER_HANDBACKS = dict(getattr(game_profile, "SOUND_POINTER_HANDBACKS", {}))    # (the same)
+        memory.STATE_HIGH_BYTES = dict(getattr(game_profile, "SOUND_HIGH_BYTES", {}))    # (z80/high_bytes.py)
+        memory.STATE_PAIR_SPLITS = dict(getattr(game_profile, "SOUND_PAIR_SPLITS", {}))    # (z80/high_bytes.py)
+        memory.STATE_LEFTOVERS = frozenset(getattr(game_profile, "SOUND_LEFTOVERS", ()))    # (z80/leftovers.py)
     if memory.STATE_QUEUE_PAIRS:
         cpu.use(queues.profile(cpu.Z80))
         REGISTERS[queues.NAME] = queues.QUEUE
@@ -616,6 +648,19 @@ def write_c(program, out_dir, variables_path=None):
     if memory.STATE_ENTRY_OFFSETS and not emitter.param_offsets:
         raise SystemExit("STATE_ENTRY_OFFSETS: no parameter comes in past the start of its record")
     links.check_used(emitter, texts)
+    record_walks.apply(texts, names, known)    # (memory.STATE_RECORD_WALKS: both C's, each screen's copy)
+    gone = set()
+    if memory.STATE_OWN:
+        gone = own_state.plain_steps(texts, names)
+        own_state.finish(texts, names, dict(getattr(game_profile, "SOUND_OWN_LINES", {})))
+        gone |= screens.merge(texts, names)
+        carries.apply(texts, names)
+        products.apply(texts, names)
+        handbacks.apply(texts, names)
+        copies.apply(texts, names)
+        handbacks.unchanged(texts, names)
+        high_bytes.apply(texts, names)
+        leftovers.apply(texts, names)
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
     # the reports of the sound program's source go beside the build; those of another copy, with it
@@ -624,10 +669,23 @@ def write_c(program, out_dir, variables_path=None):
     write_reports(program, built, flow, names, reports)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    entries = sorted(built)
+    entries = sorted(set(built) - gone)
     files = sound_files(entries)
     prototypes = grouped_prototypes(files, emitter.prototype)
+    if memory.STATE_OWN:
+        prototypes = [own_state.requests(line) for line in prototypes]
+        prototypes = high_bytes.prototypes(handbacks.prototypes(products.prototypes(screens.prototypes(prototypes))))
     emitter.layouts.drop_unread(texts.values())
+    host = emit.host_links.LINKS and not memory.STATE_OWN    # (the links' own part, and its projection)
+    records = "\n".join(emitter.layouts.declarations())
+    state = "\n".join(memory.NOTES.get("state", []) + named.state_declaration()) if memory.STATE else ""
+    if memory.STATE_OWN:
+        fields, kept = emit.host_links.own_types()
+        records = own_state.declarations(records + "\n" + "\n".join(named.state_declaration()),
+                                         "\n".join(texts.values()) + screens.used(), fields, kept,
+                                         frozenset(getattr(game_profile, "SOUND_COPIED_RECORDS", ())))
+        records = screens.declarations(records)
+        state = ""
     header = (
         file_header("sound.h", f"the sound program's {'ports, ' if TIMED else ''}variables, tables, structures and functions")
         + f"#ifndef {game_profile.GUARD}_SOUND_H\n#define {game_profile.GUARD}_SOUND_H\n\n"
@@ -637,28 +695,29 @@ def write_c(program, out_dir, variables_path=None):
         + "\n".join(named.declarations()) + "\n\n/* data in the program ROM sound_symbols.txt labels */\n"
         + "\n".join(f"#define {name}_ADDRESS 0x{address:04X}u" for address, name in sorted(emitter.data_labels.items()))
         + "\n\n/* the sound program's structures */\n"
-        + "\n".join(emitter.layouts.declarations()) + "\n\n"
-        + ("\n".join(memory.NOTES.get("state", []) + named.state_declaration()) + "\n\n" if memory.STATE else "")
-        + "".join(line + "\n" for line in emit.host_links.declarations() + [""] * bool(emit.host_links.LINKS))
+        + records + "\n\n"
+        + (state + "\n\n" if state else "")
+        + "".join(line + "\n" for line in (emit.host_links.declarations() + [""] if host else []))
         + "\n".join(prototypes) + "\n\n#endif\n")
     loaded = named.loaded_tables()
     if not TIMED:
         # (the tables and the macros only the chips' runs and the Z80's bus used)
-        code = "\n".join(texts.values()) + (emit.host_links.source(file_header) if emit.host_links.LINKS else "")
+        code = "\n".join(texts.values()) + (emit.host_links.source(file_header) if host else "")
         code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
         loaded = [(address, name) for address, name in loaded if re.search(rf"\b{name}\b", code)]
         header = without_unused(header, code, [name for _, name in loaded])
     (out_dir / "sound.h").write_text(header, encoding="ascii")
     write_sources(out_dir, files, texts, "sound.h", header=file_header)
-    if emit.host_links.LINKS:
+    if host:
         (out_dir / "host.c").write_text(emit.host_links.source(file_header), encoding="ascii")
     if loaded or memory.DEVICE_NUMBERS:
         # (and with DEVICE_NUMBERS where each register of the sound board is on the Z80's bus)
         (out_dir / "tables.c").write_text(
-            file_header("tables.c", f"the tables the sound program reads by name, which {'the board' if TIMED else 'runtime/src/sound_data.c'} sets"
+            file_header("tables.c", f"the tables the sound program reads by name, which {'the board' if TIMED else 'runtime/src/sound_program.c'} sets"
                         + (", and where its registers are" if memory.DEVICE_NUMBERS else ""))
             + "#include \"sound.h\"\n\n"
-            + ("\n".join(memory.table_registry(loaded, 4, "sound") + links.registry(emitter, loaded)) + "\n"
+            + ("\n".join(own_state.tables(loaded, links.counts(emitter, loaded)) if memory.STATE_OWN else
+                         memory.table_registry(loaded, 4, "sound") + links.registry(emitter, loaded)) + "\n"
                if loaded else "")
             + ("\n" + "\n".join(named.device_table()) if memory.DEVICE_NUMBERS else ""),
             encoding="ascii")
