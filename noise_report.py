@@ -63,6 +63,10 @@ MEMORY_ROUTINES = getattr(game_profile, "MEMORY_ROUTINES", {})
 # function of the sound program -> why its accesses through the Z80's bus are as written (nothing calls it); refused
 # where something calls it, or it is in no file of src/sound, or it reaches nothing through the bus
 SOUND_BUS_ROUTINES = getattr(game_profile, "SOUND_BUS_ROUTINES", {})
+# (step 9, r9b) function of the game's C -> why its places of the memory model are the original's own (code nothing
+# calls that works out an address no record has): the MODEL kinds leave its body out while nothing in the game's C calls
+# it; refused where something calls it, or it is in no file of src, or its body has nothing of the model
+UNUSED_MODEL_ROUTINES = getattr(game_profile, "UNUSED_MODEL_ROUTINES", {})
 # partial_writes' definition: off, the partial writes of a variable ((x & ~0xFFFFu) | ...); on, a register's two
 # halves kept as one value too (HALVES)
 PARTIAL_WRITE_HALVES = getattr(game_profile, "PARTIAL_WRITE_HALVES", False)
@@ -228,7 +232,10 @@ def count(paths):
                 end = index
                 while end < len(lines) and COPY_BACK.match(lines[end]):
                     end += 1
-                if end < len(lines) and lines[end].strip().startswith("return"):
+                # (step 9, r9b: but the function's last return, right before its closing brace, is its end too:
+                # *p_byte = byte; return playlist; there writes them once)
+                if end < len(lines) and lines[end].strip().startswith("return") \
+                        and not (end + 1 < len(lines) and lines[end + 1] == "}"):
                     counts["copy_backs"] += end - index
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
             counts["partial_writes"] += len(re.findall(r"& ~0xF+u\) \|", line))
@@ -311,7 +318,10 @@ def clean_measure(paths, extra, registers=None, faithful=False):
                 end = index
                 while end < len(text) and COPY_BACK.match(text[end]):
                     end += 1
-                leftover = end < len(text) and text[end].strip().startswith("return")
+                # (step 9's join of r9b: the function's last return, right before its closing brace, is its end, as
+                # count's copy_backs read it)
+                leftover = end < len(text) and text[end].strip().startswith("return") \
+                    and not (end + 1 < len(text) and text[end + 1] == "}")
             if leftover:
                 dirty = True
             else:
@@ -378,10 +388,13 @@ def memory_model(source):
     }
     patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
     numbers = re.compile(r"\b0x([0-9A-F]+)u\b")
+    unused = unused_model_routines(source, patterns)
     for path in sorted(source.rglob("*.c")):
         if "sound" in path.relative_to(source).parts:
             continue
         code = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="ascii", errors="replace"), flags=re.S)
+        if unused:    # (UNUSED_MODEL_ROUTINES' bodies: the original's own)
+            code = "\n".join(without_routines(code.splitlines(), unused)[0])
         for kind, pattern in patterns.items():
             counts[kind] += len(pattern.findall(code))
         # and the work RAM's addresses the C prints as numbers (the tasks' stacks, places in the blocks)
@@ -409,6 +422,33 @@ def without_routines(text, names):
             continue
         kept.append(line)
     return kept, bodies
+
+
+def unused_model_routines(source, patterns):
+    """UNUSED_MODEL_ROUTINES, checked: each a function of the game's C (src, not src/sound) that nothing in the game's C
+    calls and whose body has something of the memory model's 'patterns'; exits with what is wrong otherwise."""
+    if not UNUSED_MODEL_ROUTINES:
+        return frozenset()
+    bodies, calls = {}, {name: [] for name in UNUSED_MODEL_ROUTINES}
+    for path in sorted(source.rglob("*.c")):
+        if "sound" in path.relative_to(source).parts:
+            continue
+        text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="ascii", errors="replace"), flags=re.S).splitlines()
+        rest, found = without_routines(text, UNUSED_MODEL_ROUTINES)
+        bodies.update(found)
+        for name in UNUSED_MODEL_ROUTINES:
+            pattern = re.compile(rf"\b{name}\b")
+            calls[name] += [path.name for line in rest if pattern.search(line) and not FUNCTION.match(line)]
+            calls[name] += [path.name for other, body in found.items() if other != name
+                            for line in body if pattern.search(line)]
+    for name in sorted(UNUSED_MODEL_ROUTINES):
+        if name not in bodies:
+            sys.exit(f"UNUSED_MODEL_ROUTINES: {name} is no function of the game's C")
+        if calls[name]:
+            sys.exit(f"UNUSED_MODEL_ROUTINES: {name} is called or named ({', '.join(sorted(set(calls[name])))})")
+        if not any(pattern.search(line) for line in bodies[name] for pattern in patterns.values()):
+            sys.exit(f"UNUSED_MODEL_ROUTINES: {name} has nothing of the memory model")
+    return frozenset(UNUSED_MODEL_ROUTINES)
 
 
 def sound_bus_routines(source, bus):
@@ -531,6 +571,7 @@ def model_measure(source, patterns):
     free_functions = functions = free_lines = lines = 0
     start, end = memory.WORK_RAM
     numbers = re.compile(r"\b0x([0-9A-F]+)u\b")
+    unused, left_out = frozenset(UNUSED_MODEL_ROUTINES), False
     for path in sorted(source.rglob("*.c")):
         if "sound" in path.relative_to(source).parts:
             continue
@@ -541,6 +582,7 @@ def model_measure(source, patterns):
                 continue
             if FUNCTION.match(line) and index + 1 < len(text) and text[index + 1] == "{":
                 inside, touched = True, False
+                left_out = FUNCTION.match(line).group(1) in unused    # (UNUSED_MODEL_ROUTINES': the original's own)
                 continue
             if not inside:
                 continue
@@ -552,8 +594,8 @@ def model_measure(source, patterns):
             if line.strip() in ("", "{", "}"):
                 continue
             lines += 1
-            if any(pattern.search(line) for pattern in patterns.values()) \
-                    or any(start <= int(value, 16) < end for value in numbers.findall(line)):
+            if not left_out and (any(pattern.search(line) for pattern in patterns.values())
+                                 or any(start <= int(value, 16) < end for value in numbers.findall(line))):
                 touched = True
             else:
                 free_lines += 1

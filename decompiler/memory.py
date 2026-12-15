@@ -187,6 +187,10 @@ STATE_PRODUCTS = {}
 # function of the sound program -> its locals that are copies the Z80 keeps of another local's register across code that
 # needs it (PUSH and POP), read as that local (z80/copies.py). Needs STATE_OWN. Empty: the copies as the Z80 keeps them
 STATE_KEPT_COPIES = {}
+# step 9, r9b: (function, copy) pairs of STATE_KEPT_COPIES' whose check reads a switch's case bodies as paths of their
+# own: the local may change in a body after its last read there while later bodies give the copy back (z80/copies.py:
+# OutRunners' playlist_command, saved_playlist). Needs STATE_OWN. Empty: one line of statements, as before
+STATE_KEPT_COPY_CASES = frozenset()
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}
@@ -273,6 +277,28 @@ TEXT_SPRITE_CALLS = {}
 # the loader puts the pointer to the record there (ROM_MEMBER_BOARD_JUMP), the C passes it to the call; any other read
 # of it stops the decompile (board_jumps.py). Empty: none
 BOARD_JUMP_MEMBERS = {}
+# step 9 (v9g): a function that makes a sprite's words for its one caller and hands them back in registers (OutRunners'
+# fork_branch_sprite: the image's size, place and bits or-ed into them) -> {"kind": a kind of DRAW_CALLS, "caller": the
+# function that writes the records from them (fork_branch_draw), "image": the C name of the image record the maker hands
+# back through a parameter of its own put first (p_sprite_image) and the caller keeps (sprite_image), "none": the layer's
+# call for a record whose first two fields the caller clears (video_sprite_none), "results": {a result register: (the
+# field its low half is, the field its high half is or None)}}: the maker hands back its words without the image's
+# members (the high half alone in the low half), "held": the fields of DRAW_CALLS' taken members the image record
+# holds whole and the maker leaves out of its results; the caller writes each record as DRAW_CALLS' call
+# (draw_handed.py).
+# Empty: none
+DRAW_HANDED = {}
+# step 9 (v9g): a function's name -> the register of its parameter that points at a record (OutRunners' draw_text: R19,
+# a text record, which its callers give as records of other structures with the same members first: the state's
+# time and name texts): the function takes the record's members as values instead, its body reads them by name, and
+# each caller passes its own record's members; refused where the function may read its record after a store, a move
+# or a call, writes it, or uses it otherwise than by its members (split_params.py). Empty: none
+SPLIT_RECORD_PARAMS = {}
+# step 9 (v9g): a table of the program's -> the call of the layer's its copy into records of BOARD_RECORD_ARRAYS is
+# (OutRunners' sprite_ram_start_entries, the chip's start commands of the sprite lists: video_sprite_lists_start); the
+# back-end copies the table; refused where the copy is not the whole table, upward, into records at a constant place
+# (table_calls.py). Empty: none
+TABLE_CALLS = {}
 
 
 def board_array_named():
@@ -332,6 +358,16 @@ STATE_LINK_PARAM_KINDS = frozenset()
 # (OutRunners' car_radio_show_title keeps start_song_title's object to store it in a RAM field; held_records.py).
 # Empty: off (the variable is the address, address_of where it is set)
 STATE_RESULT_LOCALS = frozenset()
+# step 9, r9b: {structure: halfwords}: a move of a record's first halfwords to or from a value of an array of halfwords
+# (move_halfwords(address_of(&race->state), address_of(&shared->bookkeeping[...]), 0x1Eu)) is STRUCT_from_halfwords or
+# STRUCT_to_halfwords, projection.c's, field by field whatever the host's order (halfword_copies.py: OutRunners' link-up
+# keeps the course records in a race record's state). Empty: off (the move by the addresses)
+STATE_HALFWORD_COPIES = {}
+# step 9, r9b: functions whose walk starts at a record's count and goes on into the array right after it
+# (p = pointer_to(address_of(&race->racer_count)); n = p[0]; p++;): the count read by its name and the walk started at
+# the array (count_heads.py: OutRunners' game_mode_play, racer_count and race_order). Empty: off (the walk by the count's
+# address)
+STATE_COUNT_HEADS = frozenset()
 # the C keeps a pointer to a value of an array of BOARD_BLOCKS as a pointer of the host's (array_kinds)
 BOARD_POINTERS = False
 # an array of BOARD_BLOCKS (its member) -> how the C writes the number of one of its values: a function of the number

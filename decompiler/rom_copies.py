@@ -42,6 +42,7 @@ from . import memory
 from . import task_starts
 from . import pointers
 from . import host_clears, string_ends
+from . import table_calls
 
 SYSTEM_BASE = 5             # LDPR's number of the register that holds the table's address (SBR)
 INTERRUPT_VECTORS = 0x140   # an interrupt's vector: 40 + the byte that the board's controller gives
@@ -334,6 +335,8 @@ def values(writer, text, width, dest, count, unit, downward, ends):
     an array of bytes of a memory of HALF_AREAS) for copy_table_low_bytes."""
     if memory.TASK_START_FRAMES and text in memory.TASK_START_FRAMES:
         return task_starts.copy_line(writer, text, unit, dest, count, downward, ends)
+    if memory.TABLE_CALLS and text in memory.TABLE_CALLS:
+        return table_calls.copy_line(writer, text, width, dest, count, unit, downward, ends)    # (TABLE_CALLS)
     at = ""
     if isinstance(dest, tuple) and dest[0] == "low bytes":
         if width != 2 or unit != 2 or downward or ends:

@@ -33,6 +33,9 @@ import re
 from v60 import ir
 
 from . import draw_branches
+from . import draw_handed
+from . import split_params
+from . import table_calls
 from . import memory
 from . import pointers
 
@@ -193,6 +196,8 @@ def plan(writer):
             draw_branches.plan(writer, kind, entry, found)    # (written across an if and its else)
         elif writer.function.name in entry["functions"]:
             plan_kind(writer, kind, entry, found)
+    if memory.DRAW_HANDED:
+        draw_handed.plan(writer, found)    # (a sprite's words a function of the game's hands back)
     writer.function.draw_plan = writer.draw_plan = found
 
 
@@ -522,6 +527,8 @@ def typed(writer):
     found = getattr(writer, "draw_plan", None)
     if found is not None:
         writer.local_pointers.update(found.pointers)
+    if memory.DRAW_HANDED:
+        draw_handed.typed(writer)
 
 
 def set_reg(writer, statement):
@@ -564,6 +571,9 @@ def store(writer, statement):
         return None
     if id(statement) in found.quiet:
         return []
+    handed = draw_handed.store(writer, statement, found) if memory.DRAW_HANDED else None
+    if handed is not None:
+        return handed
     drawn = draw_branches.store(writer, statement, found)
     if drawn is not None:
         return drawn
@@ -591,6 +601,8 @@ def store(writer, statement):
 def drop_unread(writer, body):
     """'body' without the assignments of the variables whose values the calls took, where no other line names them."""
     found = getattr(writer, "draw_plan", None)
+    if found is not None and memory.DRAW_HANDED:
+        body = draw_handed.hand_back(writer, body, found)    # (the image record a maker hands back)
     if found is None or not found.dropped:
         return body
     names = set()
@@ -635,6 +647,9 @@ def check_options():
         if struct not in pointers.STRUCTS:
             raise SystemExit(f"DRAW_CALLS: {kind}: the image's structure {struct} is none of symbols.txt's")
         draw_branches.check_options(kind, entry)
+    draw_handed.check_options()
+    split_params.check_options()
+    table_calls.check_options()
 
 
 def check_used():
@@ -644,3 +659,6 @@ def check_used():
             if (kind, function) not in taken:
                 raise SystemExit(f"DRAW_CALLS: {function}, a function of {kind}'s, has no record the call takes")
     draw_branches.check_used()
+    draw_handed.check_used()
+    split_params.check_used()
+    table_calls.check_used()

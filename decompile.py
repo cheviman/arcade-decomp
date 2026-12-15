@@ -77,6 +77,8 @@ from decompiler import row_places  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import read_tables  # noqa: E402
 from decompiler import nested_records  # noqa: E402
+from decompiler import halfword_copies  # noqa: E402  (step 9, r9b)
+from decompiler import count_heads  # noqa: E402  (step 9, r9b)
 from decompiler import link_temps  # noqa: E402
 from decompiler import list_cursors  # noqa: E402
 from decompiler import scratch_carriers  # noqa: E402
@@ -4120,6 +4122,12 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         order_lines += found_lines
         end = ram_h.rindex("\n#endif")
         ram_h = ram_h[:end] + "\n" + "\n".join(found_prototypes) + "\n" + ram_h[end:]
+    if memory.STATE_HALFWORD_COPIES:    # (a record's halfwords to and from an array of halfwords: step 9 r9b)
+        halfword_copies.check(ram_h)
+        found_prototypes, found_lines = halfword_copies.converters(emitter.layouts)
+        order_lines += found_lines
+        end = ram_h.rindex("\n#endif")
+        ram_h = ram_h[:end] + "\n" + "\n".join(found_prototypes) + "\n" + ram_h[end:]
     if memory.BOARD_ARRAY_NUMBERS:    # (the arrays table.c's descriptors name by number: step 9 v9c)
         end = ram_h.rindex("\n#endif")
         ram_h = ram_h[:end] + "\n" + "\n".join(board_array_enum()) + "\n" + ram_h[end:]
@@ -4172,6 +4180,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = record_copies.record_bytes(texts[entry], names[entry], struct, length, emitter.layouts)
         if names.get(entry) in memory.REPEATED_TESTS:
             texts[entry] = repeated_tests.repeated_tests(texts[entry], names[entry])
+        if memory.STATE_HALFWORD_COPIES:
+            texts[entry] = halfword_copies.rewrite(texts[entry], names.get(entry, hex(entry)), ram_h)
+        if names.get(entry) in memory.STATE_COUNT_HEADS:
+            texts[entry] = count_heads.rewrite(texts[entry], names[entry], ram_h)
+    if memory.STATE_HALFWORD_COPIES:
+        halfword_copies.check_used()
+    missing = sorted(set(memory.STATE_COUNT_HEADS) - {names.get(entry) for entry in texts})
+    if missing:
+        raise SystemExit("STATE_COUNT_HEADS: no function " + ", ".join(missing))
     if memory.STATE_LINK_ARRAYS:
         link_arrays.check_used(emitter, texts)
     if memory.STATE_LOW_LINK_ARRAYS:

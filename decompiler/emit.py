@@ -56,6 +56,8 @@ from . import draw_branches
 from . import draw_calls
 from . import text_sprites
 from . import board_jumps
+from . import draw_handed
+from . import split_params
 from . import rom_copies
 from . import signatures
 from . import state_arrays
@@ -9842,11 +9844,18 @@ class FunctionWriter:
                 # nothing in this function sets the register, and it is no parameter of its own: 0
                 values.append("NULL" if self.emitter.param_structs.get(target, {}).get(value[1]) else "0u")
                 continue
+            split = memory.SPLIT_RECORD_PARAMS.get(self.emitter.names[target]) == value[1]    # (SPLIT_RECORD_PARAMS)
             held = self.inlined_value(self.current, value[1])
+            if held is not None and split:
+                raise SystemExit(f"SPLIT_RECORD_PARAMS: {self.function.name}: passes {self.emitter.names[target]} "
+                                 f"a value put in place, {held}")
             if held is not None:
                 values.append(held)     # (the value set for it, put here)
                 continue
             name = self.implicit_value(value[1])
+            if split:
+                values.append(split_params.arguments(self, target, value[1], name))    # (the record's members)
+                continue
             wanted = self.emitter.param_structs.get(target, {}).get(value[1])
             if (self.emitter.names[target], value[1]) in memory.ANY_PARAMETERS:
                 if name not in self.local_pointers:
@@ -9901,7 +9910,11 @@ class FunctionWriter:
         target, entry = self.emitter.resolve(target, entry)
         if target not in self.emitter.names:
             raise EmitError(f"{self.function.name}: calls {target:06X}, which is no function")
-        return f"{self.emitter.names[target]}({self.arguments(target, return_address, entry)})"
+        arguments = self.arguments(target, return_address, entry)
+        handed = draw_handed.argument(self, target) if memory.DRAW_HANDED else None    # (the image: DRAW_HANDED)
+        if handed is not None:
+            arguments = f"{handed}, {arguments}" if arguments else handed
+        return f"{self.emitter.names[target]}({arguments})"
 
     def call_text(self, target, return_address, entry=None):
         """The call as a statement; the value it returns goes to its variable."""
@@ -10353,6 +10366,8 @@ class FunctionWriter:
             body = record_links.drop_steps(self, body)    # (a distance only the copies' jumps read: RECORD_LINKS)
         if memory.DRAW_CALLS:
             body = draw_calls.drop_unread(self, body)    # (the values only a sprite's call took: DRAW_CALLS)
+        if memory.SPLIT_RECORD_PARAMS:
+            body = split_params.body(self, body)    # (its record's members by name: SPLIT_RECORD_PARAMS)
         if memory.BOARD_JUMP_MEMBERS:
             board_jumps.check_function(self)    # (no jump of the program's read as a number: BOARD_JUMP_MEMBERS)
         if RETURN_BOOL and self.returned is not None and self.returned[0] == "f":
@@ -11154,12 +11169,17 @@ class Emitter:
             params.append("uint32_t entry_point")
         if entry in self.needs_return_address:
             params.append("uint32_t return_address")
+        if memory.DRAW_HANDED:
+            params += draw_handed.parameters(self, entry)    # (the image a maker hands back: DRAW_HANDED)
         widths = self.param_widths.get(entry, {})
         for value in self.by_value(entry):
             width = widths.get(value[1], register_bits(value[1])) if value[0] == "r" else 32
             struct = self.param_structs.get(entry, {}).get(value[1]) if value[0] == "r" else None
             if (self.names[entry], value[1]) in memory.ANY_PARAMETERS:
                 params.append(f"const void *{memory.ANY_PARAMETERS[(self.names[entry], value[1])]}")
+                continue
+            if struct is not None and memory.SPLIT_RECORD_PARAMS.get(self.names[entry]) == value[1]:
+                params += split_params.parameters(self, entry, value[1])    # (its members: SPLIT_RECORD_PARAMS)
                 continue
             if struct is not None:
                 params.append(f"{self.pointer_ctype(struct)}{self.param_name(entry, value)}")    # (a pointer the C keeps)

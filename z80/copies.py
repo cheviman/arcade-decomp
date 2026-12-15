@@ -22,6 +22,12 @@ every other mention of it is a read after one of its sets and before the next, i
 being given the copy back. Then the C reads the local in its place: the copy and the givings back go (the last read
 may give it back one more or one less, in the copy's own block: parts_left = saved_parts_left - 1u; is parts_left--;).
 A copy that is not so stops the decompile. Only the C without the original's time (memory.STATE_OWN) takes it.
+
+memory.STATE_KEPT_COPY_CASES (step 9, r9b: (function, copy) pairs of STATE_KEPT_COPIES'): a switch's case bodies (from a
+case label to its break) are paths of their own, so the local may change in one after its last read there while later
+bodies read the copy (playlist_command's saved_playlist: case 0 moves the playlist on, cases 1, 2, 14 and 15 give the
+copy back, which on their own paths is the local as it is). A body that falls into the next is one path with it. A pair
+whose copy needs no such path, or that names no copy of STATE_KEPT_COPIES, stops the decompile.
 """
 import re
 
@@ -52,9 +58,34 @@ def types_of(params, declarations):
     return found
 
 
+def case_paths(lines):
+    """{line number: path} of the lines inside a switch's case bodies: a body runs from its case labels to its break
+    at the labels' depth plus one; one that ends otherwise falls into the next, and is one path with it."""
+    paths, path, depth = {}, None, None
+    for number, line in enumerate(lines):
+        label = re.match(r"^(\t*)(?:case .+|default):$", line)
+        if label is not None:
+            if path is None or depth != len(label[1]):
+                path = (number,)
+            depth = len(label[1])
+            continue
+        if path is None:
+            continue
+        if line.strip() and screens.indent(line) <= depth:
+            path = None    # (the switch's end)
+            continue
+        paths[number] = path
+        if line == "\t" * (depth + 1) + "break;":
+            path = None
+    return paths
+
+
 def fold(function, types, declarations, lines, copy):
     """'declarations' and 'lines' with 'copy' read as the local it keeps; stops where it is no such copy."""
     stop = f"STATE_KEPT_COPIES: {function}'s {copy}"
+    by_case = (function, copy) in memory.STATE_KEPT_COPY_CASES
+    paths = case_paths(lines) if by_case else {}
+    took_path = False
     sets = [at for at, line in enumerate(lines) if re.match(rf"^\t*{copy} (?:[-+*/|&^]|<<|>>)?= ", line)]
     found = [re.match(rf"^(\t*){copy} = (?:(\w+)|\(uint32_t\)(\w+) << 8);$", lines[at]) for at in sets]
     if copy not in screens.local_names(declarations) or not sets or not all(found):
@@ -100,8 +131,17 @@ def fold(function, types, declarations, lines, copy):
                 dropped.add(number)
                 continue
             if re.search(rf"^\t*{local} (?:[-+*/|&^]|<<|>>)?= |\b{local}(?:\+\+|--)|(?:\+\+|--){local}\b", line):
+                # (STATE_KEPT_COPY_CASES: a change in a case body after its last read there, the later reads in
+                # other bodies)
+                if by_case and number in paths and not any(paths.get(later) in (paths[number], None)
+                                                           for later in reads if later > number):
+                    took_path = True
+                    renamed[number] = re.sub(read, local, line)
+                    continue
                 raise SystemExit(f"{stop}: {local} changes while it is kept: {line.strip()}")
             renamed[number] = re.sub(read, local, line)
+    if by_case and not took_path:
+        raise SystemExit(f"STATE_KEPT_COPY_CASES: {function}'s {copy} needs no case of a switch as a path of its own")
     out = [renamed.get(number, line) for number, line in enumerate(lines) if number not in sets and number not in dropped]
     return screens.drop_local(declarations, copy), out
 
@@ -109,6 +149,9 @@ def fold(function, types, declarations, lines, copy):
 def apply(texts, names):
     """Writes in 'texts' ({entry: C}) memory.STATE_KEPT_COPIES' copies as the locals they keep."""
     entries = {screens.MERGED.get(name, (name,))[0]: entry for entry, name in names.items()}
+    for function, copy in sorted(memory.STATE_KEPT_COPY_CASES):
+        if copy not in memory.STATE_KEPT_COPIES.get(function, ()):
+            raise SystemExit(f"STATE_KEPT_COPY_CASES: {function}'s {copy} is no copy of STATE_KEPT_COPIES")
     for function, copies in sorted(memory.STATE_KEPT_COPIES.items()):
         if entries.get(function) not in texts:
             raise SystemExit(f"STATE_KEPT_COPIES: {function} is no function of the C")

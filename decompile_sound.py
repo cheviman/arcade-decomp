@@ -213,6 +213,7 @@ def configure():
         memory.STATE_PRODUCTS = dict(getattr(game_profile, "SOUND_PRODUCTS", {}))    # (z80/products.py)
         memory.STATE_KEPT_COPIES = {name: tuple(kept)    # (z80/copies.py)
                                     for name, kept in getattr(game_profile, "SOUND_KEPT_COPIES", {}).items()}
+        memory.STATE_KEPT_COPY_CASES = frozenset(getattr(game_profile, "SOUND_KEPT_COPY_CASES", ()))    # (step 9, r9b)
         memory.STATE_BYTE_HANDBACKS = dict(getattr(game_profile, "SOUND_BYTE_HANDBACKS", {}))    # (z80/handbacks.py)
         memory.STATE_POINTER_HANDBACKS = dict(getattr(game_profile, "SOUND_POINTER_HANDBACKS", {}))    # (the same)
         memory.STATE_HIGH_BYTES = dict(getattr(game_profile, "SOUND_HIGH_BYTES", {}))    # (z80/high_bytes.py)
