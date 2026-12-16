@@ -70,6 +70,11 @@ UNUSED_MODEL_ROUTINES = getattr(game_profile, "UNUSED_MODEL_ROUTINES", {})
 # partial_writes' definition: off, the partial writes of a variable ((x & ~0xFFFFu) | ...); on, a register's two
 # halves kept as one value too (HALVES)
 PARTIAL_WRITE_HALVES = getattr(game_profile, "PARTIAL_WRITE_HALVES", False)
+# (step 9) a place of src, a folder ("arcade/") or a file ("projection.c"), -> why the measures leave its C out and
+# name it apart: code that stays the original's on purpose (OutRunners' arcade/, the test of the board's RAM chips:
+# not translated) or that is there only for the comparison with the reference (projection.c). Refused where no file of
+# src is there. Empty: none
+MEASURES_APART = getattr(game_profile, "MEASURES_APART", {})
 BASELINE = ROOT / "tools" / "noise_baseline.txt"
 UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
 
@@ -183,6 +188,26 @@ INFORMATION = {
 }
 # the kinds the original's own doing leaves in the C (see the module's notes), with the registers kept as globals
 FAITHFUL = ("wide_access",)
+
+
+def is_apart(path, source):
+    """True where the file is in a place of MEASURES_APART."""
+    relative = path.relative_to(source).as_posix()
+    return any(relative == place or relative.startswith(place.rstrip("/") + "/") for place in MEASURES_APART)
+
+
+def apart_places(source):
+    """[(place, files, lines, why)] of MEASURES_APART; refused where a place holds no file of source."""
+    found = []
+    for place, why in MEASURES_APART.items():
+        files = [path for path in sorted(source.rglob("*.[ch]"))
+                 if path.relative_to(source).as_posix() == place
+                 or path.relative_to(source).as_posix().startswith(place.rstrip("/") + "/")]
+        if not files:
+            raise SystemExit(f"MEASURES_APART: no file of {source.name} is at {place}")
+        found.append((place, len(files), sum(len(path.read_text(encoding="ascii", errors="replace").splitlines())
+                                             for path in files), why))
+    return found
 
 
 def count(paths):
@@ -390,7 +415,7 @@ def memory_model(source):
     numbers = re.compile(r"\b0x([0-9A-F]+)u\b")
     unused = unused_model_routines(source, patterns)
     for path in sorted(source.rglob("*.c")):
-        if "sound" in path.relative_to(source).parts:
+        if "sound" in path.relative_to(source).parts or is_apart(path, source):
             continue
         code = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="ascii", errors="replace"), flags=re.S)
         if unused:    # (UNUSED_MODEL_ROUTINES' bodies: the original's own)
@@ -431,7 +456,7 @@ def unused_model_routines(source, patterns):
         return frozenset()
     bodies, calls = {}, {name: [] for name in UNUSED_MODEL_ROUTINES}
     for path in sorted(source.rglob("*.c")):
-        if "sound" in path.relative_to(source).parts:
+        if "sound" in path.relative_to(source).parts or is_apart(path, source):
             continue
         text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="ascii", errors="replace"), flags=re.S).splitlines()
         rest, found = without_routines(text, UNUSED_MODEL_ROUTINES)
@@ -573,7 +598,7 @@ def model_measure(source, patterns):
     numbers = re.compile(r"\b0x([0-9A-F]+)u\b")
     unused, left_out = frozenset(UNUSED_MODEL_ROUTINES), False
     for path in sorted(source.rglob("*.c")):
-        if "sound" in path.relative_to(source).parts:
+        if "sound" in path.relative_to(source).parts or is_apart(path, source):
             continue
         text = path.read_text(encoding="ascii", errors="replace").splitlines()
         inside, touched = False, False
@@ -607,7 +632,8 @@ def main():
     source = ROOT / "src"
     if "--src" in arguments:
         source = Path(arguments[arguments.index("--src") + 1]).resolve()
-    sources = sorted(path for path in source.rglob("*.c"))
+    sources = sorted(path for path in source.rglob("*.c") if not is_apart(path, source))    # (MEASURES_APART left out)
+    apart_found = apart_places(source)
     counts = count(sources)
     # the tables src/ram.h and src/sound/sound.h define over an address ("#define NAME ((const uint16_t
     # *)rom(NAME_ADDRESS))"): every use of one reads by the address, which the game has to read by name
@@ -638,7 +664,7 @@ def main():
     # its name; declared as a field no code reads, a name for bytes the code reaches some other way
     made_up = re.compile(r"\b(?:unk|rom|sub|var|field)_[0-9A-F]{2,6}\b")
     code_words = set()
-    for path in sorted(source.rglob("*.[ch]")):
+    for path in sorted(path for path in source.rglob("*.[ch]") if not is_apart(path, source)):
         text = path.read_text(encoding="ascii", errors="replace")
         counts["made_up_names"] += sum(len(made_up.findall(comment)) for comment in re.findall(r"/\*.*?\*/", text, re.S))
         if path.suffix == ".c":
@@ -691,6 +717,8 @@ def main():
               f"{', '.join(kind for kind in SOUND_KINDS if kind not in ('sound_chips', 'sound_time'))}")
         for name, why in sorted(SOUND_BUS_ROUTINES.items()):
             print(f"  the bus as written in {name}: {why}")
+    for place, files, lines, why in apart_found:
+        print(f"left out of the measures: {place} ({files} files, {lines} lines): {why}")
     if "--files" in arguments:
         print()
         print(f"{'rom_reads':>9s} {'rom_names':>9s}")
