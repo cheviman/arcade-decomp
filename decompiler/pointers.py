@@ -2644,6 +2644,9 @@ class Layouts:
                     if what == "top":
                         lines.append(f"\tuint8_t {name};")
                         continue
+                    if what == "bits":
+                        lines.append(f"\tuint{detail[0]}_t {name};")    # (a byte's value, TEXT_CELL_CALLS' attributes)
+                        continue
                     if what == "inside":
                         lines.append(f"\tstruct {detail[0]} {name};")
                         continue

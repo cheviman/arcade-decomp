@@ -143,7 +143,7 @@ def check_options():
             if not name.isidentifier():
                 raise SystemExit(f"DEVICE_CALLS: {device}: {helper}'s call {name!r} is no name of the C")
     for entry in sorted(memory.DEVICE_CALL_FIELDS):
-        if entry not in memory.DEVICE_FIELDS:
+        if entry not in memory.DEVICE_FIELDS and entry not in memory.DEVICE_FIELD_ARRAYS:
             raise SystemExit(f"DEVICE_CALL_FIELDS: {entry} is no field of DEVICE_FIELDS")
         for each in sorted(field_devices(entry)):
             if each not in memory.DEVICE_CALLS:

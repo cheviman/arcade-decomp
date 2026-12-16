@@ -181,6 +181,16 @@ def uses_of(writer):
     return found
 
 
+def implicit_readers(writer):
+    """{a definition's key: the first statement that reads it with no expression}: a call that takes it as a parameter,
+    an end that returns it (variables.py's implicit uses, which uses_of leaves out)."""
+    found = {}
+    for (statement_id, _index), reaching in writer.vars.implicit.items():
+        for definition in reaching:
+            found.setdefault(definition, writer.vars.statement_of(statement_id))
+    return found
+
+
 def plan(writer):
     """Works out and applies (once) what memory.DRAW_CALLS does to the writer's function."""
     if not memory.DRAW_CALLS:
@@ -282,7 +292,11 @@ def plan_kind(writer, kind, entry, found):
                         refuse(writer, "an or-ed value of DRAW_CALLS read again past a write")
         found.groups[id(last)] = (kind, sorted(by_field.items()), [node for node, _, _ in or_nodes], dropped)
         found.quiet |= {id(statement) for statement in by_field.values() if statement is not last}
+    implicit = implicit_readers(writer)
     for statement, offset, _, _ in changed.values():
+        if key_of(writer, statement) in implicit:
+            refuse(writer, f"a value DRAW_CALLS changes for the {names[offset]} of {kind} records read by a "
+                           f"{type(implicit[key_of(writer, statement)]).__name__} (a parameter, a result)")
         for reader, _ in uses.get(key_of(writer, statement), ()):
             if id(reader) not in changed and not (isinstance(reader, ir.Store) and
                                                   writer.fields.get(id(reader), (None, None))[:2] == (kind, offset)):
@@ -497,7 +511,11 @@ def take_image(writer, kind, statement, wanted, uses, found, offset):
                     and writer.vars.def_name(other, other.index) in names:
                 refuse(writer, f"{writer.vars.def_name(other, other.index)}, which holds an image member, written "
                                f"with something else too")
+    implicit = implicit_readers(writer)
     for assignment in chain.values():
+        if key_of(writer, assignment) in implicit:
+            refuse(writer, f"a variable that holds an image member read by a "
+                           f"{type(implicit[key_of(writer, assignment)]).__name__} (a parameter, a result)")
         for reader, _ in uses.get(key_of(writer, assignment), ()):
             if id(reader) not in chain and not (isinstance(reader, ir.Store)
                                                 and writer.fields.get(id(reader), (None, None))[:2] == (kind, offset)):

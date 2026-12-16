@@ -29,6 +29,7 @@ from v60 import ir
 
 from . import context_constants
 from . import cprint
+from . import device_arrays, device_moves
 from . import device_scopes
 from . import memory
 from . import pointers
@@ -222,6 +223,8 @@ class Places:
             found = self.writer.table_read(node.address, node.bits, id(node))
             if found is not None and found[0] in self.writer.emitter.device_tables:
                 entry = found[0]
+        if memory.DEVICE_FIELD_ARRAYS:
+            entry = device_arrays.entry_of(field, entry)    # (an array's element: memory.DEVICE_FIELD_ARRAYS)
         if entry is not None and node.bits != 32:
             raise SystemExit(f"DEVICE_FIELDS: {self.writer.function.name}: {entry} reached {node.bits} bits at a time")
         return entry
@@ -252,6 +255,8 @@ class Places:
             found.append((statement, statement.args[2]))
         if isinstance(statement, ir.Store) and self.device_field(statement, statement) is not None:
             found.append((statement, statement.value))    # (a field that holds a place, DEVICE_FIELDS)
+        if memory.DEVICE_MOVES and device_moves.between(self, statement):
+            found.append((statement, statement.args[0]))    # (a move's source, a place: memory.DEVICE_MOVES)
         if isinstance(statement, ir.Store) and id(statement) in fields and fields[id(statement)][0] == "io":
             found.append((statement, fields[id(statement)][2]))
         elif isinstance(statement, ir.Store) and self.writer.half_bus(id(statement)):
@@ -398,6 +403,9 @@ class Places:
                     definitions.setdefault(root, []).append(statement)
                 elif string_move(statement) and upward(statement) and index == MOVE_END:
                     definitions.setdefault(root, []).append(statement)    # (the end of a move into a device)
+                elif memory.DEVICE_MOVES and device_moves.source_end(self, statement, index) is not None:
+                    # (the end past a move's source, a place: memory.DEVICE_MOVES)
+                    definitions.setdefault(root, []).append(device_moves.source_end(self, statement, index))
                 elif isinstance(statement, ir.Call) and (self.callee(statement), index) in results:
                     definitions.setdefault(root, [])    # (a callee's place)
                 else:

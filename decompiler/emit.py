@@ -42,6 +42,8 @@ from . import cprint
 from . import dataflow
 from . import device_calls
 from . import device_offsets, device_reads, device_scopes, slot_elements
+from . import device_moves
+from . import draw_copies
 from . import device_places
 from . import expressions
 from . import floats
@@ -60,6 +62,7 @@ from . import board_jumps
 from . import draw_handed
 from . import split_params
 from . import text_cells
+from . import field_counts
 from . import rom_copies
 from . import signatures
 from . import state_arrays
@@ -5496,6 +5499,8 @@ class FunctionWriter:
         index = memory.element_index(count, memory.element_bytes(struct) * 8)
         if index is None and memory.BOARD_ARRAY_HELD_COUNTS:
             index = self.held_count(count, memory.element_bytes(struct))
+        if index is None and memory.BOARD_ARRAY_FIELD_COUNTS:
+            index = field_counts.index(self, count, memory.element_bytes(struct))    # (a field's bytes, step 9 t9b)
         if index is None:
             return None
         place = memory.array_place(address)
@@ -7999,6 +8004,8 @@ class FunctionWriter:
             if not inside and layouts.fields.get(struct, {}).get(offset) != bits:
                 raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: struct {struct}'s member at {offset:X} read "
                                  f"as {bits} bits")
+            if text_cells.SPLIT and getattr(self, "printing", False):
+                text_cells.member_read(self, struct, offset)    # (an attribute byte split, TEXT_CELL_CALLS, t9b)
         element = struct in pointers.ELEMENTS
         if below_member or behind_record:
             member = "."
@@ -9288,6 +9295,12 @@ class FunctionWriter:
             members = self.member_device_copies(statement) if memory.MEMBER_DEVICE_COPIES else None
             if members is not None:
                 return members    # (members of a structure into a device's places: memory.MEMBER_DEVICE_COPIES)
+            moved = device_moves.emit(self, statement) if memory.DEVICE_MOVES else None
+            if moved is not None:
+                return moved    # (between two places of devices: memory.DEVICE_MOVES)
+            copied = draw_copies.emit(self, statement) if memory.DRAW_RECORD_COPIES else None
+            if copied is not None:
+                return copied    # (a record of the state's into one of the board's: memory.DRAW_RECORD_COPIES)
             shorter = self.string_move(statement)
             if shorter is not None:
                 helper = re.match(r"(\w+)\(", shorter)
@@ -9392,6 +9405,9 @@ class FunctionWriter:
                 return None
             if memory.half_kind(kind):
                 return f"memset({place}, {value}, {self.exact(length)});"
+            celled = text_cells.fill(self, kind, place, self.exact(length), value) if memory.TEXT_CELL_CALLS else None
+            if celled is not None:
+                return celled    # (cells of the text layer: the layer's fill, TEXT_CELL_CALLS, step 9 t9b)
             return f"fill_halfwords({place}, {self.exact(length)}, {value});"
         kept = self.kept_node(dest)
         if kept is not None and kept[1] in memory.array_kinds():

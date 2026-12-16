@@ -237,6 +237,50 @@ STATE_WHOLE_RECORD_COPIES = frozenset()
 # address (offset_params.py: OutRunners' test_mode_coin_assignments_step_value, a coin setting by its place in the
 # settings). Empty: none
 STATE_OFFSET_PARAMETERS = {}
+# step 9, v9i: "object.family.member" of an object family's field that is an array of 32-bit values, each a device's
+# place -> the elements kind of the pointers the code walks it with, or None: each element, and each value such a
+# pointer reaches, is what a field of DEVICE_FIELDS is (device_arrays.py: OutRunners' road_tiles_change source_pages
+# and target_pages, the tile pages it copies from and to, through tile_page_places). Empty: none
+DEVICE_FIELD_ARRAYS = {}
+# step 9, v9i: function -> the layer's call that a move of halfwords between two places of devices in it is,
+# call(to, from, count), the ends it leaves that the code reads the places on by the count (device_moves.py:
+# OutRunners' road_tiles_change_update, video_tile_halfwords_move); refused where such a function moves into a place
+# from what is no place, or moves nothing so. Empty: none
+DEVICE_MOVES = {}
+# step 9, v9i: function -> the layer's call that a copy in it of a whole record of the board's (BOARD_STRUCTS) from a
+# link of RAM_FIELDS to a record of the state's of its size is, call(record, link) (draw_copies.py: OutRunners'
+# draw_object_command, crest_clip's clip command into the sprite list, video_sprite_command); refused where such a
+# function moves anything else, or copies nothing so. Empty: none
+DRAW_RECORD_COPIES = {}
+# step 9, v9i: function -> the one family whose handlers reach it, in the projection's walk over what each handler of
+# the code table calls (family_callees.py: OutRunners' draw_object_command, which draw_object picks by the object's
+# draw mode, run only by crest_clip's objects); refused where the name is no function's, the family holds no field of
+# ROM_FIELDS or RAM_FIELDS, the function calls another, or no handler of that family reaches it. Empty: none
+FAMILY_CALLEES = {}
+# step 9, t9b: function -> "struct.field": a field of the state the function keeps a number of bytes in, and adds to the
+# address of a value of an array of the board's areas (OutRunners' kanji_text_viewer_update: its cursor's cell,
+# 31F500 + object x); where every store of the field in the function is a small constant or the field moved by a
+# constant, each a whole number of the array's values, the pointer is the value that many values on
+# (&video->text_layer[TEXT_CELL(0, 10) + current_object->x / 2u], field_counts.py). Empty: none
+BOARD_ARRAY_FIELD_COUNTS = {}
+# step 9, r9d: privileged registers of the V70's, of 1-4 (the stack pointers of privilege levels 0-3, L0SP-L3SP), whose
+# loads of a constant print nothing: the stacks of the levels the program never runs at, which nothing reads back (no
+# STPR) and the C does not have (task_places.py: OutRunners' boot gives levels 1-3 the stack 210000). Empty: none
+LEVEL_STACK_LOADS = frozenset()
+# step 9, r9d: the state's variables where the original keeps the waiting task's stack pointers, which no C reads: a
+# store of a constant into one after the function's task_start() prints nothing, as the runtime starts the new task
+# from task_start (task_places.py: OutRunners' boot and second_task, the second task's first frame at 21FF84 and its
+# stack at 21F800). Empty: none
+TASK_START_PLACES = frozenset()
+# step 9, r9d: registers the program shares (of signatures.CONTEXT) no function's C names, which table.c and game.h do
+# not declare and game_context[] does not hold (task_places.py: OutRunners' R32, the stack pointer, 21F400 after boot,
+# as no function keeps its stack in memory). Empty: none
+CONTEXT_LEFT_OUT = frozenset()
+# step 9, r9d: "KIND.MEMBER" of STATE_BYTE_MEMBERS -> the state's variable at the start of its page: the loader's row
+# gives the page as that variable's offset in the state (offsetof(struct game, VARIABLE)), not as the page's address,
+# and the loader puts the pointer there from game's start (ROM_MEMBER_STATE_BYTE; task_places.py checks the variable
+# is the one at the page: OutRunners' output_test_output.variable, 20E000, waiting_task_frame). Empty: none
+STATE_BYTE_PAGES = {}
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}
@@ -255,6 +299,10 @@ STATE_PAIR_SPLITS = {}
 # the kinds of what the Z80's code leaves in the sound program's C that it does not need, taken out (z80/leftovers.py:
 # same_type_casts, unread_locals, empty_branches). Needs STATE_OWN. Empty: none
 STATE_LEFTOVERS = frozenset()
+# step 9, r9d: function of the sound program -> a name: its carry of a shift tested once after it (carry = x & 1u;
+# x = x >> 1; if (carry == 0u)) as a condition of that name, set from x before the shift (z80/carry_tests.py:
+# OutRunners' play_midi_message, the bend's sign, bend_down). Needs STATE_OWN. Empty: none
+STATE_CARRY_TESTS = {}
 # the records of another structure that follow a record of the sound program's data, read through the record's
 # flexible member ('field STRUCT OFFSET NAME STRUCT2[]': instrument->splits[n], z80/emit.record_arrays). False: the
 # record is read alone, and what follows it as more records of its own kind
@@ -2796,6 +2844,11 @@ def record_kinds(links, tables, prefix):
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BOARD, 2u, 1u, ROM_RECORD_NONE, 0u, "
                             f"{board_array_text(detail[0], detail[1])}{board_closing(detail)} }},")
                 continue
+            if what == "state_byte" and f"{kind}.{name}" in STATE_BYTE_PAGES:
+                # (the same, the page as the offset in the state of the variable at its start: STATE_BYTE_PAGES)
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_STATE_BYTE, 1u, 1u, ROM_RECORD_NONE, 0u, "
+                            f"offsetof(struct game, {STATE_BYTE_PAGES[f'{kind}.{name}']}) }},")
+                continue
             if what == "state_byte":
                 # (the low byte of a value of the state's in a page of the work RAM: the loader puts the pointer there,
                 # ram(page | byte), STATE_BYTE_MEMBERS)
@@ -2804,6 +2857,11 @@ def record_kinds(links, tables, prefix):
                 continue
             if what == "values":
                 continue    # (the values closed by 0 after the record: the kind's 'closed', CLOSED_RECORDS)
+            if what == "bits":
+                # (one of the values a byte holds: its bits from detail[1] up, detail[2] kept; TEXT_CELL_CALLS' attributes)
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BITS, 1u, 1u, ROM_RECORD_NONE, 0u, 0u, "
+                            f"{detail[1]}u, 0x{detail[2]:X}u }},")
+                continue
             if what == "next":
                 # (the record after it in its stream, which the loader makes: CLOSED_RECORD_NEXTS)
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_NEXT, 4u, 1u, {kind_name(detail)} }},")

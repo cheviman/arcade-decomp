@@ -86,6 +86,7 @@ from z80 import handbacks  # noqa: E402
 from z80 import high_bytes  # noqa: E402
 from z80 import leftovers  # noqa: E402
 from z80 import record_walks  # noqa: E402
+from z80 import carry_tests  # noqa: E402  (step 9, r9d)
 
 SYMBOLS = ROOT / "sound_symbols.txt"
 ROM_SET = ROOT / "rom"
@@ -219,6 +220,7 @@ def configure():
         memory.STATE_HIGH_BYTES = dict(getattr(game_profile, "SOUND_HIGH_BYTES", {}))    # (z80/high_bytes.py)
         memory.STATE_PAIR_SPLITS = dict(getattr(game_profile, "SOUND_PAIR_SPLITS", {}))    # (z80/high_bytes.py)
         memory.STATE_LEFTOVERS = frozenset(getattr(game_profile, "SOUND_LEFTOVERS", ()))    # (z80/leftovers.py)
+        memory.STATE_CARRY_TESTS = dict(getattr(game_profile, "SOUND_CARRY_TESTS", {}))    # (z80/carry_tests.py, r9d)
     if memory.STATE_QUEUE_PAIRS:
         cpu.use(queues.profile(cpu.Z80))
         REGISTERS[queues.NAME] = queues.QUEUE
@@ -662,6 +664,7 @@ def write_c(program, out_dir, variables_path=None):
         handbacks.unchanged(texts, names)
         high_bytes.apply(texts, names)
         leftovers.apply(texts, names)
+        carry_tests.apply(texts, names)    # (memory.STATE_CARRY_TESTS, step 9 r9d)
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
     # the reports of the sound program's source go beside the build; those of another copy, with it

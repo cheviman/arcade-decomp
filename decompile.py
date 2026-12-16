@@ -57,10 +57,14 @@ from decompiler import constants  # noqa: E402
 from decompiler import context_constants  # noqa: E402
 from decompiler import device_calls  # noqa: E402
 from decompiler import device_offsets, device_reads, device_scopes, slot_elements  # noqa: E402
+from decompiler import device_arrays, device_moves  # noqa: E402
+from decompiler import draw_copies  # noqa: E402
+from decompiler import family_callees  # noqa: E402
 from decompiler import record_links  # noqa: E402
 from decompiler import block_calls  # noqa: E402
 from decompiler import draw_calls  # noqa: E402
 from decompiler import text_cells  # noqa: E402
+from decompiler import field_counts  # noqa: E402
 from decompiler import text_sprites  # noqa: E402
 from decompiler import board_jumps  # noqa: E402
 from decompiler import counted_places  # noqa: E402
@@ -83,6 +87,7 @@ from decompiler import halfword_copies  # noqa: E402  (step 9, r9b)
 from decompiler import count_heads  # noqa: E402  (step 9, r9b)
 from decompiler import pair_links  # noqa: E402  (step 9, r9c)
 from decompiler import whole_copies  # noqa: E402  (step 9, r9c)
+from decompiler import task_places  # noqa: E402  (step 9, r9d)
 from decompiler import offset_params  # noqa: E402  (step 9, r9c)
 from decompiler import link_temps  # noqa: E402
 from decompiler import list_cursors  # noqa: E402
@@ -2696,11 +2701,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     device_reads.check_options()    # (memory.DEVICE_READ_CALLS, step 9 v9h)
     device_scopes.check_options()    # (memory.DEVICE_SCOPES, step 9 v9h)
     slot_elements.check_options()    # (memory.SLOT_ELEMENT_POINTERS, step 9 v9h)
+    device_arrays.check_options()    # (memory.DEVICE_FIELD_ARRAYS, step 9 v9i)
+    device_moves.check_options()    # (memory.DEVICE_MOVES, step 9 v9i)
+    draw_copies.check_options()    # (memory.DRAW_RECORD_COPIES, step 9 v9i)
     record_links.check_options()    # (memory.RECORD_LINKS, step 9 v9b)
     block_calls.check_options()    # (memory.BLOCK_CALLS, step 9 v9c)
     draw_calls.check_options()    # (memory.DRAW_CALLS, step 9 v9d)
     board_jumps.check_options()    # (memory.BOARD_JUMP_MEMBERS, step 9 v9f)
     text_cells.check_options()    # (memory.TEXT_CELL_CALLS, step 9 t9)
+    task_places.check_options()    # (memory.LEVEL_STACK_LOADS, TASK_START_PLACES, step 9 r9d)
     if memory.BOARD_RECORD_ADDRESSES and not (memory.BOARD_LINK_ADDRESSES and memory.board_record_arrays()):
         raise SystemExit("BOARD_RECORD_ADDRESSES: needs BOARD_LINK_ADDRESSES and an array of BOARD_RECORD_ARRAYS")
     for member in sorted(memory.ARRAY_NAMES & set(memory.ARRAY_INDEXES)):
@@ -3221,6 +3230,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 raise SystemExit(f"ROM_OBJECT_LINKS: {kind}'s {name} is not beside its record's one function")
         if kind in memory.CLOSED_RECORD_NEXTS:
             members = closed_next_member(kind, members)
+        if memory.TEXT_CELL_CALLS:
+            members = text_cells.split_members(kind, members)    # (attribute bytes as two members, step 9 t9b)
         emitter.link_records[kind] = members
         pointers.LINK_RECORDS[kind] = members
     board_link_members_taken(emitter)
@@ -3271,6 +3282,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if target is not None and target[0] != "io" or entry in memory.ROM_FIELDS | memory.RAM_FIELDS | memory.CODE_FIELDS:
             raise SystemExit(f"DEVICE_FIELDS: {entry} holds a link already")
         emitter.device_fields[(struct, offset)] = entry
+    device_arrays.register(emitter)    # (an array's elements: memory.DEVICE_FIELD_ARRAYS, step 9 v9i)
     if any(key[0].startswith("object.") for key in emitter.device_fields) and not memory.ROM_FIELDS:
         raise SystemExit("DEVICE_FIELDS: an object's fields go by its family, which ROM_FIELDS' projection gives")
     for entry, number in sorted(memory.ROM_LINK_MIXED.items()):
@@ -3568,6 +3580,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.STATE_RING_RECORDS and not emitter.ring_records_used:
         raise SystemExit("STATE_RING_RECORDS: no record of a ring of the state's is reached by its index")
     state_bytes_taken(emitter)
+    task_places.check_state_pages(known)    # (memory.STATE_BYTE_PAGES, step 9 r9d: after STATE_BYTE_MEMBERS' own checks)
     emitter.wide_parameters_taken()
     if set(memory.BOARD_LINK_TABLES) - emitter.board_links_used:
         raise SystemExit("BOARD_LINK_TABLES: no pointer of "
@@ -3662,11 +3675,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     device_offsets.check_used()    # (memory.DEVICE_OFFSET_PLACES, step 9 v9h)
     device_scopes.check_used()    # (memory.DEVICE_SCOPES, DEVICE_PARAMETERS, step 9 v9h)
     slot_elements.check_used()    # (memory.SLOT_ELEMENT_POINTERS, step 9 v9h)
+    device_arrays.check_used()    # (memory.DEVICE_FIELD_ARRAYS, step 9 v9i)
+    device_moves.check_used()    # (memory.DEVICE_MOVES, step 9 v9i)
+    draw_copies.check_used()    # (memory.DRAW_RECORD_COPIES, step 9 v9i)
     record_links.check_used()    # (memory.RECORD_LINKS, step 9 v9b)
     block_calls.check_used()    # (memory.BLOCK_CALLS, step 9 v9c)
     draw_calls.check_used()    # (memory.DRAW_CALLS, step 9 v9d)
     board_jumps.check_used()    # (memory.BOARD_JUMP_MEMBERS, step 9 v9f)
     text_cells.check_used()    # (memory.TEXT_CELL_CALLS, step 9 t9)
+    field_counts.check_used()    # (memory.BOARD_ARRAY_FIELD_COUNTS, step 9 t9b)
     if memory.BOARD_RECORD_ADDRESSES and not memory.record_addresses_used:
         raise SystemExit("BOARD_RECORD_ADDRESSES: no member of BOARD_LINK_MEMBERS holds the address of a record of an "
                          "array of the board's areas")
@@ -3718,8 +3735,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     entries = sorted(entry for entry in built
                      if entry not in emitter.trampolines or entry in table or entry == RESET_ADDRESS)
     # (a register the C keeps a pointer in is declared with its structure's type, the rest as numbers)
-    numbers = [index for index in signatures.CONTEXT if emitter.pointer_struct(index) is None]
-    kept = [index for index in signatures.CONTEXT if emitter.pointer_struct(index) is not None]
+    context_shared = task_places.context_kept(signatures.CONTEXT, emitter, texts, names)    # (step 9, r9d: CONTEXT_LEFT_OUT)
+    numbers = [index for index in context_shared if emitter.pointer_struct(index) is None]
+    kept = [index for index in context_shared if emitter.pointer_struct(index) is not None]
     def declared(index):
         """The declaration of a register the C keeps a pointer in, for game.h: a union of its views where it has
         them (memory.CONTEXT_VIEWS), its name the member of its own kind."""
@@ -3738,8 +3756,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if index in memory.CONTEXT_VIEWS else f"\n{emitter.context_type(index)}{emitter.context_name(index)};"
         for index in kept)
     context_pointers = ", ".join(f"{{ &{emitter.context_name(index)}, {int(emitter.pointer_struct(index) is not None)} }}"
-                                 for index in signatures.CONTEXT)
-    context_numbers = ", ".join(str(index) for index in signatures.CONTEXT)
+                                 for index in context_shared)
+    context_numbers = ", ".join(str(index) for index in context_shared)
     files = game_files(sorted([*entries, *tests]))    # (the tests: game.h declares what the runtime defines)
     # (a function something else replaces is declared twice: as the game calls it and as its original)
     prototypes = grouped_prototypes(files, lambda entry: emitter.prototype(entry) + (
@@ -4213,12 +4231,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = pair_links.rewrite_all(emitter, texts[entry], names.get(entry, hex(entry)))
         if names.get(entry) in memory.STATE_WHOLE_RECORD_COPIES:    # (step 9, r9c)
             texts[entry] = whole_copies.rewrite_function(texts[entry], names[entry], ram_h)
+        if memory.LEVEL_STACK_LOADS or memory.TASK_START_PLACES:    # (step 9, r9d)
+            texts[entry] = task_places.rewrite(texts[entry], names.get(entry, hex(entry)))
     if memory.STATE_HALFWORD_COPIES:
         halfword_copies.check_used()
     if memory.STATE_PAIR_LINKS:
         pair_links.check_used(emitter, texts)
     if memory.STATE_WHOLE_RECORD_COPIES:
         whole_copies.check_used({names.get(entry) for entry in texts})
+    task_places.check_used()    # (memory.LEVEL_STACK_LOADS, TASK_START_PLACES, step 9 r9d)
     if memory.STATE_OFFSET_PARAMETERS:    # (a parameter that is an offset into a record, a pointer: step 9 r9c)
         offset_params.apply(texts, names, out_dir / "game.h", ram_h)
     missing = sorted(set(memory.STATE_COUNT_HEADS) - {names.get(entry) for entry in texts})
@@ -4307,7 +4328,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         "   state, where the original holds its address) */\n"
         f"const game_register game_context[] = {{ {context_pointers} }};\n"
         f"const uint8_t game_context_registers[] = {{ {context_numbers} }};\n"
-        f"const size_t game_context_count = {len(signatures.CONTEXT)};\n\n" + "\n".join(wrappers) + "\n" + task_start_code
+        f"const size_t game_context_count = {len(context_shared)};\n\n" + "\n".join(wrappers) + "\n" + task_start_code
         + code_tables + registry + host_lines + entry_text, encoding="ascii")
     if memory.CODE_FIELDS:
         # (the only file with code addresses: game_code[] for the runtime, and the projection that puts the
@@ -4529,6 +4550,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         raise SystemExit(f"RAM_FIELDS: {owner}.{member}: {names.get(entry, hex(entry))} reaches "
                                          f"{found.group(0)} by its bytes")
 
+            family_callees.check_options(names, rom_families)    # (memory.FAMILY_CALLEES, step 9 v9i)
             if rom_fields:
                 proj_block = [
                     "/* the families of the objects' fields that hold an address in the program ROM (memory.ROM_FIELDS), and the one",
@@ -4565,6 +4587,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     if address in names:
                         # the families whose ROM fields the function and the functions it calls run on
                         visited, stack, reached, used = {address}, [address], set(), set()
+                        own = emitter.family_of(address, "object")
                         while stack:
                             current = stack.pop()
                             for found, member in re.findall(r"host_of\(current_object\)->(\w+)\.(\w+)",
@@ -4573,10 +4596,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                     reached.add(found)
                                     used.add((found, member))
                             for target in callees.get(current, ()):
-                                if target not in visited:
+                                if target not in visited and (not memory.FAMILY_CALLEES
+                                                              or family_callees.follows(names, target, own, callees)):
                                     visited.add(target)
                                     stack.append(target)
-                        own = emitter.family_of(address, "object")
                         if own in rom_families:
                             family = own
                         elif len(reached) == 1:
@@ -4609,6 +4632,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                     f"(offset {offset:X}) with no object_sync after it"
                                 )
                         proj_block.append(f"\t[FUNCTION_{names[address]}] = OBJECT_FAMILY_{family},")
+                family_callees.check_used()    # (memory.FAMILY_CALLEES, step 9 v9i)
                 proj_block.append("};")
                 proj_block.append("")
                 proj_block.append("/* the address the original holds for a pointer into the program's data, 'bias' bytes into the record it")
@@ -4731,6 +4755,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         for (owner, offset), entry in sorted(emitter.device_fields.items()):
                             if owner == f"object.{family}":
                                 member = entry.split(".")[2]
+                                if entry in memory.DEVICE_FIELD_ARRAYS:    # (an element: step 9 v9i)
+                                    member = device_arrays.member(entry, owner, offset)
                                 proj_block.append(f"\t\tobject->{family}.{member} = convert(object->{family}.{member});")
                         proj_block.append("\t\tbreak;")
                     proj_block += ["\tdefault:", "\t\tbreak;", "\t}", "}", ""]
