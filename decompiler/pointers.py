@@ -2250,7 +2250,8 @@ class Layouts:
         """(view name, field name, field offset, field bits, signed) of the family's field holding 'offset',
         or None."""
         fields = self.scoped.get(struct, {}).get(family, {})
-        for start, found in fields.items():
+        # (the narrowest that holds it: a part named inside a wider field, the whole part of an 8.8 word, is its own)
+        for start, found in sorted(fields.items(), key=lambda item: item[1][1]):
             width = found[1] // 8
             if start <= offset < start + width * SCOPED_ARRAYS.get((struct, family, start), (0, 1))[1]:
                 # (an array's element: where that element starts)

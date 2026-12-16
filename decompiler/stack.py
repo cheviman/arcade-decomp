@@ -1,9 +1,9 @@
 """
 Name:        stack.py
 Description: follows the V60 stack pointer through each function and turns stack memory into slots
-Version:     0.2.1
+Version:     0.3.0
 Created:     11-10-2026
-Modified:    10-12-2026
+Modified:    15-12-2026
 Author:      Sebastian Toyos
 
 The game passes nothing on the stack: it saves registers there (PUSH, PUSHM) and the V60 keeps return
@@ -16,6 +16,14 @@ turns into a place in memory for the slots those addresses reach. Slot 0 holds t
 it was. Code that sets SP to an address of its own (boot) starts a new stack there. A function that
 drops its own return address before returning (add.w #4, SP; rsr) returns from its caller as well:
 link_caller_exits makes its callers return too.
+
+A function that pushes values and then jumps into another (a tail call, a jump through a table) with them still on
+the stack hands them over: the other pops them, or returns past them (an interrupt's handler that pushes a register
+and goes on into a callback, which pops it before its RETI; a routine that pushes two values for the one it jumps
+to). Both work in one frame, the return address the first one's caller pushed: handed_starts() finds the SP each such
+function starts at in it (below 0: slot 0 holds the return address as ever), and pass_slots() turns the slots handed
+over into registers of the frontend's (cpu.Profile.registers it keeps for them), so that what is pushed by one and
+popped by the other is a parameter of the second like any other register, and nothing of it stays in memory.
 """
 import copy
 
@@ -128,7 +136,7 @@ def mentions_sp(expression):
     return any(isinstance(node, ir.Reg) and node.index == cpu.current.sp for node in ir.walk(expression))
 
 
-def analyse(function, addresses=False):
+def analyse(function, addresses=False, start_sp=0):
     """Rewrites 'function' in place; returns the SP offset at the start of each block. A function whose
     stack addresses serve as values (an address into the frame handed on, SP set to a register that walked
     the frame) keeps its stack in memory instead: SP becomes MEMORY_SP, a register the whole program
@@ -136,22 +144,23 @@ def analyse(function, addresses=False):
     SP is known everywhere and serves only as such addresses (a local's handed to a callee: "lea ecx,
     [esp+8]") has its slots all the same, each address an ir.Op FRAME_ADDRESS of the slot's offset, and
     their offsets in function.frame_addresses: the frontend keeps the slots they reach in memory
-    (tools/x86/arguments.py). Without it, or where that fails, the stack stays in memory as before."""
+    (tools/x86/arguments.py). Without it, or where that fails, the stack stays in memory as before. 'start_sp':
+    slots()'s, for a function that starts in a frame another one hands it."""
     if MEMORY_SP not in cpu.current.registers:
-        return slots(function)
+        return slots(function, start_sp=start_sp)
     saved = copy.deepcopy(function.blocks)
     function.frame_addresses = set()
     # (the frame registers followed first; where that leaves the function's stack in memory, a register that is
     # a frame pointer in one place and a pointer in another, once more with the registers as the code's own)
     for followed in ([cpu.current.frame_registers, ()] if cpu.current.frame_registers else [()]):
         try:
-            found = slots(function, None, followed)
+            found = slots(function, None, followed, start_sp)
             if not leftovers(function):
                 return found
             if addresses:
                 function.blocks = copy.deepcopy(saved)
                 taken = set()
-                found = slots(function, taken, followed)
+                found = slots(function, taken, followed, start_sp)
                 if not leftovers(function) and taken:
                     function.frame_addresses = taken
                     return found
@@ -226,13 +235,14 @@ def frame_statement(statement, sp, temps, taken, regs=None):
         statement.address = frame_values(statement.address, sp, temps, taken, regs)
 
 
-def slots(function, taken=None, frame_registers=None):
+def slots(function, taken=None, frame_registers=None, start_sp=0):
     """The stack as slots: see analyse(). 'taken': a set, for the offsets of the stack addresses that
     serve as values (analyse's 'addresses'), which become FRAME_ADDRESS ops; None, as they always were.
-    'frame_registers': the registers followed as frame pointers (the profile's, when None)."""
+    'frame_registers': the registers followed as frame pointers (the profile's, when None). 'start_sp': where
+    SP stands as the function starts, below 0 in a frame another function hands it (handed_starts)."""
     function.exits_caller = False
     stacks = 0
-    start = {function.entry: 0}
+    start = {function.entry: start_sp}
     pending = [function.entry]
     done = set()
     if frame_registers is None:
@@ -435,3 +445,187 @@ def leftovers(function):
             elif any(mentions_sp(expression) for expression in ir.statement_expressions(statement)):
                 found.append(statement)
     return found
+
+
+def end_sp(block, sp, regs=None):
+    """Where SP stands at the end of 'block', which starts with it at 'sp' (None where the block sets it to
+    something else than a stack address)."""
+    temps = {}
+    for statement in block.statements:
+        if isinstance(statement, ir.SetTemp):
+            offset = offset_of(statement.value, sp, temps, regs)
+            if offset is not None:
+                temps[statement.temp.name] = offset
+        elif isinstance(statement, ir.SetReg) and statement.index == cpu.current.sp:
+            sp = offset_of(statement.value, sp, temps, regs)
+            if sp is None:
+                return None
+    return sp
+
+
+def tail_calls(function, start_sp):
+    """[(target, entry, SP)] for each tail call of 'function' when it starts with SP at 'start_sp': where SP stands
+    as it goes on into the other function; None where slots() cannot follow SP."""
+    try:
+        starts = slots(copy.deepcopy(function), start_sp=start_sp)
+    except StackError:
+        return None
+    found = []
+    for label, block in function.blocks.items():
+        if label in starts and isinstance(block.end, ir.TailCall):
+            sp = end_sp(block, starts[label])
+            if sp is None:
+                return None
+            found.append((block.end.target, block.end.entry, sp))
+    return found
+
+
+def handed_starts(functions, outside=()):
+    """The functions another one goes into (a tail call) with values still pushed, which they pop or return past:
+    ({entry: SP where it starts, below 0}, [the sets of functions that share such frames]), for the sets where it
+    can be followed: each function starts with SP at one place for all the ways into it (the tail calls that hand
+    it values, and none of 'outside', the code that is entered with a frame of its own, nor a call); no
+    function of a set calls (not a tail call, and through any other function) one of its own set, whose frame
+    would be another; no call in them goes where the analysis does not know. {entry: function} is not changed."""
+    def key(target):
+        return target if target in functions else target & 0xFFFFFF
+
+    called, unknown = set(), set()
+    graph, calls_of = {}, {}
+    for entry, function in functions.items():
+        reached, calling = set(), set()
+        for block in function.blocks.values():
+            for statement in block.statements:
+                if isinstance(statement, ir.Call):
+                    if statement.target is not None:
+                        targets = [statement.target]
+                    else:
+                        targets = list(statement.choices)
+                        if not targets or statement.slot is not None:
+                            unknown.add(entry)
+                    calling.update(key(target) for target in targets)
+            if isinstance(block.end, ir.TailCall):
+                reached.add(key(block.end.target))
+        called |= calling
+        graph[entry] = reached | calling
+        calls_of[entry] = calling
+    start, bad = {}, set()
+    pending = [entry for entry, function in functions.items()
+               if any(isinstance(block.end, ir.TailCall) for block in function.blocks.values())]
+    found = {}
+    while pending:
+        entry = pending.pop()
+        calls = found[entry] = tail_calls(functions[entry], start.get(entry, 0))
+        for target, way, sp in calls or ():
+            target = key(target)
+            if sp >= 0 or target not in functions or way is not None:
+                continue
+            if start.get(target, sp) != sp:
+                bad.add(target)    # (two ways in with SP at two places)
+            elif target not in start:
+                start[target] = sp
+                if target in found:
+                    pending.append(target)
+    # (with every start known: the tail calls that hand values over, and those that cannot be followed)
+    edges = []
+    for entry, calls in found.items():
+        if calls is None:
+            bad.add(entry)
+            continue
+        for target, way, sp in calls:
+            if sp != 0:
+                edges.append((entry, key(target)))
+                if sp > 0 or key(target) not in functions or way is not None:
+                    bad.add(entry)
+    # (the sets: the functions joined by the tail calls that hand values over)
+    parent = {}
+
+    def root(entry):
+        while parent.get(entry, entry) != entry:
+            entry = parent[entry]
+        return entry
+
+    for first, second in edges:
+        parent.setdefault(first, first)
+        parent.setdefault(second, second)
+        parent[root(first)] = root(second)
+    groups = {}
+    for entry in parent:
+        groups.setdefault(root(entry), set()).add(entry)
+    kept, starts = [], {}
+    for members in groups.values():
+        if members & bad or members & unknown or any(start.get(entry, 0) != 0 and (entry in called or entry in outside)
+                                                     for entry in members):
+            continue
+        # (a call from one of the set that comes to one of the set, through any function: a frame of its own)
+        reached, todo = set(), [target for entry in members for target in calls_of.get(entry, ())]
+        while todo:
+            entry = todo.pop()
+            if entry in reached:
+                continue
+            reached.add(entry)
+            todo.extend(graph.get(entry, ()))
+        if reached & members:
+            continue
+        kept.append(members)
+        starts.update((entry, start[entry]) for entry in members if start.get(entry, 0) != 0)
+    return starts, kept
+
+
+def pass_slots(functions, members, starts, registers):
+    """The slots of a set of handed_starts()'s, from the lowest place one of them starts at up to the return
+    address, as the registers 'registers' (one for each place, at 32 bits; a slot of fewer bits is the register's
+    low part): in place, {offset: register}. StackError where a place is used at two widths, two places share
+    bytes, a stack address of one serves as a value or there are not enough registers."""
+    low = min(starts.get(entry, 0) for entry in members)
+    if low >= 0:
+        return {}
+    places = {}
+
+    def note(offset, bits, where):
+        end = offset + bits // 8
+        if end <= low or offset >= 0:
+            return
+        if offset < low or end > 0:
+            raise StackError(f"{where}: a slot at {offset:+d} of {bits} bits reaches past the handed ones")
+        if places.setdefault(offset, bits) != bits:
+            raise StackError(f"{where}: a handed slot at {offset:+d} used at {bits} and {places[offset]} bits")
+
+    for entry in members:
+        function = functions[entry]
+        for block in function.blocks.values():
+            for statement in block.statements + [block.end]:
+                if isinstance(statement, ir.SetStack):
+                    note(statement.offset, statement.bits, function.name)
+                for expression in ir.statement_expressions(statement):
+                    for node in ir.walk(expression):
+                        if isinstance(node, ir.Stack):
+                            note(node.offset, node.bits, function.name)
+                        elif isinstance(node, ir.Op) and node.name in (FRAME_ADDRESS, "stack_address"):
+                            raise StackError(f"{function.name}: a stack address serves as a value")
+    ordered = sorted(places)
+    for first, second in zip(ordered, ordered[1:]):
+        if first + places[first] // 8 > second:
+            raise StackError(f"handed slots at {first:+d} and {second:+d} share bytes")
+    if len(ordered) > len(registers):
+        raise StackError(f"{len(ordered)} handed slots and {len(registers)} registers for them")
+    assign = dict(zip(ordered, registers))
+
+    def change(node):
+        if isinstance(node, ir.Stack) and node.offset in assign:
+            register = ir.Reg(assign[node.offset], 32)
+            return register if node.bits == 32 else ir.op("trunc", (register,), node.bits)
+        return None
+
+    for entry in members:
+        for block in functions[entry].blocks.values():
+            for index, statement in enumerate(block.statements):
+                ir.map_statement(statement, change)
+                if isinstance(statement, ir.SetStack) and statement.offset in assign:
+                    value = statement.value if statement.bits == 32 else ir.op("zext", (statement.value,), 32)
+                    taken = ir.SetReg(assign[statement.offset], value)
+                    if hasattr(statement, "origin"):
+                        taken.origin = statement.origin
+                    block.statements[index] = taken
+            ir.map_statement(block.end, change)
+    return assign
