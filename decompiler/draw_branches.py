@@ -31,7 +31,11 @@ What is checked (each stops the decompile): the record's stores are in a block t
 arms (the same fields), and in the join, whose only ways in are the arms, which go nowhere else; one store of each field,
 16 bits wide or a 32-bit store of two; between them only assignments and stores; the values of the stores before the
 branch and after the join read no memory, and what they read is not written again before the arm's call, nor after it
-before the join's store; an arm's value read from memory has no store between it and the call."""
+before the join's store; an arm's value read from memory has no store between it and the call. (step 9, r9e) The
+readers' checks see too what a call takes as a parameter or the function's end returns with no expression
+(variables.py's implicit uses, draw_calls.implicit_readers): a value the rule changes, the palette's variable, the
+image's place or a register whose high half the call takes so read stops the decompile; a mirror's first xor so read is
+no pair, and a taken member's write so read prints."""
 from v60 import ir
 
 from . import draw_calls
@@ -356,6 +360,7 @@ def xor_pairs(writer, kind, statements):
     kind, none of which writes the register or k, and the first read only by those stores and the second. Both print
     nothing; a store of the first's value passes it at the call as the register xor k."""
     uses = draw_calls.uses_of(writer)
+    implicit = draw_calls.implicit_readers(writer)
     found = {}
     for at, first in enumerate(statements):
         flipped = low_xor(first)
@@ -367,9 +372,10 @@ def xor_pairs(writer, kind, statements):
                 inside = statements[at + 1:statements.index(later)]
                 names = written(writer, first) | names_read(writer, flipped[1])
                 readers = uses.get(writer.vars.defined.get((id(first), first.index)), ())
-                if all(isinstance(one, SIMPLE) and not written(writer, one) & names
-                       or isinstance(one, ir.Store) and writer.fields.get(id(one), (None,))[0] == kind
-                       for one in inside) \
+                if writer.vars.defined.get((id(first), first.index)) not in implicit \
+                        and all(isinstance(one, SIMPLE) and not written(writer, one) & names
+                                or isinstance(one, ir.Store) and writer.fields.get(id(one), (None,))[0] == kind
+                                for one in inside) \
                         and all(reader is later or isinstance(reader, ir.Store)
                                 and writer.fields.get(id(reader), (None,))[0] == kind for reader, _ in readers):
                     found[id(first)] = (first, later, flipped[1])
@@ -574,6 +580,7 @@ def high_unread(writer, register_node, quiet_writes, pair_stores):
     """Refuses where something reads the high half of the register's values besides the pair stores: every read of
     each of its definitions (and of the definitions that read them, the register's own writes) reads its low half."""
     uses = draw_calls.uses_of(writer)
+    implicit = draw_calls.implicit_readers(writer)
     pending = [key for key, _ in draw_calls.sources(writer, register_node)]
     done = set()
     while pending:
@@ -581,6 +588,9 @@ def high_unread(writer, register_node, quiet_writes, pair_stores):
         if key in done:
             continue
         done.add(key)
+        if key in implicit:
+            refuse(writer, f"a register whose high half the call takes read by a {type(implicit[key]).__name__} (a "
+                           f"parameter, a result)")
         for reader, node in uses.get(key, ()):
             if id(reader) in pair_stores:
                 continue
@@ -648,12 +658,16 @@ def take_place(writer, node, wanted, place):
 
 def palette_values(writer, place, uses):
     """The palette's variable holds the palette: each write x << 16 is x; refuses where it is read otherwise."""
+    implicit = draw_calls.implicit_readers(writer)
     for key, assignment in draw_calls.sources(writer, place.palette):
         value = unwrap(assignment.value) if assignment is not None else None
         if not (isinstance(assignment, ir.SetReg) and isinstance(value, ir.Op) and value.name == "shl"
                 and isinstance(value.args[1], ir.Const) and value.args[1].value == 16
                 and high_zero(writer, value.args[0])):
             refuse(writer, "a record's palette in a variable some write of which is no halfword shifted left by 16")
+        if key in implicit:
+            refuse(writer, f"a record's palette variable read by a {type(implicit[key]).__name__} (a parameter, a "
+                           f"result)")
         for reader, _ in uses.get(key, ()):
             if id(reader) not in place.quiet:
                 refuse(writer, "a record's palette variable read by more than the writes that or it in")
@@ -668,7 +682,10 @@ def place_readers(writer, place, register, pair_stores, found):
     for assignment_id in set(place.image_writes) | place.quiet:
         statement = writer.vars.statement_of(assignment_id)
         keys.add(writer.vars.defined.get((id(statement), register)))
+    implicit = draw_calls.implicit_readers(writer)
     for key in keys:
+        if key in implicit:
+            refuse(writer, f"the image's place read by a {type(implicit[key]).__name__} (a parameter, a result)")
         for reader, node in uses.get(key, ()):
             if id(reader) in pair_stores or id(reader) in place.quiet:
                 continue
@@ -775,7 +792,11 @@ def take(writer, kind, entry, options, calls, found):
         found.quiet |= place.quiet
         for name in place.names:
             found.pointers[name] = wanted_image[0]
+    implicit = draw_calls.implicit_readers(writer)
     for statement, offset, _, _ in changed.values():
+        if draw_calls.key_of(writer, statement) in implicit:
+            refuse(writer, f"a value DRAW_CALLS changes for the {names[offset]} of {kind} records read by a "
+                           f"{type(implicit[draw_calls.key_of(writer, statement)]).__name__} (a parameter, a result)")
         for reader, _ in uses.get(draw_calls.key_of(writer, statement), ()):
             if id(reader) not in changed and not (isinstance(reader, ir.Store) and
                                                   writer.fields.get(id(reader), (None, None))[:2] == (kind, offset)):
@@ -810,12 +831,13 @@ def record_text_of(writer, statement):
 def quiet_members(writer, found, uses, members):
     """The writes of a taken image member every read of which a call took: they print nothing."""
     dropped = {id(node) for node in found.dropped}
+    implicit = draw_calls.implicit_readers(writer)
     for node in found.dropped:
         for key, assignment in draw_calls.sources(writer, node):
             if not isinstance(assignment, (ir.SetReg, ir.SetTemp)) \
                     or not any(draw_calls.is_member(writer, assignment.value, member) for member in members):
                 continue
-            if all(id(read) in dropped for _, read in uses.get(key, ())):
+            if key not in implicit and all(id(read) in dropped for _, read in uses.get(key, ())):
                 found.quiet.add(id(assignment))
 
 

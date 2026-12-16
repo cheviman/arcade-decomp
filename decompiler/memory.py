@@ -281,6 +281,44 @@ CONTEXT_LEFT_OUT = frozenset()
 # and the loader puts the pointer there from game's start (ROM_MEMBER_STATE_BYTE; task_places.py checks the variable
 # is the one at the page: OutRunners' output_test_output.variable, 20E000, waiting_task_frame). Empty: none
 STATE_BYTE_PAGES = {}
+# step 9, r9e: function -> (register, offset): the halfword at offset[register], a state record's, that the function
+# loads into a register's low half, changes the low byte of alone and stores back, whose high byte nothing else reads:
+# the load and the store are of the byte (the record's byte member there, symbols.txt), the register takes it
+# zero-extended (low_bytes.py: OutRunners' west_east_panel_update's colour_count and route_map_direction_sign_show's
+# colour_timer, at 10[R20]). Empty: none
+STATE_LOW_BYTES = {}
+# step 9, v9j: functions that take a 32-bit value of a native record of one 32-bit value (a 24-bit link with a byte on
+# top, symbols.txt's top lines) apart by other masks than the emitter's: the link as the value less its top byte
+# (word ^ (word & 0xFF000000)), the byte on top brought down (byte_swap(word & 0xFF000000)) and the value's sign as
+# the byte's (word_reads.py: OutRunners' unpack_tile_pages, queue_tile_pages: entry->packed, entry->page). Empty: none
+WORD_RECORD_READS = frozenset()
+# step 9, v9j: "object.FAMILY.member" -> (kind, elements, functions): an array of an object family's 32-bit values, each
+# an entry of a kind of native record of one 32-bit value (a link with a byte on top, of ROM_LINK_RECORDS), that the
+# family puts together itself and hands where the program's lists of the kind go: kept as records of the kind in its
+# host part, the pointers of the elements kind that walk it pointers to the records, the stores of an entry's value
+# with a number's top byte or (in the functions named, where the number is below 0x100) its bytes the other way round on
+# top the records' two members, and the projection writing the original's words (word_arrays.py: OutRunners'
+# race_background.page_list and ranking_background.page_list, lists of tile pages). Empty: none
+WORD_RECORD_ARRAYS = {}
+# step 9, v9j: True: a place of a device the C keeps (DEVICE_PLACES) with its low halfword replaced by a number of 16
+# bits, (place & 0xFFFF0000) | offset, is the place at that offset in the same device, PLACE_AT(place, offset)
+# (game/support.h: a place's high half is its device's number, so the same number), not LINKED(place, offset), the
+# macro of an object's link into a page of work RAM (OutRunners' upload_palette_list: palette_address = PLACE_AT(
+# palette_address, entry->place), a colour block's place in the screen's palette). One the option takes nowhere
+# stops the decompile. Off: LINKED(place, offset)
+DEVICE_LINKED_PLACES = False
+# step 9, t9c: functions that return (their one result) the register a handback line types as a pointer into an array of
+# the board's areas, which they take as their parameter of that kind and move along it: the result is that pointer too
+# (handback_returns.py: OutRunners' test_mode_draw_minutes_seconds, the next line's cell, since its callers read
+# nothing else it leaves); refused where the function hands back more than that one value, has no such handback line,
+# or returns anything but its parameter's variable. Empty: such a result is the number the original returns
+HANDBACK_RETURNS = frozenset()
+# step 9, t9c: function -> the registers whose high half (bits 16-31) it takes in but shifts out before that half meets
+# anything (OutRunners' test_mode_draw_count: R1 << 8, twice, before the byte swap that hands the digits' colour on):
+# that half is no input of it and starts at 0, so the callers that write only R1's low half before calling it hand
+# nothing down from an earlier call's leftover (signatures.provided_inputs). Refused where the function is no
+# function, does not read that half, or takes nothing else of the register (an "unread" line says that). Empty: none
+DROPPED_HIGH_HALVES = {}
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}

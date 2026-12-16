@@ -55,6 +55,8 @@ from decompiler import conditions  # noqa: E402
 from decompiler import context_masks  # noqa: E402
 from decompiler import constants  # noqa: E402
 from decompiler import context_constants  # noqa: E402
+from decompiler import word_reads  # noqa: E402    (step 9, v9j)
+from decompiler import word_arrays  # noqa: E402    (step 9, v9j)
 from decompiler import device_calls  # noqa: E402
 from decompiler import device_offsets, device_reads, device_scopes, slot_elements  # noqa: E402
 from decompiler import device_arrays, device_moves  # noqa: E402
@@ -65,6 +67,7 @@ from decompiler import block_calls  # noqa: E402
 from decompiler import draw_calls  # noqa: E402
 from decompiler import text_cells  # noqa: E402
 from decompiler import field_counts  # noqa: E402
+from decompiler import handback_returns  # noqa: E402
 from decompiler import text_sprites  # noqa: E402
 from decompiler import board_jumps  # noqa: E402
 from decompiler import counted_places  # noqa: E402
@@ -88,6 +91,7 @@ from decompiler import count_heads  # noqa: E402  (step 9, r9b)
 from decompiler import pair_links  # noqa: E402  (step 9, r9c)
 from decompiler import whole_copies  # noqa: E402  (step 9, r9c)
 from decompiler import task_places  # noqa: E402  (step 9, r9d)
+from decompiler import low_bytes  # noqa: E402  (step 9, r9e)
 from decompiler import offset_params  # noqa: E402  (step 9, r9c)
 from decompiler import link_temps  # noqa: E402
 from decompiler import list_cursors  # noqa: E402
@@ -314,6 +318,30 @@ def declared_unread(program):
             raise SystemExit(f"symbols.txt: an unread register of {function_name}, which is no function")
         found.setdefault(entry, set()).add(register)
     return found
+
+
+def dropped_high_halves(program):
+    """The registers whose high half functions shift out before it meets anything (memory.DROPPED_HIGH_HALVES):
+    {entry: {RN}}."""
+    entries = {program.names[entry]: entry for entry in program.names}
+    found = {}
+    for function_name, registers in memory.DROPPED_HIGH_HALVES.items():
+        if function_name not in entries:
+            raise SystemExit(f"DROPPED_HIGH_HALVES: {function_name} is no function")
+        found[entries[function_name]] = set(registers)
+    return found
+
+
+def check_dropped_high_halves(program, flow, found):
+    """Each high half memory.DROPPED_HIGH_HALVES names is one the function reads, and it takes more of the register."""
+    for entry, registers in dropped_high_halves(program).items():
+        for register in sorted(registers):
+            found_live, _ = flow.liveness(entry, exit_live=frozenset())
+            if ("r", register, 2) not in found_live[flow.functions[entry].entry]:
+                raise SystemExit(f"DROPPED_HIGH_HALVES: {program.names[entry]} reads no high half of R{register}")
+            if ("r", register) not in found[entry].params:
+                raise SystemExit(f"DROPPED_HIGH_HALVES: {program.names[entry]} takes nothing else of R{register}: "
+                                 "an unread line says that")
 
 
 def analyse(program, built):
@@ -703,6 +731,9 @@ def analyse_after_stack(program, built):
     # (from the start: what a caller would hand them there is not live at its calls)
     for entry, registers in signatures.UNREAD.items():
         flow.zeroed[entry] = {("r", register) for register in registers}
+    dropped = dropped_high_halves(program)    # (memory.DROPPED_HIGH_HALVES, step 9 t9c)
+    for entry, registers in dropped.items():
+        flow.dropped[entry] = {("r", register, 2) for register in registers}
     flow.solve()
     while True:
         removed = sum(len(preserved.analyse(function, flow.call_writes, context=signatures.CONTEXT))
@@ -2225,7 +2256,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     elif memory.SCRATCH_LOW_PARTS:
         raise SystemExit("SCRATCH_LOW_PARTS: the scratch context registers' masks are not proved "
                          "(SCRATCH_MASKS_PROVED)")
+    low_bytes.run(built, flow)    # (memory.STATE_LOW_BYTES, step 9 r9e: before anything is taken out)
     found = signatures.compute(flow)
+    check_dropped_high_halves(program, flow, found)
     stage("signatures")
     if memory.SCRATCH_OWN_WEBS:
         # (once the signatures are made: in the data flow's summaries the functions write none of the locals)
@@ -2236,6 +2269,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit("SCRATCH_UNTESTED_WALKS: no link a walk of slots reads into a scratch context register "
                              "moved to a local")
     names = c_names(program, built)
+    if memory.WORD_RECORD_READS:    # (step 9, v9j)
+        word_reads.check_options(function.name for function in built.values())
 
     before = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     # what each function takes by value (as emit.py's by_value): its callers work out what they pass it as
@@ -2279,6 +2314,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if function.name in memory.FOLDED_STEP_PLACES \
                 and expressions.fold_step_places(function, signatures.CONTEXT):
             # (a register moved on from a kept pointer plus a constant: memory.FOLDED_STEP_PLACES)
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
+        if memory.WORD_RECORD_READS and word_reads.run(function):
+            # (a native record's 32-bit value taken apart by other masks: memory.WORD_RECORD_READS, step 9 v9j)
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
         if memory.STATE_BYTE_MEMBERS and state_bytes.merge(function.name, function):
@@ -2455,6 +2494,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     pointers.BYTE_COUNTS = {**memory.ROM_BYTE_COUNTS, **memory.STATE_BYTE_COUNTS}
     for kind, others in sorted(memory.ROM_KIN.items()):
         for other in others:
+            if (kind, other) in word_arrays.kin_pairs() and other in known.arrays and other not in known.rom_structs:
+                continue    # (a record kind's lists an object puts together, records in its host part: step 9, v9j)
             if kind not in memory.ROM_PARAM_KINDS or kind not in known.rom_structs or other in known.rom_structs \
                     or other in known.board_structs or kind not in known.arrays \
                     or known.arrays.get(other) != known.arrays[kind]:
@@ -3031,6 +3072,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit("ROM_ALIASES, ROM_OBJECT_LINKS: the objects' links are the pointers of ROM_FIELDS")
         if memory.STATE_LINK_ARRAYS:
             raise SystemExit("STATE_LINK_ARRAYS: the arrays are kept by ROM_FIELDS' machinery, which has none here")
+        if memory.WORD_RECORD_ARRAYS:    # (step 9, v9j)
+            raise SystemExit("WORD_RECORD_ARRAYS: the arrays are kept by ROM_FIELDS' machinery, which has none here")
         if memory.STATE_OBJECT_SLOTS:
             raise SystemExit("STATE_OBJECT_SLOTS: the slots are kept by ROM_FIELDS' machinery, which has none here")
     if memory.ROM_SPARES and not rom_fields:
@@ -3236,6 +3279,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         pointers.LINK_RECORDS[kind] = members
     board_link_members_taken(emitter)
     nested_records.check_taken(pointers.LINK_RECORDS)
+    if memory.WORD_RECORD_ARRAYS and rom_families:    # (step 9, v9j: once the native records are known)
+        word_arrays.setup(emitter, rom_families)
     emitter.device_fields, emitter.device_tables = {}, set()
     if memory.DEVICE_FIELDS and not (memory.DEVICE_PLACES and memory.DEVICES):
         raise SystemExit("DEVICE_FIELDS: the C keeps a device's place only with DEVICE_PLACES and DEVICES")
@@ -3606,6 +3651,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.DEVICE_PAGE_PLACES and not getattr(emitter, "device_page_places_used", None):
         raise SystemExit("DEVICE_PAGE_PLACES: no place of a device with its low byte replaced is in one page of one "
                          "device")
+    if memory.DEVICE_LINKED_PLACES and not getattr(emitter, "device_linked_places_used", None):    # (step 9, v9j)
+        raise SystemExit("DEVICE_LINKED_PLACES: no place of a device has its low halfword replaced")
     if memory.KEPT_POINTER_COPIES and not getattr(emitter, "pointer_copies_used", None):
         raise SystemExit("KEPT_POINTER_COPIES: no copy of halfwords into values of an array of the board's areas through "
                          "a pointer the C keeps is written as the loop of its values")
@@ -3684,6 +3731,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     board_jumps.check_used()    # (memory.BOARD_JUMP_MEMBERS, step 9 v9f)
     text_cells.check_used()    # (memory.TEXT_CELL_CALLS, step 9 t9)
     field_counts.check_used()    # (memory.BOARD_ARRAY_FIELD_COUNTS, step 9 t9b)
+    handback_returns.check_used(emitter.names)    # (memory.HANDBACK_RETURNS, step 9 t9c)
     if memory.BOARD_RECORD_ADDRESSES and not memory.record_addresses_used:
         raise SystemExit("BOARD_RECORD_ADDRESSES: no member of BOARD_LINK_MEMBERS holds the address of a record of an "
                          "array of the board's areas")
@@ -3952,6 +4000,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             family_fields = sorted(((m, o, c) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1])
             family_fields = link_arrays.host_fields(emitter, family, family_fields)
             family_fields = pair_links.host_fields(emitter, family, family_fields)
+            family_fields = word_arrays.host_fields(emitter, family, family_fields)    # (step 9, v9j)
             union_lines.append("\tstruct")
             union_lines.append("\t{")
             prev_end = 0
@@ -3994,11 +4043,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                     f"{indent}\t{ctype}{member};", f"{indent}}};"]
                 elif (family, member) in link_arrays.arrays(emitter):
                     union_lines += link_arrays.host_lines(emitter, family, member, ctype, indent, rom_fields)
+                elif word_arrays.host_slots(emitter, family, member):    # (step 9, v9j)
+                    union_lines.append(word_arrays.host_line(emitter, family, member, indent))
                 elif pair_links.host_slots(emitter, family, member):    # (step 9, r9c)
                     union_lines.append(f"{indent}{ctype}{member}[0x{pair_links.host_slots(emitter, family, member):X}];")
                 else:
                     union_lines.append(f"{indent}{ctype}{member};")
-                prev_end = slot + (pair_links.host_slots(emitter, family, member)
+                prev_end = slot + (word_arrays.host_slots(emitter, family, member)
+                                   or pair_links.host_slots(emitter, family, member)
                                    or link_arrays.slots(emitter, family, member))
             if shared is not None:
                 union_lines += shared[1]
@@ -4206,6 +4258,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = loop_clears.loop_clears(texts[entry], names[entry], emitter)
         if memory.STATE_LINK_ARRAYS:
             texts[entry] = link_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), set(link_arrays.arrays(emitter)))
+        if memory.WORD_RECORD_ARRAYS:    # (step 9, v9j)
+            texts[entry] = word_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
         if names.get(entry) in row_places.functions():
             texts[entry] = row_places.rewrite(texts[entry], names[entry], emitter)
         if memory.STATE_LOW_LINK_CURSORS:
@@ -4247,6 +4301,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("STATE_COUNT_HEADS: no function " + ", ".join(missing))
     if memory.STATE_LINK_ARRAYS:
         link_arrays.check_used(emitter, texts)
+    if memory.WORD_RECORD_ARRAYS:    # (step 9, v9j)
+        word_arrays.check_used(emitter)
     if memory.STATE_LOW_LINK_ARRAYS:
         low_link_arrays.check_used(emitter, texts)
     if memory.STATE_LOW_LINK_CURSORS:
@@ -4670,6 +4726,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("}")
                 proj_block.append("")
                 proj_block += pair_links.helpers(emitter)    # (step 9, r9c)
+                proj_block += word_arrays.helpers(emitter)    # (step 9, v9j)
                 proj_block.append("/* the family of an object's handler (OBJECT_FAMILY_NONE for a number that is no function's) */")
                 proj_block.append("static unsigned object_family(const struct object *object)")
                 proj_block.append("{")
@@ -4711,6 +4768,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             continue
                         proj_block.append(f"\t\tobject->{family}.{member} = rom_address(host->{family}.{member}, {bias}u);")
                     proj_block += link_arrays.projected(emitter, family)
+                    proj_block += word_arrays.projected(emitter, family)    # (step 9, v9j)
                     proj_block += pair_links.projected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
@@ -4732,6 +4790,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                             ((m, o, c, b) for f, m, o, c, b in rom_fields if f == family), key=lambda x: x[1]):
                         proj_block += unprojected(family, member, offset, bias, "\t\t")
                     proj_block += link_arrays.unprojected(emitter, family)
+                    proj_block += word_arrays.unprojected(emitter, family)    # (step 9, v9j)
                     proj_block += pair_links.unprojected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
@@ -4808,6 +4867,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         lines = unprojected(family, member, offset, bias, "\t\t\t")
                         proj_block += lines if len(lines) == 1 else ["\t\t{", *lines, "\t\t}"]
                     proj_block += link_arrays.synced(emitter, family)
+                    proj_block += word_arrays.synced(emitter, family)    # (step 9, v9j)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")

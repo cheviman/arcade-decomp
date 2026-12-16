@@ -605,6 +605,9 @@ class Places:
         paged = self.paged_place(node) if memory.DEVICE_PAGE_PLACES else None
         if paged is not None:
             return paged
+        linked = self.linked_place(node) if memory.DEVICE_LINKED_PLACES else None
+        if linked is not None:
+            return linked
         # (LINKED, IN_PAGE: as the C writes them, over the place)
         return self.writer.printer.any(node).text
 
@@ -630,6 +633,19 @@ class Places:
                 number = self.number(low)
                 return f"DEVICE_PLACE({device}, {cprint.literal(page, 32)} | {number})" if page else \
                     f"DEVICE_PLACE({device}, {self.writer.printer.any(low).text})"
+        return None
+
+    def linked_place(self, node):
+        """memory.DEVICE_LINKED_PLACES: C for a place with its low halfword replaced, (kept & 0xFFFF0000) | offset,
+        offset a number of 16 bits: PLACE_AT(kept, offset), the same number; None for any other."""
+        if not (isinstance(node, ir.Op) and node.name == "or" and len(node.args) == 2):
+            return None
+        for kept, offset in (node.args, node.args[::-1]):
+            kept = unwrap(kept)
+            if isinstance(kept, ir.Op) and kept.name == "and" and kept.args[1] == ir.Const(0xFFFF0000, 32) \
+                    and cprint.fits16(offset) and not self.carries(offset, self.places):
+                self.writer.emitter.device_linked_places_used = True
+                return f"PLACE_AT({self.inner(kept.args[0])}, {self.writer.printer.any(offset).text})"
         return None
 
     def pages(self, node, seen=frozenset()):

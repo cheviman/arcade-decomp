@@ -56,6 +56,8 @@ from . import pointers
 from . import record_links
 from . import block_calls
 from . import draw_branches
+from . import word_reads    # (step 9, v9j)
+from . import word_arrays    # (step 9, v9j)
 from . import draw_calls
 from . import text_sprites
 from . import board_jumps
@@ -63,6 +65,7 @@ from . import draw_handed
 from . import split_params
 from . import text_cells
 from . import field_counts
+from . import handback_returns
 from . import rom_copies
 from . import signatures
 from . import state_arrays
@@ -855,6 +858,9 @@ class Printer(cprint.Printer):
         drawn = draw_branches.printed(self.writer, node) if memory.DRAW_CALLS else None
         if drawn is not None:
             return cprint.Value(drawn, cprint.PRIMARY, True, "int")    # (the image record's member: DRAW_CALLS)
+        top = word_reads.printed(self.writer, node) if memory.WORD_RECORD_READS else None
+        if top is not None:
+            return cprint.Value(top, cprint.PRIMARY, True, "int")    # (the byte on top: WORD_RECORD_READS, step 9 v9j)
         if isinstance(node, ir.Const):
             marked = self.writer.marked_name(node)
             if marked is not None:
@@ -1604,7 +1610,7 @@ class FunctionWriter:
                 for address in addresses:
                     for node in ir.walk(address):
                         if isinstance(node, ir.Reg):
-                            names.add(self.register_read(node)[0])
+                            names.add(word_reads.base_name(self, node) or self.register_read(node)[0])
                 for address in others:
                     base = address.args if isinstance(address, ir.Op) and address.name == "add" else (address,)
                     for node in base:
@@ -4345,13 +4351,18 @@ class FunctionWriter:
             for block in self.function.blocks.values():
                 if isinstance(block.end, ir.Return):
                     self.current = block.end
-                    found.add(kinds.get(self.register_value(self.returned[1])))
+                    kind = kinds.get(self.register_value(self.returned[1]))
+                    if kind is None and memory.HANDBACK_RETURNS:    # (a handback line's pointer returned, step 9 t9c)
+                        kind = handback_returns.kind(self, self.returned[1], self.register_value(self.returned[1]))
+                    found.add(kind)
                     if memory.STATE_ENTRY_OFFSETS and memory.STATE_WALK_RECORDS and self.walk_offset(self.returned[1]):
                         found.add(None)    # (a place inside a record: no pointer to one)
                 elif isinstance(block.end, ir.TailCall):
                     # (what another function hands back: its own type; a handback line's pointer, of its kind)
                     self.current = block.end
                     handed = self.handed_struct(block.end, self.returned[1])
+                    if handed is None and memory.HANDBACK_RETURNS:    # (one the callee leaves alone, step 9 t9c)
+                        handed = handback_returns.passed(self, block.end, self.returned[1])
                     found.add(handed if handed in memory.array_kinds() else None)
             self.current = writing
             if len(found) == 1:
@@ -4693,6 +4704,8 @@ class FunctionWriter:
         if not (isinstance(node, ir.Op) and node.name == "and" and node.args[1] == ir.Const(0xFFFFFF, 32)):
             return None
         found = self.word_kept(node.args[0])
+        if found is None and memory.WORD_RECORD_READS:
+            found = word_reads.loaded(self, node.args[0])    # (the value read where it is taken apart: step 9 v9j)
         if found is None:
             return None
         link, kind, _top = self.word_members(found[1])
@@ -8492,6 +8505,9 @@ class FunctionWriter:
             celled = text_cells.store(self, statement) if memory.TEXT_CELL_CALLS else None
             if celled is not None:
                 return celled    # (a text cell's value as the layer's call: memory.TEXT_CELL_CALLS)
+            entry = word_arrays.store(self, statement) if memory.WORD_RECORD_ARRAYS else None
+            if entry is not None:
+                return entry    # (an entry of an object's list of records: memory.WORD_RECORD_ARRAYS, step 9 v9j)
             value = statement.value
             field = self.fields.get(id(statement))
             if self.half_bus(id(statement)):

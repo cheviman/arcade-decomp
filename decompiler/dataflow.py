@@ -454,6 +454,8 @@ class Program:
         self.slot_targets = self.code_pointer_slots()
         # inputs that start at 0 in C (signatures.py): not read from the caller, so not live at its calls
         self.zeroed = {}
+        # entry -> the parts of registers it takes in but drops unread (memory.DROPPED_HIGH_HALVES): no input of it
+        self.dropped = {}
         # live where each function ends: what it hands back to its callers (solve)
         self.exit_live = {}
         # what each function was last gone through with, so that it is gone through again only where its
@@ -898,8 +900,9 @@ class Program:
         zeroed = self.zeroed.get(entry, ())
         # a register the function saves and puts back is a variable of its own in C: the caller's stays
         kept = {variable for variable in TRACKED if variable[0] == "r" and variable[1] in getattr(function, "preserved", ())}
+        dropped = self.dropped.get(entry, ())
         summary.reads = {variable for variable in live_in[function.entry] if variable[0] in ("r", "f")
-                         and (variable[0], variable[1]) not in zeroed}
+                         and (variable[0], variable[1]) not in zeroed and variable not in dropped}
         summary.writes = {variable for written in writes.values() for variable in written
                           if variable[0] in ("r", "f")} - kept
         summary.always = (set.intersection(*exits) & TRACKED if exits else set(TRACKED)) - kept
@@ -908,7 +911,7 @@ class Program:
         def entry_reads(exit_live):
             found, _ = self.liveness(entry, exit_live=exit_live)
             return {variable for variable in found[function.entry] if variable[0] in ("r", "f")
-                    and (variable[0], variable[1]) not in zeroed}
+                    and (variable[0], variable[1]) not in zeroed and variable not in dropped}
         handed = self.exit_live.get(entry, frozenset())
         summary.base = entry_reads(frozenset()) if handed else set(summary.reads)
         if summary.base != summary.reads:
@@ -1141,7 +1144,7 @@ class Program:
             exit_live = base | frozenset(v for v in self.exit_live.get(entry, ()) if (v[0], v[1]) == key)
             found, _ = self.liveness(entry, exit_live=exit_live)
             yield key, {variable for variable in found[start] if variable[0] in ("r", "f")
-                        and (variable[0], variable[1]) not in zeroed}
+                        and (variable[0], variable[1]) not in zeroed and variable not in self.dropped.get(entry, ())}
 
     def context_round_on_threads(self, pool):
         """A round of context_passes with its functions on threads (Sweep): each sees the passes of the
@@ -1215,7 +1218,7 @@ class Program:
                 for variable in wanted[entry]:
                     found, _ = self.liveness(entry, exit_live=frozenset((variable,)))
                     reads = {read for read in found[self.functions[entry].entry] if read[0] in ("r", "f")
-                             and (read[0], read[1]) not in zeroed}
+                             and (read[0], read[1]) not in zeroed and read not in self.dropped.get(entry, ())}
                     before = self.part_passes.get((entry, variable))
                     if before is None:
                         before = self.summaries[entry].passes[variable[0], variable[1]]

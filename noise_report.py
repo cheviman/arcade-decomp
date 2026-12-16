@@ -4,7 +4,7 @@ Description: counts what is left of the CPU and of the decompiler in the C (src/
              with the counts last saved
 Version:     0.1.0
 Created:     17-10-2026
-Modified:    05-12-2026
+Modified:    16-12-2026
 Author:      Sebastian Toyos
 
 Every kind of leftover the C can still have, counted in one pass over the generated C, so a round of work
@@ -67,6 +67,14 @@ SOUND_BUS_ROUTINES = getattr(game_profile, "SOUND_BUS_ROUTINES", {})
 # calls that works out an address no record has): the MODEL kinds leave its body out while nothing in the game's C calls
 # it; refused where something calls it, or it is in no file of src, or its body has nothing of the model
 UNUSED_MODEL_ROUTINES = getattr(game_profile, "UNUSED_MODEL_ROUTINES", {})
+# (step 9, v9j) function of the game's C -> (field, value, records, why): a function that only case 'value' of a switch
+# on an object's 'field' calls (draw_object's case 1: draw_object_entry) where the game's C never puts that value into the
+# field: each store there a constant other than it, or the field of a record of the program's data of 'records', whose
+# values the profile's census gives (the profile's word, as ROM_BYTE_COUNTS' "data"). The MODEL kinds leave its body
+# out, as UNUSED_MODEL_ROUTINES'; refused where something else names it, where the case or the switch is another's,
+# where a store puts the value there, changes the field in place or gives it anything else, or where its body has
+# nothing of the model
+UNREACHED_CASE_ROUTINES = getattr(game_profile, "UNREACHED_CASE_ROUTINES", {})
 # partial_writes' definition: off, the partial writes of a variable ((x & ~0xFFFFu) | ...); on, a register's two
 # halves kept as one value too (HALVES)
 PARTIAL_WRITE_HALVES = getattr(game_profile, "PARTIAL_WRITE_HALVES", False)
@@ -413,7 +421,7 @@ def memory_model(source):
     }
     patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
     numbers = re.compile(r"\b0x([0-9A-F]+)u\b")
-    unused = unused_model_routines(source, patterns)
+    unused = unused_model_routines(source, patterns) | unreached_case_routines(source, patterns)
     for path in sorted(source.rglob("*.c")):
         if "sound" in path.relative_to(source).parts or is_apart(path, source):
             continue
@@ -474,6 +482,78 @@ def unused_model_routines(source, patterns):
         if not any(pattern.search(line) for line in bodies[name] for pattern in patterns.values()):
             sys.exit(f"UNUSED_MODEL_ROUTINES: {name} has nothing of the memory model")
     return frozenset(UNUSED_MODEL_ROUTINES)
+
+
+def unreached_case_routines(source, patterns):
+    """UNREACHED_CASE_ROUTINES, checked: each a function of the game's C (src, not src/sound) that the game's C names
+    once, in case 'value' of a switch on 'field', where every store into the field is a constant other than 'value'
+    or the field of a record of 'records', and whose body has something of the memory model's 'patterns'; exits with
+    what is wrong otherwise."""
+    if not UNREACHED_CASE_ROUTINES:
+        return frozenset()
+    names = UNREACHED_CASE_ROUTINES
+    bodies, places, stores = {}, {name: [] for name in names}, {}
+    fields = sorted({entry[0] for entry in names.values()})
+    for path in sorted(source.rglob("*.c")):
+        if "sound" in path.relative_to(source).parts or is_apart(path, source):
+            continue
+        text = re.sub(r"/\*.*?\*/", lambda found: re.sub(r"[^\n]", " ", found.group(0)),
+                      path.read_text(encoding="ascii", errors="replace"), flags=re.S)    # (the lines kept)
+        lines = text.splitlines()
+        rest, found = without_routines(lines, names)
+        bodies.update(found)
+        for name in names:
+            named = re.compile(rf"\b{name}\b")
+            places[name] += [(path.name, index, rest) for index, line in enumerate(rest)
+                             if named.search(line) and not FUNCTION.match(line)]
+        for field in fields:
+            assigned = re.compile(rf"(?:->|\.){field}\b\s*([-+*/|&^]?)=(?!=)\s*(.*?);")
+            stepped = re.compile(rf"(?:->|\.){field}\s*(?:\+\+|--)|(?:\+\+|--)\s*\w+(?:->|\.){field}\b")
+            for index, line in enumerate(lines):
+                where = f"{path.name}:{index + 1}"
+                if (store := assigned.search(line)) is not None:
+                    stores.setdefault(field, []).append((where, store.group(1), store.group(2), lines))
+                elif stepped.search(line):
+                    stores.setdefault(field, []).append((where, "++", "", lines))
+    for name in sorted(names):
+        field, value, records, _why = names[name]
+        if name not in bodies:
+            sys.exit(f"UNREACHED_CASE_ROUTINES: {name} is no function of the game's C")
+        if len(places[name]) != 1:
+            files = ", ".join(sorted({file for file, _index, _lines in places[name]}))
+            sys.exit(f"UNREACHED_CASE_ROUTINES: {name} is named {len(places[name])} times ({files}), not once")
+        file, index, lines = places[name][0]
+        case, subject = None, None
+        for line in reversed(lines[:index]):    # (the nearest case label above it, then the switch it is of)
+            if case is None:
+                label = re.match(r"^\s*(?:case (\w+)|default):", line)
+                if label:
+                    case = label.group(1) or "default"
+            elif (switch := re.match(r"^\s*switch \((.*)\)$", line)) is not None:
+                subject = switch.group(1)
+                break
+        if case is None or subject is None or not re.fullmatch(r"(?:0x[0-9A-Fa-f]+|\d+)[uU]?", case) \
+                or int(case.rstrip("uU"), 0) != value or not re.search(rf"\b{field}\b", subject):
+            sys.exit(f"UNREACHED_CASE_ROUTINES: {name} is named outside case {value} of a switch on {field} "
+                     f"({file}:{index + 1})")
+        kinds = "|".join(map(re.escape, records))
+        for where, operator, stored, file_lines in stores.get(field, ()):
+            if operator:
+                sys.exit(f"UNREACHED_CASE_ROUTINES: {field} is changed in place ({where})")
+            if re.fullmatch(r"(?:0x[0-9A-Fa-f]+|\d+)[uU]?", stored):
+                if int(stored.rstrip("uU"), 0) == value:
+                    sys.exit(f"UNREACHED_CASE_ROUTINES: the C stores {value} into {field} ({where})")
+                continue
+            member = re.fullmatch(rf"(\w+)->{field}", stored)
+            declared = member is not None and records and any(
+                re.match(rf"^\s*(?:const )?struct (?:{kinds}) \*", line)
+                and re.search(rf"(?:^|[ ,])\*{member.group(1)}\b", line) for line in file_lines)
+            if not declared:
+                sys.exit(f"UNREACHED_CASE_ROUTINES: {field} gets a value that is no constant nor a member of a record "
+                         f"of {', '.join(records)} ({where}: {stored})")
+        if not any(pattern.search(line) for line in bodies[name] for pattern in patterns.values()):
+            sys.exit(f"UNREACHED_CASE_ROUTINES: {name} has nothing of the memory model")
+    return frozenset(names)
 
 
 def sound_bus_routines(source, bus):
@@ -596,7 +676,7 @@ def model_measure(source, patterns):
     free_functions = functions = free_lines = lines = 0
     start, end = memory.WORK_RAM
     numbers = re.compile(r"\b0x([0-9A-F]+)u\b")
-    unused, left_out = frozenset(UNUSED_MODEL_ROUTINES), False
+    unused, left_out = frozenset(UNUSED_MODEL_ROUTINES) | frozenset(UNREACHED_CASE_ROUTINES), False
     for path in sorted(source.rglob("*.c")):
         if "sound" in path.relative_to(source).parts or is_apart(path, source):
             continue
@@ -607,7 +687,7 @@ def model_measure(source, patterns):
                 continue
             if FUNCTION.match(line) and index + 1 < len(text) and text[index + 1] == "{":
                 inside, touched = True, False
-                left_out = FUNCTION.match(line).group(1) in unused    # (UNUSED_MODEL_ROUTINES': the original's own)
+                left_out = FUNCTION.match(line).group(1) in unused    # (UNUSED_MODEL_ROUTINES', UNREACHED_CASE_ROUTINES')
                 continue
             if not inside:
                 continue
