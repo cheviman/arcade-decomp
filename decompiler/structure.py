@@ -2288,15 +2288,23 @@ def bare_exit(node, ends):
     return None
 
 
+NEST_LIMIT = 5    # statements nested deeper than this (noise_report.py's nested_depth): such a function also gets the
+                  # guard clauses of a side that leaves (guard_in's 'leaving')
+
+
 def guard_clauses(tree, ends=None):
     """An if with nothing after it but a bare way out, whose side nests GUARD_DEPTH deep or deeper: "if (c) { deep }
     return;" is "if (!c) return; deep" (with an else, the shallow side goes first and leaves: "if (c) { deep } else
-    { b; } return;" is "if (!c) { b; return; } deep"). 'ends' as for share_tails (no 'ends': no returns)."""
-    guard_in(tree, [], ends)
+    { b; } return;" is "if (!c) { b; return; } deep"). In a function that nests deeper than NEST_LIMIT, also an if
+    whose side leaves and nests GUARD_DEPTH deep or deeper, with a shallower rest after it that leaves too or goes
+    on into a bare way out: "if (c) { deep; leave; } rest; return;" is "if (!c) { rest; return; } deep; leave;".
+    The same tests, in the same order: only which side is written first changes. 'ends' as for share_tails (no
+    'ends': no returns)."""
+    guard_in(tree, [], ends, depth(tree) > NEST_LIMIT)
     return tree
 
 
-def guard_in(nodes, after, ends):
+def guard_in(nodes, after, ends, leaving=False):
     if any(isinstance(node, (Label, Goto)) for node in nodes):
         return
     index = 0
@@ -2312,8 +2320,19 @@ def guard_in(nodes, after, ends):
                 nodes[index:index + 1] = [If(negate(condition), shallow + [leave], source=node.source)] + deep
                 index += 1
                 continue    # (the deep side's nodes are this list's now)
+        if leaving and isinstance(node, If) and not node.otherwise and ends_flow(node.then):
+            rest = nodes[index + 1:]
+            if ends_flow(rest):
+                shallow = rest
+            else:
+                way = bare_exit(after[0], ends) if after else None
+                shallow = rest + [way] if way is not None else None
+            if shallow is not None and depth(node.then) >= GUARD_DEPTH and depth(node.then) > depth(rest) \
+                    and not any(isinstance(inner, (Label, Goto)) for inner in walk_nodes(rest)):
+                nodes[index:] = [If(negate(node.condition), shallow, source=node.source)] + node.then
+                continue    # (the new if is looked at again, for what it holds; the deep side's nodes are this list's)
         for inner, onward in inner_lists(node, path):
-            guard_in(inner, onward, ends)
+            guard_in(inner, onward, ends, leaving)
         index += 1
 
 

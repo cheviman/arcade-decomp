@@ -8159,6 +8159,9 @@ class FunctionWriter:
         if loop.kind != "forever" or len(body) < 2:
             return None
         code, test = body[0], body[1]
+        while isinstance(test, structure.Code) and not test.statements and len(body) > 2:
+            body = [code] + body[2:]    # (a block with nothing in it between the call and its test)
+            test = body[1]
         if not isinstance(code, structure.Code) or id(code) not in self.tested_blocks or self.written_statements(code):
             return None
         if not isinstance(test, structure.If) or test.otherwise or len(test.then) != 1 \
