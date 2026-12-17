@@ -68,6 +68,7 @@ from decompiler import draw_calls  # noqa: E402
 from decompiler import text_cells  # noqa: E402
 from decompiler import field_counts  # noqa: E402
 from decompiler import handback_returns  # noqa: E402
+from decompiler import cell_params  # noqa: E402
 from decompiler import text_sprites  # noqa: E402
 from decompiler import board_jumps  # noqa: E402
 from decompiler import counted_places  # noqa: E402
@@ -92,6 +93,10 @@ from decompiler import pair_links  # noqa: E402  (step 9, r9c)
 from decompiler import whole_copies  # noqa: E402  (step 9, r9c)
 from decompiler import task_places  # noqa: E402  (step 9, r9d)
 from decompiler import low_bytes  # noqa: E402  (step 9, r9e)
+from decompiler import queue_kinds  # noqa: E402  (step 9, v9k)
+from decompiler import native_halves  # noqa: E402  (step 9, v9k)
+from decompiler import host_records  # noqa: E402  (step 9, v9k)
+from decompiler import dead_parts  # noqa: E402  (step 9, r9f)
 from decompiler import offset_params  # noqa: E402  (step 9, r9c)
 from decompiler import link_temps  # noqa: E402
 from decompiler import list_cursors  # noqa: E402
@@ -544,7 +549,8 @@ def queue_functions(struct, member, ctype, flags, its_places, layouts):
     word = f"{struct}_word({{}})" if pasts else f"{{}}->{member}"
     lines += [f"/* a struct {struct}'s host part from its bytes */",
               f"static void {struct}_unproject(const struct {struct} *record, struct {struct}_host *host)", "{",
-              f"\tconst uint32_t word = record->{member};", "", f"\thost->{member} = queue_link({link});"]
+              f"\tconst uint32_t word = record->{member};", "",
+              f"\thost->{member} = {queue_kinds.link_text(struct, member, link, bits, f'queue_link({link})')};"]
     lines += [f"\thost->{number} = word & 0x{bits:X}u;"] if bits else []
     lines += ["}", "",
               f"/* the host part of a struct {struct} (host_of): of the state's arrays, in struct {memory.HOST}, by its place; of",
@@ -555,14 +561,16 @@ def queue_functions(struct, member, ctype, flags, its_places, layouts):
         host = f"{memory.HOST}->{text.partition('->')[2].replace('.', '_')}"
         lines += [f"\tif ({struct} >= {text} && {struct} < {text} + 0x{count:X})",
                   f"\t\treturn &{host}[{struct} - {text}];"]
-    lines += [f"\tword = {word.format(struct)};", f"\telsewhere.{member} = rom_pointer({link});"]
+    lines += [f"\tword = {word.format(struct)};",
+              f"\telsewhere.{member} = {queue_kinds.link_text(struct, member, link, bits, f'rom_pointer({link})')};"]
     lines += [f"\telsewhere.{number} = word & 0x{bits:X}u;"] if bits else []
     lines += ["\treturn &elsewhere;", "}", "",
               f"/* a link" + (" and its other bits" if bits else "") + f" into a struct {struct}, its host part and its bytes:",
               "   the address the original holds there" + (", with those bits */" if bits else " */"),
               f"void host_set_{struct}(struct {struct} *{struct}, {ctype}link" + (", uint32_t bits)" if bits else ")"), "{",
               f"\tstruct {struct}_host *host;", ""]
-    value = "address_of(link) | bits" if bits else "address_of(link)"
+    value = queue_kinds.address_text(struct, member, host_records.RECORDS)    # (step 9, v9k)
+    value = f"{value} | bits" if bits else value
     lines += [f"\t{struct}_set_word({struct}, {value});" if pasts else f"\t{struct}->{member} = {value};",
               f"\thost = {struct}_host({struct});", f"\thost->{member} = link;"]
     lines += [f"\thost->{number} = bits;"] if bits else []
@@ -1584,7 +1592,7 @@ def spare_lines(rom_fields):
             continue    # (each slot once, by the first family's name for it)
         done.add(offset)
         lines += [f"\tif (host->{family}.{member} != NULL)", f"\t\tobject->{family}.{member} = linked.{family}.{member};"]
-    return lines + ["}", ""]
+    return host_records.spare(lines + ["}", ""])    # (step 9, v9k)
 
 
 def state_signatures(emitter, writers, hints):
@@ -2257,6 +2265,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("SCRATCH_LOW_PARTS: the scratch context registers' masks are not proved "
                          "(SCRATCH_MASKS_PROVED)")
     low_bytes.run(built, flow)    # (memory.STATE_LOW_BYTES, step 9 r9e: before anything is taken out)
+    dead_parts.run(built, flow)    # (memory.DEAD_WRITTEN_PARTS, step 9 r9f: found here, taken out where cleaned)
     found = signatures.compute(flow)
     check_dropped_high_halves(program, flow, found)
     stage("signatures")
@@ -2294,6 +2303,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                               if spot != "entry" and value.startswith("r")}
     counts = counted_places.places(disassemble.load_names(SYMBOLS).fields) if memory.STATE_COUNTS else {}
     for entry, function in built.items():
+        dead_parts.drop(function)    # (memory.DEAD_WRITTEN_PARTS, step 9 r9f)
         expressions.drop_repacks(function, flow)
         after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
         expressions.tidy(function, flow, after, whole)
@@ -2432,7 +2442,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for kind, others in sorted(memory.ROM_ANY.items()):
         if kind not in known.rom_structs or kind in known.arrays or kind in memory.ROM_LINK_RECORDS \
                 or any(struct == kind for struct, _offset in known.fields) \
-                or any(other not in known.rom_structs or other in memory.ROM_LINK_RECORDS for other in others):
+                or any(other not in known.rom_structs
+                       or other in memory.ROM_LINK_RECORDS and not queue_kinds.native(kind, other)    # (step 9, v9k)
+                       for other in others):
             raise SystemExit(f"ROM_ANY: {kind} is no structure of the program ROM's with no fields, or one of "
                              f"{', '.join(others)} none read in place")
         pointers.ANY_KINDS[kind] = tuple(others)
@@ -2750,6 +2762,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     draw_calls.check_options()    # (memory.DRAW_CALLS, step 9 v9d)
     board_jumps.check_options()    # (memory.BOARD_JUMP_MEMBERS, step 9 v9f)
     text_cells.check_options()    # (memory.TEXT_CELL_CALLS, step 9 t9)
+    cell_params.check_options()    # (memory.CELL_PARAMETERS, step 9 t9d)
     task_places.check_options()    # (memory.LEVEL_STACK_LOADS, TASK_START_PLACES, step 9 r9d)
     if memory.BOARD_RECORD_ADDRESSES and not (memory.BOARD_LINK_ADDRESSES and memory.board_record_arrays()):
         raise SystemExit("BOARD_RECORD_ADDRESSES: needs BOARD_LINK_ADDRESSES and an array of BOARD_RECORD_ARRAYS")
@@ -3008,6 +3021,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             if not bits or bits & 0xFFFFFF:
                 raise SystemExit(f"ROM_FLAGS: {entry}: {bits:X} are no bits above a link's")
             emitter.rom_flags[(struct, member)] = (number, bits)
+        queue_kinds.setup(emitter.layouts)    # (step 9, v9k: memory.QUEUE_FLAG_KINDS)
         if memory.ROM_QUEUES_PAST - memory.ROM_QUEUES:
             raise SystemExit(f"ROM_QUEUES_PAST: {', '.join(sorted(memory.ROM_QUEUES_PAST - memory.ROM_QUEUES))}: not in "
                              "ROM_QUEUES")
@@ -3279,8 +3293,11 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         pointers.LINK_RECORDS[kind] = members
     board_link_members_taken(emitter)
     nested_records.check_taken(pointers.LINK_RECORDS)
+    native_halves.check(emitter.layouts)    # (step 9, v9k: memory.NATIVE_HALF_READS)
     if memory.WORD_RECORD_ARRAYS and rom_families:    # (step 9, v9j: once the native records are known)
         word_arrays.setup(emitter, rom_families)
+    if memory.HOST_RECORD_LISTS:    # (step 9, v9k)
+        host_records.setup(emitter, rom_families)
     emitter.device_fields, emitter.device_tables = {}, set()
     if memory.DEVICE_FIELDS and not (memory.DEVICE_PLACES and memory.DEVICES):
         raise SystemExit("DEVICE_FIELDS: the C keeps a device's place only with DEVICE_PLACES and DEVICES")
@@ -3651,6 +3668,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if memory.DEVICE_PAGE_PLACES and not getattr(emitter, "device_page_places_used", None):
         raise SystemExit("DEVICE_PAGE_PLACES: no place of a device with its low byte replaced is in one page of one "
                          "device")
+    native_halves.check_used()    # (step 9, v9k)
     if memory.DEVICE_LINKED_PLACES and not getattr(emitter, "device_linked_places_used", None):    # (step 9, v9j)
         raise SystemExit("DEVICE_LINKED_PLACES: no place of a device has its low halfword replaced")
     if memory.KEPT_POINTER_COPIES and not getattr(emitter, "pointer_copies_used", None):
@@ -3732,6 +3750,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     text_cells.check_used()    # (memory.TEXT_CELL_CALLS, step 9 t9)
     field_counts.check_used()    # (memory.BOARD_ARRAY_FIELD_COUNTS, step 9 t9b)
     handback_returns.check_used(emitter.names)    # (memory.HANDBACK_RETURNS, step 9 t9c)
+    cell_params.check_used()    # (memory.CELL_PARAMETERS, step 9 t9d)
     if memory.BOARD_RECORD_ADDRESSES and not memory.record_addresses_used:
         raise SystemExit("BOARD_RECORD_ADDRESSES: no member of BOARD_LINK_MEMBERS holds the address of a record of an "
                          "array of the board's areas")
@@ -4001,6 +4020,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             family_fields = link_arrays.host_fields(emitter, family, family_fields)
             family_fields = pair_links.host_fields(emitter, family, family_fields)
             family_fields = word_arrays.host_fields(emitter, family, family_fields)    # (step 9, v9j)
+            family_fields = host_records.host_fields(family, family_fields)    # (step 9, v9k)
             union_lines.append("\tstruct")
             union_lines.append("\t{")
             prev_end = 0
@@ -4045,11 +4065,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     union_lines += link_arrays.host_lines(emitter, family, member, ctype, indent, rom_fields)
                 elif word_arrays.host_slots(emitter, family, member):    # (step 9, v9j)
                     union_lines.append(word_arrays.host_line(emitter, family, member, indent))
+                elif host_records.host_slots(family, member):    # (step 9, v9k)
+                    union_lines.append(host_records.host_line(family, indent))
                 elif pair_links.host_slots(emitter, family, member):    # (step 9, r9c)
                     union_lines.append(f"{indent}{ctype}{member}[0x{pair_links.host_slots(emitter, family, member):X}];")
                 else:
                     union_lines.append(f"{indent}{ctype}{member};")
                 prev_end = slot + (word_arrays.host_slots(emitter, family, member)
+                                   or host_records.host_slots(family, member)
                                    or pair_links.host_slots(emitter, family, member)
                                    or link_arrays.slots(emitter, family, member))
             if shared is not None:
@@ -4260,6 +4283,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = link_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), set(link_arrays.arrays(emitter)))
         if memory.WORD_RECORD_ARRAYS:    # (step 9, v9j)
             texts[entry] = word_arrays.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
+        if memory.HOST_RECORD_LISTS:    # (step 9, v9k)
+            texts[entry] = host_records.rewrite(texts[entry], names.get(entry, hex(entry)), emitter)
         if names.get(entry) in row_places.functions():
             texts[entry] = row_places.rewrite(texts[entry], names[entry], emitter)
         if memory.STATE_LOW_LINK_CURSORS:
@@ -4303,6 +4328,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         link_arrays.check_used(emitter, texts)
     if memory.WORD_RECORD_ARRAYS:    # (step 9, v9j)
         word_arrays.check_used(emitter)
+    if memory.HOST_RECORD_LISTS:    # (step 9, v9k)
+        host_records.check_used()
     if memory.STATE_LOW_LINK_ARRAYS:
         low_link_arrays.check_used(emitter, texts)
     if memory.STATE_LOW_LINK_CURSORS:
@@ -4769,6 +4796,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         proj_block.append(f"\t\tobject->{family}.{member} = rom_address(host->{family}.{member}, {bias}u);")
                     proj_block += link_arrays.projected(emitter, family)
                     proj_block += word_arrays.projected(emitter, family)    # (step 9, v9j)
+                    proj_block += host_records.projected(family)    # (step 9, v9k)
                     proj_block += pair_links.projected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
@@ -4791,6 +4819,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         proj_block += unprojected(family, member, offset, bias, "\t\t")
                     proj_block += link_arrays.unprojected(emitter, family)
                     proj_block += word_arrays.unprojected(emitter, family)    # (step 9, v9j)
+                    proj_block += host_records.unprojected(family)    # (step 9, v9k)
                     proj_block += pair_links.unprojected(emitter, family)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
@@ -4868,6 +4897,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         proj_block += lines if len(lines) == 1 else ["\t\t{", *lines, "\t\t}"]
                     proj_block += link_arrays.synced(emitter, family)
                     proj_block += word_arrays.synced(emitter, family)    # (step 9, v9j)
+                    proj_block += host_records.synced(family)    # (step 9, v9k)
                     proj_block.append("\t\tbreak;")
                 proj_block.append("\tdefault:")
                 proj_block.append("\t\tbreak;")
@@ -5031,6 +5061,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         "}",
                         "",
                     ]
+                if queue_places:
+                    proj_block += host_records.helpers(object_places)    # (step 9, v9k)
+                    proj_block += queue_kinds.helpers(host_records.queue_lines(object_places))
                 for struct, its_places in sorted(queue_places.items()):
                     member = next(f[1] for f in record_fields if f[0] == struct)
                     ctype = next(f[3] for f in record_fields if f[0] == struct)

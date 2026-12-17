@@ -307,6 +307,25 @@ WORD_RECORD_ARRAYS = {}
 # palette_address, entry->place), a colour block's place in the screen's palette). One the option takes nowhere
 # stops the decompile. Off: LINKED(place, offset)
 DEVICE_LINKED_PLACES = False
+# step 9, v9k: "STRUCT.MEMBER" (a field of ROM_FLAGS) -> the kind, one of ROM_LINK_RECORDS and of ROM_ANY's kinds of
+# the field's structure, its link leads to where all the field's bits are set: ROM_ANY lets that kind be a native
+# record, and the projection's way back from the queue's bytes takes such a link as the native record at the address
+# (queue_kinds.py: OutRunners' palette_upload.colour_record, a palette_block_list with bit 31). Empty: none
+QUEUE_FLAG_KINDS = {}
+# step 9, v9k: "STRUCT.MEMBER": a 16-bit value of a kind of ROM_LINK_RECORDS with another right after it, which the
+# code reads together as one 32-bit value: the read is the two members ORed, as the C read them in place
+# (native_halves.py: OutRunners' palette_block_list.length, with length_high, upload_palette_list). An entry no read
+# takes stops the decompile. Empty: such a read of a native record stops the decompile
+NATIVE_HALF_READS = frozenset()
+# step 9, v9k: "object.FAMILY.FIELD" -> (host member, kind): the family's bytes from FIELD on hold a record of a kind of
+# ROM_LINK_RECORDS with its records after it, and one of those, as the family's fields (one for each member): kept as
+# that record and its entry in the family's host part, struct { struct KIND list; struct ENTRY entry; } MEMBER, the
+# functions' stores into those fields the record's members, the hand-off of its address &host_of(object)->FAMILY.
+# MEMBER.list, the projection writing the original's bytes from it and taking them back, and the queue of uploads
+# (QUEUE_FLAG_KINDS) its address from it and back (host_records.py: OutRunners' palette_fade upload record at 28,
+# start_palette_fade, palette_fade_step). A record no function writes or hands, or a field of it any line reaches
+# otherwise, stops the decompile. Empty: none
+HOST_RECORD_LISTS = {}
 # step 9, t9c: functions that return (their one result) the register a handback line types as a pointer into an array of
 # the board's areas, which they take as their parameter of that kind and move along it: the result is that pointer too
 # (handback_returns.py: OutRunners' test_mode_draw_minutes_seconds, the next line's cell, since its callers read
@@ -319,6 +338,24 @@ HANDBACK_RETURNS = frozenset()
 # nothing down from an earlier call's leftover (signatures.provided_inputs). Refused where the function is no
 # function, does not read that half, or takes nothing else of the register (an "unread" line says that). Empty: none
 DROPPED_HIGH_HALVES = {}
+# step 9, r9f: functions whose partial writes of a register ("R = (R & keep) | rest") that nothing after reads the
+# written part of, while something reads the kept part, go: the register keeps its value (dead_parts.py, needs.py's
+# bits with a shift by a constant and a comparison of the sign exact: OutRunners' entry_traffic_car_drive, the spin
+# chance's "and.b #7F" on the random number's low byte, of which only the sign is read after). Refused where such a
+# function has no such write. Empty: none
+DEAD_WRITTEN_PARTS = frozenset()
+# step 9, t9d: function -> {register: kind} of the parameters through which the callers hand a function of
+# TEXT_CELL_CALLS the colour of the cells it writes as the chip's attribute byte (the colour above the character's ninth
+# bit): "colour", one attribute byte in the register's low byte (OutRunners' test_mode_draw_number: (colour << 8) |
+# '0'), "colours", two in its two low bytes (test_mode_draw_count: the S's in the low one, the digits' in the second,
+# handed on to test_mode_draw_number), "attribute", a register that is no parameter, in which the function makes
+# attribute bytes itself (test_mode_draw_texts: ~code << 8, its colour kept in a variable). The C passes the colour
+# itself: each caller's constant halved, byte by byte, its ninth bit 0; the function writes its cells with the colour
+# apart (the layer's call), a "colours" one where the bytes of a value give it (cell_params.py). Refused where a caller
+# hands anything but such a constant, the function's own parameter of the kind, or a byte of a "colours" parameter,
+# where the constant has the ninth bit set, or where the function reads the parameter otherwise. Empty: the attribute
+# byte as the original passes it
+CELL_PARAMETERS = {}
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}

@@ -83,6 +83,14 @@ PARTIAL_WRITE_HALVES = getattr(game_profile, "PARTIAL_WRITE_HALVES", False)
 # not translated) or that is there only for the comparison with the reference (projection.c). Refused where no file of
 # src is there. Empty: none
 MEASURES_APART = getattr(game_profile, "MEASURES_APART", {})
+# (step 9, r9f) function of the game's C -> (variables, why): where the original builds a value a bit or a byte at a
+# time (a serial line's bits shifted in, a CRC's register with the message under it, a generator's halves), the partial
+# writes of those variables there, in place ((x & ~0xFFu) | ..., and with PARTIAL_WRITE_HALVES a value's halves
+# swapped), are its arithmetic, not a register's leftover: partial_writes leaves them out and counts them apart
+# (built_value_writes), and the clean measure takes their lines as clean. Refused where the function is in no file of
+# the game's C, where a variable listed has no partial write there, or where the function has a partial write of
+# another kind (of a variable not listed, one that puts another value's part in, two variables joined). Empty: none
+BUILT_VALUE_ROUTINES = getattr(game_profile, "BUILT_VALUE_ROUTINES", {})
 BASELINE = ROOT / "tools" / "noise_baseline.txt"
 UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
 
@@ -194,6 +202,9 @@ INFORMATION = {
                           "fields at once, parts changed in place, the memory routines' addresses), per thousand",
     "faithful_lines": "lines of code in those functions with nothing but those, per thousand",
 }
+if BUILT_VALUE_ROUTINES:    # (step 9, r9f)
+    INFORMATION["built_value_writes"] = "partial writes of a value the original builds a bit or a byte at a time " \
+                                        "(game_profile.BUILT_VALUE_ROUTINES), apart from partial_writes"
 # the kinds the original's own doing leaves in the C (see the module's notes), with the registers kept as globals
 FAITHFUL = ("wide_access",)
 
@@ -218,7 +229,9 @@ def apart_places(source):
     return found
 
 
-def count(paths):
+def count(paths, apart=frozenset()):
+    """The counts of KINDS and INFORMATION in 'paths'; the partial writes of the lines of 'apart' ((path, index), from
+    built_value_lines) as built_value_writes."""
     counts = {kind: 0 for kind in list(KINDS) + list(INFORMATION)}
     for path in paths:
         lines = path.read_text(encoding="ascii", errors="replace").splitlines()
@@ -271,9 +284,10 @@ def count(paths):
                         and not (end + 1 < len(lines) and lines[end + 1] == "}"):
                     counts["copy_backs"] += end - index
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
-            counts["partial_writes"] += len(re.findall(r"& ~0xF+u\) \|", line))
+            partial = "built_value_writes" if (path, index) in apart else "partial_writes"    # (step 9, r9f)
+            counts[partial] += len(re.findall(r"& ~0xF+u\) \|", line))
             if PARTIAL_WRITE_HALVES:
-                counts["partial_writes"] += len(HALVES.findall(line))
+                counts[partial] += len(HALVES.findall(line))
             if PARTIAL_WRITE.search(line) and not in_place(line):
                 counts["mixed_partial_writes"] += 1
             counts["board_registers"] += len(re.findall(r"\b(?:io_(?:read|write)\d+|device_address)\(", line))
@@ -308,7 +322,58 @@ def in_place(line):
     return found
 
 
-def clean_measure(paths, extra, registers=None, faithful=False):
+def built_value_lines(sources):
+    """(step 9, r9f) The lines ((path, index) of 'sources') whose partial writes BUILT_VALUE_ROUTINES counts apart,
+    checked: each function listed is a function of the game's C (not src/sound), each variable listed is written in
+    part there, and every partial write there is one of a listed variable in place (in_place), or with
+    PARTIAL_WRITE_HALVES a listed variable's halves swapped. Exits with the reason otherwise."""
+    if not BUILT_VALUE_ROUTINES:
+        return frozenset()
+    apart, written = set(), {name: set() for name in BUILT_VALUE_ROUTINES}
+    found = set()
+    for path in sources:
+        if "sound" in path.parts:
+            continue
+        text = path.read_text(encoding="ascii", errors="replace").splitlines()
+        name = None
+        for index, line in enumerate(text):
+            if line.startswith(("/*", "   ", " *")):
+                continue
+            match = FUNCTION.match(line)
+            if match and index + 1 < len(text) and text[index + 1] == "{":
+                name = match.group(1) if match.group(1) in BUILT_VALUE_ROUTINES else None
+                found |= {name} - {None}
+                continue
+            if line == "}" or name is None:
+                name = None if line == "}" else name
+                continue
+            variables = BUILT_VALUE_ROUTINES[name][0]
+            kinds = [(match.group(1).strip(), "kept") for match in PARTIAL_OCCURRENCE.finditer(line)]
+            if PARTIAL_WRITE_HALVES:
+                kinds += [(match.group(1), "halves") for match in HALVES.finditer(line)]
+            if not kinds:
+                continue
+            for kept, kind in kinds:
+                while kept is not None and kept.startswith("(") and kept.endswith(")") \
+                        and kept[1:-1].count("(") == kept[1:-1].count(")"):
+                    kept = kept[1:-1]
+                why = "two values joined" if kept is None else f"{kept} is not listed" if kept not in variables \
+                    else "another value's part put in" if kind == "kept" and not in_place(line) else None
+                if why:
+                    sys.exit(f"BUILT_VALUE_ROUTINES: {name} has a partial write of another kind at "
+                             f"{path.name}:{index + 1} ({why})")
+                written[name].add(kept)
+            apart.add((path, index))
+    for name, (variables, _why) in sorted(BUILT_VALUE_ROUTINES.items()):
+        if name not in found:
+            sys.exit(f"BUILT_VALUE_ROUTINES: {name} is no function of the game's C")
+        for variable in variables:
+            if variable not in written[name]:
+                sys.exit(f"BUILT_VALUE_ROUTINES: {name} writes no part of {variable}")
+    return frozenset(apart)
+
+
+def clean_measure(paths, extra, registers=None, faithful=False, apart=frozenset()):
     """(functions with no leftover, functions, lines of code with none, lines of code in functions): a
     leftover is any kind of KINDS on the line, a table over an address ('extra'), a register the C keeps
     as a global ('registers'), a partial write, a bool control variable, a result written back before an
@@ -346,7 +411,8 @@ def clean_measure(paths, extra, registers=None, faithful=False):
                 continue
             lines += 1
             leftover = any(pattern.search(line) for pattern in checked) or line.startswith("\tbool ") \
-                or bool(PARTIAL_WRITE.search(line)) and not (faithful and in_place(line))
+                or bool(PARTIAL_WRITE.search(line)) and not (faithful and in_place(line)) \
+                and (path, index) not in apart    # (step 9, r9f: BUILT_VALUE_ROUTINES' lines, 'apart')
             if not leftover and COPY_BACK.match(line):
                 end = index
                 while end < len(text) and COPY_BACK.match(text[end]):
@@ -714,7 +780,8 @@ def main():
         source = Path(arguments[arguments.index("--src") + 1]).resolve()
     sources = sorted(path for path in source.rglob("*.c") if not is_apart(path, source))    # (MEASURES_APART left out)
     apart_found = apart_places(source)
-    counts = count(sources)
+    built = built_value_lines(sources)    # (step 9, r9f: BUILT_VALUE_ROUTINES' lines)
+    counts = count(sources, built)
     # the tables src/ram.h and src/sound/sound.h define over an address ("#define NAME ((const uint16_t
     # *)rom(NAME_ADDRESS))"): every use of one reads by the address, which the game has to read by name
     tables = []
@@ -758,8 +825,9 @@ def main():
     if SOUND_MODEL:
         sound, sound_patterns, sound_numbers = sound_model(source)
         counts.update(sound)
-    measure = clean_measure(sources, [table_use] if table_use is not None else [], register_use)
-    faithful = clean_measure(sources, [table_use] if table_use is not None else [], register_use, faithful=True)
+    measure = clean_measure(sources, [table_use] if table_use is not None else [], register_use, apart=built)
+    faithful = clean_measure(sources, [table_use] if table_use is not None else [], register_use, faithful=True,
+                             apart=built)
     counts["faithful_functions"], counts["faithful_lines"] = faithful[0] * 1000 // max(faithful[1], 1), \
         faithful[2] * 1000 // max(faithful[3], 1)
     counts["clean_functions"], counts["clean_lines"] = measure[0] * 1000 // max(measure[1], 1), \
@@ -799,6 +867,8 @@ def main():
             print(f"  the bus as written in {name}: {why}")
     for place, files, lines, why in apart_found:
         print(f"left out of the measures: {place} ({files} files, {lines} lines): {why}")
+    for name, (variables, why) in sorted(BUILT_VALUE_ROUTINES.items()):    # (step 9, r9f)
+        print(f"built a bit or a byte at a time in {name} ({', '.join(variables)}): {why}")
     if "--files" in arguments:
         print()
         print(f"{'rom_reads':>9s} {'rom_names':>9s}")

@@ -58,6 +58,8 @@ from . import block_calls
 from . import draw_branches
 from . import word_reads    # (step 9, v9j)
 from . import word_arrays    # (step 9, v9j)
+from . import native_halves    # (step 9, v9k)
+from . import host_records    # (step 9, v9k)
 from . import draw_calls
 from . import text_sprites
 from . import board_jumps
@@ -5240,6 +5242,8 @@ class FunctionWriter:
         """The runtime's function that gives a pointer to a 'struct' for an address: rom_pointer for the
         program ROM's records (read in place), pointer_to for the rest. None for a kind the loader makes
         native records of (memory.ROM_LINK_RECORDS): no view is made from a number."""
+        if struct in self.emitter.link_records and host_records.pointer_allowed(self, struct):
+            return "pointer_to"    # (an object's own record, handed: host_records.rewrite, step 9 v9k)
         if struct in self.emitter.link_records:
             origin = getattr(self.current, "origin", None)
             where = f" (at {origin:06X})" if origin is not None else ""
@@ -8014,7 +8018,8 @@ class FunctionWriter:
             inside = any(what == "inside" and start <= offset
                          and offset + bits // 8 <= start + pointers.STRUCTS[detail[0]]
                          for _name, start, what, detail, _count in self.emitter.link_records[struct])
-            if not inside and layouts.fields.get(struct, {}).get(offset) != bits:
+            if not inside and layouts.fields.get(struct, {}).get(offset) != bits \
+                    and not native_halves.takes(struct, offset, bits, layouts.names.get(struct, {})):    # (v9k)
                 raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: struct {struct}'s member at {offset:X} read "
                                  f"as {bits} bits")
             if text_cells.SPLIT and getattr(self, "printing", False):

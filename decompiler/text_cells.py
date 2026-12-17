@@ -28,12 +28,18 @@ colour no constant gives, which the C keeps in a variable of its own (colour = t
 value is made. Any other read of such a member stops the decompile (it has none in the struct). The flip call takes a
 cell xor-ed in place with a value of a colour the rule tells (cell[0] ^= character: the network check's blinks). "fill"
 names the layer's call for a fill of cells with one value (fill_halfwords of the layer's array: video_text_fill(cell,
-count, character, colour)), in the option's functions and in those "fill_functions" names (only their fills)."""
+count, character, colour)), in the option's functions and in those "fill_functions" names (only their fills).
+
+Step 9, t9d (with memory.CELL_PARAMETERS, cell_params.py): "mask" names the layer's call for a cell and-ed in place with
+a constant whose value is only tested against 0 afterwards (v = cell[0] & k; cell[0] = v: the character's and the
+colour's bits kept apart, the call saying whether the cell shows something), "colour_or" the one for a cell or-ed in
+place with a colour parameter's colour (cell[0] |= colour << 8: the test mode's colour_line)."""
 import re
 
 from v60 import ir
 
 from . import memory
+from . import cell_params
 
 taken = set()    # (kind, function name) the C writes calls in: decompile.py's guard
 WRAPS = ("zext", "fits", "trunc")
@@ -59,6 +65,9 @@ class Plan:
         self.xors = {}        # id(a store of the cell xor-ed with a value) -> (its character node, its colour), t9b
         self.inside = False   # True while the writer prints a statement for the rule (its own text)
         self.helds = []       # the Held colours (t9b)
+        self.bytes = {}       # id(a store of a value whose two bytes give the cell) -> its variable (CELL_PARAMETERS)
+        self.masks = {}       # id(a mask's assignment, v = cell[0] & k) -> (its store, the bits kept), step 9 t9d
+        self.ors = {}         # id(a store of the cell or-ed with a colour parameter's colour) -> the colour, step 9 t9d
 
 
 def entry_of(name):
@@ -109,6 +118,8 @@ def plan(writer):
     splitter = Splitter(writer, entry["shift"], found)
     if "flip" in entry:
         splitter.flips()
+    if memory.CELL_PARAMETERS:
+        cell_params.masks(splitter)    # (v = cell[0] & k written back: the layer's mask, step 9 t9d)
     for block in writer.function.blocks.values():
         for statement in block.statements:
             if not isinstance(statement, ir.Store) or not is_cell(writer, kind, statement):
@@ -119,9 +130,17 @@ def plan(writer):
             if xor is not None:
                 found.xors[id(statement)] = xor
                 continue
+            ored = cell_params.or_store(splitter, statement) if memory.CELL_PARAMETERS else None
+            if ored is not None:
+                found.ors[id(statement)] = ored    # (cell[0] |= colour: the layer's colour_or, step 9 t9d)
+                continue
             colour = splitter.recolour(statement) if "colour" in entry else None
             if colour is not None:
                 found.recolours[id(statement)] = colour
+                continue
+            held = cell_params.byte_cell(writer, statement) if memory.CELL_PARAMETERS else None
+            if held is not None:
+                found.bytes[id(statement)] = held[0]    # (a "colours" parameter's bytes, step 9 t9d)
                 continue
             if statement.bits == 32:
                 value = unwrap(statement.value)
@@ -142,8 +161,10 @@ def plan(writer):
             found.stores[id(statement)] = cells
     splitter.check_readers()
     splitter.check_held()
+    if memory.CELL_PARAMETERS:
+        cell_params.check_pairs(writer, found.bytes)
     found.helds = splitter.helds
-    if found.stores or found.flips or found.recolours or found.xors:
+    if found.stores or found.flips or found.recolours or found.xors or found.bytes or found.masks or found.ors:
         taken.add((kind, writer.function.name))
     writer.function.text_cell_plan = writer.text_cell_plan = found
     return found
@@ -197,6 +218,10 @@ class Splitter:
         if isinstance(node, ir.Const):
             character, colour = self.constant(node.value)
             return character, colour, character.value
+        if isinstance(node, ir.Op) and node.name == "shl" and memory.CELL_PARAMETERS:
+            found = cell_params.shifted(self, node) or cell_params.made_attribute(self, node)
+            if found is not None:
+                return found    # (a colour parameter's attribute byte, or one a register makes, step 9 t9d)
         if isinstance(node, ir.Op) and node.name == "shl" and SPLIT:
             return self.attribute(node)
         if isinstance(node, ir.Op) and node.name == "and" and SPLIT:
@@ -226,6 +251,10 @@ class Splitter:
             constant = next(unwrap(arg) for arg in node.args if isinstance(unwrap(arg), ir.Const))
             other = next(arg for arg in node.args if unwrap(arg) is not constant)
             character, colour, bound = self.split(other)
+            found = cell_params.or_constant(self, constant, character, colour, bound) \
+                if memory.CELL_PARAMETERS else None
+            if found is not None:
+                return found    # ('0' in a colour parameter's colour, step 9 t9d)
             if constant.value & self.mask or colour != 0 or bound is None or bound > self.mask:
                 refuse(self.writer, f"an or of 0x{constant.value:X} with a value that may share bits with it")
             return character, (constant.value & 0xFFFF) >> self.shift, bound
@@ -245,6 +274,8 @@ class Splitter:
         colours, bounds = set(), []
         loop = False
         for _key, assignment in sources:
+            if assignment is None and memory.CELL_PARAMETERS and cell_params.starts_blank(self.writer, _key):
+                continue    # (a local before its attribute byte: 0, its colour variable 0, step 9 t9d)
             if assignment is None:
                 colours.add(0)    # (a parameter or a call's result: a value of its own, no colour taken out)
                 bounds.append(None)
@@ -478,7 +509,8 @@ class Splitter:
         if not self.found.changes:
             return
         uses = draw_calls.uses_of(self.writer)
-        allowed = set(self.found.stores) | set(self.found.changes) | set(self.found.recolours) | set(self.found.xors)
+        allowed = set(self.found.stores) | set(self.found.changes) | set(self.found.recolours) | set(self.found.xors) \
+            | set(self.found.ors)
         implicit = {}
         for (statement_id, _index), definitions in self.writer.vars.implicit.items():
             for definition in definitions:
@@ -539,6 +571,8 @@ def zero_tests_only(statement, node):
 def colour_text(colour, writer=None):
     if isinstance(colour, Held):
         return held_name(writer, colour)
+    if cell_params.is_colour(colour):
+        return colour.name    # (the parameter, step 9 t9d)
     return f"0x{colour:X}u" if colour else "0u"
 
 
@@ -579,6 +613,16 @@ def store(writer, statement):
         return None
     if id(statement) in found.quiet:
         return []    # (the flip's call wrote it)
+    if id(statement) in found.bytes:
+        character, colour = cell_params.byte_cell_text(writer, found.bytes[id(statement)])
+        match = re.fullmatch(r"(.+?) = (.+);", own_lines(found, writer, statement)[0].strip())
+        return [f"{found.entry['call']}({cell_place(match.group(1))}, {character}, {colour});"]
+    if id(statement) in found.ors:
+        match = re.fullmatch(r"(.+?) \|= (.+);", own_lines(found, writer, statement)[0].strip())
+        if match is None:
+            refuse(writer, "a cell's colour or-ed in printed otherwise than as |=")
+        colour = colour_text(found.ors[id(statement)], writer)
+        return [f"{found.entry['colour_or']}({cell_place(match.group(1))}, {colour});"]
     if id(statement) not in found.stores and id(statement) not in found.recolours \
             and id(statement) not in found.xors:
         return None
@@ -619,6 +663,9 @@ def own_lines(found, writer, statement):
 
 def assignment(writer, statement):
     """The lines of an assignment the rule changes (its value's character only, or a flip's call); else None."""
+    halved = cell_params.assignment(writer, statement) if memory.CELL_PARAMETERS else None
+    if halved is not None:
+        return halved    # (a caller's attribute byte as the colour, step 9 t9d)
     found = plan(writer)
     if not found or found.inside:
         return None
@@ -637,6 +684,8 @@ def assignment(writer, statement):
         return None
     _statement, character, _colour = found.changes[id(statement)]
     held = next((each for each in found.helds if each.definition is statement), None)
+    if held is not None and held.split is None:
+        return cell_params.attribute_lines(writer, statement, held, found.entry["shift"])    # (step 9 t9d)
     value = statement.value
     found.inside = True
     if held is None:
@@ -719,7 +768,8 @@ def check_options():
         if kind not in kinds:
             raise SystemExit(f"TEXT_CELL_CALLS: {kind} is no kind of an array of BOARD_BLOCKS")
         if not {"call", "functions", "shift"} <= set(entry) <= {"call", "functions", "shift", "flip", "colour",
-                                                                "attributes", "fill", "fill_functions"}:
+                                                                "attributes", "fill", "fill_functions", "mask",
+                                                                "colour_or"}:
             raise SystemExit(f"TEXT_CELL_CALLS: {kind}: an entry names its call, functions and shift, and may name its "
                              f"flip, colour and fill calls, its attributes and its fill functions")
         if "fill_functions" in entry and ("fill" not in entry or not entry["fill_functions"]):
@@ -732,7 +782,7 @@ def check_options():
                                  f"ROM_LINK_RECORDS with the names of its colour and its character's high bits")
             if entry["shift"] <= 8:
                 raise SystemExit(f"TEXT_CELL_CALLS: {kind}: attributes need a colour above the cell's low byte")
-        for key in ("call", "flip", "colour", "fill"):
+        for key in ("call", "flip", "colour", "fill", "mask", "colour_or"):
             if key in entry and (not isinstance(entry[key], str) or not entry[key].isidentifier()):
                 raise SystemExit(f"TEXT_CELL_CALLS: {kind}: the {key} {entry[key]!r} is no name of the C")
         if not isinstance(entry["shift"], int) or not 1 <= entry["shift"] <= 15:
