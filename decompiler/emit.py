@@ -46,6 +46,7 @@ from . import memory
 from . import pointers
 from . import rom_copies
 from . import signatures
+from . import slot_webs
 from . import state_arrays
 from . import state_places
 from . import state_tables
@@ -4543,7 +4544,7 @@ class FunctionWriter:
             for statement in self.slot_stores(offset):
                 origin = getattr(statement, "origin", None)
                 if origin is not None:
-                    found.setdefault(name, []).append((origin, f"s{-offset:X}", "set"))
+                    found.setdefault(name, []).append((origin, f"s{-slot_webs.real(self.function, offset):X}", "set"))
         return found
 
     def slot_stores(self, offset):
@@ -4634,7 +4635,8 @@ class FunctionWriter:
         """The name symbols.txt's "local" lines give a stack slot by an instruction that stores to it, or
         None."""
         for statement in self.slot_stores(offset):
-            name = self.emitter.local_sites.get((getattr(statement, "origin", None), f"s{-offset:X}"))
+            name = self.emitter.local_sites.get((getattr(statement, "origin", None),
+                                                 f"s{-slot_webs.real(self.function, offset):X}"))
             if name is not None:
                 return self.vars.unused(name)
         return None
@@ -4744,8 +4746,8 @@ class FunctionWriter:
             return "return_address"
         if node.offset > 0:
             raise EmitError(f"{self.function.name}: reads its caller's stack at {node.offset:+d}")
-        name = self.slots.get(node.offset) or self.slot_chosen(node.offset) or self.slot_hint(node.offset) \
-            or f"stack_{-node.offset:X}"
+        name = self.slots.get(node.offset) or slot_webs.named(self, node.offset) or self.slot_chosen(node.offset) \
+            or self.slot_hint(node.offset) or f"stack_{-node.offset:X}"
         self.slots[node.offset] = name
         bits = self.slot_widths.setdefault(node.offset, node.bits)
         if bits != node.bits:
@@ -7934,20 +7936,20 @@ class FunctionWriter:
         typed_slots = {}
         for offset, name in sorted(self.slots.items(), reverse=True):
             kind = self.slot_kind(offset)
-            if kind is not None and name in words:
+            if kind is not None and name in words and name not in typed_slots.get(kind, ()):
                 typed_slots.setdefault(kind, []).append(name)    # (a slot that holds a pointer: of its kind)
         for struct, names in sorted(typed_slots.items()):
             kind = self.emitter.pointer_ctype(struct)[:-1]
             lines.append(kind + ", ".join(f"*{name} = NULL" for name in names) + ";")
         floating_slots = self.float_slots()
         for bits in (8, 16, 32, 64):
-            names = [name for offset, name in sorted(self.slots.items(), reverse=True)
-                     if self.slot_widths[offset] == bits and name in words and offset not in floating_slots
-                     and self.slot_kind(offset) is None]
+            names = list(dict.fromkeys(name for offset, name in sorted(self.slots.items(), reverse=True)
+                                       if self.slot_widths.get(offset) == bits and name in words
+                                       and offset not in floating_slots and self.slot_kind(offset) is None))
             if names:
                 lines.append(f"{cprint.UNSIGNED[bits]} " + ", ".join(f"{name} = 0" for name in names) + ";")
-        names = [name for offset, name in sorted(self.slots.items(), reverse=True)
-                 if offset in floating_slots and name in words]
+        names = list(dict.fromkeys(name for offset, name in sorted(self.slots.items(), reverse=True)
+                                   if offset in floating_slots and name in words))
         if names:
             lines.append("float " + ", ".join(f"{name} = 0" for name in names) + ";")
         typed_temps = {}
