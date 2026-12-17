@@ -33,6 +33,7 @@ from v60 import ir
 
 from . import scoped
 from .structure import Break, Continue, End, Goto, If, Label, Loop, Mark, Switch, contains_break, negate
+from .structure import atoms as structure_atoms
 
 TRUE = ir.Const(1, 1)
 FALSE = ir.Const(0, 1)
@@ -314,6 +315,8 @@ def lift(nodes, index, statement_index, goto, name):
 def logical(operator, a, b):
     if operator == "lor" and b == TRUE or operator == "land" and b == FALSE:
         return b
+    if isinstance(a, ir.Control) and a in structure_atoms(operator, b):
+        return b    # ("L || L || x" is "L || x": a control variable read again says nothing new)
     return ir.op(operator, (a, b), 1)
 
 

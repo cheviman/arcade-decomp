@@ -57,6 +57,7 @@ class If:
     condition: object
     then: list
     otherwise: list = field(default_factory=list)
+    source: object = field(default=None, compare=False)    # the block whose end it tests (share_tails), or None
 
 
 @dataclass
@@ -1568,7 +1569,7 @@ class Structurer:
                                            (end.otherwise, end.target, negate(end.condition))):
                 nodes = again(side)
                 if nodes is not None and other == loop.follow:
-                    return [Code(label, list(block.statements)), If(negate(condition), [Break()])] + nodes
+                    return [Code(label, list(block.statements)), If(negate(condition), [Break()], source=label)] + nodes
         return None
 
     def copy_exit(self, label):
@@ -1849,7 +1850,7 @@ class Structurer:
                 continue    # leaving the loop: a break, and the way out is written once after it
             if self.small_exit(exit_label) and not self.small_exit(other) and exit_label != stop \
                     and exit_label not in successors(self.blocks[other]):
-                out.append(If(condition, self.copy_exit(exit_label)))
+                out.append(If(condition, self.copy_exit(exit_label), source=label))
                 nodes, next_label = self.jump(other, stop, loop)
                 out += nodes
                 return next_label
@@ -1858,7 +1859,7 @@ class Structurer:
             for exit_label, other, condition in ((then_label, else_label, end.condition),
                                                 (else_label, then_label, negate(end.condition))):
                 if self.case_break(exit_label) and not self.case_break(other) and other != stop:
-                    out.append(If(condition, self.case_break_nodes(exit_label)))
+                    out.append(If(condition, self.case_break_nodes(exit_label), source=label))
                     nodes, next_label = self.jump(other, stop, loop)
                     out += nodes
                     return next_label
@@ -1867,9 +1868,9 @@ class Structurer:
         then_nodes = self.side(then_label, region_stop, loop)
         else_nodes = self.side(else_label, region_stop, loop)
         if not then_nodes and else_nodes:
-            out.append(If(negate(end.condition), else_nodes))
+            out.append(If(negate(end.condition), else_nodes, source=label))
         else:
-            out.append(If(end.condition, then_nodes, else_nodes))
+            out.append(If(end.condition, then_nodes, else_nodes, source=label))
         if follow is None:
             return None
         nodes, next_label = self.jump(follow, stop, loop)
@@ -1940,7 +1941,7 @@ def without_labels(nodes):
         if isinstance(node, Label):
             continue
         if isinstance(node, If):
-            node = If(node.condition, without_labels(node.then), without_labels(node.otherwise))
+            node = If(node.condition, without_labels(node.then), without_labels(node.otherwise), node.source)
         elif isinstance(node, Loop):
             node = Loop(without_labels(node.body), node.kind, node.condition)
         elif isinstance(node, Switch):
@@ -2028,16 +2029,16 @@ def tidy(nodes, labels, in_loop=False):
             node.then = tidy(node.then, labels, in_loop)
             node.otherwise = tidy(node.otherwise, labels, in_loop)
             if not node.then and node.otherwise:
-                node = If(negate(node.condition), node.otherwise)
+                node = If(negate(node.condition), node.otherwise, source=node.source)
             if not node.then and not node.otherwise:
                 continue
             # no else after a side that does not come back: "if (x) return; rest"
             if node.otherwise and ends_flow(node.then):
-                out.append(If(node.condition, node.then))
+                out.append(If(node.condition, node.then, source=node.source))
                 out += node.otherwise
                 continue
             if node.otherwise and ends_flow(node.otherwise) and not ends_flow(node.then):
-                out.append(If(negate(node.condition), node.otherwise))
+                out.append(If(negate(node.condition), node.otherwise, source=node.source))
                 out += node.then
                 continue
         elif isinstance(node, Loop):
@@ -2061,7 +2062,7 @@ def loop_shape(loop):
             node = body[position]
             if isinstance(node, If) and not node.otherwise and len(node.then) == 1 \
                     and isinstance(node.then[0], Continue):
-                return loop_shape(Loop(body[:position] + [If(negate(node.condition), body[position + 1:])],
+                return loop_shape(Loop(body[:position] + [If(negate(node.condition), body[position + 1:], source=node.source)],
                                        "forever"))
             if not isinstance(node, Code):
                 break
@@ -2089,7 +2090,7 @@ def loop_shape(loop):
     if len(body) >= 2 and isinstance(body[-1], Break) and isinstance(body[-2], If) and not body[-2].otherwise \
             and len(body[-2].then) >= 2 and isinstance(body[-2].then[-1], Continue):
         last = body[-2]
-        return loop_shape(Loop(body[:-2] + [If(negate(last.condition), [Break()])] + last.then[:-1], "forever"))
+        return loop_shape(Loop(body[:-2] + [If(negate(last.condition), [Break()], source=last.source)] + last.then[:-1], "forever"))
     return Loop(body, "forever")
 
 
@@ -2102,6 +2103,338 @@ def uses_continue(nodes):
         if isinstance(node, Switch) and any(uses_continue(body) for _, body in node.cases):
             return True
     return False
+
+# ---- one copy of a tail (share_tails) ----
+
+SHARE_TAILS = True    # the copies of the code that ends the function or the loop round, written where each way
+                      # jumps to it (copy_exit, copy_tail, copy_until), are written once where the ways meet
+
+
+class Tails:
+    """share_tails' test of what is the same code. 'ends' (the writer's, or None) gives the C of a way out of the
+    function or of a piece of code (End or Code; its lines, or None where it does not say): two that are the same
+    statements and write the same C are the same code there, though they are two blocks (a function handing
+    results back has a block of its own for each way back, split_small_exits; the original stores an object's
+    state and runs it in several places)."""
+
+    def __init__(self, ends=None):
+        self.ends = ends
+
+    def same_node(self, a, b):
+        """True when 'a' and 'b' write the same code: the same block's statements (the very objects: a copy of a
+        block in the tree shares them, a block of the program that only reads the same does not), the same end,
+        and ifs of the same block's end with the same sides."""
+        if a is b:
+            return True
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, Code):
+            if a.label == b.label and len(a.statements) == len(b.statements) \
+                    and all(x is y for x, y in zip(a.statements, b.statements)):
+                return True
+            return self.said_alike(a, b) and a.statements == b.statements
+        if isinstance(a, End):
+            return a.end is b.end or self.said_alike(a, b) and a.end == b.end
+        if isinstance(a, (Break, Continue)):
+            return True    # (in one list and the lists it goes on into, which leave the same loop or switch)
+        if isinstance(a, If):
+            return a.source is not None and a.source == b.source and a.condition == b.condition \
+                and self.same_nodes(a.then, b.then) and self.same_nodes(a.otherwise, b.otherwise)
+        return False
+
+    def same_nodes(self, a, b):
+        return len(a) == len(b) and all(self.same_node(x, y) for x, y in zip(a, b))
+
+    def said_alike(self, a, b):
+        said = self.ends(a) if self.ends is not None else None
+        return said is not None and said == self.ends(b)
+
+    def common_tail(self, a, b):
+        """How many nodes 'a' and 'b' end with that write the same code."""
+        found = 0
+        while found < min(len(a), len(b)) and self.same_node(a[-1 - found], b[-1 - found]):
+            found += 1
+        return found
+
+    def worth_sharing(self, nodes):
+        """True when 'nodes' (a tail) hold code besides the way out that ends them (an end that writes more than
+        its return: the results handed back)."""
+        for node in nodes:
+            if isinstance(node, (If, Loop, Switch)) or isinstance(node, Code) and node.statements:
+                return True
+            if isinstance(node, End) and self.ends is not None and len(self.ends(node) or ()) > 1:
+                return True
+        return False
+
+    def share_in(self, nodes, after):
+        """share_tails on 'nodes', which go on into 'after'."""
+        if any(isinstance(node, (Label, Goto)) for node in nodes):
+            return False
+        changed = False
+        for index, node in enumerate(nodes):
+            rest = nodes[index + 1:] + after
+            if isinstance(node, If):
+                changed |= self.share_in(node.then, rest)
+                changed |= self.share_in(node.otherwise, rest)
+            elif isinstance(node, Loop):
+                changed |= self.share_in(node.body, [Continue()])
+            elif isinstance(node, Switch):
+                for _, body in node.cases:
+                    changed |= self.share_in(body, [])    # (a case that falls into the next: not followed)
+        index = len(nodes) - 1
+        while index >= 0:
+            node = nodes[index]
+            if isinstance(node, If):
+                made = self.shared_if(node, nodes, index, after)
+                if made is not None:
+                    replaced, length = made
+                    nodes[index:index + length] = replaced
+                    changed = True
+            index -= 1
+        return changed
+
+    def shared_if(self, node, nodes, index, after):
+        """(the nodes that take the place of nodes[index:index + length], length) for the if at nodes[index] with
+        its tail written once, or None."""
+        # the two sides end the same way and go on: "if (c) { a; T } else { b; T }"
+        if node.then and node.otherwise and not ends_flow(node.then) and not ends_flow(node.otherwise):
+            found = self.common_tail(node.then, node.otherwise)
+            if found and self.worth_sharing(node.then[-found:]):
+                tail = node.then[-found:]
+                return made_if(node.condition, node.then[:-found], node.otherwise[:-found], node.source) + tail, 1
+        # one side ends with the tail that the way past the if comes to
+        path = nodes[index + 1:] + after
+        end = next((position for position, later in enumerate(path) if leaves(later)), None)
+        if end is None:
+            return None
+        path = path[:end + 1]
+        for then, otherwise, condition in ((node.then, node.otherwise, node.condition),
+                                           (node.otherwise, node.then, negate(node.condition))):
+            if not then or not leaves(then[-1]) or otherwise and ends_flow(otherwise):
+                continue
+            found = self.common_tail(then, path)
+            if not found or not self.worth_sharing(then[-found:]):
+                continue
+            start = len(path) - found
+            if start > len(nodes) - index - 1 or ends_flow(then[:-found]):
+                continue    # (the code before the tail on the other way is not all in this list)
+            moved = nodes[index + 1:index + 1 + start]
+            return made_if(condition, then[:-found], otherwise + moved, node.source), 1 + start
+        return None
+
+
+def leaves(node):
+    return isinstance(node, (End, Break, Continue, Goto))
+
+
+def made_if(condition, then, otherwise, source):
+    """The nodes for "if (condition) then else otherwise", as tidy() writes them."""
+    if not then and not otherwise:
+        return []
+    if not then:
+        return [If(negate(condition), otherwise, source=source)]
+    if otherwise and ends_flow(otherwise) and not ends_flow(then):
+        return [If(negate(condition), otherwise, source=source)] + then
+    return [If(condition, then, otherwise, source)]
+
+
+def share_tails(tree, ends=None):
+    """The tails the structurer wrote again at each way to them, written once (SHARE_TAILS): "if (c) { a; T } b; T"
+    is "if (c) a; else b; T", the code before the tail on the other way going into the else (an if whose two
+    sides end the same way, "if (c) { a; T } else { b; T }", the same); "if (c) { T } b; T" is "if (!c) b; T".
+    T must end the function, the loop round or the case (a return, break or continue), or the way it is on goes
+    on into it: what follows the if, in its list and in those it goes on into, up to a loop's next round.
+    Lists with labels (a goto's) are left as they are. 'ends' as for Tails."""
+    if not SHARE_TAILS:
+        return tree
+    tails = Tails(ends)
+    for _ in range(8):
+        if not tails.share_in(tree, []):
+            break
+    return tree
+
+# ---- guard clauses first (guard_clauses) ----
+
+GUARD_DEPTH = 3    # an if's side nested this deep or deeper, with nothing after the if but a bare way out (return;,
+                   # the next round, break): the other side leaves first, "if (!c) return;", and the side follows
+
+
+def depth(nodes):
+    """How deep 'nodes' nest: an if's side, a loop's body or a switch's case is a level (an "else if" is none)."""
+    deepest = 0
+    for node in nodes:
+        if isinstance(node, If):
+            deepest = max(deepest, depth(node.then) + 1)
+            if len(node.otherwise) == 1 and isinstance(node.otherwise[0], If):
+                deepest = max(deepest, depth(node.otherwise))
+            elif node.otherwise:
+                deepest = max(deepest, depth(node.otherwise) + 1)
+        elif isinstance(node, Loop):
+            deepest = max(deepest, depth(node.body) + 1)
+        elif isinstance(node, Switch):
+            deepest = max([deepest] + [depth(body) + 1 for _, body in node.cases])
+    return deepest
+
+
+def bare_exit(node, ends):
+    """A new node for a way out the same as 'node', when it is a bare one ("return;" with nothing handed back,
+    continue, break); else None."""
+    if isinstance(node, Continue):
+        return Continue()
+    if isinstance(node, Break):
+        return Break()
+    if isinstance(node, End) and ends is not None and ends(node) == ("return;",):
+        return End(node.end)
+    return None
+
+
+def guard_clauses(tree, ends=None):
+    """An if with nothing after it but a bare way out, whose side nests GUARD_DEPTH deep or deeper: "if (c) { deep }
+    return;" is "if (!c) return; deep" (with an else, the shallow side goes first and leaves: "if (c) { deep } else
+    { b; } return;" is "if (!c) { b; return; } deep"). 'ends' as for share_tails (no 'ends': no returns)."""
+    guard_in(tree, [], ends)
+    return tree
+
+
+def guard_in(nodes, after, ends):
+    if any(isinstance(node, (Label, Goto)) for node in nodes):
+        return
+    index = 0
+    while index < len(nodes):
+        node = nodes[index]
+        path = nodes[index + 1:] + after
+        leave = bare_exit(path[0], ends) if path else None
+        if isinstance(node, If) and leave is not None and not ends_flow(node.then) \
+                and not (len(node.otherwise) == 1 and isinstance(node.otherwise[0], If)):
+            sides = [(node.then, node.otherwise, node.condition), (node.otherwise, node.then, negate(node.condition))]
+            deep, shallow, condition = max(sides, key=lambda side: depth(side[0]))
+            if not ends_flow(shallow) and depth(deep) >= GUARD_DEPTH > depth(shallow):
+                nodes[index:index + 1] = [If(negate(condition), shallow + [leave], source=node.source)] + deep
+                index += 1
+                continue    # (the deep side's nodes are this list's now)
+        for inner, onward in inner_lists(node, path):
+            guard_in(inner, onward, ends)
+        index += 1
+
+
+def inner_lists(node, path):
+    """(each list of nodes 'node' holds, what it goes on into), 'path' what follows the node."""
+    if isinstance(node, If):
+        return [(node.then, path), (node.otherwise, path)]
+    if isinstance(node, Loop):
+        return [(node.body, [Continue()])]
+    if isinstance(node, Switch):
+        return [(body, []) for _, body in node.cases]
+    return []
+
+# ---- ifs inside ifs as one test, loops shaped again (flatter) ----
+
+def atoms(name, condition):
+    """The tests a chain of "||" (name "lor") or "&&" ("land") makes of, in order."""
+    if isinstance(condition, ir.Op) and condition.name == name:
+        return [atom for arg in condition.args for atom in atoms(name, arg)]
+    return [condition]
+
+
+def control_only(condition):
+    """True for a test that reads control variables and nothing else (no state of the program, no call)."""
+    return all(isinstance(inner, (ir.Control, ir.Const)) or isinstance(inner, ir.Op) for inner in ir.walk(condition))
+
+
+def logical(name, a, b):
+    """"a || b" (name "lor") or "a && b" ("land"), without a test of control variables alone that the chain already
+    made before it: "L || L || x" is "L || x" (reading a control variable a second time changes nothing)."""
+    for atom in atoms(name, b):
+        if control_only(atom) and atom in atoms(name, a):
+            continue
+        a = ir.op(name, (a, atom), 1)
+    return a
+
+
+def join_guards(nodes, ends=None):
+    """Two ifs one after the other, neither with an else, whose sides leave and write the same code (Tails), are one:
+    "if (a) { T } if (b) { T }" is "if (a || b) { T }" (C tests b only when a does not hold, as the jumps do)."""
+    tails = Tails(ends)
+    index = 0
+    while index < len(nodes):
+        node = nodes[index]
+        for inner, _ in inner_lists(node, []):
+            join_guards(inner, ends)
+        following = nodes[index + 1] if index + 1 < len(nodes) else None
+        if isinstance(node, If) and isinstance(following, If) and not node.otherwise and not following.otherwise \
+                and ends_flow(node.then) and tails.same_nodes(node.then, following.then) \
+                and not any(isinstance(inner, (Label, Goto)) for inner in walk_nodes(node.then)):
+            nodes[index:index + 2] = [If(logical("lor", node.condition, following.condition), node.then)]
+            continue    # (and the next one, if it writes the same too)
+        index += 1
+    return nodes
+
+
+def join_nested(nodes):
+    """"if (a) { if (b) { x } }", neither with an else and nothing else in the outer one, is "if (a && b) { x }"
+    (C tests b only when a holds, as the jumps do)."""
+    for index, node in enumerate(nodes):
+        for inner, _ in inner_lists(node, []):
+            join_nested(inner)
+        while isinstance(node, If) and not node.otherwise and len(node.then) == 1 \
+                and isinstance(node.then[0], If) and not node.then[0].otherwise:
+            inner = node.then[0]
+            node = If(logical("land", node.condition, inner.condition), inner.then)
+            nodes[index] = node
+    return nodes
+
+
+def else_ifs(nodes):
+    """"if (a) { if (b) { x } else { y } } else { z }" is "if (!a) { z } else if (b) { x } else { y }": the side that
+    is one if goes last, as an "else if" (no level of its own), the same tests in the same order."""
+    for index, node in enumerate(nodes):
+        for inner, _ in inner_lists(node, []):
+            else_ifs(inner)
+        if isinstance(node, If) and node.otherwise and len(node.then) == 1 and isinstance(node.then[0], If) \
+                and not (len(node.otherwise) == 1 and isinstance(node.otherwise[0], If)):
+            nodes[index] = If(negate(node.condition), node.otherwise, node.then, node.source)
+    return nodes
+
+
+def reshape_loops(nodes):
+    """loop_shape again on every forever loop, once the tails are shared and the guards first (a body that now
+    ends "if (c) break;" is a do-while)."""
+    for index, node in enumerate(nodes):
+        for inner, _ in inner_lists(node, []):
+            reshape_loops(inner)
+        if isinstance(node, Loop) and node.kind == "forever":
+            nodes[index] = loop_shape(node)
+    return nodes
+
+
+def join_loops(nodes):
+    """"do { do { x } while (a); } while (b);", the inner loop the whole outer body and no break in it, is
+    "do { x } while (a || b);": the same tests in the same order (a continue tests a, then b, in both)."""
+    for index, node in enumerate(nodes):
+        for inner, _ in inner_lists(node, []):
+            join_loops(inner)
+        while isinstance(node, Loop) and node.kind == "do" and len(node.body) == 1 \
+                and isinstance(node.body[0], Loop) and node.body[0].kind == "do" and not breaks_out(node.body[0].body):
+            inner = node.body[0]
+            node = Loop(inner.body, "do", logical("lor", inner.condition, node.condition))
+            nodes[index] = node
+    return nodes
+
+
+def flatter(tree, ends=None):
+    """The passes after the tree is made: ifs that leave the same way one after the other joined (join_guards), the
+    tails written once (share_tails), ifs in ifs joined (join_nested), the guard clauses first (guard_clauses), an
+    if that is a whole side written as "else if" (else_ifs), the loops shaped again (reshape_loops) and do-whiles
+    that are the whole body of one joined (join_loops)."""
+    if not any(isinstance(node, (Label, Goto)) for node in walk_nodes(tree)):
+        join_guards(tree, ends)
+    share_tails(tree, ends)
+    join_nested(tree)
+    guard_clauses(tree, ends)
+    join_nested(tree)
+    else_ifs(tree)
+    reshape_loops(tree)
+    return join_loops(tree)
 
 
 LARGER_COPIES = (40, 32, 8)    # (TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS) tried where the usual ones leave jumps a block cannot
@@ -2119,24 +2452,25 @@ MODES = scoped.Gate()       # the modes above are the module's, which a call of 
 
 
 def structure(function, control_name=None, copies=None, meet_follow=False, case_stops=False, latches=True,
-              leave_shared=False):
+              leave_shared=False, ends=None, flat=True):
     """_structure() with the modes as they are (the tree of the C: many at once, on threads) or with
     others, which are set in the module while it works (one alone)."""
     if copies is None and not meet_follow and not case_stops and latches and not leave_shared:
         with MODES.together():
-            return _structure(function, control_name)
+            return _structure(function, control_name, ends=ends, flat=flat)
     with MODES.alone():
-        return _structure(function, control_name, copies, meet_follow, case_stops, latches, leave_shared)
+        return _structure(function, control_name, copies, meet_follow, case_stops, latches, leave_shared, ends, flat)
 
 
 def _structure(function, control_name=None, copies=None, meet_follow=False, case_stops=False, latches=True,
-               leave_shared=False):
+               leave_shared=False, ends=None, flat=True):
     """The tree for 'function', and the labels gotos still need: none when 'control_name' (label -> the name
     of a control variable for it) is given, as gotos.py then takes the gotos out. 'copies' are other
     (TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS); 'meet_follow' lets a loop go on where its other ways out meet past its
     natural end (natural_follow); 'case_stops' (CASE_STOPS) has a case stop where another starts; 'latches'
     (COPY_LATCHES) writes the few statements a loop goes round again after where each way jumps to them;
-    'leave_shared' (LEAVE_SHARED) takes short ways out several blocks lead to as written where each is."""
+    'leave_shared' (LEAVE_SHARED) takes short ways out several blocks lead to as written where each is; 'ends' is
+    share_tails'; 'flat' False leaves the tree as made, without flatter's passes."""
     global TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS, MEET_FOLLOW, CASE_STOPS, COPY_LOOPS, COPY_LATCHES, LEAVE_SHARED
     usual = TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS, MEET_FOLLOW, CASE_STOPS, COPY_LOOPS, COPY_LATCHES, LEAVE_SHARED
     if copies is not None:
@@ -2161,28 +2495,30 @@ def _structure(function, control_name=None, copies=None, meet_follow=False, case
         from . import gotos    # (it rewrites this module's tree)
         tree = gotos.eliminate(tree, control_name)
     labels = goto_targets(tree)
-    return drop_labels(tree, labels), labels
+    tree = drop_labels(tree, labels)
+    return (flatter(tree, ends) if flat else tree), labels
 
 
-def structured(function, control_name):
+def structured(function, control_name, ends=None):
     """structure() as usual, or, when that leaves jumps a block cannot write (each a control variable in the
     C), the way of the others (LARGER_COPIES, loops going on where their ways out meet, both, and those with
     a loop's last statements written once, where the ways to them meet, rather than at each: road_surface_lines'
     step to the next segment) that leaves the fewest of them, when it leaves fewer and the function grows by no
-    more than LARGER_GROWTH statements."""
-    tree, labels = structure(function)
+    more than LARGER_GROWTH statements (the trees as made, before flatter's passes, which would make the usual
+    one look smaller than it is beside the others). 'ends' is share_tails'."""
+    tree, labels = structure(function, flat=False)
     best, chosen = (len(labels), size(tree)), (None, False)
     if labels:
         for way in ((LARGER_COPIES, False), (None, True), (LARGER_COPIES, True), (None, False, True),
                     (LARGER_COPIES, False, True), (LARGER_COPIES, False, False, False),
                     (LARGER_COPIES, True, False, False), (LARGER_COPIES, True, False, True, True),
                     (LARGER_COPIES, False, False, True, True)):
-            other, other_labels = structure(function, None, *way)
+            other, other_labels = structure(function, None, *way, flat=False)
             found = (len(other_labels), size(other))
             if found[0] < best[0] and found[1] <= size(tree) + LARGER_GROWTH \
                     or found[0] == best[0] < len(labels) and found[1] < best[1]:
                 best, chosen = found, way
-    return structure(function, control_name, *chosen)
+    return structure(function, control_name, *chosen, ends=ends)
 
 
 def size(nodes):
@@ -2392,7 +2728,7 @@ def drop_labels(nodes, labels):
             if not node.then and not node.otherwise:
                 continue
             if not node.then:
-                node = If(negate(node.condition), node.otherwise)
+                node = If(negate(node.condition), node.otherwise, source=node.source)
         elif isinstance(node, Loop):
             node.body = drop_labels(node.body, labels)
         elif isinstance(node, Switch):

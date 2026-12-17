@@ -375,6 +375,70 @@ def checked_default(pad, target, keys=None):
         return []
     return [pad + "default:", pad + f"\t{cpu.current.invalid_jump}({target});"]
 
+# ---- loops and chains as C says them plainly (written from the tree's own text) ----
+
+COUNTED_FOR = True      # "v = K; do { ...; v++; } while (v != N);" (or while) is "for (v = K; v != N; v++) { ... }"
+CHAIN_SWITCH = True     # three or more ifs on one value against numbers are a switch (chain_cases)
+TESTED_WHILE = True     # "for (;;) { if (!f()) break; ... }", the call the test of the if, is "while (f()) { ... }"
+COUNTER_SET = re.compile(r"^(\w+) = (0x[0-9A-F]+|\d+)u?;$")
+NUMBER = r"(-?(?:0x[0-9A-F]+|\d+))u?"
+COUNTER_TEST = r"^(?:\((u?int(?:8|16|32))_t\))?{name} (!=|==|<|<=|>|>=) " + NUMBER + "$"
+COUNTER_STEP = r"^{name}(?:\+\+|--| \+= {number}| -= {number});$"
+CHAIN_KEPT = []    # the ifs made to write a negated test (tested_head): kept, as their ids key the tested calls
+
+
+def number_value(text):
+    return int(text, 16) if text.lstrip("-").startswith("0x") else int(text)
+
+
+def counted_for(before, loop, depth):
+    """The lines of the loop 'loop' (its lines, at 'depth') as a for, when the line before it ('before', the lines
+    written so far) sets its counter to a number, its body's last line steps the counter, its condition tests it
+    against a number, nothing else in the body sets it or takes its address, and no continue is in it (a do-while's
+    continue goes to the test, a for's to the step). A do-while's test must hold for the first value (a for tests
+    first). None otherwise. "v = K; do { B; step; } while (test);" and "for (v = K; test; step) { B }" are then the
+    same C."""
+    pad = "\t" * depth
+    if not before or not before[-1].startswith(pad) or before[-1].startswith(pad + "\t"):
+        return None
+    start = COUNTER_SET.match(before[-1][len(pad):])
+    if start is None:
+        return None
+    name, first = start.group(1), number_value(start.group(2))
+    if loop[0] == pad + "do" and loop[1] == pad + "{" and loop[-1].startswith(pad + "} while (") \
+            and loop[-1].endswith(");"):
+        test, body = loop[-1][len(pad) + len("} while ("):-2], loop[2:-1]
+    elif loop[0].startswith(pad + "while (") and loop[0].endswith(")") and loop[1] == pad + "{" \
+            and loop[-1] == pad + "}":
+        test, body, first = loop[0][len(pad) + len("while ("):-1], loop[2:-1], None
+    else:
+        return None
+    word = re.escape(name)
+    tested = re.match(COUNTER_TEST.format(name=word), test)
+    if tested is None or not body or not body[-1].startswith(pad + "\t") or body[-1].startswith(pad + "\t\t"):
+        return None
+    step = body[-1][len(pad) + 1:]
+    if not re.match(COUNTER_STEP.format(name=word, number=NUMBER), step):
+        return None
+    rest = "\n".join(body[:-1])
+    if re.search(r"\bcontinue;", rest) or re.search(r"&\s*" + word + r"\b|\b" + word + r"\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)|\b"
+                                                     + word + r"\s*(?:\+\+|--)|(?:\+\+|--)\s*" + word + r"\b", rest):
+        return None
+    if first is not None:
+        # (the do-while's first round runs untested: the test must hold for the first value)
+        cast, operator, limit = tested.group(1), tested.group(2), number_value(tested.group(3))
+        value = first
+        if cast:
+            bits = int(cast.lstrip("uint"))
+            value &= (1 << bits) - 1
+            if not cast.startswith("u") and value >> (bits - 1):
+                value -= 1 << bits
+        holds = {"!=": value != limit, "==": value == limit, "<": value < limit, "<=": value <= limit,
+                 ">": value > limit, ">=": value >= limit}[operator]
+        if not holds:
+            return None
+    return [pad + f"for ({before[-1][len(pad):-1]}; {test}; {step[:-1]})", pad + "{"] + body[:-1] + [pad + "}"]
+
 
 def ends_in_switch(body):
     """True if the last statement of a function's 'body' (its lines, one tab in) is a switch with no default:
@@ -1234,6 +1298,7 @@ class FunctionWriter:
         self.not_copied = set()    # results some way out of the function does not copy back (copy_out)
         self.written = None        # the body as the tree gives it, before forward_results (write)
         self.tree = None           # structure.structured's (tree, labels): another writer of the function may take it
+        self.said_ends = {}        # id of a return -> (it, its C): end_lines
         self.returned = emitter.returned(function.entry)
         self.results = emitter.by_pointer(function.entry)
         self.params = emitter.by_value(function.entry)
@@ -7793,6 +7858,32 @@ class FunctionWriter:
             return ["return;"]
         raise EmitError(f"{self.function.name}: block end {end!r}")
 
+    def end_lines(self, node):
+        """The C of a node of the tree for structure.share_tails (two nodes of the same statements that write the
+        same lines are the same code there), else None: a return or a jump into another function (End), a piece of
+        code (Code) with no call in it. None for one that writes a value held back for a later line (inlined_value,
+        plan_inlines), which is that way's own, and for a jump to a place the code works out. Written with the C's
+        own variables as they are and put back after (a call's text may make one: made again when written)."""
+        said = self.said_ends.get(id(node))
+        if said is not None:
+            return said[1]
+        lines = None
+        if isinstance(node, structure.End):
+            end = node.end
+            if isinstance(end, (ir.Return, ir.TailCall)) and not any(key[0] == id(end) for key in self.inlined) \
+                    and not (isinstance(end, ir.TailCall) and not isinstance(end.target, int)):
+                kept = dict(self.temps), self.current
+                lines = tuple(self.ending(end))
+                self.temps, self.current = kept
+        elif isinstance(node, structure.Code):
+            if not any(isinstance(statement, ir.Call) or id(statement) in self.inline_plan
+                       for statement in node.statements):
+                kept = dict(self.temps), self.current
+                lines = tuple(line for statement in node.statements for line in self.printed(statement))
+                self.temps, self.current = kept
+        self.said_ends[id(node)] = (node, lines)
+        return lines
+
     def copy_out(self):
         """Back through the result pointers: of a register, only the parts the function may write; the
         caller's other bits stay as they were."""
@@ -7855,14 +7946,30 @@ class FunctionWriter:
     def nodes(self, nodes, depth):
         lines = []
         run = []    # consecutive blocks of straight code: one run for the reroll (a block a step of 256 LDIs)
-        for position, node in enumerate(nodes):
+        position = 0
+        while position < len(nodes):
+            node = nodes[position]
             if self.emitter.reroll and isinstance(node, structure.Code) and not self.emitter.trace:
                 run += self.code_lines(node)
+                position += 1
                 continue
             if run:
                 lines += ["\t" * depth + line for line in rerolled(run)]
                 run = []
-            lines += self.node(node, depth, position == len(nodes) - 1)
+            chain = self.chain_cases(nodes, position, depth) if CHAIN_SWITCH and not self.emitter.trace else None
+            if chain is not None:
+                written, position = chain
+                lines += written
+                continue
+            written = self.node(node, depth, position == len(nodes) - 1)
+            if COUNTED_FOR and not self.emitter.trace and isinstance(node, structure.Loop) \
+                    and node.kind in ("do", "while"):
+                counted = counted_for(lines, written, depth)
+                if counted is not None:
+                    lines.pop()    # (the counter's first value, in the for)
+                    written = counted
+            lines += written
+            position += 1
         if run:
             lines += ["\t" * depth + line for line in rerolled(run)]
         return lines
@@ -7973,6 +8080,9 @@ class FunctionWriter:
         if isinstance(node, structure.If):
             return self.if_lines(node, depth)
         if isinstance(node, structure.Loop):
+            head = self.tested_head(node) if TESTED_WHILE and not self.emitter.trace else None
+            if head is not None:
+                return [pad + f"while ({head[0]})"] + self.braced(head[1], depth)
             body = self.braced(node.body, depth)
             if node.kind == "while":
                 return [pad + f"while ({self.exact(node.condition)})"] + body
@@ -8041,14 +8151,145 @@ class FunctionWriter:
             return lines
         raise EmitError(f"{self.function.name}: tree node {node!r}")
 
+    def tested_head(self, loop):
+        """(the test, the rest of the body) of a forever loop whose body starts "if (!f()) break;" with the call
+        written as the test (the block before the if has nothing else to write): the loop is "while (f())"; None
+        otherwise. (A continue goes round to the test in both.)"""
+        body = loop.body
+        if loop.kind != "forever" or len(body) < 2:
+            return None
+        code, test = body[0], body[1]
+        if not isinstance(code, structure.Code) or id(code) not in self.tested_blocks or self.written_statements(code):
+            return None
+        if not isinstance(test, structure.If) or test.otherwise or len(test.then) != 1 \
+                or not isinstance(test.then[0], structure.Break) or id(test) not in self.tested_calls:
+            return None
+        turned = structure.If(structure.negate(test.condition), [])
+        CHAIN_KEPT.append(turned)
+        self.tested_calls[id(turned)] = self.tested_calls[id(test)]
+        return self.condition_text(turned), body[2:]
+
+    def chain_test(self, node):
+        """(the value, its tests as "==", whether the if's own side is the case's) of an if that tests one value
+        against numbers, written as a test of its own (no call in it): "x == 1 || x == 2" (the then side is the
+        case's), or "x != 1 && x != 2" (the else side is); None otherwise. A value read from the board's devices
+        is no such value (reading it again may give another): a read at a fixed address is the work RAM's or the
+        ROM's."""
+        if not isinstance(node, structure.If) or id(node) in self.tested_calls:
+            return None
+        equal = not (isinstance(node.condition, ir.Op) and node.condition.name in ("land", "ne"))
+        joined, atom = ("lor", "eq") if equal else ("land", "ne")
+        parts, tests = [node.condition], []
+        while parts:
+            part = parts.pop(0)
+            if isinstance(part, ir.Op) and part.name == joined:
+                parts = list(part.args) + parts
+            elif isinstance(part, ir.Op) and part.name == atom and isinstance(part.args[1], ir.Const) \
+                    and not isinstance(part.args[0], ir.Const):
+                tests.append(part if equal else ir.op("eq", part.args, 1))
+            else:
+                return None
+        value = tests[0].args[0]
+        if any(test.args[0] != value for test in tests):
+            return None
+        for part in ir.walk(value):
+            if isinstance(part, ir.Control) or isinstance(part, ir.Load) and isinstance(part.address, ir.Const) \
+                    and not any(low <= part.address.value < high for low, high in (memory.WORK_RAM,) + memory.ROM_AREAS):
+                return None
+        return value, tests, equal
+
+    def chain_cases(self, nodes, position, depth):
+        """(the lines of a switch, the position after it) for three or more ifs from nodes[position] on that test
+        one value against numbers: as "else if" ("case: ...; break;", the last else the default; with "!=", each
+        if's else side its case and its then side the rest), or one after
+        another, each leaving the function or the round (return, continue: "case: ...; return;"), with nothing
+        written between them; the code after them is the switch's way on for the other values. None otherwise.
+        A case that leaves the loop around it (break) is no case: in a switch, break leaves the switch."""
+        first = nodes[position]
+        found = self.chain_test(first)
+        if found is None:
+            return None
+        value = found[0]
+        links, default, after = [], [], position + 1
+        if first.otherwise or not found[2]:
+            # (with "!=", the case is the else side, and the chain goes on in the then side)
+            link = first
+            while True:
+                tested = self.chain_test(link)
+                if tested is None or tested[0] != value:
+                    default = [link]
+                    break
+                body, rest = (link.then, link.otherwise) if tested[2] else (link.otherwise, link.then)
+                links.append((tested[1], body))
+                if len(rest) == 1 and isinstance(rest[0], structure.If):
+                    link = rest[0]
+                    continue
+                default = rest
+                break
+        else:
+            index = position
+            while index < len(nodes):
+                node = nodes[index]
+                if isinstance(node, structure.Code) and not self.written_statements(node):
+                    index += 1
+                    continue
+                tested = self.chain_test(node)
+                if tested is None or tested[0] != value or not tested[2] or node.otherwise \
+                        or not structure.ends_flow(node.then):
+                    break
+                links.append((tested[1], node.then))
+                index += 1
+                after = index
+        if len(links) < 3 or any(structure.breaks_out(body) for _, body in links) or structure.breaks_out(default):
+            return None
+        numbers = [test.args[1].value for tests, _ in links for test in tests]
+        if len(set(numbers)) != len(numbers):
+            return None
+        heads = []
+        for tests, _ in links:
+            texts = [self.exact(test).rsplit(" == ", 1) for test in tests]
+            if any(len(text) != 2 for text in texts):
+                return None
+            heads.append(texts)
+        if len({text[0] for texts in heads for text in texts}) != 1:
+            return None
+        pad = "\t" * depth
+        lines = [pad + f"switch ({heads[0][0][0]})", pad + "{"]
+        for texts, (_, body) in zip(heads, links):
+            lines += [pad + f"case {text[1]}:" for text in texts]
+            lines += self.nodes(body, depth + 1)
+            if not structure.ends_flow(body):
+                lines.append(pad + "\tbreak;")
+        if default:
+            lines += [pad + "default:"] + self.nodes(default, depth + 1)
+            if not structure.ends_flow(default):
+                lines.append(pad + "\tbreak;")
+        return lines + [pad + "}"], after
+
     def if_lines(self, node, depth):
         pad = "\t" * depth
+        if node.otherwise and not self.emitter.trace and all(
+                isinstance(inner, structure.Code) and not self.written_statements(inner) for inner in node.then):
+            # (a then side that writes nothing, as share_tails can leave one: the test turned round, the else its side)
+            turned = structure.If(structure.negate(node.condition), node.otherwise, [], node.source)
+            call = self.tested_calls.get(id(node))
+            if call is not None:
+                self.tested_calls[id(turned)] = call
+            try:
+                return self.if_lines(turned, depth)
+            finally:
+                self.tested_calls.pop(id(turned), None)
         lines = [pad + f"if ({self.condition_text(node)})"]
         # an if inside an if with an else takes braces, or the else would belong to the inner one
         needs_braces = bool(node.otherwise) and any(isinstance(inner, structure.If) for inner in node.then)
         lines += self.braced(node.then, depth) if needs_braces else self.body(node.then, depth)
         if node.otherwise:
-            if len(node.otherwise) == 1 and isinstance(node.otherwise[0], structure.If):
+            chain = self.chain_cases(node.otherwise, 0, depth + 1) \
+                if CHAIN_SWITCH and not self.emitter.trace and len(node.otherwise) == 1 else None
+            if chain is not None:
+                # (a chain that starts at an "else if": the else is the switch)
+                lines += [pad + "else", pad + "{"] + chain[0] + [pad + "}"]
+            elif len(node.otherwise) == 1 and isinstance(node.otherwise[0], structure.If):
                 chained = self.if_lines(node.otherwise[0], depth)
                 lines.append(pad + "else " + chained[0].lstrip("\t"))
                 lines += chained[1:]
@@ -8084,7 +8325,7 @@ class FunctionWriter:
             if memory.ROM_BACK_LISTS and self.emitter.link_mixed:
                 self.refuse_back_numbers()
             if self.tree is None:
-                self.tree = structure.structured(self.function, self.control_name)
+                self.tree = structure.structured(self.function, self.control_name, self.end_lines)
             tree, self.labels = self.tree
             if tested_calls.ENABLED or tested_calls.DROP_UNREAD:
                 self.tested_calls, self.tested_blocks, self.unread_calls, self.tested_counts = tested_calls.find(
