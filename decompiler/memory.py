@@ -1496,7 +1496,7 @@ STATE_RECORD_COPIES = frozenset()
 # step 7, blocks (fourth round): function -> (structure, bytes): the functions whose loop fills a record of the
 # structure a pointer the C keeps points at from bytes one after the other, a byte into the field that holds it in the
 # V70's order, as STRUCT_from_bytes, the reader of the record's first bytes projection.c makes from the structure's
-# layout (link_copy_records_in's race_from_bytes(race_records, board_records)). Empty: none, the bytes field by field
+# layout (link_copy_records_in's race_from_bytes(race_records, link_records)). Empty: none, the bytes field by field
 STATE_RECORD_BYTES = {}
 # step 7, blocks (fifth round): the tables of the program's data (their names) that hold the 32-bit addresses of places
 # of the state, a record of a block of STATE_BLOCKS or a value of the work RAM (symbols.txt types the links: a structure

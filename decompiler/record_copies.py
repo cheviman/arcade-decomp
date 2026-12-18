@@ -9,10 +9,10 @@ is one whole block of the state's (STATE_BLOCKS), the destination the start of o
 larger. A loop's walks read after it, or a copy of something else, stops the decompile.
 
 memory.STATE_RECORD_BYTES: in the functions it names (function -> (structure, bytes)), a loop that fills a record a
-pointer the C keeps points at (struct race *race_records) from bytes one after the other (board_records[0] and
-board_records++), each byte into the field that holds it in the V70's order (the lowest byte of a value first, as the
+pointer the C keeps points at (struct race *race_records) from bytes one after the other (link_records[0] and
+link_records++), each byte into the field that holds it in the V70's order (the lowest byte of a value first, as the
 core writes them: race_records->finish_time = (race_records->finish_time & 0xFF00u) | ...), as a reader of the
-record's first bytes (race_from_bytes(race_records, board_records)): projection.c's, made from the structure's
+record's first bytes (race_from_bytes(race_records, link_records)): projection.c's, made from the structure's
 layout, so that each field is right whatever the host's order. A fill of other fields, or of other bytes, stops the
 decompile."""
 import re
@@ -124,7 +124,7 @@ def record_bytes(text, name, struct, length, layouts):
             stop(option, name, f"a fill of {pointer} from {source} broken at 0x{offset:X}: {line.strip()}")
     if offset != length - 1 or lines[taken[-1] + 1] != f"\t\t{pointer}++;":
         stop(option, name, f"no fill of the first 0x{length:X} bytes of {pointer}, then the next record")
-    # (the last byte's step comes after the record's: board_records += 0x70u in its place)
+    # (the last byte's step comes after the record's: link_records += 0x70u in its place)
     step = next((number for number in range(taken[-1] + 2, len(lines)) if lines[number] == f"\t\t{source}++;"), None)
     lines[step] = f"\t\t{source} += 0x{length:X}u;"
     lines[taken[-1]] = f"\t\t{reader_name(struct)}({pointer}, {source});"
