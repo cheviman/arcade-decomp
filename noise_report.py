@@ -91,6 +91,12 @@ MEASURES_APART = getattr(game_profile, "MEASURES_APART", {})
 # the game's C, where a variable listed has no partial write there, or where the function has a partial write of
 # another kind (of a variable not listed, one that puts another value's part in, two variables joined). Empty: none
 BUILT_VALUE_ROUTINES = getattr(game_profile, "BUILT_VALUE_ROUTINES", {})
+# (step 9, r9g) function of the game's C -> (variables, why): where the original's own narrow arithmetic carries out
+# of the part it writes for values the program reaches (an add.h whose carry the kept half does not take), the
+# partial writes of those variables there, in place, are that arithmetic, which a plain write would change:
+# partial_writes leaves them out and counts them apart (narrow_carry_writes), and the clean measure takes their lines
+# as clean. Refused as BUILT_VALUE_ROUTINES is. Empty: none
+NARROW_CARRY_ROUTINES = getattr(game_profile, "NARROW_CARRY_ROUTINES", {})
 BASELINE = ROOT / "tools" / "noise_baseline.txt"
 UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
 
@@ -205,6 +211,9 @@ INFORMATION = {
 if BUILT_VALUE_ROUTINES:    # (step 9, r9f)
     INFORMATION["built_value_writes"] = "partial writes of a value the original builds a bit or a byte at a time " \
                                         "(game_profile.BUILT_VALUE_ROUTINES), apart from partial_writes"
+if NARROW_CARRY_ROUTINES:    # (step 9, r9g)
+    INFORMATION["narrow_carry_writes"] = "partial writes where the original's narrow arithmetic carries out of the " \
+                                         "part it writes (game_profile.NARROW_CARRY_ROUTINES), apart from partial_writes"
 # the kinds the original's own doing leaves in the C (see the module's notes), with the registers kept as globals
 FAITHFUL = ("wide_access",)
 
@@ -229,9 +238,9 @@ def apart_places(source):
     return found
 
 
-def count(paths, apart=frozenset()):
+def count(paths, apart=frozenset(), carried=frozenset()):
     """The counts of KINDS and INFORMATION in 'paths'; the partial writes of the lines of 'apart' ((path, index), from
-    built_value_lines) as built_value_writes."""
+    built_value_lines) as built_value_writes, of 'carried' (NARROW_CARRY_ROUTINES', step 9 r9g) as narrow_carry_writes."""
     counts = {kind: 0 for kind in list(KINDS) + list(INFORMATION)}
     for path in paths:
         lines = path.read_text(encoding="ascii", errors="replace").splitlines()
@@ -284,7 +293,8 @@ def count(paths, apart=frozenset()):
                         and not (end + 1 < len(lines) and lines[end + 1] == "}"):
                     counts["copy_backs"] += end - index
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
-            partial = "built_value_writes" if (path, index) in apart else "partial_writes"    # (step 9, r9f)
+            partial = "narrow_carry_writes" if (path, index) in carried \
+                else "built_value_writes" if (path, index) in apart else "partial_writes"    # (step 9, r9f; r9g)
             counts[partial] += len(re.findall(r"& ~0xF+u\) \|", line))
             if PARTIAL_WRITE_HALVES:
                 counts[partial] += len(HALVES.findall(line))
@@ -322,14 +332,15 @@ def in_place(line):
     return found
 
 
-def built_value_lines(sources):
+def built_value_lines(sources, routines=None, option="BUILT_VALUE_ROUTINES"):
     """(step 9, r9f) The lines ((path, index) of 'sources') whose partial writes BUILT_VALUE_ROUTINES counts apart,
     checked: each function listed is a function of the game's C (not src/sound), each variable listed is written in
     part there, and every partial write there is one of a listed variable in place (in_place), or with
     PARTIAL_WRITE_HALVES a listed variable's halves swapped. Exits with the reason otherwise."""
-    if not BUILT_VALUE_ROUTINES:
+    routines = BUILT_VALUE_ROUTINES if routines is None else routines    # (step 9, r9g: NARROW_CARRY_ROUTINES too)
+    if not routines:
         return frozenset()
-    apart, written = set(), {name: set() for name in BUILT_VALUE_ROUTINES}
+    apart, written = set(), {name: set() for name in routines}
     found = set()
     for path in sources:
         if "sound" in path.parts:
@@ -341,13 +352,13 @@ def built_value_lines(sources):
                 continue
             match = FUNCTION.match(line)
             if match and index + 1 < len(text) and text[index + 1] == "{":
-                name = match.group(1) if match.group(1) in BUILT_VALUE_ROUTINES else None
+                name = match.group(1) if match.group(1) in routines else None
                 found |= {name} - {None}
                 continue
             if line == "}" or name is None:
                 name = None if line == "}" else name
                 continue
-            variables = BUILT_VALUE_ROUTINES[name][0]
+            variables = routines[name][0]
             kinds = [(match.group(1).strip(), "kept") for match in PARTIAL_OCCURRENCE.finditer(line)]
             if PARTIAL_WRITE_HALVES:
                 kinds += [(match.group(1), "halves") for match in HALVES.finditer(line)]
@@ -360,16 +371,16 @@ def built_value_lines(sources):
                 why = "two values joined" if kept is None else f"{kept} is not listed" if kept not in variables \
                     else "another value's part put in" if kind == "kept" and not in_place(line) else None
                 if why:
-                    sys.exit(f"BUILT_VALUE_ROUTINES: {name} has a partial write of another kind at "
+                    sys.exit(f"{option}: {name} has a partial write of another kind at "
                              f"{path.name}:{index + 1} ({why})")
                 written[name].add(kept)
             apart.add((path, index))
-    for name, (variables, _why) in sorted(BUILT_VALUE_ROUTINES.items()):
+    for name, (variables, _why) in sorted(routines.items()):
         if name not in found:
-            sys.exit(f"BUILT_VALUE_ROUTINES: {name} is no function of the game's C")
+            sys.exit(f"{option}: {name} is no function of the game's C")
         for variable in variables:
             if variable not in written[name]:
-                sys.exit(f"BUILT_VALUE_ROUTINES: {name} writes no part of {variable}")
+                sys.exit(f"{option}: {name} writes no part of {variable}")
     return frozenset(apart)
 
 
@@ -781,7 +792,10 @@ def main():
     sources = sorted(path for path in source.rglob("*.c") if not is_apart(path, source))    # (MEASURES_APART left out)
     apart_found = apart_places(source)
     built = built_value_lines(sources)    # (step 9, r9f: BUILT_VALUE_ROUTINES' lines)
-    counts = count(sources, built)
+    for name in sorted(set(BUILT_VALUE_ROUTINES) & set(NARROW_CARRY_ROUTINES)):    # (step 9, r9g: one reason a line)
+        sys.exit(f"NARROW_CARRY_ROUTINES: {name} is in BUILT_VALUE_ROUTINES too")
+    carried = built_value_lines(sources, NARROW_CARRY_ROUTINES, "NARROW_CARRY_ROUTINES")    # (step 9, r9g)
+    counts = count(sources, built, carried)
     # the tables src/ram.h and src/sound/sound.h define over an address ("#define NAME ((const uint16_t
     # *)rom(NAME_ADDRESS))"): every use of one reads by the address, which the game has to read by name
     tables = []
@@ -825,9 +839,10 @@ def main():
     if SOUND_MODEL:
         sound, sound_patterns, sound_numbers = sound_model(source)
         counts.update(sound)
-    measure = clean_measure(sources, [table_use] if table_use is not None else [], register_use, apart=built)
+    measure = clean_measure(sources, [table_use] if table_use is not None else [], register_use,
+                            apart=built | carried)    # (step 9, r9g: and NARROW_CARRY_ROUTINES' lines)
     faithful = clean_measure(sources, [table_use] if table_use is not None else [], register_use, faithful=True,
-                             apart=built)
+                             apart=built | carried)
     counts["faithful_functions"], counts["faithful_lines"] = faithful[0] * 1000 // max(faithful[1], 1), \
         faithful[2] * 1000 // max(faithful[3], 1)
     counts["clean_functions"], counts["clean_lines"] = measure[0] * 1000 // max(measure[1], 1), \
@@ -869,6 +884,8 @@ def main():
         print(f"left out of the measures: {place} ({files} files, {lines} lines): {why}")
     for name, (variables, why) in sorted(BUILT_VALUE_ROUTINES.items()):    # (step 9, r9f)
         print(f"built a bit or a byte at a time in {name} ({', '.join(variables)}): {why}")
+    for name, (variables, why) in sorted(NARROW_CARRY_ROUTINES.items()):    # (step 9, r9g)
+        print(f"the original's narrow arithmetic carrying in {name} ({', '.join(variables)}): {why}")
     if "--files" in arguments:
         print()
         print(f"{'rom_reads':>9s} {'rom_names':>9s}")

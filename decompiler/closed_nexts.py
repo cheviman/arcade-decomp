@@ -223,10 +223,11 @@ def walk(function, name, signature, offset, width, member, walker):
             refuse(f"R{walker}'s walk goes back to its record with no test of the value it read last for 0")
         read, register = last
         bits = width * 8
-        value = ir.op("trunc", (ir.Reg(register),), bits)
         zero = ir.Const(0, bits)
-        if not (block.end.target == head and block.end.condition == ir.op("eq", (value, zero), 1)
-                or block.end.otherwise == head and block.end.condition == ir.op("ne", (value, zero), 1)):
+        # (the value cut, or one known to fit: a register that holds the value alone, step 9 t9f's cell_bytes.py)
+        if not any(block.end.target == head and block.end.condition == ir.op("eq", (value, zero), 1)
+                   or block.end.otherwise == head and block.end.condition == ir.op("ne", (value, zero), 1)
+                   for value in (ir.op("trunc", (ir.Reg(register),), bits), ir.Op("fits", (ir.Reg(register),), bits))):
             refuse(f"R{walker}'s walk goes back to its record with no test of the value it read last for 0")
         if any(isinstance(statement, ir.SetReg) and statement.index == register
                for statement in block.statements[block.statements.index(read) + 1:]):

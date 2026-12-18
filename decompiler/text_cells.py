@@ -40,6 +40,7 @@ from v60 import ir
 
 from . import memory
 from . import cell_params
+from . import cell_records    # (step 9, t9e)
 
 taken = set()    # (kind, function name) the C writes calls in: decompile.py's guard
 WRAPS = ("zext", "fits", "trunc")
@@ -68,6 +69,7 @@ class Plan:
         self.bytes = {}       # id(a store of a value whose two bytes give the cell) -> its variable (CELL_PARAMETERS)
         self.masks = {}       # id(a mask's assignment, v = cell[0] & k) -> (its store, the bits kept), step 9 t9d
         self.ors = {}         # id(a store of the cell or-ed with a colour parameter's colour) -> the colour, step 9 t9d
+        self.pairs = {}       # id(a store of a record of two cells) -> cell_records.pair's, step 9 t9e
 
 
 def entry_of(name):
@@ -142,6 +144,10 @@ def plan(writer):
             if held is not None:
                 found.bytes[id(statement)] = held[0]    # (a "colours" parameter's bytes, step 9 t9d)
                 continue
+            pair = cell_records.pair(writer, statement) if memory.CELL_RECORDS and statement.bits == 32 else None
+            if pair is not None:
+                found.pairs[id(statement)] = pair    # (a record of two cells, step 9 t9e)
+                continue
             if statement.bits == 32:
                 value = unwrap(statement.value)
                 if not isinstance(value, ir.Const):
@@ -164,7 +170,8 @@ def plan(writer):
     if memory.CELL_PARAMETERS:
         cell_params.check_pairs(writer, found.bytes)
     found.helds = splitter.helds
-    if found.stores or found.flips or found.recolours or found.xors or found.bytes or found.masks or found.ors:
+    if found.stores or found.flips or found.recolours or found.xors or found.bytes or found.masks or found.ors \
+            or found.pairs:
         taken.add((kind, writer.function.name))
     writer.function.text_cell_plan = writer.text_cell_plan = found
     return found
@@ -226,6 +233,16 @@ class Splitter:
             return self.attribute(node)
         if isinstance(node, ir.Op) and node.name == "and" and SPLIT:
             return self.kept_colour(node)
+        if isinstance(node, ir.Op) and node.name == "or" and memory.CELL_PAIR_PARAMETERS:
+            from . import cell_pairs
+            found = cell_pairs.cell_or(self, node)
+            if found is not None:
+                return found    # (a cell handed whole: its loop's character or-ed with its colour, step 9 t9f)
+        if isinstance(node, ir.Op) and node.name == "or" and memory.CELL_CHARACTER_BYTES:
+            from . import cell_bytes
+            found = cell_bytes.cell_or(self, node)
+            if found is not None:
+                return found    # (a "cell" parameter's colour or-ed with a character, step 9 t9f)
         if isinstance(node, ir.Op) and node.name == "or" and SPLIT \
                 and not any(isinstance(unwrap(arg), ir.Const) for arg in node.args):
             return self.disjoint_or(node)
@@ -369,6 +386,8 @@ class Splitter:
         if isinstance(node, (ir.Reg, ir.Temp)):
             found = 16
             for _key, assignment in draw_calls.sources(self.writer, node):
+                if assignment is None and memory.CELL_CHARACTER_BYTES and cell_params.starts_blank(self.writer, _key):
+                    continue    # (a local's start, 0 in the C: step 9 t9f)
                 if assignment is None:
                     return 0
                 if id(assignment) in seen:
@@ -617,6 +636,8 @@ def store(writer, statement):
         character, colour = cell_params.byte_cell_text(writer, found.bytes[id(statement)])
         match = re.fullmatch(r"(.+?) = (.+);", own_lines(found, writer, statement)[0].strip())
         return [f"{found.entry['call']}({cell_place(match.group(1))}, {character}, {colour});"]
+    if id(statement) in found.pairs:
+        return cell_records.lines(writer, statement, found.pairs[id(statement)], found.entry["call"])    # (step 9 t9e)
     if id(statement) in found.ors:
         match = re.fullmatch(r"(.+?) \|= (.+);", own_lines(found, writer, statement)[0].strip())
         if match is None:

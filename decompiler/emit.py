@@ -59,6 +59,7 @@ from . import draw_branches
 from . import word_reads    # (step 9, v9j)
 from . import word_arrays    # (step 9, v9j)
 from . import native_halves    # (step 9, v9k)
+from . import cell_records    # (step 9, t9e)
 from . import host_records    # (step 9, v9k)
 from . import draw_calls
 from . import text_sprites
@@ -78,6 +79,7 @@ from . import structure
 from . import table_places
 from . import tested_calls
 from . import variables
+from . import field_values    # (step 9, r9g)
 
 # the kind of a result that is where the next record of any kind starts (memory.ROM_NEXT_RECORDS): const void *
 NEXT_RECORD = "next record"
@@ -1569,6 +1571,7 @@ class FunctionWriter:
         """The lines of a statement; one that goes into the call or the return that reads it is held back
         (plan_inlines): its value is what that call or return writes."""
         lines = [line for line in self.statement(statement) if not SELF_ASSIGNMENT.fullmatch(line)]
+        field_values.printed(self, statement, lines)    # (memory.FIELD_VALUES, step 9 r9g)
         planned = self.inline_plan.get(id(statement))
         if planned is not None and len(lines) == 1:
             found = SIMPLE_ASSIGNMENT.fullmatch(lines[0])
@@ -8019,11 +8022,14 @@ class FunctionWriter:
                          and offset + bits // 8 <= start + pointers.STRUCTS[detail[0]]
                          for _name, start, what, detail, _count in self.emitter.link_records[struct])
             if not inside and layouts.fields.get(struct, {}).get(offset) != bits \
-                    and not native_halves.takes(struct, offset, bits, layouts.names.get(struct, {})):    # (v9k)
+                    and not native_halves.takes(struct, offset, bits, layouts.names.get(struct, {})) \
+                    and not cell_records.takes(struct, offset, bits):    # (v9k; t9e)
                 raise SystemExit(f"ROM_LINK_RECORDS: {self.function.name}: struct {struct}'s member at {offset:X} read "
                                  f"as {bits} bits")
             if text_cells.SPLIT and getattr(self, "printing", False):
                 text_cells.member_read(self, struct, offset)    # (an attribute byte split, TEXT_CELL_CALLS, t9b)
+            if cell_records.MEMBERS and getattr(self, "printing", False):
+                cell_records.member_read(self, struct)    # (two cells split, CELL_RECORDS, step 9 t9e)
         element = struct in pointers.ELEMENTS
         if below_member or behind_record:
             member = "."

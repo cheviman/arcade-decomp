@@ -40,7 +40,7 @@ from v60 import ir
 
 from . import memory
 
-KINDS = ("colour", "colours", "attribute")
+KINDS = ("colour", "colours", "attribute", "cell")    # ("cell": the cells' word of character 0, step 9 t9f's cell_bytes.py)
 taken = set()      # (function, register) whose parameter the function's rule took (decompile.py's guard)
 quiet = set()      # ids of a "colour" parameter's shift into its own variable (colour <<= 8): printed as nothing
 called = set()     # functions of the option a call of which was checked
@@ -121,7 +121,8 @@ def made_attribute(splitter, node):
     inner = node.args[0]
     while isinstance(inner, ir.Op) and inner.name == "zext":
         inner = inner.args[0]
-    registers = {each.index for each in ir.walk(inner) if isinstance(each, ir.Reg)}
+    from . import cell_bytes    # (a register's character byte split off it is the register's: step 9 t9f)
+    registers = {cell_bytes.owner(writer.function.name, each.index) for each in ir.walk(inner) if isinstance(each, ir.Reg)}
     if inner.bits != 8 or len(registers) != 1 \
             or kind_of(writer.function.name, next(iter(registers))) != "attribute":
         return None
@@ -381,6 +382,9 @@ def callee_name(writer, statement):
 
 def halve(writer, value, kind, callee):
     """The colour(s) of a constant attribute byte (or two) a caller hands: each byte halved, its ninth bit 0."""
+    if kind == "cell":
+        from . import cell_bytes
+        return cell_bytes.halve_cell(writer, value, callee)    # (step 9 t9f)
     width = 8 if kind == "colour" else 16
     if value >> width:
         refuse(writer, f"a constant 0x{value:X} handed to {callee}'s {kind} wider than its byte(s)")
@@ -505,13 +509,18 @@ def assignment(writer, statement):
 
 # ---- the checks ----
 
+def cell_bytes_uncalled():
+    from . import cell_bytes
+    return cell_bytes.UNCALLED    # (functions only handing a "cell" on that the program calls nowhere, step 9 t9f)
+
+
 def check_options():
     """Stops where memory.CELL_PARAMETERS is not of its shape (decompile.py, before the C)."""
     functions = set()
     for entry in memory.TEXT_CELL_CALLS.values():
         functions |= set(entry["functions"])
     for function, registers in sorted(memory.CELL_PARAMETERS.items()):
-        if function not in functions:
+        if function not in functions and set(registers.values()) != {"cell"}:    # (a "cell" one may only hand it on)
             raise SystemExit(f"CELL_PARAMETERS: {function} is no function of TEXT_CELL_CALLS'")
         if not isinstance(registers, dict) or not registers or not all(
                 isinstance(register, int) and 0 <= register < 32 and kind in KINDS
@@ -526,5 +535,5 @@ def check_used():
         for register in sorted(registers):
             if (function, register) not in taken:
                 raise SystemExit(f"CELL_PARAMETERS: {function}: its R{register} is in no cell the rule takes")
-        if function not in called and set(registers.values()) != {"attribute"}:
+        if function not in called and set(registers.values()) != {"attribute"} and function not in cell_bytes_uncalled():
             raise SystemExit(f"CELL_PARAMETERS: {function}: no call of it hands it a colour")

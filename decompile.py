@@ -69,6 +69,9 @@ from decompiler import text_cells  # noqa: E402
 from decompiler import field_counts  # noqa: E402
 from decompiler import handback_returns  # noqa: E402
 from decompiler import cell_params  # noqa: E402
+from decompiler import cell_records  # noqa: E402  (step 9, t9e)
+from decompiler import cell_bytes  # noqa: E402
+from decompiler import cell_pairs  # noqa: E402
 from decompiler import text_sprites  # noqa: E402
 from decompiler import board_jumps  # noqa: E402
 from decompiler import counted_places  # noqa: E402
@@ -97,6 +100,7 @@ from decompiler import queue_kinds  # noqa: E402  (step 9, v9k)
 from decompiler import native_halves  # noqa: E402  (step 9, v9k)
 from decompiler import host_records  # noqa: E402  (step 9, v9k)
 from decompiler import dead_parts  # noqa: E402  (step 9, r9f)
+from decompiler import field_values  # noqa: E402  (step 9, r9g)
 from decompiler import offset_params  # noqa: E402  (step 9, r9c)
 from decompiler import link_temps  # noqa: E402
 from decompiler import list_cursors  # noqa: E402
@@ -2268,6 +2272,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     dead_parts.run(built, flow)    # (memory.DEAD_WRITTEN_PARTS, step 9 r9f: found here, taken out where cleaned)
     found = signatures.compute(flow)
     check_dropped_high_halves(program, flow, found)
+    if memory.CELL_PAIR_PARAMETERS:
+        cell_pairs.widen(built, flow, found, program.names)    # (a text cell handed whole as two parameters, step 9 t9f)
     stage("signatures")
     if memory.SCRATCH_OWN_WEBS:
         # (once the signatures are made: in the data flow's summaries the functions write none of the locals)
@@ -2344,6 +2350,16 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if expressions.switch_values(function, flow):
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
+        if memory.CELL_PAIR_PARAMETERS:
+            # (a text cell handed whole as its character and its colour: step 9 t9f)
+            cell_pairs.run(function, flow, found[entry], program.names.get(entry), program.names)
+        if memory.CELL_CHARACTER_BYTES and cell_bytes.run(function, flow, found[entry], program.names.get(entry),
+                                                                    program.names):
+            # (a text cell's character byte apart from what its register keeps: step 9 t9f)
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
+            if expressions.inline_registers(function, flow, after, whole):
+                expressions.simplify_function(function)
         live_after[entry] = after
         live_at_start[entry] = start
     counted_places.check(counts)
@@ -2354,6 +2370,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit(f"PAGE_KEPT_WRITES: {function_name} writes no low half of another register's into R{register}")
     for function_name, register in sorted(memory.REGISTER_HALVES - {row[:2] for row in register_halves.SPLIT}):
         raise SystemExit(f"REGISTER_HALVES: {function_name}'s R{register} is no register of two halfwords split in two")
+    if memory.CELL_CHARACTER_BYTES:
+        cell_bytes.check_used(set(program.names.values()), built, program.names)    # (step 9 t9f)
+    if memory.CELL_PAIR_PARAMETERS:
+        cell_pairs.check_used(set(program.names.values()))    # (step 9 t9f)
     for function_name in sorted(memory.LOAD_HALF_MERGES - {row[0] for row in register_halves.MERGED}):
         raise SystemExit(f"LOAD_HALF_MERGES: {function_name} has no long load merged into the write of its low half "
                          "after it")
@@ -2642,6 +2662,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     data_names = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "data"}
     shared, own = family_accesses(built, names, known)
     layouts = pointers.Layouts(accesses, known)
+    if memory.FIELD_VALUES or memory.FIELD_VALUE_SOURCES or memory.FIELD_VALUE_FOLDS:    # (step 9, r9g)
+        field_values.run(built, found, signatures.CONTEXT,
+                         {entry: call_results(function, found, flow) for entry, function in built.items()},
+                         passed, handed, fields, layouts, lambda address: rom_value(program, address, 8))
     named = memory.Memory(known, shared + through, data_names, own, layouts)
     always = {entry: set(summary.always) for entry, summary in flow.summaries.items()}
     stage("before the emitter")
@@ -2763,6 +2787,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     board_jumps.check_options()    # (memory.BOARD_JUMP_MEMBERS, step 9 v9f)
     text_cells.check_options()    # (memory.TEXT_CELL_CALLS, step 9 t9)
     cell_params.check_options()    # (memory.CELL_PARAMETERS, step 9 t9d)
+    cell_records.check_options()    # (memory.CELL_RECORDS, step 9 t9e)
+    cell_bytes.check_options()    # (memory.CELL_CHARACTER_BYTES, step 9 t9f)
+    cell_pairs.check_options()    # (memory.CELL_PAIR_PARAMETERS, step 9 t9f)
     task_places.check_options()    # (memory.LEVEL_STACK_LOADS, TASK_START_PLACES, step 9 r9d)
     if memory.BOARD_RECORD_ADDRESSES and not (memory.BOARD_LINK_ADDRESSES and memory.board_record_arrays()):
         raise SystemExit("BOARD_RECORD_ADDRESSES: needs BOARD_LINK_ADDRESSES and an array of BOARD_RECORD_ARRAYS")
@@ -3276,6 +3303,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                            if following[1] in pointers.CLOSED_LISTS else
                            (following[0], pointers.STRUCTS[kind], "records", following[1], 0))
         members.sort(key=lambda each: each[1])    # (two at one place stay as they are: a number, then its link)
+        members = cell_records.split(kind, pointers.STRUCTS[kind], members)    # (two cells, step 9 t9e)
         if not any(what not in ("value", "inside", "top") for _n, _o, what, _d, _c in members):
             raise SystemExit(f"ROM_LINK_RECORDS: {kind} has no link member: nothing of it is a pointer")
         for name, offset, what, _detail, _count in members:
@@ -3669,6 +3697,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit("DEVICE_PAGE_PLACES: no place of a device with its low byte replaced is in one page of one "
                          "device")
     native_halves.check_used()    # (step 9, v9k)
+    field_values.check_printed()    # (step 9, r9g)
     if memory.DEVICE_LINKED_PLACES and not getattr(emitter, "device_linked_places_used", None):    # (step 9, v9j)
         raise SystemExit("DEVICE_LINKED_PLACES: no place of a device has its low halfword replaced")
     if memory.KEPT_POINTER_COPIES and not getattr(emitter, "pointer_copies_used", None):
@@ -3751,6 +3780,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     field_counts.check_used()    # (memory.BOARD_ARRAY_FIELD_COUNTS, step 9 t9b)
     handback_returns.check_used(emitter.names)    # (memory.HANDBACK_RETURNS, step 9 t9c)
     cell_params.check_used()    # (memory.CELL_PARAMETERS, step 9 t9d)
+    cell_records.check_used()    # (memory.CELL_RECORDS, step 9 t9e)
     if memory.BOARD_RECORD_ADDRESSES and not memory.record_addresses_used:
         raise SystemExit("BOARD_RECORD_ADDRESSES: no member of BOARD_LINK_MEMBERS holds the address of a record of an "
                          "array of the board's areas")

@@ -356,6 +356,46 @@ DEAD_WRITTEN_PARTS = frozenset()
 # where the constant has the ninth bit set, or where the function reads the parameter otherwise. Empty: the attribute
 # byte as the original passes it
 CELL_PARAMETERS = {}
+# step 9, t9e: "KIND.MEMBER" -> (characters, colours): KIND a kind of ROM_LINK_RECORDS whose records are two cells of the
+# text layer and nothing else, MEMBER those two (u16[2], the chip's halfwords): the loader makes them two arrays of two,
+# the characters and the colours (ROM_MEMBER_CELL_BITS, by TEXT_CELL_CALLS' shift), and a store of 32 bits of a whole
+# record from a table of them by a number into two cells, in a function of TEXT_CELL_CALLS, is the layer's call for each
+# (cell_records.py: OutRunners' input and output tests' On and Off, text_cell_pair). Refused where the member is no
+# such two cells, a record of the kind is read otherwise, or an entry's records go into no cells. Empty: none
+CELL_RECORDS = {}
+# step 9, t9f: function -> register whose low byte a loop of the text layer's cells replaces with a character, the part
+# above it kept (the character's ninth bit, or the cell's colour): a write of the register's own byte plus a constant
+# that carries nothing out of the byte is the add of the whole register (test_mode_draw_hex_number's 'A'-'F' step),
+# the others a register of their own, the character's byte, which the C or-s with what the register keeps where the
+# whole value is read (character_high | character); a store of a register 0 on every way to it stores 0
+# (cell_bytes.py). Refused where the register's kept part may hold a byte, is read inside the byte, or is read whole by
+# a call or the way out, or comes from a call or a parameter of another kind than CELL_PARAMETERS' "cell". Empty: the
+# partial write, r = (r & ~0xFFu) | byte
+CELL_CHARACTER_BYTES = {}
+# step 9, t9f: function -> (cell register, colour register): the function takes a whole text cell in the first
+# register (character and colour), copies it into a loop's register, stores the copy into cells and steps it by whole
+# colours (+ 0x200 a column); its callers hand a constant cell. Taken as two parameters: the character in the first
+# register, the colour in the second (one more of the function's signature), the loop's copy the character alone and
+# its step a colour's (column_colour++), each store the layer's call (cell_pairs.py). Refused where a caller's cell is
+# no constant only the call reads, the colour register is one the function or a caller uses, or the cell is read,
+# written or stepped otherwise. Empty: the cell handed whole, its loop + 0x200
+CELL_PAIR_PARAMETERS = {}
+# step 9, r9g: "struct.member" -> the bits its values may have (each element's, for an array): checked after the typing
+# at every store into the member and every move that reaches it, the program's whole (field_values.py); a load of the
+# member has those bits there. Refused where a store or a move may put other bits in, or where the census cannot tell
+# what a store or a move reaches. Empty: none
+FIELD_VALUES = {}
+# step 9, r9g: "struct.member" of FIELD_VALUES -> the functions that take it back from outside the state, where the
+# program put it from the same member: a device another cabinet's program wrote it into (OutRunners' link race records:
+# link_copy_records_in) or a memory of the board's it wrote it into before (the bookkeeping's course records:
+# network_check_result); taken as the member's value where the program has a store of the member's load into a device
+# or a move of the member out of the state's records. Refused where a function takes nothing so, or nothing puts the
+# member out. Empty: none
+FIELD_VALUE_SOURCES = {}
+# step 9, r9g: functions in which a partial write (x & ~M) | zext(trunc(x) + y) becomes x + zext(y) where FIELD_VALUES'
+# bits show the largest x & M plus the largest y within M (OutRunners' race_background_update: the stage times two plus
+# the branch). Refused where such a function folds nothing. Empty: none
+FIELD_VALUE_FOLDS = frozenset()
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}
@@ -2936,6 +2976,10 @@ def record_kinds(links, tables, prefix):
                 # (one of the values a byte holds: its bits from detail[1] up, detail[2] kept; TEXT_CELL_CALLS' attributes)
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BITS, 1u, 1u, ROM_RECORD_NONE, 0u, 0u, "
                             f"{detail[1]}u, 0x{detail[2]:X}u }},")
+                continue
+            if what == "cell":
+                from . import cell_records    # (a cell's character or colour, memory.CELL_RECORDS, step 9 t9e)
+                rows.append(cell_records.row(kind, name, offset, place))
                 continue
             if what == "next":
                 # (the record after it in its stream, which the loader makes: CLOSED_RECORD_NEXTS)
