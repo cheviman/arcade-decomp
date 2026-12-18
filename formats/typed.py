@@ -4,7 +4,7 @@ Description: the program ROM's tables as symbols.txt types them: one record a li
              names the columns, numbers as numbers and addresses as the names of what they reach
 Version:     0.1.0
 Created:     27-10-2026
-Modified:    11-11-2026
+Modified:    18-12-2026
 Author:      Sebastian Toyos
 
 A piece symbols.txt gives a type (a 'table NAME TYPE' line, or a table of records the code reads by index)
@@ -19,25 +19,31 @@ of its first element in brackets:
 
 Unsigned values are hex, signed ones decimal. A column of 32-bit values every one of which is the address
 of a named place (or 0 or FFFFFFFF) is written as those names: the place's own, name+0xNN inside a named
-data piece or a function's code, a variable's for a work RAM address. What follows the last whole element
+data piece or a function's code, a variable's for a work RAM address. A value the game keeps as a function's
+number, as a record an object starts with or as a place of an array is written as that (links.py:
+name(), kind:name, array[0xNN]). What follows the last whole element
 goes as 'bytes' lines. Every piece comes back byte for byte: the layout line says how to read the rest, so
 a reader needs nothing but the file and the names.
 """
 import struct
 from bisect import bisect_right
 
-from . import common
+from decompiler import memory
 
-VALUE_TYPES = {"u8": "B", "s8": "b", "u16": "H", "s16": "h", "u32": "I", "s32": "i"}
+from . import common, links
+
+VALUE_TYPES = {"u8": "B", "s8": "b", "u16": "H", "s16": "h", "u32": "I", "s32": "i", "place32": "I"}
 # the columns a layout line may have besides the value types: u24, three bytes (an address with a byte of
 # something else above it: the 32-bit value split as u24 and u8); text, a quoted string the record holds
 # closed by a 0 byte (a record with one is as long as its string: the layout's size is 0)
 # rgb555 and rgb555alt, a 16-bit colour as #RRGGBB (five bits a component, scaled to eight) and a '+' when
 # bit 15 is set: as the palette RAM holds it (blue, green and red from bit 10 down) or in the palette
 # window's alternate format (the low bit of blue, green and red in bits 14-12, the rest 4:4:4)
+# place32: a place in a device of the board (common.place_text), which the game holds by the device's number and the
+# offset, and the program by its address on the bus (memory.DEVICE_FIELDS with REGISTER_PLACES)
 # b16, a 16-bit value in a stream the code reads a byte at a time (a text's cell before its characters): the
 # game holds it as its two bytes, the low one first, whatever order its processor keeps a halfword in
-SIZES = {"u8": 1, "s8": 1, "u16": 2, "s16": 2, "b16": 2, "u24": 3, "u32": 4, "s32": 4, "rgb555": 2, "rgb555alt": 2}
+SIZES = {"u8": 1, "s8": 1, "u16": 2, "s16": 2, "b16": 2, "u24": 3, "u32": 4, "s32": 4, "place32": 4, "rgb555": 2, "rgb555alt": 2}
 COLUMN_TYPES = set(SIZES) | {"text"}
 SENTINELS = (0, 0xFFFFFFFF)     # values a column of addresses holds besides them: none, an end
 LOWEST_ADDRESS = 0x400          # below it, a value is a number (the vectors are no data the tables point at)
@@ -71,7 +77,8 @@ def _load():
             continue    # (records of several sizes: no layout of theirs holds where they lie)
         columns = _columns(names, structure, size)
         if columns is not None:
-            _LAYOUTS[structure] = (size, columns)
+            _LAYOUTS[structure] = (size, [(name, offset, _place_kind(f"{structure}.{name}", kind))
+                                          for name, offset, kind in columns])
         else:
             _UNLAID[structure] = "a field of a kind that has no size, or deeper than four structures"
     for (owner, offset), (pointed, bits) in names.targets.items():
@@ -86,6 +93,11 @@ def _load():
             _FLEXIBLE[structure] = records
     _CODE.extend(sorted(address for address, symbol in disassemble.load_symbols(common.ROOT / "symbols.txt").items()
                         if symbol.kind == "func"))
+
+
+def _place_kind(field, kind):
+    """'kind', or place32 for a table or a record's member of memory.DEVICE_FIELDS (REGISTER_PLACES)."""
+    return "place32" if memory.REGISTER_PLACES and kind == "u32" and field in memory.DEVICE_FIELDS else kind
 
 
 def _columns(names, structure, size, prefix="", base=0, depth=0):
@@ -136,6 +148,8 @@ def _resolve(token):
     """The address a name (name, name+0xNN) stands for, or None."""
     name, _, offset = token.partition("+")
     found = common._names()["name"].get(name)
+    if found is None and name in common.device_places():
+        found = common.device_places()[name][0]
     if found is None:
         return None
     try:
@@ -176,6 +190,8 @@ def _addresses(values):
 # ---- text ----
 
 def _value_text(value, kind, as_name):
+    if kind == "place32":
+        return common.place_text(value)
     if as_name:
         return name_for(value) or f"0x{value:08X}"
     if kind[0] == "s":
@@ -218,6 +234,8 @@ def _value_bytes(token, kind, where):
         value = int(token, 0)
     else:
         value = _RESOLVER[0](token)
+        if value is None:
+            value = links.value_of(token, SIZES[kind] * 8, _RESOLVER[0])
         if value is None:
             raise ValueError(f"{where}: unknown name '{token}'")
     bits = SIZES[kind] * 8
@@ -290,6 +308,13 @@ def values_to_text(data, kind):
     return "\n".join([f"layout {kind}"] + _aligned(rows) + _rest(data[count * width:])) + "\n"
 
 
+def _link_text(data, at, structure, offset, value, kind):
+    """The link a column of the record at 'at' holds as the game keeps it (links.member_text), or None."""
+    return links.member_text(structure, offset, value, SIZES[kind] * 8,
+                             lambda other: struct.unpack_from("<I", data, at + other)[0],
+                             lambda address: name_for(address) or f"0x{address:08X}")
+
+
 def records_to_text(data, structure):
     size, columns = _LAYOUTS[structure]
     if structure in _FLEXIBLE and len(data) > size:
@@ -308,7 +333,8 @@ def records_to_text(data, structure):
         row = [f"[{at}]"]
         for name, offset, kind in columns:
             value = struct.unpack_from("<" + VALUE_TYPES[kind], data, at * size + offset)[0]
-            row.append(_value_text(value, kind, named.get(name, False)))
+            row.append(_link_text(data, at * size, structure, offset, value, kind)
+                       or _value_text(value, kind, named.get(name, False)))
         rows.append(row)
     return "\n".join([header] + _aligned(rows) + _rest(data[count * size:])) + "\n"
 
@@ -761,8 +787,9 @@ def _short_record_text(data, structure):
             sum(SIZES[kind] for _, _, kind in fit) != size:
         return "\n".join(_rest(data)) + ("\n" if data else "")
     header = f"layout {structure} {size} " + " ".join(f"{name}:{kind}" for name, _, kind in fit)
-    row = [f"[0]"] + [_value_text(struct.unpack_from("<" + VALUE_TYPES[kind], data, offset)[0], kind, False)
-                      for _, offset, kind in fit]
+    values = [(offset, kind, struct.unpack_from("<" + VALUE_TYPES[kind], data, offset)[0]) for _, offset, kind in fit]
+    row = [f"[0]"] + [_link_text(data, 0, structure, offset, value, kind) or _value_text(value, kind, False)
+                      for offset, kind, value in values]
     return "\n".join([header] + _aligned([row]) + _rest(data[size:])) + "\n"
 
 
@@ -808,7 +835,7 @@ def format_for(name):
     the plain format it would hold halfwords, which the C reads as the structure's values, the other way round
     on a big-endian processor."""
     _load()
-    kind = _TYPES.get(name)
+    kind = _place_kind(name, _TYPES.get(name))
     if kind in VALUE_TYPES:
         return f"typed {kind}"
     if kind in _LAYOUTS:

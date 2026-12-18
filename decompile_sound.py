@@ -166,6 +166,7 @@ def configure():
     memory.INTERRUPT_TABLE = None
     # (the main program's board: its memories as areas and its registers by number; the sound board's are its own)
     memory.BOARD_AREAS = {}
+    memory.REGISTER_PLACES = False    # (the game's, step 9 b9b: the sound board's registers keep their table)
     memory.LANE_AREAS = frozenset()
     memory.HALF_AREAS = frozenset()
     memory.ARRAY_NAMES = frozenset()

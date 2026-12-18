@@ -69,13 +69,17 @@ def blocks(lines):
 def split(header, body):
     """{file: text} of host.c's 'body' lines (after its header and #include) in memory.HOST_FILES' two files:
     'header' makes a file's header from its name and description."""
-    (game_file, game_text), (board_file, board_text) = memory.HOST_FILES.items()
+    game_file, *rest = memory.HOST_FILES
+    board_file = rest[0] if rest else None    # (none: nothing of host.c is for the runtime any more, step 9 b9b)
     board_names = BOARD_NAMES | {pointer for pointer, _struct, _storage in memory.BOARD_AREAS.values()}
-    parts = {game_file: [], board_file: []}
+    parts = {file: [] for file in memory.HOST_FILES}
     for name, block in blocks(body):
         if name == "host_outside":
             continue    # (the runtime's: runtime/src/game.c)
-        parts[board_file if name in board_names else game_file].append("\n".join(block))
+        file = board_file if name in board_names else game_file
+        if file is None:
+            raise SystemExit(f"HOST_FILES: host.c still has {name}, the board's, and no file for it")
+        parts[file].append("\n".join(block))
     for file, found in parts.items():
         if not found:
             raise SystemExit(f"HOST_FILES: nothing of host.c goes to {file}")

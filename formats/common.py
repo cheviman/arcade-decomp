@@ -37,7 +37,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 
 import game_profile    # (the game's: its root, its ROM set, the base of its variables)
-from decompiler import pointers
+from decompiler import memory, pointers
 
 ROOT = game_profile.ROOT
 WORK_RAM = pointers.VARIABLES    # the work RAM page the game's variables are offsets into
@@ -72,6 +72,26 @@ def _names():
     _NAMES.update({"address": by_address, "name": by_name, "named": sorted(by_address), "data": data,
                    "variables": variables})
     return _NAMES
+
+
+def device_places():
+    """{name: (start on the bus, place)} of the board's devices where the game's data holds their places and not their
+    addresses (memory.REGISTER_PLACES): the place is the device's number in the C's enum, from 1, over 16 bits. Empty
+    where it holds the addresses."""
+    if not memory.REGISTER_PLACES:
+        return {}
+    return {name: (start, number << 16) for number, (start, _size, name) in enumerate(memory.DEVICES, 1)}
+
+
+def place_text(value):
+    """A device's bus address as its place, the device's name and the offset from its start (PALETTE_1+0x1C00); 0, none,
+    as it is."""
+    if value == 0:
+        return "0x00000000"
+    for start, size, name in memory.DEVICES:
+        if start <= value < start + size:
+            return f"{name}+0x{value - start:X}"
+    raise SystemExit(f"DEVICE_FIELDS: the program's data has {value:08X} where a device's address goes")
 
 
 def name_of(value):

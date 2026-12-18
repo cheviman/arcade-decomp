@@ -104,7 +104,8 @@ STATE_MEMORY = "the work RAM"
 # the C of the board's bytes it lays over)}, e.g. {"VIDEO": ("video", "video_ram", "s32_board.video_ram")}. Its
 # variables (symbols.txt io lines there) are its members at their places (video->video_control), and its bytes
 # are the board's memory itself, which the board's devices read as the program runs (projection.c points it
-# there). Empty: each variable a macro over its address (BOARD16(NAME_ADDRESS))
+# there). Empty: each variable a macro over its address (BOARD16(NAME_ADDRESS)). An area whose third value is None is
+# a layer's own memory (step 9, b9b): the runtime defines its pointer, and nothing is written for it
 BOARD_AREAS = {}
 # of those, the areas whose memory keeps 16-bit words in the host's order: a byte there sits at its lane of the
 # word (BYTE_LANES, game/support.h)
@@ -146,6 +147,13 @@ DEVICE_FIELDS = frozenset()
 # function, a task's switch, and a function where the register is the global too only take it on. Any other read
 # it may reach stops the decompile. Empty: none
 CONTEXT_PLACES = frozenset()
+# True: the C and what it runs on have no bus address of a device (step 9, b9b; register_places.py): a register is its
+# place, DEVICE_PLACE(DEVICE, offset), an offset from the device's start, the value of its name in the enum DEVICE_ENUM;
+# no table of their addresses nor of the devices' windows is written (DEVICE_TABLE, DEVICE_WINDOWS), and what
+# DEVICE_FIELDS says the game's data holds is the place already, which the extractor writes (formats/typed.py: the
+# device's name and the offset), so that the loader makes no place out of an address. Needs DEVICE_NUMBERS,
+# DEVICE_PLACES and DEVICES. False: the addresses beside the C, which the runtime's bus is reached by
+REGISTER_PLACES = False
 # context registers whose global variable's reads are the number of the board's it holds where every way to the read,
 # as the C has it, brings one (context_constants.py: the network check's R12, the link board at 0x800000, which it and
 # the functions it calls reach their places from). Empty: off
@@ -456,6 +464,12 @@ DROPPED_HIGH_BYTES = {}
 # board's (what only the runtime's bus and asset loader ask in the board's addresses); host_outside is then
 # the runtime's. None writes host.c
 HOST_FILES = None
+# step 9, b9a: True: the links of the program's data go to asset_links.txt, which the extractor writes the assets by (a
+# function by its number, the native record an object starts with, a value of an array by its index), and the C has no
+# address of theirs: no game_code, function_number, function_families, object_link nor game_board_arrays; table.c has the
+# arrays' names and where a value of each is (asset_array_names, asset_array_value), its descriptors ROM_MEMBER_ARRAY
+# (decompiler/asset_links.py). Needs HOST_FILES, BOARD_ARRAY_NUMBERS and ROM_OBJECT_PLACES. False: the loader asks the C
+ASSET_LINKS = False
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}
@@ -2648,7 +2662,8 @@ class Memory:
         return item.name if item is not None else None
 
     def device_windows(self):
-        """projection.c's lines for DEVICE_PLACES: where each device of the board is on its bus, and how many bytes."""
+        """projection.c's lines for DEVICE_PLACES: where each device of the board is on its bus, and how many bytes
+        (none with REGISTER_PLACES)."""
         lines = [f"/* where each device of the board is on its bus and how many bytes it has, by its number (enum",
                  f"   {DEVICE_PLACE_ENUM}): the only place it is */",
                  f"const uint32_t {DEVICE_WINDOWS}[{DEVICE_PLACE_ENUM.upper()}_COUNT][2] =", "{", "\t{0, 0},"]
@@ -2697,6 +2712,9 @@ class Memory:
             if unnamed:
                 raise SystemExit("DEVICE_NUMBERS: registers of the board with no name in symbols.txt: "
                                  + ", ".join(sorted(unnamed)))
+            if REGISTER_PLACES:    # (each register its place, after the devices: step 9 b9b)
+                from . import register_places
+                return register_places.declarations(self, lines)
             lines += [f"enum {DEVICE_ENUM}", "{", f"\t{DEVICE_NONE},"]
             lines += [f"\t{item.name}," for _address, item in sorted(self.hardware.items())]
             lines += [f"\t{DEVICE_ENUM.upper()}_COUNT", "};"]
@@ -2711,6 +2729,10 @@ class Memory:
             lines += [f"\t{DEVICE_PLACE_ENUM.upper()}_COUNT", "};"]
         for address, item in sorted(self.hardware.items()) if not DEVICE_NUMBERS else ():
             lines.append(f"#define {item.name} 0x{address:0{ADDRESS_DIGITS}X}u")
+        return lines + self.board_declarations()
+
+    def board_declarations(self):
+        lines = []
         if self.board:
             lines += [""] + NOTES.get("board", ["/* the board's plain memories, by name */"])
             for address, item in sorted(self.board.items()):
@@ -2842,7 +2864,8 @@ class Memory:
     def area_definitions(self):
         """C lines that point each area of the board's memories (BOARD_AREAS) at the board's bytes: projection.c's."""
         return [f"struct {struct} *{pointer} = (struct {struct} *){storage};"
-                for _area, (pointer, struct, storage) in sorted(BOARD_AREAS.items(), key=lambda pair: pair[1][0])]
+                for _area, (pointer, struct, storage) in sorted(BOARD_AREAS.items(), key=lambda pair: pair[1][0])
+                if storage is not None]    # (a layer's own memory: its pointer is the runtime's)
 
     def host_items(self):
         return sorted((item for item in self.state_items() if item.host), key=lambda item: item.address)
@@ -2897,7 +2920,10 @@ def table_registry(tables, digits, prefix="game"):
         lines += ["};", "", f"const size_t {prefix}_link_table_count = {len(links)};"]
     if pointers.LINK_RECORDS:
         lines += record_kinds(links, tables, prefix)
-    if prefix == "game" and BOARD_LINK_TABLES:
+    if prefix == "game" and ASSET_LINKS:
+        from . import asset_links    # (step 9, b9a; it imports this module)
+        lines += asset_links.table_lines(prefix, tables)
+    elif prefix == "game" and BOARD_LINK_TABLES:
         pages = {member: start & 0xFFFF0000 for start, member, _kind, _count in board_arrays()}
         lines += ["", "/* those of them that hold the low halves of the addresses of values of an array of the "
                   "board's areas, which",
@@ -2909,7 +2935,7 @@ def table_registry(tables, digits, prefix="game"):
         lines += ["};", "", f"const size_t {prefix}_board_link_table_count = "
                   f"{sum(name in BOARD_LINK_TABLES for _, name in tables)};"]
     places = [name for _, name in tables if name in DEVICE_FIELDS]
-    if prefix == "game" and DEVICE_FIELDS:
+    if prefix == "game" and DEVICE_FIELDS and not REGISTER_PLACES:
         lines += ["", "/* those of them that hold the addresses of the board's devices, which the loader makes arrays of",
                   "   their places of (memory.DEVICE_FIELDS: DEVICE_PLACE, 0 as it is) */",
                   f"const void **const {prefix}_device_tables[] =", "{"]
@@ -2972,8 +2998,10 @@ def record_kinds(links, tables, prefix):
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_FUNCTION, 4u, 1u, ROM_RECORD_NONE }},")
                 continue
             if what == "device":
-                # (a device's address: the loader puts its place there, DEVICE_FIELDS)
-                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_DEVICE, 4u, 1u, ROM_RECORD_NONE }},")
+                # (a device's address: the loader puts its place there, DEVICE_FIELDS; the place already with
+                # REGISTER_PLACES, a value as any other)
+                what_row = "VALUE" if REGISTER_PLACES else "DEVICE"
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_{what_row}, 4u, 1u, ROM_RECORD_NONE }},")
                 continue
             if what == "records":
                 rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_RECORDS_AFTER, 4u, 0u, {kind_name(detail)} }},")
@@ -2984,6 +3012,10 @@ def record_kinds(links, tables, prefix):
             if what == "inside":
                 rows += [f"\t{{ 0x{at:02X}u, offsetof(struct {kind}, {path}), ROM_MEMBER_VALUE, {bits // 8}u, 1u, "
                          "ROM_RECORD_NONE }," for path, at, bits in detail[1]]
+                continue
+            if ASSET_LINKS and what in ("board", "board_jump"):
+                from . import asset_links    # (step 9, b9a; it imports this module)
+                rows.append(asset_links.row(offset, place, 4 if what == "board" and detail[1] is None else 2, detail))
                 continue
             if what == "board_jump":
                 from . import board_jumps    # (memory.BOARD_JUMP_MEMBERS, step 9 v9f; it imports this module)
@@ -3000,20 +3032,20 @@ def record_kinds(links, tables, prefix):
                 continue
             if what == "state_byte" and f"{kind}.{name}" in STATE_BYTE_PAGES:
                 # (the same, the page as the offset in the state of the variable at its start: STATE_BYTE_PAGES)
-                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_STATE_BYTE, 1u, 1u, ROM_RECORD_NONE, 0u, "
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_STATE_BYTE, 1u, 1u, ROM_RECORD_NONE, {no_object_place()}"
                             f"offsetof(struct game, {STATE_BYTE_PAGES[f'{kind}.{name}']}) }},")
                 continue
             if what == "state_byte":
                 # (the low byte of a value of the state's in a page of the work RAM: the loader puts the pointer there,
                 # ram(page | byte), STATE_BYTE_MEMBERS)
-                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_STATE_LINK, 1u, 1u, ROM_RECORD_NONE, 0u, "
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_STATE_LINK, 1u, 1u, ROM_RECORD_NONE, {no_object_place()}"
                             f"0x{detail[1]:08X}u }},")
                 continue
             if what == "values":
                 continue    # (the values closed by 0 after the record: the kind's 'closed', CLOSED_RECORDS)
             if what == "bits":
                 # (one of the values a byte holds: its bits from detail[1] up, detail[2] kept; TEXT_CELL_CALLS' attributes)
-                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BITS, 1u, 1u, ROM_RECORD_NONE, 0u, 0u, "
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BITS, 1u, 1u, ROM_RECORD_NONE, {no_object_place()}0u, "
                             f"{detail[1]}u, 0x{detail[2]:X}u }},")
                 continue
             if what == "cell":
@@ -3027,7 +3059,8 @@ def record_kinds(links, tables, prefix):
             if what == "step":
                 # (a number of bytes of an array's values: the loader puts the number of values there,
                 # BOARD_STEP_MEMBERS)
-                rows.append(f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_BOARD_STEP, 4u, 1u, ROM_RECORD_NONE, 0u, 0u, "
+                step = "ROM_MEMBER_STEP" if ASSET_LINKS else "ROM_MEMBER_BOARD_STEP"
+                rows.append(f"\t{{ 0x{offset:02X}u, {place}, {step}, 4u, 1u, ROM_RECORD_NONE, {no_object_place()}0u, "
                             f"{detail[1]}u }},")
                 continue
             if what in ("closed", "word", "top", "object", "self"):
@@ -3086,8 +3119,22 @@ def record_kinds(links, tables, prefix):
 
 
 def object_place(kind, offset):
-    """What the descriptor of the link an object takes also says: its place in struct object (ROM_OBJECT_PLACES)."""
+    """What the descriptor of the link an object takes also says: its place in struct object (ROM_OBJECT_PLACES);
+    nothing with ASSET_LINKS, whose assets say the link itself."""
+    if ASSET_LINKS:
+        return ""
     return f", offsetof(struct object, {pointers.OBJECT_LINK_PLACES[(kind, offset)]})" if ROM_OBJECT_PLACES else ""
+
+
+def no_object_place():
+    """A descriptor's place in struct object where it has none, before its page: no such member with ASSET_LINKS."""
+    return "" if ASSET_LINKS else "0u, "
+
+
+def object_function(offset):
+    """Where the function of the link an object takes lies in the record, in its descriptor's kind: none with
+    ASSET_LINKS."""
+    return "ROM_RECORD_NONE" if ASSET_LINKS else f"0x{offset:02X}u"
 
 
 def special_member(members, what, detail, kind_name):
@@ -3095,7 +3142,7 @@ def special_member(members, what, detail, kind_name):
     its kind (of the link an object takes, where the record's function lies)."""
     if what == "object":
         function = next(offset for _name, offset, other, _detail, _count in members if other == "function")
-        return f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u"
+        return f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, {object_function(function)}"
     if what == "top":
         return "ROM_MEMBER_TOP_BYTE, 4u, 1u, ROM_RECORD_NONE"
     if what == "self":
@@ -3119,7 +3166,7 @@ def variant_kind(kind, members, kind_name):
                 # (the link an object takes from the member, beside its number or in its place)
                 function = next(other.offset for other in found if described.get(other.place, ("",))[0] == "function")
                 lines.append(f"\t{{ 0x{member.offset:02X}u, offsetof(struct {kind}, {objects[member.place]}), "
-                             f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, 0x{function:02X}u{object_place(kind, member.place)} }},")
+                             f"ROM_MEMBER_OBJECT_LINK, 4u, 1u, {object_function(function)}{object_place(kind, member.place)} }},")
             if member.place not in described:
                 continue
             what, detail, count = described[member.place]

@@ -45,6 +45,7 @@ import game_profile  # noqa: E402  (the game's: its root, its ROM set, its setti
 ROOT = game_profile.ROOT
 import disassemble  # noqa: E402
 import recompile  # noqa: E402
+from decompiler import asset_links  # noqa: E402  (step 9, b9a)
 from decompiler import cleanup  # noqa: E402
 from decompiler import closed_lists  # noqa: E402
 from decompiler import closed_nexts  # noqa: E402
@@ -134,6 +135,7 @@ from decompiler import table_places  # noqa: E402
 from decompiler import variants  # noqa: E402
 from decompiler import native_state  # noqa: E402  (step 9, p9)
 from decompiler import dropped_bytes  # noqa: E402  (step 9, p9)
+from decompiler import register_places  # noqa: E402  (step 9, b9b)
 from decompiler import host_files  # noqa: E402  (step 9, p9)
 from decompiler import host_writes  # noqa: E402  (step 9, p9)
 from v60 import ir  # noqa: E402
@@ -2664,6 +2666,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             return found
     if memory.RAM_FIELDS and not memory.ROM_FIELDS:
         raise SystemExit("RAM_FIELDS: they are kept by ROM_FIELDS' machinery, which has none here")
+    if memory.ASSET_LINKS:    # (step 9, b9a)
+        asset_links.check()
     # (step 9 v9c: before BOARD_AREAS', whose guard needs CODE_FIELDS too, so that this one is reachable)
     if memory.BOARD_ARRAY_NUMBERS and not (memory.CODE_FIELDS and memory.board_array_named()):
         raise SystemExit("BOARD_ARRAY_NUMBERS: needs CODE_FIELDS (projection.c) and an array that BOARD_LINK_MEMBERS or "
@@ -2714,6 +2718,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"BOARD_RECORD_ARRAYS: {member} is no array of records ({struct})")
     for struct in sorted(set(memory.BOARD_RECORD_DISTANCES) - {block[2] for block in memory.board_record_arrays()}):
         raise SystemExit(f"BOARD_RECORD_DISTANCES: {struct} is no kind of BOARD_RECORD_ARRAYS")
+    register_places.check_options()    # (memory.REGISTER_PLACES, step 9 b9b)
     device_calls.check_options()    # (memory.DEVICE_CALLS, step 9 v9b)
     device_reads.check_options()    # (memory.DEVICE_READ_CALLS, step 9 v9h)
     device_scopes.check_options()    # (memory.DEVICE_SCOPES, step 9 v9h)
@@ -3816,9 +3821,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                       "enum game_function", "{", "\tNO_FUNCTION,"]
         for address in table:
             code_lines.append(f"\tFUNCTION_{names[address]},")
-        code_lines += ["\tFUNCTION_COUNT    /* (how many numbers there are) */", "};",
-                       "uint32_t function_number(uint32_t address);     /* the number of the function at a V70 address read",
-                       "                                                   out of the program ROM's tables (the projection's) */"]
+        code_lines += ["\tFUNCTION_COUNT    /* (how many numbers there are) */", "};"]
+        if not memory.ASSET_LINKS:
+            code_lines += ["uint32_t function_number(uint32_t address);     /* the number of the function at a V70 address read",
+                           "                                                   out of the program ROM's tables (the projection's) */"]
         if named.code_tables:
             code_lines.append("")
             code_lines.append("/* the program's tables of code: the numbers (enum game_function) of the functions they hold */")
@@ -4214,7 +4220,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         ram_h = ram_h[:end] + "\n" + "\n".join(found_prototypes) + "\n" + ram_h[end:]
     if memory.BOARD_ARRAY_NUMBERS:    # (the arrays table.c's descriptors name by number: step 9 v9c)
         end = ram_h.rindex("\n#endif")
-        ram_h = ram_h[:end] + "\n" + "\n".join(board_array_enum()) + "\n" + ram_h[end:]
+        ram_h = ram_h[:end] + "\n" + "\n".join(
+            asset_links.enum_lines() if memory.ASSET_LINKS else board_array_enum()) + "\n" + ram_h[end:]
     (out_dir / "ram.h").write_text(board_outside.header(ram_h), encoding="ascii")
     if memory.HOST:
         # (a variable read or written with the next ones at once, AS16(world->x), would take another's bytes in
@@ -4278,6 +4285,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             texts[entry] = whole_copies.rewrite_function(texts[entry], names[entry], ram_h)
         if memory.LEVEL_STACK_LOADS or memory.TASK_START_PLACES:    # (step 9, r9d)
             texts[entry] = task_places.rewrite(texts[entry], names.get(entry, hex(entry)))
+    if memory.REGISTER_PLACES:    # (step 9, b9b)
+        register_places.check_texts(texts, names)
     if memory.STATE_HALFWORD_COPIES:
         halfword_copies.check_used()
     if memory.STATE_PAIR_LINKS:
@@ -4414,19 +4423,22 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 "\treturn NO_FUNCTION;",
                 "}", "",
                 ]
-        if memory.BOARD_AREAS and all(storage.startswith("s32_board.") for _p, _s, storage in memory.BOARD_AREAS.values()):
+        if memory.ASSET_LINKS:    # (the code's addresses are the extractor's: step 9, b9a)
+            proj = proj[:3]
+        areas = named.area_definitions()    # (none where each is a layer's own memory, whose pointer the runtime has)
+        if areas and all(storage.startswith("s32_board.") for _p, _s, storage in memory.BOARD_AREAS.values() if storage):
             proj += ["/* the board's plain memories as the areas of the game's video and sound layer (memory.BOARD_AREAS):",
                      "   their bytes are the board's, which its devices read as the program runs */"]
-        elif memory.BOARD_AREAS:
+        elif areas:
             # (an area of a layer's own, outside s32_board: the video layer's, which its back-end hands to the board)
             proj += ["/* the areas of the game's video and sound layer (memory.BOARD_AREAS): the board's plain memories, whose",
                      "   bytes its devices read as the program runs, and the layer's own memories (outside s32_board), which",
                      "   the layer's back-end hands to the board's devices when they read them */"]
-        if memory.BOARD_AREAS:
-            proj += named.area_definitions() + [""]
-        if memory.DEVICE_NUMBERS:
+        if areas:
+            proj += areas + [""]
+        if memory.DEVICE_NUMBERS and not memory.REGISTER_PLACES:
             proj += named.device_table()
-        if memory.DEVICE_PLACES and memory.DEVICES:
+        if memory.DEVICE_PLACES and memory.DEVICES and not memory.REGISTER_PLACES:
             proj += named.device_windows()
         if memory.HOST:
             # (a ROM field whose kind the loader makes native records of, memory.ROM_LINK_RECORDS: the view at the
@@ -4530,6 +4542,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("static const uint8_t function_families[FUNCTION_COUNT] =")
                 proj_block.append("{")
                 _, callees = call_graph(built, flow)
+                families = {}    # (the function -> its family, as the rows say: memory.ASSET_LINKS)
 
                 def unsynced_store(entry, family):
                     # (a store into the function's own object over a slot of 'family''s ROM field that the
@@ -4592,6 +4605,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                                     f"(offset {offset:X}) with no object_sync after it"
                                 )
                         proj_block.append(f"\t[FUNCTION_{names[address]}] = OBJECT_FAMILY_{family},")
+                        families[address] = family
                 family_callees.check_used()    # (memory.FAMILY_CALLEES, step 9 v9i)
                 proj_block.append("};")
                 proj_block.append("")
@@ -4616,12 +4630,19 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         "}",
                         "",
                     ]
+                if memory.ASSET_LINKS:    # (the loader's links are the extractor's: step 9, b9a)
+                    links_text = asset_links.text(emitter, rom_fields, families, names, table, object_slots)
+                    # (beside the extractor, for the game's source; with the C, for another copy of it)
+                    links_dir = ROOT if out_dir.resolve() == (ROOT / "src").resolve() else out_dir
+                    (links_dir / asset_links.FILE).write_text(links_text, encoding="ascii")
+                    proj_block = []
                 proj_block.append("/* the stop for a place no host part is for: the board's, for an address outside its memories */")
                 proj_block.append("static GAME_NORETURN void host_outside(const void *place)")
                 proj_block.append("{")
                 proj_block.append("\tboard_outside(address_of(place));")
                 proj_block.append("}")
                 proj_block.append("")
+                loader_links = len(proj_block)
                 proj_block.append("/* the family of an object's handler (OBJECT_FAMILY_NONE for a number that is no function's) */")
                 proj_block.append("static unsigned object_family(const struct object *object)")
                 proj_block.append("{")
@@ -4649,6 +4670,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                         proj_block += unprojected(family, member, offset, bias, "\t\t")
                     proj_block.append("\t\tbreak;")
                 proj_block += ["\tdefault:", "\t\tbreak;", "\t}", "}", ""]
+                if memory.ASSET_LINKS:
+                    del proj_block[loader_links:]
                 proj_block.append("/* the host part of an object of the state's (host_of): its union object_host in struct "
                                   + memory.HOST + ", by its place */")
                 proj_block.append("union object_host *object_host(const struct object *object)")
@@ -4668,7 +4691,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 proj_block.append("\thost_outside(object);")
                 proj_block.append("}")
                 proj_block.append("")
-                if memory.ROM_OBJECT_PLACES:
+                if memory.ASSET_LINKS:
+                    pass    # (no object_link: the extractor's)
+                elif memory.ROM_OBJECT_PLACES:
                     proj_block += object_link_lines(object_slots)
                 elif object_slots:
                     member = object_slots[0][1]
@@ -4783,7 +4808,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         if memory.BOARD_ARRAY_NUMBERS:    # (the arrays table.c names by number, their addresses: step 9 v9c)
             for member in sorted(set(memory.board_array_named()) - memory.board_array_numbers_used):
                 raise SystemExit(f"BOARD_ARRAY_NUMBERS: table.c names no address of {member}")
-            proj += board_array_bounds()
+            if not memory.ASSET_LINKS:
+                proj += board_array_bounds()
         read_tables.check_unread(unread_tables, proj + order_lines)
         if memory.HOST_FILES:    # (step 9, p9: host.c in two files the measures count)
             if proj[1:3] != ['#include "game.h"', ""]:

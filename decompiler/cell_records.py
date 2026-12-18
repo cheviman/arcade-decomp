@@ -83,7 +83,7 @@ def row(kind, name, offset, place):
     by 'closing' (the characters': 0 and below the shift; the colours': the shift and the rest)."""
     _entry, _offset, characters, _colours, first = MEMBERS[kind]
     unit, closing = (0, (1 << first) - 1) if name == characters else (first, 0xFFFF >> first)
-    return (f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_CELL_BITS, 2u, 2u, ROM_RECORD_NONE, 0u, 0u, {unit}u, "
+    return (f"\t{{ 0x{offset:02X}u, {place}, ROM_MEMBER_CELL_BITS, 2u, 2u, ROM_RECORD_NONE, {memory.no_object_place()}0u, {unit}u, "
             f"0x{closing:X}u }},")
 
 

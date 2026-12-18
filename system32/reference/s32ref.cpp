@@ -502,8 +502,8 @@ void dump_state(const std::string &dir)
 	write_file(dir + "/sprite_ram.bin", s32_board.sprite_ram, sizeof(s32_board.sprite_ram));
 	write_file(dir + "/palette.bin", s32_board.palette, sizeof(s32_board.palette));
 	write_file(dir + "/mixer.bin", s32_board.mixer, sizeof(s32_board.mixer));
-	write_file(dir + "/shared_ram.bin", s32_board.shared_ram, sizeof(s32_board.shared_ram));
-	write_file(dir + "/comm_ram.bin", s32_board.comm_ram, sizeof(s32_board.comm_ram));
+	write_file(dir + "/shared_ram.bin", s32_board.shared_ram, S32_SHARED_RAM_SIZE);
+	write_file(dir + "/comm_ram.bin", s32_board.comm_ram, S32_COMM_RAM_SIZE);
 	write_file(dir + "/eeprom.bin", s32_board.eeprom.data, sizeof(s32_board.eeprom.data));
 
 	std::ofstream registers(dir + "/registers.txt");
