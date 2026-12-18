@@ -254,6 +254,10 @@ def element_ctype(struct, types):
     """The C type of one value of an array of plain values ('struct' in ELEMENTS; 'types' the layouts' TYPES):
     uint16_t, or unaligned_uint16 (game/support.h: the same with an alignment of 1) where the program keeps
     them at addresses that are not a multiple of their width (UNALIGNED)."""
+    from . import cell_storage    # (step 9, t9h: memory.TEXT_CELL_STORAGE, a kind whose values are the layer's records)
+    record = cell_storage.ctype(struct)
+    if record is not None:
+        return record
     bits, signed = types[ELEMENTS[struct]]
     name = f"{'' if signed else 'u'}int{bits}"
     return f"unaligned_{name}" if struct in UNALIGNED else f"{name}_t"

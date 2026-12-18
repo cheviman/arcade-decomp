@@ -72,6 +72,8 @@ from decompiler import cell_params  # noqa: E402
 from decompiler import cell_records  # noqa: E402  (step 9, t9e)
 from decompiler import cell_bytes  # noqa: E402
 from decompiler import cell_pairs  # noqa: E402
+from decompiler import packed_places  # noqa: E402
+from decompiler import cell_reads, cell_words, cell_fills, cell_storage  # noqa: E402  (step 9, t9h)
 from decompiler import text_sprites  # noqa: E402
 from decompiler import board_jumps  # noqa: E402
 from decompiler import counted_places  # noqa: E402
@@ -2274,6 +2276,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     check_dropped_high_halves(program, flow, found)
     if memory.CELL_PAIR_PARAMETERS:
         cell_pairs.widen(built, flow, found, program.names)    # (a text cell handed whole as two parameters, step 9 t9f)
+    if memory.PACKED_PLACE_PARAMS:
+        packed_places.widen(built, flow, found, program.names)    # (a place packed in one register as two parameters, step 9 t9g)
     stage("signatures")
     if memory.SCRATCH_OWN_WEBS:
         # (once the signatures are made: in the data flow's summaries the functions write none of the locals)
@@ -2309,11 +2313,18 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                               if spot != "entry" and value.startswith("r")}
     counts = counted_places.places(disassemble.load_names(SYMBOLS).fields) if memory.STATE_COUNTS else {}
     for entry, function in built.items():
+        if memory.PACKED_PLACE_PARAMS:
+            packed_places.begin()    # (step 9 t9g: what a call of the option reads, until the function's web is split)
         dead_parts.drop(function)    # (memory.DEAD_WRITTEN_PARTS, step 9 r9f)
         expressions.drop_repacks(function, flow)
         after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
         expressions.tidy(function, flow, after, whole)
         if register_halves.run(function, flow, found[entry], program.names.get(entry)):
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
+        if memory.PACKED_PLACE_PARAMS and packed_places.run(function, flow, found[entry], program.names.get(entry),
+                                                            program.names):
+            # (a place packed in one register as its two halves: memory.PACKED_PLACE_PARAMS, step 9 t9g)
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
         if function.name in memory.PAGE_LOCAL_POINTERS and page_locals.run(function, flow, found[entry], function.name):
@@ -2370,6 +2381,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         raise SystemExit(f"PAGE_KEPT_WRITES: {function_name} writes no low half of another register's into R{register}")
     for function_name, register in sorted(memory.REGISTER_HALVES - {row[:2] for row in register_halves.SPLIT}):
         raise SystemExit(f"REGISTER_HALVES: {function_name}'s R{register} is no register of two halfwords split in two")
+    if memory.PACKED_PLACE_PARAMS:
+        packed_places.check_used()    # (step 9 t9g)
     if memory.CELL_CHARACTER_BYTES:
         cell_bytes.check_used(set(program.names.values()), built, program.names)    # (step 9 t9f)
     if memory.CELL_PAIR_PARAMETERS:
@@ -2662,7 +2675,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     data_names = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "data"}
     shared, own = family_accesses(built, names, known)
     layouts = pointers.Layouts(accesses, known)
-    if memory.FIELD_VALUES or memory.FIELD_VALUE_SOURCES or memory.FIELD_VALUE_FOLDS:    # (step 9, r9g)
+    if memory.FIELD_VALUES or memory.FIELD_VALUE_SOURCES or memory.FIELD_VALUE_FOLDS or memory.FIELD_VALUE_DATA \
+            or memory.VALUE_RANGE_FOLDS:    # (step 9, r9g; r9h)
+        field_values.TABLES = field_values.table_places(known, names, data_names)
         field_values.run(built, found, signatures.CONTEXT,
                          {entry: call_results(function, found, flow) for entry, function in built.items()},
                          passed, handed, fields, layouts, lambda address: rom_value(program, address, 8))
@@ -2790,6 +2805,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     cell_records.check_options()    # (memory.CELL_RECORDS, step 9 t9e)
     cell_bytes.check_options()    # (memory.CELL_CHARACTER_BYTES, step 9 t9f)
     cell_pairs.check_options()    # (memory.CELL_PAIR_PARAMETERS, step 9 t9f)
+    cell_reads.check_options()    # (memory.CELL_WORD_READS, step 9 t9h)
+    cell_fills.check_options()    # (memory.CONSTANT_CELL_FILLS, step 9 t9h)
+    cell_storage.check_options()    # (memory.TEXT_CELL_STORAGE, step 9 t9h)
     task_places.check_options()    # (memory.LEVEL_STACK_LOADS, TASK_START_PLACES, step 9 r9d)
     if memory.BOARD_RECORD_ADDRESSES and not (memory.BOARD_LINK_ADDRESSES and memory.board_record_arrays()):
         raise SystemExit("BOARD_RECORD_ADDRESSES: needs BOARD_LINK_ADDRESSES and an array of BOARD_RECORD_ARRAYS")
@@ -3436,6 +3454,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         print(f"symbols.txt names locals of {len(unknown)} functions that are not in the program (the "
               "instructions still find them): " + ", ".join(unknown[:5]))
 
+    if memory.TEXT_CELL_WORDS:    # (step 9, t9h)
+        cell_words.check_options(set(entries_by_name))
+        cell_words.check_unused(call_graph(built, flow)[0], entries_by_name, set(code_table(program, flow)))
     # (the board's tests, memory.BOARD_TESTS: the runtime's own, with none of the functions only they call)
     tests = {entries_by_name[name]: [entries_by_name[other] for other in others] for name, others in memory.BOARD_TESTS.items()}
     if tests:
@@ -3781,6 +3802,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     handback_returns.check_used(emitter.names)    # (memory.HANDBACK_RETURNS, step 9 t9c)
     cell_params.check_used()    # (memory.CELL_PARAMETERS, step 9 t9d)
     cell_records.check_used()    # (memory.CELL_RECORDS, step 9 t9e)
+    cell_reads.check_used()    # (memory.CELL_WORD_READS, step 9 t9h)
+    cell_words.check_used()    # (memory.TEXT_CELL_WORDS, step 9 t9h)
+    cell_fills.check_used()    # (memory.CONSTANT_CELL_FILLS, step 9 t9h)
+    cell_storage.check_used()    # (memory.TEXT_CELL_STORAGE, step 9 t9h)
     if memory.BOARD_RECORD_ADDRESSES and not memory.record_addresses_used:
         raise SystemExit("BOARD_RECORD_ADDRESSES: no member of BOARD_LINK_MEMBERS holds the address of a record of an "
                          "array of the board's areas")

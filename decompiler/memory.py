@@ -396,6 +396,44 @@ FIELD_VALUE_SOURCES = {}
 # bits show the largest x & M plus the largest y within M (OutRunners' race_background_update: the stage times two plus
 # the branch). Refused where such a function folds nothing. Empty: none
 FIELD_VALUE_FOLDS = frozenset()
+# step 9, t9g: function -> (register, low half's register, high half's register): the function takes two 16-bit values
+# packed in the register (OutRunners' draw_text_sprites and draw_text_at, a text's place, y | x << 16 and x | y << 16),
+# one of the two the register itself. Taken as two parameters, the register's and one more of the function's signature
+# (named by symbols.txt's param lines, printed right after it), each half in its own; the callers hand the halves apart,
+# and a swap of the halves ("rot #16") is the two registers read the other way (packed_places.py). Refused where the
+# other register is one the function or a caller of it uses or a function a caller calls writes, or the register is no
+# parameter of the function's. Empty: the place packed in one register
+PACKED_PLACE_PARAMS = {}
+# step 9, t9h: kind of TEXT_CELL_CALLS -> {"shows": call, "character": call}: in a function of TEXT_CELL_CALLS, a load of
+# a cell the rule's calls do not take is the layer's read call: its 16 bits compared with 0 the "shows" call (not 0 when
+# the cell shows something), its byte at its own address (or its bits cut to 9 or fewer) the "character" call
+# (cell_reads.py). Refused where such a load is read otherwise, or a call is never written. Empty: the cell's word read
+CELL_WORD_READS = {}
+# step 9, t9h: kind of an array of BOARD_BLOCKS -> {"call": the layer's call that takes a cell's word, "functions":
+# {function: reason}}: the functions whose cells stay the board's words, not translated (an unused one whose values
+# cannot be told apart, the arcade's own), each 16-bit store into a cell there the call (cell_place, word)
+# (cell_words.py). Refused where such a function reads a cell, stores another width, is TEXT_CELL_CALLS', is called
+# while its reason says it is unused, or has no store the call takes. Empty: the stores as the C has them
+TEXT_CELL_WORDS = {}
+# step 9, t9h: fill functions of TEXT_CELL_CALLS whose fills of cells the C writes with a literal constant (R26 set once
+# before a loop of fills: no definition the variables' map gives the fill) of no colour: the layer's fill call
+# (cell_fills.py). Refused where such a fill's value is no constant of no colour, or a function takes none. Empty: none
+CONSTANT_CELL_FILLS = frozenset()
+# step 9, t9h: kind of an array of BOARD_BLOCKS, an entry of TEXT_CELL_CALLS -> STRUCT: its values are struct STRUCT, the
+# layer's own record of a cell (the runtime declares it), not the chip's halfwords: the array's member, the pointers
+# into it and the tables of links into it take that type (pointers.element_ctype); a cell the C would still read or
+# write as its word, or fill as halfwords, stops the decompile (cell_storage.py). Empty: none
+TEXT_CELL_STORAGE = {}
+# step 9, r9h: tables of the program's data (symbols.txt's table lines) whose reads take the bits of their elements in
+# FIELD_VALUES' census: a read at the table's start plus an index (or through a register the same block set so) reads
+# one of the elements the table's piece holds, from its start up to the next place symbols.txt names (the C reads each
+# table as an asset of its own: a read past it is none the C can make). Refused where a name is no table, or no
+# census's read takes it. Empty: none
+FIELD_VALUE_DATA = frozenset()
+# step 9, r9h: functions in which FIELD_VALUE_FOLDS' fold also takes the range a value has on the edges of the branches
+# before it (value_ranges.py: intervals through the function's statements, narrowed by each branch's comparison).
+# Refused where such a function folds nothing that the bits alone did not. Empty: none
+VALUE_RANGE_FOLDS = frozenset()
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}

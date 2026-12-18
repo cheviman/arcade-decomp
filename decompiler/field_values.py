@@ -44,6 +44,7 @@ from v60 import ir
 from . import knownbits
 from . import memory
 from . import pointers
+from . import value_ranges    # (step 9, r9h)
 from .knownbits import FULL, possible, width_mask
 
 MOVES = ("move_string", "move_bits_down", "move_bits_up")
@@ -54,6 +55,8 @@ SEEN_LOCK = threading.Lock()    # (the emitter writes the functions on threads)
 WATCHED_MOVES = {}    # (function, str(move)) -> where: moves the census cannot place, judged by their C
 TAKEN = set()     # (key, function) of FIELD_VALUE_SOURCES that took the member from outside the state
 SENT = set()      # keys whose member the program puts outside the state (a device, a memory of the board's)
+TABLES = {}       # (step 9, r9h) name -> (start, extent, element size) of symbols.txt's tables (table_places)
+DATA_READ = set()    # (step 9, r9h) FIELD_VALUE_DATA's tables a read was taken of
 
 
 class Fact:
@@ -163,9 +166,14 @@ class FactBits(knownbits.KnownBits):
     """KnownBits in which a load of a member with a fact has the fact's bits; it notes what each store stores, and,
     with 'fold', folds the partial writes the bits make plain."""
 
-    def __init__(self, function, results, context, call_results, passed, handed, hits, layouts, facts, fold):
+    def __init__(self, function, results, context, call_results, passed, handed, hits, layouts, facts, fold,
+                 data=None, ranges=None):
         super().__init__(function, results, context, call_results, passed, handed)
         self.hits, self.layouts, self.facts, self.fold = hits, layouts, facts, fold
+        self.data = data or {}      # (step 9, r9h) id(load) -> the bits of FIELD_VALUE_DATA's elements it reads
+        self.ranges = ranges        # (step 9, r9h) value_ranges.RangeFlow of a VALUE_RANGE_FOLDS function
+        self.statement = None
+        self.range_folded = 0
         self.stores = {}    # id(store) -> (store, the bits its value may have)
         self.lengths = {}   # id(move) -> the largest values of its two lengths
         self.folded = 0
@@ -180,6 +188,8 @@ class FactBits(knownbits.KnownBits):
 
     def zero(self, node, state, temps):
         if isinstance(node, ir.Load):
+            if id(node) in self.data:
+                return ~self.data[id(node)] & width_mask(node.bits)
             fact = self.fact_of(node)
             return ~fact.mask & width_mask(node.bits) if fact is not None else 0
         if isinstance(node, ir.Op) and node.name == "mul" and len(node.args) == 2:
@@ -212,6 +222,12 @@ class FactBits(knownbits.KnownBits):
                     return None
             largest = possible(self.zero(whole, state, temps), whole.bits) & width_mask(width)
             added = possible(self.zero(other, state, temps), width)
+            if largest + added > width_mask(width) and self.ranges is not None:
+                # (step 9, r9h: the largest the added part is, by its range on the branches' edges)
+                most = self.ranges.largest(self.statement, other, width)
+                if most is not None and largest + most <= width_mask(width):
+                    self.range_folded += 1
+                    added = most
             if largest + added > width_mask(width):
                 return None
             self.folded += 1
@@ -219,11 +235,13 @@ class FactBits(knownbits.KnownBits):
         return change
 
     def changer(self, state, temps):
+        self.statement = None    # (r9h: a block's end, after its last statement: no ranges of its own)
         return self.folder(state, temps) if self.fold else (lambda current: None)
 
     def step(self, statement, state, temps, rewrite):
         if rewrite:
             if self.fold:
+                self.statement = statement
                 before = str(statement)
                 ir.map_statement(statement, self.folder(state, temps))
                 if str(statement) != before:
@@ -261,16 +279,19 @@ def where(function, statement):
 def run(built, found, context, results_of_calls, passed, handed, hits, layouts, rom):
     """The census of every function (see the notes above) and the folds of FIELD_VALUE_FOLDS; 'hits' is the typing's
     {entry: Hits}, 'rom' reads a byte of the program's data (None where it has none)."""
-    if not memory.FIELD_VALUES:
+    if not memory.FIELD_VALUES and (memory.FIELD_VALUE_SOURCES or memory.FIELD_VALUE_FOLDS):
         raise SystemExit("FIELD_VALUE_SOURCES, FIELD_VALUE_FOLDS: no member has a fact in FIELD_VALUES")
+    if not memory.FIELD_VALUES:
+        raise SystemExit("FIELD_VALUE_DATA, VALUE_RANGE_FOLDS: no member has a fact in FIELD_VALUES")    # (r9h)
     facts = facts_of(layouts)
     names = {getattr(function, "name", None) for function in built.values()}
+    check_data_options(names)    # (step 9, r9h)
     for function_name in sorted(set(memory.FIELD_VALUE_FOLDS) - names):
         raise SystemExit(f"FIELD_VALUE_FOLDS: {function_name} is no function of the program")
     for key, functions in sorted(memory.FIELD_VALUE_SOURCES.items()):
         for function_name in sorted(set(functions) - names):
             raise SystemExit(f"FIELD_VALUE_SOURCES: {function_name} ({key}) is no function of the program")
-    for census in (TAKEN, SENT, FOLDED, WATCHED, WATCHED_MOVES, SEEN):
+    for census in (TAKEN, SENT, FOLDED, WATCHED, WATCHED_MOVES, SEEN, DATA_READ):
         census.clear()
     # (the board's tests are the runtime's, not the C's: memory.BOARD_TESTS; the original's MEMORY TEST copies the
     # work RAM out and back)
@@ -279,13 +300,18 @@ def run(built, found, context, results_of_calls, passed, handed, hits, layouts, 
         if function.name in tests:
             continue
         signature = found[entry]
-        fold = function.name in memory.FIELD_VALUE_FOLDS
+        ranged = function.name in memory.VALUE_RANGE_FOLDS    # (step 9, r9h)
+        fold = function.name in memory.FIELD_VALUE_FOLDS or ranged
+        data = data_reads(function, rom) if memory.FIELD_VALUE_DATA else None
+        ranges = value_ranges.RangeFlow(function, results_of_calls[entry], context).run() if ranged else None
         analysis = FactBits(function, signature.results, context, results_of_calls[entry], passed.get(entry), handed,
-                            hits[entry], layouts, facts, fold)
+                            hits[entry], layouts, facts, fold, data, ranges)
         analysis.params = {value[1] for value in signature.params if value[0] == "r"}
         analysis.run(rewrite=True)
-        if fold and not analysis.folded:
+        if fold and not ranged and not analysis.folded:
             raise SystemExit(f"FIELD_VALUE_FOLDS: {function.name} has no partial write the facts make plain")
+        if ranged and not analysis.range_folded:
+            raise SystemExit(f"VALUE_RANGE_FOLDS: {function.name} has no partial write the values' ranges make plain")
         for statement, may in analysis.stores.values():
             hit = hits[entry].get(id(statement))
             place = hit_place(layouts, hit)
@@ -317,6 +343,8 @@ def run(built, found, context, results_of_calls, passed, handed, hits, layouts, 
                 if isinstance(statement, ir.Effect) and statement.name in MOVES:
                     check_move(function, statement, hits[entry], layouts, facts, rom,
                                analysis.lengths.get(id(statement)))
+    for name in sorted(set(memory.FIELD_VALUE_DATA) - DATA_READ):
+        raise SystemExit(f"FIELD_VALUE_DATA: no read of {name} is taken (a constant start plus an index)")
     for key, functions in sorted(memory.FIELD_VALUE_SOURCES.items()):
         for function_name in sorted(functions):
             if (key, function_name) not in TAKEN:
@@ -492,3 +520,106 @@ def check_printed():
                                      f"not place ({line.strip()})")
     if not FOLDED and memory.FIELD_VALUE_FOLDS:
         raise SystemExit("FIELD_VALUE_FOLDS: nothing folded")
+
+
+# ---- step 9, r9h: the reads of the program's tables (memory.FIELD_VALUE_DATA) ----
+
+def table_places(known, names, data_names):
+    """{name: (start, extent, the size of an element)} of symbols.txt's tables: each from its start up to the next
+    place symbols.txt names (a table, a function, data), where the assets' pieces end at the latest; the extent None
+    where nothing follows."""
+    places = sorted(set(known.record_tables) | set(known.tables) | set(names) | set(data_names))
+    found = {}
+    for address, (name, kind) in sorted(list(known.tables.items()) + list(known.record_tables.items())):
+        if address in known.record_tables:
+            size = known.structs.get(kind, 0)
+        else:
+            size = int(kind[1:]) // 8 if kind[1:].isdigit() else 0
+        end = next((place for place in places if place > address), None)
+        found[name] = (address, end - address if end is not None else None, size)
+    return found
+
+
+def check_data_options(names):
+    """memory.FIELD_VALUE_DATA's names are tables with an end, memory.VALUE_RANGE_FOLDS' functions of the program."""
+    for function_name in sorted(set(memory.VALUE_RANGE_FOLDS) - names):
+        raise SystemExit(f"VALUE_RANGE_FOLDS: {function_name} is no function of the program")
+    for name in sorted(memory.FIELD_VALUE_DATA):
+        if name not in TABLES:
+            raise SystemExit(f"FIELD_VALUE_DATA: {name} is no table of symbols.txt's")
+        start, extent, size = TABLES[name]
+        if not extent or not size or extent % size:
+            raise SystemExit(f"FIELD_VALUE_DATA: {name} ({start:06X}) holds no whole elements up to the place after "
+                             f"it ({extent} bytes, elements of {size})")
+
+
+def data_reads(function, rom):
+    """{id(load): the bits of every value it may read} of the loads of FIELD_VALUE_DATA's tables in 'function': an
+    address that is a table's start plus an index (and a constant), or a register the same block set so before."""
+    starts = {start: name for name, (start, _extent, _size) in TABLES.items() if name in memory.FIELD_VALUE_DATA}
+    found = {}
+    for block in function.blocks.values():
+        defined = {}
+        for statement in block.statements:
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    if isinstance(node, ir.Load):
+                        bits = table_read(node, defined, starts, rom)
+                        if bits is not None:
+                            found[id(node)] = bits
+            if isinstance(statement, ir.SetReg):
+                defined[statement.index] = statement.value
+            elif isinstance(statement, (ir.Call, ir.Effect)):
+                defined.clear()
+    return found
+
+
+def table_read(load, defined, starts, rom):
+    """The OR of every value of load.bits the read may take from its table (see data_reads), or None."""
+    address, offset = load.address, 0
+    if isinstance(address, ir.Op) and address.name == "add" and len(address.args) == 2 \
+            and isinstance(address.args[1], ir.Const) and not isinstance(address.args[0], ir.Const):
+        address, offset = address.args[0], address.args[1].value
+    address, kept = peeled_bits(address)
+    if isinstance(address, ir.Reg):
+        address, more = peeled_bits(defined.get(address.index))
+        kept = min(kept, more)
+    stride = None
+    if isinstance(address, ir.Const):
+        base = address.value
+    elif isinstance(address, ir.Op) and address.name == "add" and len(address.args) == 2 \
+            and any(isinstance(arg, ir.Const) for arg in address.args):
+        base, index = (address.args[0].value, address.args[1]) if isinstance(address.args[0], ir.Const) \
+            else (address.args[1].value, address.args[0])
+        stride = value_ranges.stride_of(index)
+    else:
+        return None
+    if base not in starts:
+        return None
+    name = starts[base]
+    _start, extent, _size = TABLES[name]
+    if base + extent > 1 << kept:
+        return None     # (a truncation of the address that would cut the table's own addresses)
+    width = load.bits // 8
+    positions = [offset] if stride is None else range(offset % stride, extent - width + 1, stride)
+    bits = 0
+    for position in positions:
+        if not 0 <= position <= extent - width:
+            return None
+        for byte in range(width):
+            value = rom(base + position + byte)
+            if value is None:
+                return None
+            bits |= value << (8 * byte)
+    DATA_READ.add(name)
+    return bits
+
+
+def peeled_bits(node):
+    """'node' with its casts taken off (as peeled) and the fewest bits a cast it took off kept (32 if none)."""
+    kept = 32
+    while isinstance(node, ir.Op) and node.name in ("trunc", "zext", "fits") and len(node.args) == 1:
+        if node.name != "zext":
+            kept = min(kept, node.bits)
+        node = node.args[0]
+    return node, kept

@@ -61,12 +61,14 @@ from . import word_arrays    # (step 9, v9j)
 from . import native_halves    # (step 9, v9k)
 from . import cell_records    # (step 9, t9e)
 from . import host_records    # (step 9, v9k)
+from . import packed_places    # (step 9, t9g)
 from . import draw_calls
 from . import text_sprites
 from . import board_jumps
 from . import draw_handed
 from . import split_params
 from . import text_cells
+from . import cell_reads, cell_words, cell_fills, cell_storage    # (step 9, t9h)
 from . import field_counts
 from . import handback_returns
 from . import rom_copies
@@ -6937,6 +6939,16 @@ class FunctionWriter:
         """(C text, signed, an lvalue in work RAM) for an access of 'bits' at 'address' that has a name:
         a variable, a table, or a field of a structure the address points into ('key' finds the access
         in pointers.py's notes)."""
+        if memory.CELL_WORD_READS:
+            read = cell_reads.text(self, address, bits, key, self.memory_plain)
+            if read is not None:
+                return read    # (a cell read back as the layer's read call, step 9 t9h)
+        if memory.TEXT_CELL_STORAGE:
+            cell_storage.guard(self, key, address, bits)    # (no cell's word left in the C, step 9 t9h)
+        return self.memory_plain(address, bits, key)
+
+    def memory_plain(self, address, bits, key):
+        """memory() but for memory.CELL_WORD_READS (step 9, t9h)."""
         found = self.named_memory(address, bits, key)
         if not CHECKED_TABLES or found is None or found[0].startswith(f"{memory.ROM_MACRO}{bits}("):
             return found    # (nothing by name, or by the program's address already)
@@ -8516,6 +8528,9 @@ class FunctionWriter:
             celled = text_cells.store(self, statement) if memory.TEXT_CELL_CALLS else None
             if celled is not None:
                 return celled    # (a text cell's value as the layer's call: memory.TEXT_CELL_CALLS)
+            worded = cell_words.store(self, statement) if memory.TEXT_CELL_WORDS else None
+            if worded is not None:
+                return worded    # (a text cell's word handed to the layer: memory.TEXT_CELL_WORDS, step 9 t9h)
             entry = word_arrays.store(self, statement) if memory.WORD_RECORD_ARRAYS else None
             if entry is not None:
                 return entry    # (an entry of an object's list of records: memory.WORD_RECORD_ARRAYS, step 9 v9j)
@@ -9432,9 +9447,14 @@ class FunctionWriter:
                 return None
             if memory.half_kind(kind):
                 return f"memset({place}, {value}, {self.exact(length)});"
-            celled = text_cells.fill(self, kind, place, self.exact(length), value) if memory.TEXT_CELL_CALLS else None
+            celled = cell_fills.fill(self, kind, place, self.exact(length), value) \
+                if memory.CONSTANT_CELL_FILLS else None    # (a constant the C writes, step 9 t9h)
+            if celled is None and memory.TEXT_CELL_CALLS:
+                celled = text_cells.fill(self, kind, place, self.exact(length), value)
             if celled is not None:
                 return celled    # (cells of the text layer: the layer's fill, TEXT_CELL_CALLS, step 9 t9b)
+            if memory.TEXT_CELL_STORAGE:
+                cell_storage.fill(self, kind)    # (no fill of cells as halfwords, step 9 t9h)
             return f"fill_halfwords({place}, {self.exact(length)}, {value});"
         kept = self.kept_node(dest)
         if kept is not None and kept[1] in memory.array_kinds():
@@ -11174,7 +11194,7 @@ class Emitter:
         returned = self.returned(entry)
         if returned is not None and (returned in signature.params or not self.always_written(entry, returned)):
             params.add(returned)
-        return ordered(params)
+        return packed_places.order(entry, ordered(params))    # (memory.PACKED_PLACE_PARAMS' halves side by side)
 
     def by_pointer(self, entry):
         """The results a function hands back through pointers: all but the one it returns."""

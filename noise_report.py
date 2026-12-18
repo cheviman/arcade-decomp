@@ -97,6 +97,13 @@ BUILT_VALUE_ROUTINES = getattr(game_profile, "BUILT_VALUE_ROUTINES", {})
 # partial_writes leaves them out and counts them apart (narrow_carry_writes), and the clean measure takes their lines
 # as clean. Refused as BUILT_VALUE_ROUTINES is. Empty: none
 NARROW_CARRY_ROUTINES = getattr(game_profile, "NARROW_CARRY_ROUTINES", {})
+# (step 9, r9h) function of the game's C -> (variables, why): partial writes whose kept part (or whose carry out of
+# the part written) the game's values never reach, by the program's data and its own bounds (a course's widths and
+# lengths, the settings' choices), where no rule of the decompile proves it: the plain write would give the same
+# values, but the proof is a bound of the game's play, so the C keeps the original's write. partial_writes leaves
+# them out and counts them apart (unreached_part_writes), and the clean measure takes their lines as clean. Refused
+# as BUILT_VALUE_ROUTINES is, and where a function is in another of these lists too. Empty: none
+UNREACHED_PART_ROUTINES = getattr(game_profile, "UNREACHED_PART_ROUTINES", {})
 BASELINE = ROOT / "tools" / "noise_baseline.txt"
 UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
 
@@ -214,6 +221,9 @@ if BUILT_VALUE_ROUTINES:    # (step 9, r9f)
 if NARROW_CARRY_ROUTINES:    # (step 9, r9g)
     INFORMATION["narrow_carry_writes"] = "partial writes where the original's narrow arithmetic carries out of the " \
                                          "part it writes (game_profile.NARROW_CARRY_ROUTINES), apart from partial_writes"
+if UNREACHED_PART_ROUTINES:    # (step 9, r9h)
+    INFORMATION["unreached_part_writes"] = "partial writes whose kept part the game's values never reach " \
+                                           "(game_profile.UNREACHED_PART_ROUTINES), apart from partial_writes"
 # the kinds the original's own doing leaves in the C (see the module's notes), with the registers kept as globals
 FAITHFUL = ("wide_access",)
 
@@ -238,7 +248,7 @@ def apart_places(source):
     return found
 
 
-def count(paths, apart=frozenset(), carried=frozenset()):
+def count(paths, apart=frozenset(), carried=frozenset(), unreached=frozenset()):
     """The counts of KINDS and INFORMATION in 'paths'; the partial writes of the lines of 'apart' ((path, index), from
     built_value_lines) as built_value_writes, of 'carried' (NARROW_CARRY_ROUTINES', step 9 r9g) as narrow_carry_writes."""
     counts = {kind: 0 for kind in list(KINDS) + list(INFORMATION)}
@@ -293,7 +303,8 @@ def count(paths, apart=frozenset(), carried=frozenset()):
                         and not (end + 1 < len(lines) and lines[end + 1] == "}"):
                     counts["copy_backs"] += end - index
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
-            partial = "narrow_carry_writes" if (path, index) in carried \
+            partial = "unreached_part_writes" if (path, index) in unreached \
+                else "narrow_carry_writes" if (path, index) in carried \
                 else "built_value_writes" if (path, index) in apart else "partial_writes"    # (step 9, r9f; r9g)
             counts[partial] += len(re.findall(r"& ~0xF+u\) \|", line))
             if PARTIAL_WRITE_HALVES:
@@ -795,7 +806,10 @@ def main():
     for name in sorted(set(BUILT_VALUE_ROUTINES) & set(NARROW_CARRY_ROUTINES)):    # (step 9, r9g: one reason a line)
         sys.exit(f"NARROW_CARRY_ROUTINES: {name} is in BUILT_VALUE_ROUTINES too")
     carried = built_value_lines(sources, NARROW_CARRY_ROUTINES, "NARROW_CARRY_ROUTINES")    # (step 9, r9g)
-    counts = count(sources, built, carried)
+    for name in sorted(set(UNREACHED_PART_ROUTINES) & (set(BUILT_VALUE_ROUTINES) | set(NARROW_CARRY_ROUTINES))):
+        sys.exit(f"UNREACHED_PART_ROUTINES: {name} is in BUILT_VALUE_ROUTINES or NARROW_CARRY_ROUTINES too")    # (r9h)
+    unreached = built_value_lines(sources, UNREACHED_PART_ROUTINES, "UNREACHED_PART_ROUTINES")    # (step 9, r9h)
+    counts = count(sources, built, carried, unreached)
     # the tables src/ram.h and src/sound/sound.h define over an address ("#define NAME ((const uint16_t
     # *)rom(NAME_ADDRESS))"): every use of one reads by the address, which the game has to read by name
     tables = []
@@ -840,9 +854,9 @@ def main():
         sound, sound_patterns, sound_numbers = sound_model(source)
         counts.update(sound)
     measure = clean_measure(sources, [table_use] if table_use is not None else [], register_use,
-                            apart=built | carried)    # (step 9, r9g: and NARROW_CARRY_ROUTINES' lines)
+                            apart=built | carried | unreached)    # (step 9, r9g, r9h: and their lists' lines)
     faithful = clean_measure(sources, [table_use] if table_use is not None else [], register_use, faithful=True,
-                             apart=built | carried)
+                             apart=built | carried | unreached)
     counts["faithful_functions"], counts["faithful_lines"] = faithful[0] * 1000 // max(faithful[1], 1), \
         faithful[2] * 1000 // max(faithful[3], 1)
     counts["clean_functions"], counts["clean_lines"] = measure[0] * 1000 // max(measure[1], 1), \
@@ -886,6 +900,8 @@ def main():
         print(f"built a bit or a byte at a time in {name} ({', '.join(variables)}): {why}")
     for name, (variables, why) in sorted(NARROW_CARRY_ROUTINES.items()):    # (step 9, r9g)
         print(f"the original's narrow arithmetic carrying in {name} ({', '.join(variables)}): {why}")
+    for name, (variables, why) in sorted(UNREACHED_PART_ROUTINES.items()):    # (step 9, r9h)
+        print(f"a kept part the game's values never reach in {name} ({', '.join(variables)}): {why}")
     if "--files" in arguments:
         print()
         print(f"{'rom_reads':>9s} {'rom_names':>9s}")
