@@ -75,20 +75,6 @@ def host_lines(emitter):
     return lines
 
 
-def unprojected(emitter, indent="\t"):
-    """The slots from the bytes, for every object."""
-    return [f"{indent}host->{member} = ram_link(object->{member});" for member in sorted(slots(emitter))]
-
-
-def synced(emitter):
-    """object_sync_field's lines: the slot of the place, from its bytes."""
-    lines = []
-    for member in sorted(slots(emitter)):
-        lines += [f"\tif (slot == offsetof(struct object, {member}) / 4u)",
-                  f"\t\thost->{member} = ram_link(object->{member});"]
-    return lines
-
-
 def store_sync(emitter, statement, store_field, base_text, place):
     """object_sync_field(base, &place) for a store into an object's bytes that covers a slot's member; None else."""
     offset, size = store_field[1], statement.bits // 8

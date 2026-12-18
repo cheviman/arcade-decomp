@@ -212,69 +212,6 @@ def host_line(family, indent):
     return f"{indent}struct {{ struct {kind} list; struct {inner} entry; }} {host};"
 
 
-def projected(family):
-    """object_project's lines: the record's members into the original's bytes."""
-    if family not in RECORDS:
-        return []
-    host, _kind, _inner, _offset, places, _first = RECORDS[family]
-    lines = []
-    for field, path, _bits, what in places.values():
-        value = f"host->{family}.{host}.{path}"
-        if what == "link":
-            value = f"ram_link_address({value}, object->{family}.{field})"
-        lines.append(f"\t\tobject->{family}.{field} = {value};")
-    return lines
-
-
-def unprojected(family, indent="\t\t"):
-    """object_unproject's lines: the record from the bytes, its entries' link to its entry."""
-    if family not in RECORDS:
-        return []
-    host, kind, _inner, _offset, places, _first = RECORDS[family]
-    entries = next(m[0] for m in pointers.LINK_RECORDS[kind] if m[2] == "records")
-    lines = []
-    for field, path, _bits, what in places.values():
-        value = f"object->{family}.{field}"
-        lines.append(f"{indent}host->{family}.{host}.{path} = {f'ram_link({value})' if what == 'link' else value};")
-    return lines + [f"{indent}host->{family}.{host}.list.{entries} = &host->{family}.{host}.entry;"]
-
-
-def synced(family):
-    """object_sync_field's lines: the record again from the bytes where a slot of it was written."""
-    if family not in RECORDS:
-        return []
-    _host, _kind, _inner, offset, places, _first = RECORDS[family]
-    slots = (max(places) + places[max(places)][2] // 8 - offset + 3) // 4
-    return [f"\t\tif (slot - offsetof(struct object, {family}.{places[offset][0]}) / 4u < {slots}u)", "\t\t{",
-            *unprojected(family, "\t\t\t"), "\t\t}"]
-
-
-def spare(lines_before):
-    """spare_object_project's lines: the record's bytes where its host part has it (its entries' link set)."""
-    lines = []
-    for family, (host, kind, _inner, _offset, places, _first) in sorted(RECORDS.items()):
-        entries = next(m[0] for m in pointers.LINK_RECORDS[kind] if m[2] == "records")
-        lines += [f"\tif (host->{family}.{host}.list.{entries} != NULL)", "\t{"]
-        lines += [f"\t\tobject->{family}.{field} = linked.{family}.{field};" for field, _p, _b, _w in places.values()]
-        lines += ["\t}"]
-    return lines_before[:-2] + lines + lines_before[-2:] if lines else lines_before
-
-
-def queue_lines(object_places):
-    """queue_kinds' lines of queue_view for an address of the state (its 'address' and 'pointer'): the record of the
-    object of the family whose bytes hold it there. object_places: the C of the state's objects (text, an array)."""
-    if not RECORDS:
-        return []
-    lines = []
-    for family, (host, _kind, _inner, offset, _places, _first) in sorted(RECORDS.items()):
-        lines += [f"\tif ((address >> 20 & 0xFu) == 2u)", "\t{",
-                  f"\t\tstruct object *object = (struct object *)ram_link(address - 0x{offset:X}u);", "",
-                  f"\t\tif (object != NULL && host_record_object(object) && object_family(object) == "
-                  f"OBJECT_FAMILY_{family})",
-                  f"\t\t\tpointer = &object_host(object)->{family}.{host}.list;", "\t}"]
-    return lines
-
-
 def helpers(object_places):
     """projection.c's helpers: whether a pointer is the start of an object of the state's, and the address the
     original holds for a record of an object's host part (0 for no such record)."""

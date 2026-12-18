@@ -182,43 +182,6 @@ def helpers(emitter):
     ]
 
 
-def projected(emitter, family):
-    """object_project's lines for the family's arrays."""
-    lines = []
-    for (owner, member), (count, _offset, _kind, _elements, link, top, _bytes) in sorted(arrays(emitter).items()):
-        if owner == family:
-            place = f"{family}.{member}[index]"
-            lines += [f"\t\tfor (size_t index = 0; index < 0x{count:X}; index++)",
-                      f"\t\t\tobject->{place} = word_record_value(host->{place}.{link}, host->{place}.{top}, "
-                      f"object->{place});"]
-    return lines
-
-
-def unprojected(emitter, family):
-    """object_unproject's lines for the family's arrays."""
-    lines = []
-    for (owner, member), (count, _offset, _kind, _elements, link, top, _bytes) in sorted(arrays(emitter).items()):
-        if owner == family:
-            place = f"{family}.{member}[index]"
-            lines += [f"\t\tfor (size_t index = 0; index < 0x{count:X}; index++)", "\t\t{",
-                      f"\t\t\thost->{place}.{link} = word_record_link(object->{place});",
-                      f"\t\t\thost->{place}.{top} = word_record_top(object->{place});", "\t\t}"]
-    return lines
-
-
-def synced(emitter, family):
-    """object_sync_field's lines for the family's arrays: the entry of the place, from its bytes."""
-    lines = []
-    for (owner, member), (count, _offset, _kind, _elements, link, top, _bytes) in sorted(arrays(emitter).items()):
-        if owner == family:
-            first = f"offsetof(struct object, {family}.{member}) / 4u"
-            place = f"{family}.{member}[slot - {first}]"
-            lines += [f"\t\tif (slot - {first} < 0x{count:X}u)", "\t\t{",
-                      f"\t\t\thost->{place}.{link} = word_record_link(object->{place});",
-                      f"\t\t\thost->{place}.{top} = word_record_top(object->{place});", "\t\t}"]
-    return lines
-
-
 def rewrite(text, name, emitter):
     """The function's C with the arrays reached through the host part and their pointers typed as the records' (the
     module's notes); any other reach stops the decompile."""

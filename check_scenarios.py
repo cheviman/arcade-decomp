@@ -32,7 +32,8 @@ Usage: python tools/check_scenarios.py [NAME ...] [--reference-only] [--native-o
 
 For every script: the reference (build/bin/s32ref, or the profile's REFERENCE) writes
 build/scenarios/NAME/{executed,called,hashes}.txt, the game (build/bin/GAME_game_headless, from
-tools/decompile.py) writes game_hashes.txt, and the two hash lists are compared. Then the static analysis (tools/disassemble.py, symbols.txt, no traces) is run once,
+tools/decompile.py) writes game_hashes.txt, and the two hash lists are compared (with the profile's
+STATE_REFERENCE, the game's against the reference state_references.py made from the game's own state). Then the static analysis (tools/disassemble.py, symbols.txt, no traces) is run once,
 and every address the reference executed in any scenario has to be among the instructions it found:
 the ones that are not are listed by the place they are entered from, which is where symbols.txt or the
 analysis falls short.
@@ -66,6 +67,10 @@ SOUND_CHECK = getattr(game_profile, "SOUND_CHECK", None)
 # scenario -> the frame the board's test of its chips runs in: the C has its own (memory.BOARD_TESTS), which leaves none of
 # what the board's leaves in the memories it copies, so the state is compared up to it
 BOARD_TEST_FRAMES = getattr(game_profile, "BOARD_TEST_FRAMES", {})
+# the file of each scenario's state reference made from the game's own state (state_references.py: the game keeps
+# its state in its own memories, not the board's), compared whole; None: MAME's state (hashes.txt), up to the board's
+# test. The picture's and the sound's references are MAME's either way
+STATE_REFERENCE = getattr(game_profile, "STATE_REFERENCE", None)
 
 
 def executable(name):
@@ -259,7 +264,8 @@ def main():
         stopped = None if reused else run_reference(script, out, video, sound)
         problem = run_native(script, out, game, video, sound)
         # (the state up to the board's test of its chips, which the game has its own of: the picture and the sound whole)
-        frames, differs = compare(out / "hashes.txt", out / GAMES[game][1], BOARD_TEST_FRAMES.get(name))
+        frames, differs = compare(out / (STATE_REFERENCE or "hashes.txt"), out / GAMES[game][1],
+                                  None if STATE_REFERENCE else BOARD_TEST_FRAMES.get(name))
         video_differs = compare(out / "video_hashes.txt", out / "game_video_hashes.txt")[1] if video else None
         sound_differs = sound_problem(name, out) if sound else None
         # (the EEPROM's words at the run's end, where the reference wrote them: references older than --eeprom have none)

@@ -93,71 +93,17 @@ def count_text(emitter, struct, member):
     return f"[0x{entry[2]:X}]" if entry is not None and entry[0] == member else ""
 
 
-def holder_argument(emitter, struct):
-    """The holder's argument of the held record's project and unproject: ', record' for an array's structure."""
-    return ", record" if struct in arrays(emitter) else ""
-
-
-def functions(emitter, struct, record_places):
-    """projection.c's functions of an array's structure: the holder's helpers (an object's offset in it and back),
-    STRUCT_project, STRUCT_unproject, STRUCT_host and STRUCT_sync."""
-    member, _offset, count, owner, name, records, objects = arrays(emitter)[struct]
-    state, host = memory.STATE, memory.HOST
-    lines = [f"/* the offset in a struct {owner} of an object of its own: the low half of the address the original keeps for",
-             f"   it (the blocks start a 64 KB page each: memory.STATE_LOW_LINK_ARRAYS) */",
-             f"static uint16_t {owner}_offset(const struct {owner} *holder, const struct object *object)", "{"]
-    size = pointers.STRUCTS[pointers.OBJECT]
-    for start, inner, number in objects:
-        if number > 1:
-            lines += [f"\tfor (uint32_t index = 0; index < 0x{number:X}u; index++)",
-                      f"\t\tif (object == &holder->{inner}[index])",
-                      f"\t\t\treturn 0x{start:X}u + 0x{size:X}u * index;"]
-        else:
-            lines += [f"\tif (object == &holder->{inner})", f"\t\treturn 0x{start:X}u;"]
-    lines += ["\thost_outside(object);", "}", "",
-              f"/* and back: the object of a struct {owner}'s that starts at 'offset' in it; none for any other offset */",
-              f"static struct object *{owner}_object(const struct {owner} *holder, uint16_t offset)", "{",
-              f"\tstruct {owner} *area = NULL;", ""]
-    for index, text in enumerate(record_places[owner]):
-        lines += [f"\t{'else if' if index else 'if'} (holder == &{text})", f"\t\tarea = &{text};"]
-    lines += ["\telse", "\t\thost_outside(holder);"]
-    for start, inner, number in objects:
-        if number > 1:
-            lines += [f"\tif (offset >= 0x{start:X}u && (offset - 0x{start:X}u) % 0x{size:X}u == 0u "
-                      f"&& (offset - 0x{start:X}u) / 0x{size:X}u < 0x{number:X}u)",
-                      f"\t\treturn &area->{inner}[(offset - 0x{start:X}u) / 0x{size:X}u];"]
-        else:
-            lines += [f"\tif (offset == 0x{start:X}u)", f"\t\treturn &area->{inner};"]
-    lines += ["\treturn NULL;", "}", "",
-              f"/* a struct {struct}'s links into its bytes: each object's offset in its holder 'holder' */",
-              f"static void {struct}_project(struct {struct} *record, const struct {struct}_host *host, "
-              f"const struct {owner} *holder)", "{",
-              f"\tfor (size_t index = 0; index < 0x{count:X}; index++)",
-              f"\t\tif (host->{member}[index] != NULL)",
-              f"\t\t\trecord->{member}[index] = {owner}_offset(holder, host->{member}[index]);", "}", "",
-              f"/* and back: the objects of its holder that start at its bytes (none for any other value) */",
-              f"static void {struct}_unproject(const struct {struct} *record, struct {struct}_host *host, "
-              f"const struct {owner} *holder)", "{",
-              f"\tfor (size_t index = 0; index < 0x{count:X}; index++)",
-              f"\t\thost->{member}[index] = {owner}_object(holder, record->{member}[index]);", "}", "",
-              f"/* the host part of a struct {struct} of the state's (host_of): its struct {struct}_host in its holder's, "
-              "by its place */",
-              f"struct {struct}_host *{struct}_host(const struct {struct} *{struct})", "{"]
+def host_of_lines(emitter, struct, record_places):
+    """host.c's host_of for an array's structure: its host part in its holder's, by its place."""
+    _member, _offset, _count, owner, name, records, _objects = arrays(emitter)[struct]
+    lines = [f"/* the host part of a struct {struct} of the state's (host_of): its struct {struct}_host in its holder's, "
+             "by its place */",
+             f"struct {struct}_host *{struct}_host(const struct {struct} *{struct})", "{"]
     for text in record_places[owner]:
         array = f"{text}.{name}"
         lines += [f"\tif ({struct} >= {array} && {struct} < {array} + 0x{records:X})",
-                  f"\t\treturn &{host}->{text.partition('->')[2].replace('.', '_')}.{name}[{struct} - {array}];"]
-    lines += [f"\thost_outside({struct});", "}", "",
-              f"/* a struct {struct}'s host part made again from its bytes, after a clear of them "
-              "(memory.STATE_LOW_LINK_ARRAYS) */",
-              f"void {struct}_sync(const struct {struct} *{struct})", "{"]
-    for index, text in enumerate(record_places[owner]):
-        array = f"{text}.{name}"
-        lines += [f"\t{'else if' if index else 'if'} ({struct} >= {array} && {struct} < {array} + 0x{records:X})",
-                  f"\t\t{struct}_unproject({struct}, {struct}_host({struct}), &{text});"]
-    lines += ["\telse", f"\t\thost_outside({struct});", "}", ""]
-    assert state in " ".join(record_places[owner])
-    return lines
+                  f"\t\treturn &{memory.HOST}->{text.partition('->')[2].replace('.', '_')}.{name}[{struct} - {array}];"]
+    return lines + [f"\thost_outside({struct});", "}", ""]
 
 
 def check_used(emitter, texts):

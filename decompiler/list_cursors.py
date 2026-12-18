@@ -99,48 +99,6 @@ def followed(struct, member):
     return other.partition(".")[2] if other in memory.STATE_LOW_LINK_CURSORS else None
 
 
-def project_line(emitter, struct, member):
-    """The projection's lines of a cursor: the address of the entry of the holder's record it stands for (that of
-    the record the cursor it follows is in, one past its last the place after it; none, as ram_link_address keeps it);
-    None for any other field."""
-    entry = cursors(emitter).get((struct, member))
-    if entry is None:
-        return None
-    _array_struct, array_member, count, name, records = entry
-    host, record = f"host->{name}[index].{array_member}", f"record->{name}[index].{array_member}"
-    leader = followed(struct, member) or member
-    nulls = f"host->{member} != NULL" + (f" && host->{leader} != NULL" if leader != member else "")
-    return "\n".join([
-        f"\tif (host->{member} == NULL)    /* (memory.STATE_LOW_LINK_CURSORS) */",
-        f"\t\trecord->{member} = ram_link_address(NULL, record->{member});",
-        f"\tfor (size_t index = 0; index < 0x{records:X}; index++)",
-        f"\t\tif ({nulls} && host->{leader} >= {host} && host->{leader} < {host} + 0x{count:X})",
-        f"\t\t\trecord->{member} = ram_link_address(&{record}[host->{member} - {host}], record->{member});"])
-
-
-def unproject_line(emitter, struct, member):
-    """The lines that take a cursor back from the bytes: the place in the host parts of the entry its address is (in
-    the record the cursor it follows is in); None for any other field."""
-    entry = cursors(emitter).get((struct, member))
-    if entry is None:
-        return None
-    _array_struct, array_member, count, name, records = entry
-    host, record = f"host->{name}[index].{array_member}", f"record->{name}[index].{array_member}"
-    leader = followed(struct, member)
-    first = "entry" if leader is None else "first"
-    nulls = "entry != NULL" + (" && first != NULL" if leader is not None else "")    # (no NULL compared by place)
-    return "\n".join([
-        "\t{    /* (memory.STATE_LOW_LINK_CURSORS) */",
-        f"\t\tconst uint16_t *entry = ram_link(record->{member});"
-        + (f"\n\t\tconst uint16_t *first = ram_link(record->{leader});" if leader is not None else ""),
-        "",
-        f"\t\thost->{member} = NULL;",
-        f"\t\tfor (size_t index = 0; index < 0x{records:X}; index++)",
-        f"\t\t\tif ({nulls} && {first} >= {record} && {first} < {record} + 0x{count:X})",
-        f"\t\t\t\thost->{member} = &{host}[entry - {record}];",
-        "\t}"])
-
-
 def check_used(texts):
     """Each cursor set by some function's C, as rewrite left it; and nothing else sets one but its own (the other
     cursor's place plus a number of entries)."""

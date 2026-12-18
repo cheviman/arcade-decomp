@@ -105,55 +105,11 @@ def slots(emitter, family, member):
     return arrays(emitter).get((family, member), (1,))[0]
 
 
-def loop_head(family, entry):
-    _slots, own, _offset, _ctype, count, _shared, _when = entry
-    limit = f" && index < object->{family}.{count}" if count is not None else ""
-    return f"\t\tfor (size_t index = 0; index < 0x{own:X}{limit}; index++)"
-
-
-def projected(emitter, family):
-    """object_project's lines for the family's arrays: each slot that holds a link, its address in the bytes."""
-    lines = []
-    for (owner, member), entry in sorted(arrays(emitter).items()):
-        if owner != family:
-            continue
-        lines += [loop_head(family, entry),
-                  f"\t\t\tobject->{family}.{member}[index] = ram_link_address(host->{family}.{member}[index], "
-                  f"object->{family}.{member}[index]);"]
-        if entry[5] is not None:
-            lines += [f"\t\tif ({entry[6]})",
-                      f"\t\t\tobject->{family}.{entry[5]} = ram_link_address(host->{family}.{member}[0x{entry[1]:X}], "
-                      f"object->{family}.{entry[5]});"]
-    return lines
-
-
-def unprojected(emitter, family):
-    """object_unproject's lines for the family's arrays (the shared slot is its field's: shared_unprojected)."""
-    lines = []
-    for (owner, member), entry in sorted(arrays(emitter).items()):
-        if owner == family:
-            lines += [loop_head(family, entry),
-                      f"\t\t\thost->{family}.{member}[index] = ram_link(object->{family}.{member}[index]);"]
-    return lines
-
-
 def shared_unprojected(emitter, family, member, indent, lines):
     """A shared slot's field from the bytes: the array's link while it holds one, the field's own 'lines' else."""
     array, index, when = shares(emitter)[(family, member)]
     return [f"{indent}if ({when})", f"{indent}\thost->{family}.{array}[0x{index:X}] = ram_link(object->{family}.{member});",
             f"{indent}else"] + [indent + "\t" + line[len(indent):] for line in lines]
-
-
-def synced(emitter, family):
-    """object_sync_field's lines for the family's arrays: the slot of the place, from its bytes."""
-    lines = []
-    for (owner, member), entry in sorted(arrays(emitter).items()):
-        if owner != family:
-            continue
-        first = f"offsetof(struct object, {family}.{member}) / 4u"
-        lines += [f"\t\tif (slot - {first} < 0x{entry[1]:X}u)",
-                  f"\t\t\thost->{family}.{member}[slot - {first}] = ram_link(object->{family}.{member}[slot - {first}]);"]
-    return lines
 
 
 def check_used(emitter, texts):

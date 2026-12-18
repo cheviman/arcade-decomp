@@ -434,6 +434,28 @@ FIELD_VALUE_DATA = frozenset()
 # before it (value_ranges.py: intervals through the function's statements, narrowed by each branch's comparison).
 # Refused where such a function folds nothing that the bits alone did not. Empty: none
 VALUE_RANGE_FOLDS = frozenset()
+# step 9, p9: the state's hash reads the state as the C keeps it, not the board's bytes: beside struct HOST, a
+# description of it for the runtime's hash (world_values: each variable's place, width and count; world_links_start,
+# where the host parts start; world_size), native_state.py. Refused without HOST. False: none
+NATIVE_STATE_HASH = False
+# step 9, p9: True: the C writes what it keeps in the host's memory there alone (host_writes.py): a setter of a link
+# is the host part's store (host_set_parent(object, current_object) is host_of(object)->parent = current_object), a
+# sync after a clear of the bytes is host_clear of the same range, HOST_ram_begin and HOST_ram_end around a clear are
+# host_clear and host_clear_to after it, and nothing makes a host part again from the bytes. Needs HOST. False: none
+HOST_WRITES = False
+# step 9, p9: the functions whose HOST_ram_begin and HOST_ram_end go with no host_clear (HOST_WRITES): unused routines
+# that copy memory by its address, which no host part follows. Empty: none
+HOST_WRITES_UNFOLLOWED = frozenset()
+# step 9, p9: function -> a local of it whose bits above its low byte only the projection read (they go into state
+# bytes nothing reads back, and no board's bytes are compared any more): its partial write of the low byte is a
+# plain store of the byte, the call that gave it the rest a statement (decompiler/dropped_bytes.py). Empty: none
+DROPPED_HIGH_BYTES = {}
+
+# host.c, what is left of the projection, in two files the measures count (step 9, p9: decompiler/host_files.py):
+# {file: description} of the game's (struct HOST, its accessors and clears, the records' halfwords) and of the
+# board's (what only the runtime's bus and asset loader ask in the board's addresses); host_outside is then
+# the runtime's. None writes host.c
+HOST_FILES = None
 # function of the sound program -> (its pointer to a pair, its pointer to a byte): it hands back one byte in both (the
 # pair's low byte and A), written as a function that returns the byte (z80/handbacks.py). Needs STATE_OWN. Empty: none
 STATE_BYTE_HANDBACKS = {}
@@ -799,8 +821,8 @@ ROM_STATE_RECORDS = {}
 INTERRUPT_TABLE = None
 # The game's variables the C keeps in a structure of their own in the host's memory, reached through a pointer of
 # this name (world->frame_count), instead of in STATE's: the ones HOST_VARIABLES names, which the code reaches only
-# by name. STATE's structure keeps their places, where the generated HOST_project puts them (the state's hash,
-# the routines that reach memory by its address) and HOST_unproject takes them back from. None: none
+# by name. STATE's structure keeps their places unused (step 9, p9: nothing puts them there any more; the C writes the
+# host's alone, memory.HOST_WRITES, which HOST needs). None: none
 HOST = None
 HOST_VARIABLES = frozenset()
 # the generated functions whose body HOST_project and HOST_unproject bracket (they reach memory by its address)
@@ -2826,46 +2848,25 @@ class Memory:
         return sorted((item for item in self.state_items() if item.host), key=lambda item: item.address)
 
     def host_declaration(self):
-        """C lines for the game's variables in the host's memory (HOST): their structure, its pointer, and the
-        functions that put them into the work RAM at their places (HOST_project) and take them back."""
+        """C lines for the game's variables in the host's memory (HOST): their structure, its pointer, and HOST_clear.
+        Nothing puts them into the work RAM at their places: the C reads them in the host's memory alone (step 9, p9)."""
         if HOST is None:
             return []
         lines = NOTES.get("host", []) + [f"struct {HOST}", "{"]
         for item in self.host_items():
             kind = TYPES[item.bits][1:] if item.signed else TYPES[item.bits]
             lines.append(f"\t{kind} {item.name}" + (f"[0x{item.count:X}]" if item.indexed else "") + ";")
-        return lines + ["};", f"extern struct {HOST} *{HOST};", f"void {HOST}_project(void);",
-                        f"void {HOST}_unproject(void);",
-                        f"void {HOST}_clear(void);"]
+        return lines + ["};", f"extern struct {HOST} *{HOST};", f"void {HOST}_clear(void);"]
 
     def host_projection(self):
-        """C lines of the variables' structure (the runtime's one world: HOST points at it), HOST_clear, which
-        clears them with the work RAM, HOST_project and HOST_unproject."""
+        """C lines of the variables' structure (the runtime's one world: HOST points at it) and HOST_clear, which
+        clears them with the work RAM."""
         if HOST is None:
             return []
-        lines = [f"/* the game's variables the C keeps in the host's memory (struct {HOST}), the runtime's one world's */",
-                 f"static struct {HOST} first_{HOST};", f"struct {HOST} *{HOST} = &first_{HOST};", "",
-                 "/* cleared with the work RAM */", f"void {HOST}_clear(void)", "{",
-                 f"\tmemset({HOST}, 0, sizeof *{HOST});", "}", ""]
-        comments = {f"{HOST}_project": "/* into the work RAM at their places, where the state's hash and the code that "
-                                       "reaches memory by its\n   address read them */",
-                    f"{HOST}_unproject": "/* back from the work RAM, after code that reaches memory by its address */"}
-        for function, to, source in ((f"{HOST}_project", STATE, HOST), (f"{HOST}_unproject", HOST, STATE)):
-            lines += [comments[function], f"void {function}(void)", "{"]
-            for item in self.host_items():
-                if item.name in CODE_FIELDS:
-                    # a code field: the C keeps a function's number, the work RAM the address
-                    if to == STATE:
-                        lines.append(f"\t{to}->{item.name} = function_address({source}->{item.name});")
-                    else:
-                        lines.append(f"\t{to}->{item.name} = address_function({source}->{item.name});")
-                elif item.indexed:
-                    lines += [f"\tfor (size_t index = 0; index < 0x{item.count:X}; index++)",
-                              f"\t\t{to}->{item.name}[index] = {source}->{item.name}[index];"]
-                else:
-                    lines.append(f"\t{to}->{item.name} = {source}->{item.name};")
-            lines += ["}", ""]
-        return lines[:-1]
+        return [f"/* the game's variables the C keeps in the host's memory (struct {HOST}), the runtime's one world's */",
+                f"static struct {HOST} first_{HOST};", f"struct {HOST} *{HOST} = &first_{HOST};", "",
+                "/* cleared with the work RAM */", f"void {HOST}_clear(void)", "{",
+                f"\tmemset({HOST}, 0, sizeof *{HOST});", "}"]
 
     def loaded_tables(self):
         """[(address, name)] of the tables the game loads (LOADED_TABLES): the plain ones and the tables of

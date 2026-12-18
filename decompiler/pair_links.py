@@ -77,47 +77,14 @@ def host_slots(emitter, family, host):
                  if owner == family and entry[2] == host), None)
 
 
-def helpers(emitter):
-    """projection.c's lines before object_project: the page of an object."""
-    if not arrays(emitter):
-        return []
-    return ["/* the address of the 64 KB page an object is in: where the low halves of the links it keeps point",
-            "   (memory.STATE_PAIR_LINKS) */",
-            "static uint32_t object_page(const struct object *object)",
-            "{",
-            "\treturn address_of(object) & 0xFFFF0000u;",
-            "}",
-            ""]
-
-
-def projected(emitter, family):
-    """object_project's lines for the family's pairs: each link's low half, where there is one."""
-    lines = []
-    for (owner, member), (_offset, pairs, host, _ctype, _via, _setter, _walker) in sorted(arrays(emitter).items()):
-        if owner == family:
-            lines += [f"\t\tfor (size_t index = 0; index < 0x{pairs:X}; index++)",
-                      f"\t\t\tif (host->{family}.{host}[index] != NULL)",
-                      f"\t\t\t\tobject->{family}.{member}[2u * index] = LOW_LINK(host->{family}.{host}[index]);"]
-    return lines
-
-
-def unprojected(emitter, family):
-    """object_unproject's lines for the family's pairs: each link from the object's page and its low half."""
-    lines = []
-    for (owner, member), (_offset, pairs, host, _ctype, _via, _setter, _walker) in sorted(arrays(emitter).items()):
-        if owner == family:
-            lines += [f"\t\tfor (size_t index = 0; index < 0x{pairs:X}; index++)",
-                      f"\t\t\thost->{family}.{host}[index] = object->{family}.{member}[2u * index] != 0u ? "
-                      f"ram_link(object_page(object) | object->{family}.{member}[2u * index]) : NULL;"]
-    return lines
-
-
 def setters(emitter):
     """ram.h's prototypes and projection.c's lines of the setters: a link into the object's member."""
     prototypes, lines = [], []
     for (family, member), (_offset, _pairs, _host, _ctype, via, setter, _walker) in sorted(arrays(emitter).items()):
         if via not in memory.STATE_OBJECT_SLOTS:    # (here, after STATE_OBJECT_SLOTS' and STATE_OBJECT_SETTERS' own checks)
             stop(f"object.{family}.{member}: {via} is no 32-bit link of struct object's in STATE_OBJECT_SLOTS")
+        if memory.HOST_WRITES:
+            continue    # (the C stores the link into the host part itself: host_of(object)->via, step 9 p9)
         prototype = f"void {setter}(struct object *object, const void *place)"
         if prototype + ";" in prototypes:
             continue

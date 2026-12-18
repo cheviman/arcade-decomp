@@ -78,10 +78,9 @@ UNREACHED_CASE_ROUTINES = getattr(game_profile, "UNREACHED_CASE_ROUTINES", {})
 # partial_writes' definition: off, the partial writes of a variable ((x & ~0xFFFFu) | ...); on, a register's two
 # halves kept as one value too (HALVES)
 PARTIAL_WRITE_HALVES = getattr(game_profile, "PARTIAL_WRITE_HALVES", False)
-# (step 9) a place of src, a folder ("arcade/") or a file ("projection.c"), -> why the measures leave its C out and
-# name it apart: code that stays the original's on purpose (OutRunners' arcade/, the test of the board's RAM chips:
-# not translated) or that is there only for the comparison with the reference (projection.c). Refused where no file of
-# src is there. Empty: none
+# (step 9) a place of src, a folder ("arcade/") or a file, -> why the measures leave its C out and name it apart: code
+# that stays the original's on purpose (OutRunners' arcade/, the test of the board's RAM chips: not translated).
+# Refused where no file of src is there. Empty: none
 MEASURES_APART = getattr(game_profile, "MEASURES_APART", {})
 # (step 9, r9f) function of the game's C -> (variables, why): where the original builds a value a bit or a byte at a
 # time (a serial line's bits shifted in, a CRC's register with the message under it, a generator's halves), the partial
@@ -521,9 +520,7 @@ def memory_model(source):
         # and the work RAM's addresses the C prints as numbers (the tasks' stacks, places in the blocks)
         counts["ram_addresses"] += sum(start <= int(value, 16) < end for value in numbers.findall(code))
         # and the board's memories' (a place in the video RAM)
-        # (but projection.c's: the board's side, where the devices' windows have their addresses)
-        if path.name != "projection.c":
-            counts["board_places"] += sum(memory.plain_hardware(int(value, 16)) for value in numbers.findall(code))
+        counts["board_places"] += sum(memory.plain_hardware(int(value, 16)) for value in numbers.findall(code))
     return counts, patterns
 
 
