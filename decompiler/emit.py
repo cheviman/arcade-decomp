@@ -67,6 +67,7 @@ from . import text_sprites
 from . import board_jumps
 from . import draw_handed
 from . import split_params
+from . import ring_walks
 from . import text_cells
 from . import cell_reads, cell_words, cell_fills, cell_storage    # (step 9, t9h)
 from . import field_counts
@@ -1367,6 +1368,8 @@ def ring_evaluate(node, index, address, constants):
 class FunctionWriter:
     def __init__(self, emitter, function, after, fields=None, live_in=frozenset(), inline=None):
         self.emitter = emitter
+        self.ring_walk_starts = set()    # the records before an array place_in printed (memory.STATE_RING_RECORDS)
+        self.do_conditions = {}          # a do loop's condition as printed -> its expression (negated_condition)
         self.inline = INLINE_SINGLE_USE if inline is None else inline
         self.inline_plan = {}      # id(an assignment) -> (the call or return that reads it, the register)
         self.inlined = {}          # (id(that call or return), register) -> the C of the value, put there
@@ -4128,7 +4131,10 @@ class FunctionWriter:
             # (records before the one the offset gives: the pointer moved back, not an index less than it, which as an
             # unsigned number would be past the array's end where a pointer is 64 bits: &screen->road_segments[i] - 1)
             back = f" - {-place // size}" if place < 0 else ""
-            return f"&{kept[0]}->{self.emitter.layouts.nested[owner][start][0]}[{self.expr(index)}]{back}"
+            text = f"&{kept[0]}->{self.emitter.layouts.nested[owner][start][0]}[{self.expr(index)}]{back}"
+            if back:
+                self.ring_walk_starts.add(text)    # (before the array where the offset gives its first: ring_walks)
+            return text
         return None
 
     def ring_offset_store(self, statement, field):
@@ -6499,8 +6505,10 @@ class FunctionWriter:
         if memory.STATE_RING_RECORDS:
             for start, (member, kind, number) in layouts.nested.get(own, {}).items():
                 if kind == struct and number and number > 1 and offset == start - pointers.STRUCTS[struct]:
-                    # (the record before an array of them, where a walk of it starts: &screen->projected_segments[-1])
+                    # (the record before an array of them, where a walk of it starts: &screen->projected_segments[-1];
+                    # ring_walks starts the walk at [0] in the function's lines, write)
                     self.emitter.ring_records_used.add(self.entry)
+                    self.ring_walk_starts.add(f"&{name}->{member}[-1]")
                     return f"&{name}->{member}[-1]"
         inside = layouts.member_at(own, offset, struct)
         if inside is None and own == "object" and layouts.scoped_nested.get(own):
@@ -10298,6 +10306,12 @@ class FunctionWriter:
         self.tested_text = self.call_expression(call.target & 0xFFFFFF, call.return_address)
         return self.exact(tested_calls.with_value(node.condition, ir.Control(TESTED_CALL)))
 
+    def negated_condition(self, text):
+        """The C of the opposite of the do loop's condition printed as 'text' (ring_walks: the test that ends a turn
+        and leaves the loop), said directly where structure.negate can; !(text) where no do printed it."""
+        condition = self.do_conditions.get(text)
+        return self.exact(structure.negate(condition)) if condition is not None else f"!({text})"
+
     def node(self, node, depth, last):
         pad = "\t" * depth
         if isinstance(node, structure.Label):
@@ -10338,7 +10352,9 @@ class FunctionWriter:
             if node.kind == "while":
                 return [pad + f"while ({self.exact(node.condition)})"] + body
             if node.kind == "do":
-                body[-1] = pad + f"}} while ({self.exact(node.condition)});"
+                condition = self.exact(node.condition)
+                self.do_conditions[condition] = node.condition    # (its opposite said directly: negated_condition)
+                body[-1] = pad + f"}} while ({condition});"
                 return [pad + "do"] + body
             return [pad + "for (;;)"] + body
         if isinstance(node, structure.Switch) and isinstance(node.value, ir.EntryPoint):
@@ -10460,6 +10476,10 @@ class FunctionWriter:
             body = draw_calls.drop_unread(self, body)    # (the values only a sprite's call took: DRAW_CALLS)
         if memory.SPLIT_RECORD_PARAMS:
             body = split_params.body(self, body)    # (its record's members by name: SPLIT_RECORD_PARAMS)
+        if self.ring_walk_starts:
+            # (a walk from the record before an array starts at its first record, and a ring's from the one before
+            # it round the ring: STATE_RING_RECORDS, STATE_RING_OFFSETS)
+            body = ring_walks.rotated(body, self.ring_walk_starts, self.function.name, self.negated_condition)
         if memory.BOARD_JUMP_MEMBERS:
             board_jumps.check_function(self)    # (no jump of the program's read as a number: BOARD_JUMP_MEMBERS)
         if RETURN_BOOL and self.returned is not None and self.returned[0] == "f":
