@@ -1,9 +1,9 @@
 """
 Name:        cprint.py
 Description: prints IR expressions as plain C, with casts and parentheses only where the value needs them
-Version:     0.1.0
+Version:     0.2.0
 Created:     11-10-2026
-Modified:    06-11-2026
+Modified:    10-12-2026
 Author:      Sebastian Toyos
 
 An IR value has a width; C has its integer types and promotions. Every printed value says whether it
@@ -19,10 +19,16 @@ from v60 import ir
 
 from . import cpu
 from . import floats
+from . import scoped
 
 UNSIGNED = {8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}
 SIGNED = {8: "int8_t", 16: "int16_t", 32: "int32_t", 64: "int64_t"}
 PORT_NAMES = {}    # I/O port -> its name, for a processor with ports (tools/decompile_sound.py)
+# a constant compared as a signed number whose name is no single operand (a column of a table of records,
+# "NAME_ADDRESS + 0x10u": emit.py's rom_address_name keeps the text of address_text and not its precedence) is cast
+# in parentheses, "(int32_t)(NAME_ADDRESS + 0x10u)": the cast of the name alone, "(int32_t)NAME_ADDRESS + 0x10u", adds
+# an unsigned number to it, and the comparison is then unsigned. Off by default, for the C as it was
+SIGNED_NAME_WHOLE = False
 
 # C precedence: higher binds tighter
 PRIMARY, UNARY, MULTIPLY, ADD, SHIFT, RELATION, EQUALITY = 16, 15, 13, 12, 11, 10, 9
@@ -31,9 +37,9 @@ BITWISE = {BIT_AND, BIT_XOR, BIT_OR}
 
 
 PART = re.compile(r"A([ST])(8|16|32)\((.*?)(?:, (\d+))?\)$")
-INSIDE = set()    # the AS/AT accesses (their C) that lie inside the field or variable they are written over
+INSIDE = scoped.Set()    # the AS/AT accesses (their C) that lie inside the field or variable they are written over
 # the ones that reach past the end of it: C -> (name, offset, its bits, signed or None when not known)
-WIDE = {}
+WIDE = scoped.Dict()
 
 
 def part(bits, name, offset, whole, signed=None):
@@ -157,6 +163,126 @@ def bitwise_merge(node):
     return None
 
 
+# a write to a part of a value (a byte or a word at a shift) of an operation on that same part, said of the whole
+# value: and, or and xor for any part, as no bit goes from one to another; a sum or a difference where nothing the
+# use keeps is above the part, as its carry would reach it. Off, as it was
+LANE_OPS = False
+
+
+def lane_of(node, shift, width):
+    """The value whose part of 'width' bits at 'shift' (not 0) 'node' is; None where it is no such part."""
+    while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc") and node.bits >= width:
+        node = node.args[0]
+    if isinstance(node, ir.Op) and node.name == "shr" and isinstance(node.args[1], ir.Const) \
+            and node.args[1].value == shift:
+        return node.args[0]
+    return None
+
+
+def is_lane(node, value, shift, width):
+    """True where 'node' is the part of 'width' bits at 'shift' of 'value'."""
+    while True:
+        if node == value if not shift else lane_of(node, shift, width) == value:
+            return True
+        if not (isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc") and node.bits >= width):
+            return False
+        node = node.args[0]
+
+
+def lane_whole(node, kept):
+    """For 'node' used for its low 'kept' bits: (x & ~(M << shift)) | (operation << shift), where the operation is on
+    that part of x and M is the part's mask, as the same operation on all of x; None for anything else."""
+    if not (LANE_OPS and isinstance(node, ir.Op) and node.name == "or" and node.bits <= 64):
+        return None
+    bits = node.bits
+    full = (1 << bits) - 1
+    for keep, moved in (node.args, node.args[::-1]):
+        if not (isinstance(keep, ir.Op) and keep.name == "and" and isinstance(keep.args[1], ir.Const)):
+            continue
+        shift = 0
+        if isinstance(moved, ir.Op) and moved.name == "shl" and isinstance(moved.args[1], ir.Const):
+            moved, shift = moved.args[0], moved.args[1].value
+        while isinstance(moved, ir.Op) and moved.name in ("zext", "fits"):
+            moved = moved.args[0]
+        width = getattr(moved, "bits", bits)
+        if isinstance(moved, ir.Op) and moved.name == "trunc":
+            moved = moved.args[0]
+        if width not in (8, 16) or shift + width > bits or not isinstance(moved, ir.Op) \
+                or moved.name not in ("or", "and", "xor", "add", "sub"):
+            continue
+        part_mask = (1 << width) - 1
+        lane = part_mask << shift
+        if keep.args[1].value != full & ~lane or moved.name in ("add", "sub") and shift + width < kept:
+            continue
+        value = keep.args[0]
+        first, second = moved.args
+        if is_lane(first, value, shift, width):
+            other = second
+        elif moved.name != "sub" and is_lane(second, value, shift, width):
+            other = first
+        else:
+            continue
+        if isinstance(other, ir.Const):
+            number = (other.value & part_mask) << shift
+            if moved.name == "and":
+                number |= full & ~lane
+            return ir.op(moved.name, (value, ir.number(number, bits)), bits)
+        source = lane_of(other, shift, width) if shift else None
+        if source is not None and source.bits == bits:
+            part = ir.op("and", (source, ir.const(lane, bits)), bits)    # (the same part of another value)
+        else:
+            part = ir.zext(ir.trunc(other, width), bits)
+            if shift:
+                part = ir.op("shl", (part, ir.const(shift, bits)), bits)
+        if moved.name == "and":
+            part = ir.op("or", (part, ir.const(full & ~lane, bits)), bits)
+        return ir.op(moved.name, (value, part), bits)
+    return None
+
+
+def lane_cut(node, kept):
+    """'node' for a use that keeps only its low 'kept' bits: the writes of parts inside the operations that take
+    nothing from above them said of the whole value (lane_whole)."""
+    if not (LANE_OPS and isinstance(node, ir.Op)):
+        return node
+    if node.name == "or":
+        whole = lane_whole(node, kept)
+        if whole is not None:
+            return whole
+    if node.name in ("add", "sub", "mul", "and", "or", "xor", "not", "neg") \
+            or node.name == "trunc" and node.bits >= kept:
+        args = tuple(lane_cut(arg, kept) for arg in node.args)
+        if any(new is not old for new, old in zip(args, node.args)):
+            return ir.Op(node.name, args, node.bits)
+    return node
+
+
+# a byte put back at the place it was read from, said as a mask of what holds it: a field's high byte shifted back
+# is "field & 0xFF00u", and a 16-bit read given a new high byte is "(word & 0xFFu) | ...". Off, as it was
+LANE_PACKS = False
+
+
+def pack_whole(node):
+    """For (word & ~0xFF00u) | (byte << 8) with 'word' a 16-bit read: (word & 0xFFu) | (byte << 8); else None."""
+    if not (LANE_PACKS and isinstance(node, ir.Op) and node.name == "or" and node.bits == 32):
+        return None
+    for keep, moved in (node.args, node.args[::-1]):
+        if not (isinstance(keep, ir.Op) and keep.name == "and" and isinstance(keep.args[1], ir.Const)
+                and keep.args[1].value == 0xFFFF00FF):
+            continue
+        word = keep.args[0]
+        while isinstance(word, ir.Op) and word.name in ("zext", "fits"):
+            word = word.args[0]
+        if not (isinstance(word, ir.Load) and word.bits == 16):
+            continue
+        if not (isinstance(moved, ir.Op) and moved.name == "shl" and isinstance(moved.args[1], ir.Const)
+                and moved.args[1].value == 8 and fits8(moved.args[0])):
+            continue
+        low = ir.Op("and", (keep.args[0], ir.Const(0xFF, 32)), 32)    # (not simplified: the read stays 16 bits)
+        return ir.Op("or", (low, moved), 32)
+    return None
+
+
 def fits8(node):
     """True if 'node' holds no more than 8 bits: a byte read, a value cut or widened from 8 bits or fewer, a
     small number."""
@@ -184,6 +310,11 @@ def page_offset(node, base):
         if isinstance(low, ir.Op) and low.name == "trunc" and low.args[0] == base:
             return offset
     return None
+
+
+# the starts of the C of a memory read that is made as many times as the original makes it (a function of the bus:
+# "ngp_read"): a range test, which has its value twice, is not written with one
+READ_ONCE = ()
 
 
 def fits16(node):
@@ -249,6 +380,21 @@ def signed_literal(value, bits):
     if value == -(1 << 31):
         return "INT32_MIN"
     return str(value) if -10 < value < 10 else (f"0x{value:X}" if value >= 0 else f"-0x{-value:X}")
+
+
+def one_operand(text):
+    """True when a cast in front of 'text' takes all of it: a name, a call or a macro (NAME(...)), or text in one pair
+    of parentheses."""
+    if re.fullmatch(r"[A-Za-z_]\w*", text):
+        return True
+    if not text.endswith(")"):
+        return False
+    depth = 0
+    for at in range(len(text) - 1, -1, -1):
+        depth += {")": 1, "(": -1}.get(text[at], 0)
+        if depth == 0:
+            return at == 0 or re.fullmatch(r"[A-Za-z_]\w*", text[:at]) is not None
+    return False
 
 
 class Printer:
@@ -348,7 +494,8 @@ class Printer:
             device = getattr(self.names, "device_register", None)
             device = device(node.address.value & 0xFFFFFF) if device and isinstance(node.address, ir.Const) else None
             if device is not None:
-                return Value(f"io_read{node.bits}({device})", PRIMARY, True, ctype)    # (a register of a device)
+                reader = getattr(self.names, "device_reader", "io_read")
+                return Value(f"{reader}{node.bits}({device})", PRIMARY, True, ctype)    # (a register of a device)
             register = self.names.board_register(node.address.value & 0xFFFFFF) \
                 if isinstance(node.address, ir.Const) else None
             address = register or self.any(node.address).text
@@ -370,8 +517,13 @@ class Printer:
             # a floating-point test said the other way round: its outcomes left out
             return self.emit(floats.complement(args[0]) if name == "eq" else args[0])
         if name == "trunc":
+            stepped = getattr(self.names, "board_step", None)
+            stepped = stepped(args[0], bits) if stepped is not None else None
+            if stepped is not None:
+                # (a pointer into an array of the board's areas shifted, its low bits: the step it is in)
+                return Value(stepped, UNARY, True, "int")
             # the low bits are the value; exact() cuts it where that matters
-            value = self.any(args[0])
+            value = self.any(lane_cut(args[0], bits))
             return Value(value.text, value.prec, False, value.ctype)
         if name == "fits":
             # known to be within 'bits' already (knownbits.py): nothing to cut
@@ -414,9 +566,37 @@ class Printer:
                 value = self.emit(args[0])
                 return Value(f"!{value.text}", UNARY, True, "int") if name == "eq" else value
             symbol = "==" if name == "eq" else "!="
+            rom_field = getattr(self.names, "rom_field_pointer", None)
+            if rom_field is not None and args[1] == ir.Const(0, args[1].bits) and isinstance(args[0], ir.Op) \
+                    and args[0].name == "or":
+                # (values put together and tested for 0, one of them a ROM field's pointer: each tested, NULL for
+                # the pointer; (a | b) == 0 is a == 0 && b == 0)
+                operands, pending = [], [args[0]]
+                while pending:
+                    one = pending.pop(0)
+                    if isinstance(one, ir.Op) and one.name == "or":
+                        pending[0:0] = list(one.args)
+                    else:
+                        operands.append(one)
+                if any(rom_field(operand) is not None for operand in operands):
+                    tests = [self.emit(ir.op(name, (operand, ir.Const(0, operand.bits)), node.bits)).text
+                             for operand in operands]
+                    return Value((" && " if name == "eq" else " || ").join(tests),
+                                 LOGICAL_AND if name == "eq" else LOGICAL_OR, True, "int")
+            board = getattr(self.names, "board_member_zero", None)
+            held = board(args[0], args[1]) if board is not None else None
+            if held is not None:
+                return Value(f"{held} {symbol} NULL", EQUALITY, True, "int")    # (a native record's pointer, or none)
             kept = self.kept_against_zero(args[0], args[1])
             if kept is not None:
+                tested = self.mixed_against_zero(kept, args[0], args[1], name == "eq")
+                if tested is not None:
+                    return tested
                 return Value(f"{kept} {symbol} NULL", EQUALITY, True, "int")    # (a pointer the C keeps, or none)
+            pointers_of = getattr(self.names, "board_pointers", None)
+            both = pointers_of(args[0], args[1]) if pointers_of is not None else None
+            if both is not None:
+                return Value(f"{both[0]} {symbol} {both[1]}", EQUALITY, True, "int")    # (into one array)
             left, right = self.exact(args[0]), self.exact(args[1])
             return Value(f"{self.wrap(left, RELATION)} {symbol} {self.wrap(right, RELATION)}", EQUALITY, True, "int")
         if name in ("lt", "le"):
@@ -430,13 +610,20 @@ class Printer:
             if name == "ule" and left_node == ir.Const(1, left_node.bits) and not isinstance(right_node, ir.Const):
                 kept = self.kept_against_zero(right_node, ir.Const(0, 32))
                 if kept is not None:
-                    return Value(f"{kept} != NULL", EQUALITY, True, "int")
+                    tested = self.mixed_against_zero(kept, right_node, ir.Const(0, 32), False)
+                    return tested if tested is not None else Value(f"{kept} != NULL", EQUALITY, True, "int")
                 return Value(f"{self.wrap(self.exact(right_node), RELATION)} != 0u", EQUALITY, True, "int")
             if name == "ult" and right_node == ir.Const(1, right_node.bits) and not isinstance(left_node, ir.Const):
                 kept = self.kept_against_zero(left_node, ir.Const(0, 32))
                 if kept is not None:
-                    return Value(f"{kept} == NULL", EQUALITY, True, "int")
+                    tested = self.mixed_against_zero(kept, left_node, ir.Const(0, 32), True)
+                    return tested if tested is not None else Value(f"{kept} == NULL", EQUALITY, True, "int")
                 return Value(f"{self.wrap(self.exact(left_node), RELATION)} == 0u", EQUALITY, True, "int")
+            pointers_of = getattr(self.names, "board_pointers", None)
+            both = pointers_of(left_node, right_node) if pointers_of is not None else None
+            if both is not None:
+                # (two pointers into one array of the board's areas: compared as pointers)
+                return Value(f"{both[0]} {'<' if name == 'ult' else '<='} {both[1]}", RELATION, True, "int")
             left, right = self.exact(left_node), self.exact(right_node)
             if isinstance(left_node, ir.Const) and not isinstance(right_node, ir.Const):
                 # constant first reads worse: 3 < x is x > 3
@@ -478,6 +665,9 @@ class Printer:
             return Value(f"parity8({self.exact(args[0]).text})", PRIMARY, True, "u32")
         if name.startswith("helper:"):
             return self.helper(name[7:], args, bits)
+        if name.startswith("record_next:"):
+            # (the record after a record of values closed by 0: the member the loader makes, memory.CLOSED_RECORD_NEXTS)
+            return Value(f"{self.wrap(self.any(args[0]), PRIMARY)}->{name[len('record_next:'):]}", PRIMARY, True, "u32")
         raise ValueError(f"unknown operator {name}")
 
     def arithmetic(self, node):
@@ -525,6 +715,22 @@ class Printer:
                     return name
         return None
 
+    def mixed_against_zero(self, kept, left, right, equal):
+        """The test for 0 of a field that holds a link or a number (memory.ROM_MIXED) whose pointer is 'kept',
+        when one side reads it (or a variable it was read into) and the other is 0: both the pointer and the
+        number (kept == NULL && number == 0u); else None."""
+        number = getattr(self.names, "mixed_zero", None)
+        if number is None:
+            return None
+        for one, other in ((left, right), (right, left)):
+            if isinstance(other, ir.Const) and other.value == 0:
+                found = number(one)
+                if found is not None:
+                    if equal:
+                        return Value(f"{kept} == NULL && {found} == 0u", LOGICAL_AND, True, "int")
+                    return Value(f"{kept} != NULL || {found} != 0u", LOGICAL_OR, True, "int")
+        return None
+
     def pointer_base(self, node):
         """True for a pointer, or a pointer plus a constant (screen + 0x2000u)."""
         if isinstance(node, ir.Op) and node.name == "add" and isinstance(node.args[1], ir.Const):
@@ -566,11 +772,17 @@ class Printer:
             # at): IN_PAGE(base, low) in game/support.h
             base = self.any(left_node.args[0])
             return Value(f"IN_PAGE({base.text}, {self.any(right_node).text})", PRIMARY, True, "u32")
+        packed = pack_whole(node)
+        if packed is not None:
+            return self.any(packed)
         merged = bitwise_merge(node)
         if merged is not None:
             # (x & ~0xFFu) | (uint8_t)(x | y) is x | (y & 0xFFu): what the original does to the low byte
             # alone, said of the whole (bitwise operations carry nothing from one bit to another)
             return self.any(merged)
+        whole = lane_whole(node, bits)
+        if whole is not None:
+            return self.any(whole)
         if name == "or" and bits == 32 and ir.Const(0x200000, 32) in (left_node, right_node):
             link = right_node if left_node == ir.Const(0x200000, 32) else left_node
             while isinstance(link, ir.Op) and link.name in ("zext", "fits"):
@@ -592,10 +804,29 @@ class Printer:
             exact = (left.exact and right.exact) or (bits == 32 and ctype == "u32")
         return Value(f"{self.wrap(left, prec)} {symbol} {self.wrap(right, prec)}", prec, exact, ctype)
 
+    def high_byte_of(self, node):
+        """The C of the field or variable whose second byte 'node' reads (AT8(x, 1)); None for anything else."""
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits"):
+            node = node.args[0]
+        if not (isinstance(node, ir.Load) and node.bits == 8):
+            return None
+        named = self.names.memory(node)
+        if named is None or part_read(named[0]) is None:
+            return None
+        match = PART.match(named[0])
+        if match.group(1) != "T" or match.group(4) != "1":
+            return None
+        field = named[0][4:-1].rsplit(", ", 1)[0]
+        return field if one_operand(field) or re.fullmatch(r"[\w>().\-\[\]]+", field) else f"({field})"
+
     def shift(self, node):
         name, (value_node, count_node), bits = node.name, node.args, node.bits
         constant = count_node.value if isinstance(count_node, ir.Const) else None
         limit = 64 if bits == 64 else 32
+        if name == "shl" and LANE_PACKS and constant == 8 and 16 <= bits <= 32:
+            field = self.high_byte_of(value_node)
+            if field is not None:
+                return Value(f"{field} & 0xFF00u", BIT_AND, True, "u32")
         if name == "shl":
             value = self.any(value_node)
             if value.ctype == "int":
@@ -651,6 +882,8 @@ class Printer:
         natural = isinstance(value, (ir.Load, ir.Temp)) and value.bits == bits
         printed = self.any(value) if natural else self.exact(value)
         text = self.wrap(printed, SHIFT)
+        if READ_ONCE and any(start in text for start in READ_ONCE):
+            return None
         if printed.signed or printed.ctype == "int":
             first, last = signed_literal(low, bits), signed_literal(low + count - 1, bits)
         else:
@@ -671,6 +904,27 @@ class Printer:
         name, (left_node, right_node) = node.name, node.args
         width = left_node.bits
         symbol = "<" if name == "lt" else "<="
+        link = getattr(self.names, "link_zero", None)
+        if link is not None and width == 32:
+            # (a link of the program's data compared with 0 as a signed number: an address is always positive, so
+            # 0 < link is link != NULL and link <= 0 is link == NULL; sprite_animation's frames, a link when positive)
+            if name == "lt" and isinstance(left_node, ir.Const) and left_node.value == 0:
+                found = link(right_node)
+                if found is not None:
+                    return Value(f"{found} != NULL", EQUALITY, True, "int")
+            # (one that may be how far back its walk goes, a number below 0: no link)
+            if name == "le" and isinstance(left_node, ir.Const) and left_node.value == 0:
+                found = self.names.link_not_negative(right_node)
+                if found is not None:
+                    return Value(f"{found} != NULL", EQUALITY, True, "int")
+            if name == "lt" and isinstance(right_node, ir.Const) and right_node.value == 0:
+                found = self.names.link_not_negative(left_node)
+                if found is not None:
+                    return Value(f"{found} == NULL", EQUALITY, True, "int")
+            if name == "le" and isinstance(right_node, ir.Const) and right_node.value == 0:
+                found = link(left_node)
+                if found is not None:
+                    return Value(f"{found} == NULL", EQUALITY, True, "int")
 
         def side(operand):
             if isinstance(operand, ir.Const):
@@ -679,6 +933,8 @@ class Printer:
                     return number    # a number of the function by its name (a screen's edge)
                 named = self.constant_name(operand)
                 if named is not None:
+                    if SIGNED_NAME_WHOLE and not one_operand(named):
+                        named = f"({named})"    # (the cast takes all of it: SIGNED_NAME_WHOLE)
                     return f"({SIGNED[width]}){named}"    # (an address compared as a signed number)
                 return signed_literal(operand.value, width)
             value = self.any(operand)

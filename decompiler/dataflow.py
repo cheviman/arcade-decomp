@@ -33,18 +33,32 @@ results only when they did; their callers test R0 right away ("tb R0", or "test.
 zero). A summary also keeps what a function always writes on its exits where the low byte, the low
 halfword or the whole of R0 ends up zero, and where it does not, so the caller's side of such a test
 takes only the matching results as written.
+
+Summary.passes are by register: a caller that reads one part of a register after a call also keeps what the
+other parts it may write are made of. Once everything is solved, narrow_passes (PASSES_BY_PART) works that
+out for each part by itself, for the cleaning (cleanup.py): a byte write of a register whose other parts
+nothing reads needs none of what it held.
 """
 import collections
+import copy
+import threading
 
 from v60 import ir
 
-from . import cpu
+from . import cpu, scoped
 
 PARTS = ((0, 0x000000FF), (1, 0x0000FF00), (2, 0xFFFF0000))
 FULL = 0xFFFFFFFF
 # the field of an object that holds the handler the object loop calls (OutRunners: "jsr [4[R20]]", 011CD2),
 # then fields holding handlers the object later moves there (SegaSonic: 1C, and 9C)
 HANDLER_SLOTS = ()
+# whether what is live where a function ends goes on to the functions it calls, and from them to theirs
+# (extend_through). Off, a function takes it only from its own callers (and through tail calls), and a part of a
+# scratch context register that its caller only lets through may be lost in it
+THROUGH_CALLS = False
+# what narrow_passes does, off by default (it does nothing). It needs THROUGH_CALLS: with a register's passes by part,
+# more writes of a part are made writes of the whole register
+PASSES_BY_PART = False
 ZERO_MASKS = (0xFF, 0xFFFF, FULL)                 # what a test of R0 looks at: byte, halfword, word
 
 
@@ -352,22 +366,81 @@ class Summary:
 
 class Watched(dict):
     """The functions' summaries, noting which are looked up while 'seen' is a set: the ones a function's
-    own summary is worked out from (Program.solve_summaries)."""
+    own summary is worked out from (Program.solve_summaries). While 'sweep' is one (a round on threads),
+    it says what is looked up and notes it for each function apart."""
     seen = None
+    sweep = None
 
     def get(self, key, default=None):
+        if self.sweep is not None:
+            return self.sweep.look(self, key, default)
         if self.seen is not None:
             self.seen.add(key)
         return dict.get(self, key, default)
 
     def __getitem__(self, key):
+        if self.sweep is not None:
+            return self.sweep.look(self, key, Sweep.MISSING)
         if self.seen is not None:
             self.seen.add(key)
         return dict.__getitem__(self, key)
 
 
+class Sweep:
+    """A round of Program.solve_summaries with its functions on threads at once. Gone through in order, a
+    function sees the summaries of the ones before it as the round leaves them, and its own and those of the
+    ones after it as the round before left them. So here: a function that looks up one of the first waits
+    for its turn to be over, and the summary a function's turn makes goes into 'new', not into the summaries
+    (where the ones before it could read it), until the round is over. Each function comes out as it does
+    in order, whichever thread is the quicker. 'here' is each thread's own: the function it is going
+    through, and the summaries that function has looked up."""
+    MISSING = object()
+
+    def __init__(self, program, order):
+        self.program = program
+        self.place = {entry: index for index, entry in enumerate(order)}
+        self.done = {entry: threading.Event() for entry in order}
+        self.new = {}                   # function -> the summary its turn made, where it changed
+        self.old = dict(program.version)    # each function's version as the round before left it
+        self.here = threading.local()
+
+    def settled(self, key):
+        """Whether the turn of 'key' comes before the one going on (this thread's), so that what it
+        leaves is what that turn sees."""
+        place = self.place.get(key)
+        return place is not None and place < self.place[self.here.entry]
+
+    def look(self, summaries, key, default):
+        """What 'summaries' holds at 'key' for the function going through, which notes the lookup."""
+        found = self.MISSING
+        if getattr(self.here, "entry", None) is not None:
+            if self.here.seen is not None:
+                self.here.seen.add(key)
+            if self.here.own is not None and key == self.here.entry:
+                found = self.here.own       # (its own summary, as its turn has changed it so far)
+            elif self.settled(key):
+                self.done[key].wait()
+                found = self.new.get(key, self.MISSING)
+        if found is self.MISSING:
+            found = dict.get(summaries, key, self.MISSING)
+        if found is self.MISSING:
+            if default is self.MISSING:
+                raise KeyError(key)
+            return default
+        return found
+
+    def __getitem__(self, key):
+        """The version of the summary of 'key' that the function going through sees."""
+        if self.settled(key):
+            self.done[key].wait()
+            return self.program.version[key]
+        return self.old.get(key, 0)
+
+
 class Program:
     """Data flow over the decompiler's functions."""
+    # (function, a part it hands back) -> what it reads for that part (narrow_passes)
+    part_passes = {}
 
     def __init__(self, functions, analysis, interrupt_handlers, context=()):
         self.functions = functions
@@ -381,6 +454,8 @@ class Program:
         self.slot_targets = self.code_pointer_slots()
         # inputs that start at 0 in C (signatures.py): not read from the caller, so not live at its calls
         self.zeroed = {}
+        # entry -> the parts of registers it takes in but drops unread (memory.DROPPED_HIGH_HALVES): no input of it
+        self.dropped = {}
         # live where each function ends: what it hands back to its callers (solve)
         self.exit_live = {}
         # what each function was last gone through with, so that it is gone through again only where its
@@ -388,6 +463,7 @@ class Program:
         # solve before and the next one only the code of the functions in 'touched' has changed
         self.carry = False
         self.solving = False
+        self.threads = 1        # how many threads the work that goes function by function is shared among
         self.gone_through = 0   # how many times a function's summary has been worked out
         self.forget()
         self.declared = {}    # entry -> register numbers a function nothing calls hands back (symbols.txt)
@@ -396,6 +472,14 @@ class Program:
         # the ones no caller runs, but a memory slot, an interrupt or a task (decompile.py: code_table)
         self.scratch = {}
         self.boundaries = set()
+        # (memory.SCRATCH_SLOT_ENDS, SCRATCH_QUIET_INTERRUPTS: decompile.quiet_ends) the boundary functions whose
+        # end leaves nothing of the scratch registers to what runs next, and the slots whose calls, and the
+        # interrupts, read of them only what their code reads where it starts
+        self.quiet = {}    # entry -> the scratch registers its end leaves to nothing
+        self.quiet_slots = {}    # slot -> the scratch registers a call through it reads only as its code does
+        self.quiet_interrupts = frozenset()    # the scratch registers an interrupt neither takes nor leaves
+        self.carried = frozenset()    # the scratch registers only carriers hand to a slot's code (scratch_carriers.py)
+        self.carrier_callers = {}    # register -> the functions that call one of its carriers (scratch_carriers.py)
         # entry -> the parts of the scratch context registers live after some call to it: live where it ends,
         # whether it writes them or not, as the global variable takes them through it to its caller (outputs)
         self.through = {}
@@ -456,13 +540,32 @@ class Program:
         reads, writes, always = self.combine(self.call_targets(call))
         if call.slot is None:
             return reads, writes, always
-        return set(self.context), writes & self.context, set()
+        return self.quiet_reads(reads, self.quiet_slots.get(call.slot, ())), writes & self.context, set()
+
+    def quiet_reads(self, reads, quiet):
+        """What a call through a slot or an interrupt reads: the context registers, but of the scratch ones where it
+        is quiet for them ('quiet': memory.SCRATCH_SLOT_ENDS, SCRATCH_QUIET_INTERRUPTS) only what its code reads where
+        it starts ('reads')."""
+        if not quiet:
+            return set(self.context)
+        return {variable for variable in self.context if variable[1] not in quiet} \
+            | {variable for variable in reads & self.context if variable[1] in quiet}
+
+    def scratch_end(self, entry, index):
+        """True if the code that runs after boundary function 'entry' may read what it leaves in scratch register
+        'index'."""
+        return entry in self.boundaries and index not in self.quiet.get(entry, ())
 
     def call_reads(self, call, live_after):
         """What a call reads, given what is live after it (see the module's notes)."""
-        if call.slot is not None:
-            return set(self.context)
-        return self.target_reads(self.call_targets(call), live_after)
+        if self.quiet_slots.get(call.slot):
+            reads = self.quiet_reads(self.combine(self.call_targets(call))[0], self.quiet_slots[call.slot])
+        elif call.slot is not None:
+            reads = set(self.context)
+        else:
+            return self.target_reads(self.call_targets(call), live_after)
+        # (memory.SCRATCH_CARRIERS: of a carried register a slot's code reads only what a carrier left in the global)
+        return {variable for variable in reads if variable[0] != "r" or variable[1] not in self.carried}
 
     def target_reads(self, targets, live_after):
         reads = set()
@@ -472,7 +575,9 @@ class Program:
                 continue
             reads |= summary.base
             for variable in live_after & summary.writes:
-                found = summary.passes.get((variable[0], variable[1]))
+                found = self.part_passes.get((target, variable))
+                if found is None:
+                    found = summary.passes.get((variable[0], variable[1]))
                 # a value not handed back yet (the outputs still grow): everything it may read
                 reads |= summary.reads if found is None else found
         return reads
@@ -611,8 +716,8 @@ class Program:
         if name in INTERRUPT_EFFECTS:
             # the handlers interrupt the code without taking anything from it or leaving anything in its
             # registers, which they save and put back; they share the context registers
-            _, writes, _ = self.combine(self.interrupt_handlers)
-            return set(self.context), writes & self.context, set()
+            reads, writes, _ = self.combine(self.interrupt_handlers)
+            return self.quiet_reads(reads, self.quiet_interrupts), writes & self.context, set()
         return set(), set(), set()
 
     def statement_writes(self, statement):
@@ -795,8 +900,9 @@ class Program:
         zeroed = self.zeroed.get(entry, ())
         # a register the function saves and puts back is a variable of its own in C: the caller's stays
         kept = {variable for variable in TRACKED if variable[0] == "r" and variable[1] in getattr(function, "preserved", ())}
+        dropped = self.dropped.get(entry, ())
         summary.reads = {variable for variable in live_in[function.entry] if variable[0] in ("r", "f")
-                         and (variable[0], variable[1]) not in zeroed}
+                         and (variable[0], variable[1]) not in zeroed and variable not in dropped}
         summary.writes = {variable for written in writes.values() for variable in written
                           if variable[0] in ("r", "f")} - kept
         summary.always = (set.intersection(*exits) & TRACKED if exits else set(TRACKED)) - kept
@@ -805,7 +911,7 @@ class Program:
         def entry_reads(exit_live):
             found, _ = self.liveness(entry, exit_live=exit_live)
             return {variable for variable in found[function.entry] if variable[0] in ("r", "f")
-                    and (variable[0], variable[1]) not in zeroed}
+                    and (variable[0], variable[1]) not in zeroed and variable not in dropped}
         handed = self.exit_live.get(entry, frozenset())
         summary.base = entry_reads(frozenset()) if handed else set(summary.reads)
         if summary.base != summary.reads:
@@ -822,14 +928,15 @@ class Program:
         self.exit_seen = {}     # function -> what was live where it ends then
         self.touched = set()    # functions whose code has changed since (the program says, with 'carry')
 
-    def stale(self, entry):
+    def stale(self, entry, version=None):
         """Whether going through a function again may give another summary than the one kept: its code,
-        what is live where it ends, a summary it looked up or the one kept has changed since."""
+        what is live where it ends, a summary it looked up or the one kept has changed since. 'version':
+        the versions of the summaries it looked up, as the function sees them (a Sweep's)."""
         read = self.read.get(entry)
         if read is None or entry in self.touched or self.own[entry] != self.version[entry] \
                 or self.exit_seen[entry] != self.exit_live.get(entry, frozenset()):
             return True
-        version = self.version
+        version = self.version if version is None else version
         return any(version[key] != seen for key, seen in read.items())
 
     def solve_summaries(self):
@@ -847,6 +954,8 @@ class Program:
             self.forget()
         if not isinstance(self.summaries, Watched):
             self.summaries = Watched(self.summaries)
+        if self.threads > 1:
+            return self.solve_summaries_on_threads()
         summaries, version = self.summaries, self.version
         rounds = 0
         changed = True
@@ -873,6 +982,55 @@ class Program:
                 self.touched.discard(entry)
         return rounds
 
+    def solve_summaries_on_threads(self):
+        """solve_summaries with each round's functions on threads (Sweep): the same summaries, as the
+        round in order makes them."""
+        summaries = self.summaries
+        order = list(self.functions)
+        rounds = 0
+        changed = True
+        with scoped.Pool(self.threads) as pool:
+            while changed:
+                rounds += 1
+                sweep = Sweep(self, order)
+                summaries.sweep = sweep
+                try:
+                    results = pool.map(lambda entry: self.turn(sweep, entry), order)
+                finally:
+                    summaries.sweep = None
+                for entry, new in sweep.new.items():
+                    summaries[entry] = new
+                self.gone_through += sum(gone for gone, _ in results)
+                changed = any(did for _, did in results)
+        return rounds
+
+    def turn(self, sweep, entry):
+        """What solve_summaries does for one function in its turn, on a thread of a round (Sweep):
+        (whether it was gone through, whether its summary changed)."""
+        here = sweep.here
+        here.entry, here.seen, here.own = entry, None, None
+        try:
+            if not self.stale(entry, sweep):
+                return False, False
+            here.seen = seen = set()
+            new = self.solve_function(entry)
+            here.seen = None
+            self.read[entry] = {key: sweep[key] for key in seen}      # as it saw them: before its own
+            before = dict.__getitem__(self.summaries, entry)
+            new_key, before_key = new.key(), before.key()
+            changed = new_key != before_key
+            if changed:
+                sweep.new[entry] = new
+                self.version[entry] += 1
+            self.kept_key[entry] = new_key if changed else before_key
+            self.own[entry] = self.version[entry]
+            self.exit_seen[entry] = self.exit_live.get(entry, frozenset())
+            self.touched.discard(entry)
+            return True, changed
+        finally:
+            here.entry = here.seen = None
+            sweep.done[entry].set()
+
     def reset(self):
         """Forgets the summaries and outputs, for functions that changed so that they read less."""
         self.summaries = {entry: Summary() for entry in self.functions}
@@ -885,7 +1043,8 @@ class Program:
         R0 goes through it). Outputs only grow, until they settle. Every function is gone through in the
         first round of summaries; with 'carry', what the solve before went through stands, but for the
         functions in 'touched' and for whoever looked up a summary changed where it was since
-        (context_passes adds to its passes)."""
+        (context_passes adds to its passes). With THROUGH_CALLS, 'through' and the passes are worked out in
+        turn until they settle, so that each was worked out with the other as it stays."""
         if not self.carry:
             self.forget()
         else:
@@ -899,12 +1058,51 @@ class Program:
                 self.solve_summaries()
                 outputs = self.outputs()
                 if all(outputs[entry] <= self.exit_live.get(entry, frozenset()) for entry in self.functions):
+                    self.extend_through()
                     self.context_passes()
+                    # (what a call reads of those registers depends on these passes, and so does what is live
+                    # after the calls before it: again, until it adds nothing)
+                    while self.extend_through():
+                        self.context_passes()
                     return
                 for entry in self.functions:
                     self.exit_live[entry] = frozenset(self.exit_live.get(entry, frozenset()) | outputs[entry])
         finally:
             self.solving = False
+
+    def extend_through(self):
+        """Adds to 'through' the parts of the scratch context registers that are live where a function ends
+        because they are live where one that calls it ends, whether that one writes them or not (a boundary
+        function, or one whose own callers read them). outputs works with what each function hands back,
+        which is only what it may write: a part that its caller leaves alone was not live after the call,
+        and a byte or halfword write there could be made a write of the whole register, which changed it.
+        Until none changes: the sets only grow. Returns how many functions have more."""
+        if not THROUGH_CALLS:
+            return 0
+        ends, before = {}, {}
+        for entry in self.functions:
+            ends[entry] = before[entry] = frozenset(self.through.get(entry, ()))
+            for index, mask in self.scratch.items():
+                if self.scratch_end(entry, index):
+                    ends[entry] |= register_parts(index, mask)
+        pending, waiting = collections.deque(self.functions), set(self.functions)
+        while pending:
+            entry = pending.popleft()
+            waiting.discard(entry)
+            exit_live = self.exit_live.get(entry, frozenset()) | ends[entry]
+            reached = [(target, live) for call, live in self.liveness(entry, True, exit_live)[1] if call.slot is None
+                       for target in self.call_targets(call)]
+            reached += [(block.end.target, exit_live) for block in self.functions[entry].blocks.values()
+                        if isinstance(block.end, ir.TailCall)]
+            for target, live in reached:
+                live = {variable for variable in live if variable[0] == "r" and variable[1] in self.scratch}
+                if target in ends and not live <= ends[target]:
+                    ends[target] |= live
+                    if target not in waiting:
+                        waiting.add(target)
+                        pending.append(target)
+        self.through = {entry: set(parts) for entry, parts in ends.items()}
+        return sum(self.through[entry] != before[entry] for entry in self.functions)
 
     def context_passes(self):
         """What each function reads for the context registers it writes, kept as for a value it hands back.
@@ -914,30 +1112,124 @@ class Program:
         once its callee's are known."""
         changed = True
         rounds = 0
-        while changed:
-            changed = False
-            rounds += 1
-            if rounds > 50:
-                raise RuntimeError("the context registers' reads do not settle")
-            for entry, summary in self.summaries.items():
-                keys = {(variable[0], variable[1]) for variable in summary.writes & self.context}
-                zeroed = self.zeroed.get(entry, ())
-                start = self.functions[entry].entry
-                for key in sorted(keys):
-                    # (a scratch one is live where a boundary function ends, else where its callers read it)
-                    if key[0] == "r" and key[1] in self.scratch:
-                        base = frozenset(register_parts(key[1], self.scratch[key[1]])) \
-                            if entry in self.boundaries else frozenset()
-                        base |= frozenset(v for v in self.through.get(entry, ()) if (v[0], v[1]) == key)
+        with scoped.Pool(self.threads) as pool:
+            while changed:
+                changed = False
+                rounds += 1
+                if rounds > 50:
+                    raise RuntimeError("the context registers' reads do not settle")
+                if self.threads > 1:
+                    changed = self.context_round_on_threads(pool)
+                    continue
+                for entry, summary in self.summaries.items():
+                    for key, reads in self.context_reads(entry, summary):
+                        if summary.passes.get(key) != reads:
+                            summary.passes[key] = reads
+                            changed = True
+
+    def context_reads(self, entry, summary):
+        """For each context register the function writes: (its key, what the function reads for the value it
+        hands back of it), the passes of its callees as they stand when each is asked for."""
+        keys = {(variable[0], variable[1]) for variable in summary.writes & self.context}
+        zeroed = self.zeroed.get(entry, ())
+        start = self.functions[entry].entry
+        for key in sorted(keys):
+            # (a scratch one is live where a boundary function ends, else where its callers read it)
+            if key[0] == "r" and key[1] in self.scratch:
+                base = frozenset(register_parts(key[1], self.scratch[key[1]])) \
+                    if self.scratch_end(entry, key[1]) else frozenset()
+                base |= frozenset(v for v in self.through.get(entry, ()) if (v[0], v[1]) == key)
+            else:
+                base = frozenset(v for v in self.context if (v[0], v[1]) == key)
+            exit_live = base | frozenset(v for v in self.exit_live.get(entry, ()) if (v[0], v[1]) == key)
+            found, _ = self.liveness(entry, exit_live=exit_live)
+            yield key, {variable for variable in found[start] if variable[0] in ("r", "f")
+                        and (variable[0], variable[1]) not in zeroed and variable not in self.dropped.get(entry, ())}
+
+    def context_round_on_threads(self, pool):
+        """A round of context_passes with its functions on threads (Sweep): each sees the passes of the
+        ones before it as the round makes them, whether any changed."""
+        if not isinstance(self.summaries, Watched):
+            self.summaries = Watched(self.summaries)
+        summaries = self.summaries
+        order = list(summaries)
+        sweep = Sweep(self, order)
+        summaries.sweep = sweep
+        try:
+            results = pool.map(lambda entry: self.context_turn(sweep, entry), order)
+        finally:
+            summaries.sweep = None
+        for entry, found in zip(order, results):
+            dict.__getitem__(summaries, entry).passes.update(found)
+        return any(results)
+
+    def context_turn(self, sweep, entry):
+        """context_passes' turn for one function on a thread of a round: {key: what it now reads}, where it changed."""
+        here = sweep.here
+        here.entry, here.seen, here.own = entry, None, None
+        try:
+            summary = dict.__getitem__(self.summaries, entry)
+            found = {}
+            for key, reads in self.context_reads(entry, here.own or summary):
+                if (here.own or summary).passes.get(key) != reads:
+                    if not found:
+                        here.own = copy.copy(summary)
+                        here.own.passes = dict(summary.passes)
+                    found[key] = here.own.passes[key] = reads
+            if found:
+                sweep.new[entry] = here.own
+            return found
+        finally:
+            here.entry = here.own = None
+            sweep.done[entry].set()
+
+    def narrow_passes(self):
+        """Works out part_passes from the solved summaries, before the functions are cleaned: what each reads
+        for each part of a register some caller reads after it. It starts from the passes, which are right
+        for each part, and works out each again with the others as they are, so every step is right too,
+        until none changes. Nothing else is worked out again (signatures, what each function hands back),
+        and a solve after it needs it done again. Returns (parts, parts with less to read, rounds)."""
+        self.part_passes = {}
+        if not PASSES_BY_PART:
+            return 0, 0, 0
+        if not THROUGH_CALLS:
+            raise RuntimeError("PASSES_BY_PART needs THROUGH_CALLS")
+        wanted = {}
+        for entry, summary in self.summaries.items():
+            ends = self.exit_live.get(entry, frozenset()) | self.through.get(entry, set())
+            wanted[entry] = sorted(variable for variable in summary.writes & ends if variable[0] == "r"
+                                   and not summary.passes.get((variable[0], variable[1]), set()) <= summary.base)
+        callers = {}
+        for entry, function in self.functions.items():
+            for block in function.blocks.values():
+                for statement in block.statements + [block.end]:
+                    if isinstance(statement, ir.Call):
+                        targets = self.call_targets(statement) if statement.slot is None else ()
                     else:
-                        base = frozenset(v for v in self.context if (v[0], v[1]) == key)
-                    exit_live = base | frozenset(v for v in self.exit_live.get(entry, ()) if (v[0], v[1]) == key)
-                    found, _ = self.liveness(entry, exit_live=exit_live)
-                    reads = {variable for variable in found[start] if variable[0] in ("r", "f")
-                             and (variable[0], variable[1]) not in zeroed}
-                    if summary.passes.get(key) != reads:
-                        summary.passes[key] = reads
-                        changed = True
+                        targets = (statement.target,) if isinstance(statement, ir.TailCall) else ()
+                    for target in targets:
+                        callers.setdefault(target, set()).add(entry)
+        pending, rounds = {entry for entry in wanted if wanted[entry]}, 0
+        while pending:
+            rounds += 1
+            changed = set()
+            for entry in [entry for entry in wanted if entry in pending]:
+                zeroed = self.zeroed.get(entry, ())
+                for variable in wanted[entry]:
+                    found, _ = self.liveness(entry, exit_live=frozenset((variable,)))
+                    reads = {read for read in found[self.functions[entry].entry] if read[0] in ("r", "f")
+                             and (read[0], read[1]) not in zeroed and read not in self.dropped.get(entry, ())}
+                    before = self.part_passes.get((entry, variable))
+                    if before is None:
+                        before = self.summaries[entry].passes[variable[0], variable[1]]
+                    # (what it reads with nothing handed back is read anyway)
+                    if not reads <= before | self.summaries[entry].base:
+                        raise RuntimeError(f"{entry:06X}: what it reads for {variable} grew: {sorted(reads - before)}")
+                    if before - reads:
+                        self.part_passes[entry, variable] = frozenset(reads)
+                        changed.add(entry)
+            pending = {caller for entry in changed for caller in callers.get(entry, ()) if wanted.get(caller)}
+        return sum(len(parts) for parts in wanted.values()), len(self.part_passes), rounds
 
     def live_after_calls(self, entry):
         return self.liveness(entry, record_calls=True)[1]
@@ -952,8 +1244,14 @@ class Program:
         through a memory slot takes nothing back (signatures.py)."""
         handed = {entry: set() for entry in self.functions}
         through = {entry: set() for entry in self.functions}
-        for entry in self.functions:
-            for call, live in self.live_after_calls(entry):
+        entries = list(self.functions)
+        if self.threads > 1:
+            with scoped.Pool(self.threads) as pool:
+                lives = pool.map(self.live_after_calls, entries)
+        else:
+            lives = map(self.live_after_calls, entries)
+        for entry, calls in zip(entries, lives):
+            for call, live in calls:
                 if call.slot is not None:
                     continue
                 for target in self.call_targets(call):
@@ -964,7 +1262,8 @@ class Program:
         # what a boundary function leaves in the scratch context registers, which the code that runs next (the
         # next object's handler) may read: the rest of what the program does with them follows from there
         for entry in self.boundaries & set(handed):
-            handed[entry] |= self.scratch_left(entry)
+            handed[entry] |= {variable for variable in self.scratch_left(entry)
+                              if self.scratch_end(entry, variable[1])}
         # what a function nothing calls hands back: symbols.txt says it ("result" lines)
         for entry, registers in self.declared.items():
             if entry in handed:
@@ -984,11 +1283,15 @@ class Program:
                         # (and what is live where this function ends is where the callee ends)
                         ends = through[entry] | {variable for variable in handed[entry]
                                                  if variable[0] == "r" and variable[1] in self.scratch}
-                        if entry in self.boundaries:
-                            for index, mask in self.scratch.items():
+                        for index, mask in self.scratch.items():
+                            if self.scratch_end(entry, index):
                                 ends |= register_parts(index, mask)
                         if not ends <= through[block.end.target]:
                             through[block.end.target] |= ends
                             changed = True
         self.through = through
+        if not self.solving:
+            # (this started 'through' again. What the solve added to it is added here too: signatures.compute asks
+            # for the outputs last, and the cleaning reads 'through' after that)
+            self.extend_through()
         return handed

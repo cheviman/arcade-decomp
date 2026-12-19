@@ -30,8 +30,10 @@ zext(fits(r0, 16)), so that memory.py takes it for an index into the table rathe
 from v60 import ir
 
 from . import cpu
+from . import memory
 
 FULL = 0xFFFFFFFF
+REMAINDERS = set()      # (memory.DIVISION_REMAINDERS: the divisions by a constant whose remainder it bounded)
 
 
 def width_mask(bits):
@@ -204,6 +206,12 @@ class KnownBits:
                 if isinstance(register, ir.Const) and register.value < 29:
                     state[register.value] = 0
                     state[register.value + 1] = 0
+                    divisor = statement.args[0]
+                    if memory.DIVISION_REMAINDERS and statement.name == "divux" and isinstance(divisor, ir.Const) \
+                            and divisor.value & FULL:
+                        # (the remainder, below the divisor: dividend % divisor)
+                        state[register.value + 1] = ~highest((divisor.value & FULL) - 1) & FULL
+                        REMAINDERS.add(id(statement))
             for index in self.context:
                 state[index] = 0
         return state

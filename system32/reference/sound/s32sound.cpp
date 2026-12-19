@@ -28,6 +28,7 @@
 #include "s32sound.h"
 
 #include "s32/machine.h"
+#include "sound_board.h"
 
 #include "ymfm_opn.h"
 
@@ -563,13 +564,16 @@ extern "C" void s32s_attach(void)
 	g_pcm->start();
 	g_pcm->reset();
 
-	s32_board.chips.fm_read = fm_read;
-	s32_board.chips.fm_write = fm_write;
-	s32_board.chips.pcm_read = pcm_read;
-	s32_board.chips.pcm_write = pcm_write;
-	s32_board.sound_irq_changed = on_sound_irq;
+	S32_SOUND_BOARD.chips.fm_read = fm_read;
+	S32_SOUND_BOARD.chips.fm_write = fm_write;
+	S32_SOUND_BOARD.chips.pcm_read = pcm_read;
+	S32_SOUND_BOARD.chips.pcm_write = pcm_write;
+	S32_SOUND_BOARD.sound_irq_changed = on_sound_irq;
 	s32_board.sound_reset_changed = on_sound_reset;
 	s32_board.time_passes = on_time_passes;
+#ifdef S32_SOUND_BOARD_HEADER
+	s32_board.sound_requested = s32_sound_requested;
+#endif
 	g_time = s32_board.cycles;
 	g_z80_time = z80_time(g_time);
 	g_model.clock = z80_time(g_time);

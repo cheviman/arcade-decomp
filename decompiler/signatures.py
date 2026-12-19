@@ -42,7 +42,7 @@ to local variables of the caller.
 """
 from v60 import ir
 
-from . import dataflow
+from . import dataflow, scoped
 
 CONTEXT = ()
 # what a context register holds when the program starts, where it is not 0 (the V70's SP after boot,
@@ -158,7 +158,8 @@ def compute(flow):
     """Signatures of every function. Re-solves 'flow' with the inputs that start at 0 left out, until
     those settle."""
     while True:
-        written = {entry: written_before_calls(flow, entry) for entry in flow.functions}
+        entries = list(flow.functions)
+        written = dict(zip(entries, scoped.run(entries, lambda entry: written_before_calls(flow, entry), flow.threads)))
         inputs, params = provided_inputs(flow, written)
         zeroed = {entry: inputs[entry] - params[entry] for entry in flow.functions}
         if all(zeroed[entry] <= flow.zeroed.get(entry, set()) for entry in flow.functions):

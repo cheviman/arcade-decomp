@@ -4,7 +4,7 @@ Description: the program ROM's tables as symbols.txt types them: one record a li
              names the columns, numbers as numbers and addresses as the names of what they reach
 Version:     0.1.0
 Created:     27-10-2026
-Modified:    11-11-2026
+Modified:    18-12-2026
 Author:      Sebastian Toyos
 
 A piece symbols.txt gives a type (a 'table NAME TYPE' line, or a table of records the code reads by index)
@@ -19,25 +19,31 @@ of its first element in brackets:
 
 Unsigned values are hex, signed ones decimal. A column of 32-bit values every one of which is the address
 of a named place (or 0 or FFFFFFFF) is written as those names: the place's own, name+0xNN inside a named
-data piece or a function's code, a variable's for a work RAM address. What follows the last whole element
+data piece or a function's code, a variable's for a work RAM address. A value the game keeps as a function's
+number, as a record an object starts with or as a place of an array is written as that (links.py:
+name(), kind:name, array[0xNN]). What follows the last whole element
 goes as 'bytes' lines. Every piece comes back byte for byte: the layout line says how to read the rest, so
 a reader needs nothing but the file and the names.
 """
 import struct
 from bisect import bisect_right
 
-from . import common
+from decompiler import memory
 
-VALUE_TYPES = {"u8": "B", "s8": "b", "u16": "H", "s16": "h", "u32": "I", "s32": "i"}
+from . import common, links
+
+VALUE_TYPES = {"u8": "B", "s8": "b", "u16": "H", "s16": "h", "u32": "I", "s32": "i", "place32": "I"}
 # the columns a layout line may have besides the value types: u24, three bytes (an address with a byte of
 # something else above it: the 32-bit value split as u24 and u8); text, a quoted string the record holds
 # closed by a 0 byte (a record with one is as long as its string: the layout's size is 0)
 # rgb555 and rgb555alt, a 16-bit colour as #RRGGBB (five bits a component, scaled to eight) and a '+' when
 # bit 15 is set: as the palette RAM holds it (blue, green and red from bit 10 down) or in the palette
 # window's alternate format (the low bit of blue, green and red in bits 14-12, the rest 4:4:4)
+# place32: a place in a device of the board (common.place_text), which the game holds by the device's number and the
+# offset, and the program by its address on the bus (memory.DEVICE_FIELDS with REGISTER_PLACES)
 # b16, a 16-bit value in a stream the code reads a byte at a time (a text's cell before its characters): the
 # game holds it as its two bytes, the low one first, whatever order its processor keeps a halfword in
-SIZES = {"u8": 1, "s8": 1, "u16": 2, "s16": 2, "b16": 2, "u24": 3, "u32": 4, "s32": 4, "rgb555": 2, "rgb555alt": 2}
+SIZES = {"u8": 1, "s8": 1, "u16": 2, "s16": 2, "b16": 2, "u24": 3, "u32": 4, "s32": 4, "place32": 4, "rgb555": 2, "rgb555alt": 2}
 COLUMN_TYPES = set(SIZES) | {"text"}
 SENTINELS = (0, 0xFFFFFFFF)     # values a column of addresses holds besides them: none, an end
 LOWEST_ADDRESS = 0x400          # below it, a value is a number (the vectors are no data the tables point at)
@@ -51,6 +57,9 @@ _TARGETS = {}   # what a 32-bit value points at, as symbols.txt says: (structure
 _FLEXIBLE = {}  # structure -> the value type of the array that goes on past its record (field NAME TYPE[]),
                 # or the structure of the records that follow it (field NAME STRUCT[])
 _ARRAYS = set()  # the keys of _TARGETS that point at an array of their structure's records (u32 STRUCT[])
+_ELEMENTS = set()  # the kinds that are values a pointer walks (elements NAME TYPE): a table of one has no records,
+                   # so the next table of the kind is a table of its own, not an element of it
+_UNLAID = {}    # structure -> why it has no layout (a field of a kind with no size): no piece of it can be typed
 
 
 def _load():
@@ -58,16 +67,22 @@ def _load():
         return
     import disassemble
     names = disassemble.load_names(common.ROOT / "symbols.txt")
+    _ELEMENTS.update(names.arrays)
     for _, (name, kind) in names.tables.items():
         _TYPES[name] = kind
     for _, (name, kind) in names.record_tables.items():
         _TYPES[name] = kind
     for structure, size in names.structs.items():
+        if structure in names.variants:
+            continue    # (records of several sizes: no layout of theirs holds where they lie)
         columns = _columns(names, structure, size)
         if columns is not None:
-            _LAYOUTS[structure] = (size, columns)
+            _LAYOUTS[structure] = (size, [(name, offset, _place_kind(f"{structure}.{name}", kind))
+                                          for name, offset, kind in columns])
+        else:
+            _UNLAID[structure] = "a field of a kind that has no size, or deeper than four structures"
     for (owner, offset), (pointed, bits) in names.targets.items():
-        if bits == 32:
+        if bits == 32 and pointed not in names.variants:
             _TARGETS[(owner, offset)] = pointed
     _ARRAYS.update(key for key in (names.target_arrays or ()) if key in _TARGETS)
     for (structure, offset), count in names.field_arrays.items():
@@ -80,16 +95,27 @@ def _load():
                         if symbol.kind == "func"))
 
 
+def _place_kind(field, kind):
+    """'kind', or place32 for a table or a record's member of memory.DEVICE_FIELDS (REGISTER_PLACES)."""
+    return "place32" if memory.REGISTER_PLACES and kind == "u32" and field in memory.DEVICE_FIELDS else kind
+
+
 def _columns(names, structure, size, prefix="", base=0, depth=0):
     """[(name, offset, value type)] that tile a structure of 'size' bytes: its fields in the order of their
-    offsets (the first of fields that overlap), arrays as as many columns as they hold, nested structures as
-    their own columns, and the bytes no field covers as at_OO:u8; None when a field cannot be laid out."""
-    fields = sorted((offset, field) for (owner, offset), field in names.fields.items() if owner == structure)
+    offsets (the first of fields that overlap), arrays as as many columns as they hold, nested structures (a
+    field of a structure's kind, or a member: 'member STRUCT OFFSET NAME INNER[COUNT]', the structures the C
+    declares inside another one, item_hit_box in a road row's record) as their own columns, and the bytes no
+    field covers as at_OO:u8; None when a field cannot be laid out. A member left out here was written as
+    bytes, which the C reads as its structure's values: right on the PC, the other way round on a big-endian
+    processor."""
+    fields = [(offset, name, kind, names.field_arrays.get((structure, offset), 1) or 1)
+              for (owner, offset), (name, kind) in names.fields.items() if owner == structure]
+    fields += [(offset, name, kind, count or 1)
+               for (owner, offset), (name, kind, count) in (names.members or {}).items() if owner == structure]
     columns, at = [], 0
-    for offset, (name, kind) in fields:
+    for offset, name, kind, count in sorted(fields):
         if offset < at:
             continue    # a field over another one (a narrower view of the same bytes)
-        count = names.field_arrays.get((structure, offset), 1) or 1
         if kind in VALUE_TYPES:
             width = struct.calcsize(VALUE_TYPES[kind])
             if offset + width * count > size:
@@ -122,6 +148,8 @@ def _resolve(token):
     """The address a name (name, name+0xNN) stands for, or None."""
     name, _, offset = token.partition("+")
     found = common._names()["name"].get(name)
+    if found is None and name in common.device_places():
+        found = common.device_places()[name][0]
     if found is None:
         return None
     try:
@@ -162,6 +190,8 @@ def _addresses(values):
 # ---- text ----
 
 def _value_text(value, kind, as_name):
+    if kind == "place32":
+        return common.place_text(value)
     if as_name:
         return name_for(value) or f"0x{value:08X}"
     if kind[0] == "s":
@@ -204,6 +234,8 @@ def _value_bytes(token, kind, where):
         value = int(token, 0)
     else:
         value = _RESOLVER[0](token)
+        if value is None:
+            value = links.value_of(token, SIZES[kind] * 8, _RESOLVER[0])
         if value is None:
             raise ValueError(f"{where}: unknown name '{token}'")
     bits = SIZES[kind] * 8
@@ -276,6 +308,13 @@ def values_to_text(data, kind):
     return "\n".join([f"layout {kind}"] + _aligned(rows) + _rest(data[count * width:])) + "\n"
 
 
+def _link_text(data, at, structure, offset, value, kind):
+    """The link a column of the record at 'at' holds as the game keeps it (links.member_text), or None."""
+    return links.member_text(structure, offset, value, SIZES[kind] * 8,
+                             lambda other: struct.unpack_from("<I", data, at + other)[0],
+                             lambda address: name_for(address) or f"0x{address:08X}")
+
+
 def records_to_text(data, structure):
     size, columns = _LAYOUTS[structure]
     if structure in _FLEXIBLE and len(data) > size:
@@ -294,7 +333,8 @@ def records_to_text(data, structure):
         row = [f"[{at}]"]
         for name, offset, kind in columns:
             value = struct.unpack_from("<" + VALUE_TYPES[kind], data, at * size + offset)[0]
-            row.append(_value_text(value, kind, named.get(name, False)))
+            row.append(_link_text(data, at * size, structure, offset, value, kind)
+                       or _value_text(value, kind, named.get(name, False)))
         rows.append(row)
     return "\n".join([header] + _aligned(rows) + _rest(data[count * size:])) + "\n"
 
@@ -495,13 +535,18 @@ def inner_places(places, crossings=()):
     across them): a place inside the first record of a table of records (a field the code also reads as a
     table of its own); the place right after a table of records of the same structure, on a record's
     boundary (an element the code names, sprite_animations' fork_branch_piece_animation); and the places
-    'crossings' gives ([(address, name)]: where the game's reads run on from the piece before)."""
+    'crossings' gives ([(address, name)]: where the game's reads run on from the piece before). A table of
+    values (an elements kind) has no records: the next table of its kind is a table of its own, inside it only
+    when 'crossings' says so (OutRunners' test mode texts, each a piece the code reads by name, with the code
+    that draws it between one and the next; taken as elements of the one before, the texts after a stretch of
+    code started a piece with no name, which the assets wrote as halfwords: a big-endian processor then read
+    their bytes the other way round)."""
     _load()
     inner = set(crossings)
     ordered = sorted(places)
     for index, (address, name) in enumerate(ordered):
         kind = _TYPES.get(name)
-        if kind not in _LAYOUTS or kind in _FLEXIBLE:
+        if kind not in _LAYOUTS or kind in _FLEXIBLE or kind in _ELEMENTS:
             continue
         size = _LAYOUTS[kind][0]
         for other, other_name in ordered[index + 1:]:
@@ -524,8 +569,8 @@ def inner_places(places, crossings=()):
             kind = _TYPES.get(name)
             other, other_name = ordered[index + 1]
             size = element_size(kind)
-            if kind in _LAYOUTS and _TYPES.get(other_name) == kind and (other - address) % size == 0 \
-                    and (other, other_name) not in inner:
+            if kind in _LAYOUTS and kind not in _ELEMENTS and _TYPES.get(other_name) == kind \
+                    and (other - address) % size == 0 and (other, other_name) not in inner:
                 inner.add((other, other_name))
                 changed = True
     return inner
@@ -742,8 +787,9 @@ def _short_record_text(data, structure):
             sum(SIZES[kind] for _, _, kind in fit) != size:
         return "\n".join(_rest(data)) + ("\n" if data else "")
     header = f"layout {structure} {size} " + " ".join(f"{name}:{kind}" for name, _, kind in fit)
-    row = [f"[0]"] + [_value_text(struct.unpack_from("<" + VALUE_TYPES[kind], data, offset)[0], kind, False)
-                      for _, offset, kind in fit]
+    values = [(offset, kind, struct.unpack_from("<" + VALUE_TYPES[kind], data, offset)[0]) for _, offset, kind in fit]
+    row = [f"[0]"] + [_link_text(data, 0, structure, offset, value, kind) or _value_text(value, kind, False)
+                      for offset, kind, value in values]
     return "\n".join([header] + _aligned([row]) + _rest(data[size:])) + "\n"
 
 
@@ -784,13 +830,19 @@ def segmented_text(data, own, segments):
 
 
 def format_for(name):
-    """The format of the piece 'name' (its key in FORMATS), when symbols.txt types it; else None."""
+    """The format of the piece 'name' (its key in FORMATS), when symbols.txt types it; else None. A piece of
+    a structure's kind that has no layout (a field of it cannot be laid out) stops the extraction: written in
+    the plain format it would hold halfwords, which the C reads as the structure's values, the other way round
+    on a big-endian processor."""
     _load()
-    kind = _TYPES.get(name)
+    kind = _place_kind(name, _TYPES.get(name))
     if kind in VALUE_TYPES:
         return f"typed {kind}"
     if kind in _LAYOUTS:
         return f"typed {kind}"
+    if kind in _UNLAID:
+        raise SystemExit(f"{name} is a table of {kind}, which cannot be laid out ({_UNLAID[kind]}): the C reads "
+                         "it by its fields, and a plain piece would hold its bytes at another width")
     return None
 
 

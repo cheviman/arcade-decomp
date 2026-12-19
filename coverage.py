@@ -3,7 +3,7 @@ Name:        coverage.py
 Description: byte map of the program ROM: decoded code, data the code points at, fill, and what is still unknown
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    22-10-2026
+Modified:    18-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/coverage.py [rom folder or .zip] [--trace executed.txt ...]   (default ROM: rom/)
@@ -243,6 +243,13 @@ def main():
     analysis = disassemble.Analysis(image, disassemble.load_symbols(ROOT / "symbols.txt"), executed)
     analysis.run()
     references = data_references(analysis)
+    # the tables symbols.txt names (table lines) are data symbols too, read or not: since the data labels of the
+    # ROM's tables became table lines, the unused ones were counted unknown
+    names = disassemble.load_names(ROOT / "symbols.txt")
+    for address in (*names.tables, *names.record_tables):
+        place = game_profile.rom.canonical_address(address)
+        if place is not None and place not in analysis.owner:
+            references.setdefault(place, [])
     classes = classify(analysis, references)
 
     out_dir = ROOT / "build" / "listing"

@@ -11,6 +11,8 @@
 # runtime (the s32runtime library), its data library and Python3::Interpreter, and set:
 #   S32_GAME_DATA        the game's data library (the assets pack and the ROM set: orunners_data)
 #   S32_RUNTIME_INCLUDE  the board runtime's headers (default: the game's runtime/include)
+#   S32_SOUND_BOARD_LIBRARY, S32_SOUND_BOARD_HEADER  the sound board's model and its header, for a game whose
+#                        runtime has none (sound/sound_board.h)
 # Today the tools are Multi 32's (OutRunners': two screens, the MultiPCM).
 
 set(S32_REFERENCE ${CMAKE_CURRENT_LIST_DIR})
@@ -38,6 +40,11 @@ if(MSVC)
 endif()
 # MAME's Z80 and MultiPCM and ymfm's YM3438 on the board model: the sound the game's has to match. The
 # Z80 core's steps are written from z80.lst at build time, as MAME does
+add_library(s32sound_board INTERFACE)
+if(S32_SOUND_BOARD_LIBRARY)
+	target_link_libraries(s32sound_board INTERFACE ${S32_SOUND_BOARD_LIBRARY})
+	target_compile_definitions(s32sound_board INTERFACE S32_SOUND_BOARD_HEADER="${S32_SOUND_BOARD_HEADER}")
+endif()
 set(S32_Z80_STEPS ${CMAKE_BINARY_DIR}/generated/cpu/z80/z80.hxx)
 add_custom_command(OUTPUT ${S32_Z80_STEPS}
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated/cpu/z80
@@ -54,13 +61,14 @@ add_library(s32sound_reference STATIC
 )
 target_include_directories(s32sound_reference PUBLIC ${S32_REFERENCE}/sound
 	PRIVATE ${S32_REFERENCE}/ymfm ${S32_RUNTIME_INCLUDE} ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(s32sound_reference PUBLIC s32sound_board)
 if(MSVC)
 	target_compile_options(s32sound_reference PRIVATE /bigobj /wd4244 /wd4267 /wd4100 /wd4146 /wd4127)
 endif()
 # the game's MultiPCM against MAME's, sample for sample, over what s32ref --sound-log records
 add_executable(pcmcheck ${S32_REFERENCE}/sound/pcmcheck.cpp)
 target_include_directories(pcmcheck PRIVATE ${S32_REFERENCE}/sound ${S32_RUNTIME_INCLUDE})
-target_link_libraries(pcmcheck PRIVATE s32runtime ${S32_GAME_DATA})
+target_link_libraries(pcmcheck PRIVATE s32sound_board s32runtime ${S32_GAME_DATA})
 if(MSVC)
 	target_compile_options(pcmcheck PRIVATE /wd4244 /wd4267 /wd4100 /wd4146)
 endif()

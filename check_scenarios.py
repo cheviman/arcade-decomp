@@ -24,20 +24,22 @@ Usage: python tools/check_scenarios.py [NAME ...] [--reference-only] [--native-o
                   own sound program and chips; per frame, the samples and the sound board's memory
                   (sound_hashes.txt against game_sound_hashes.txt); the reference also lists the Z80
                   addresses it executed (sound_executed.txt). With --reference-only the reference's Z80
-                  runs cycle by cycle
+                  runs cycle by cycle. A game whose sound runs at its own rates has a check of its own
+                  (the profile's SOUND_CHECK)
   --jobs N        run N scripts at a time (half the processors by default)
   --bin DIR       the executables to run (build/bin by default): another build of the game
   --out DIR       where the runs go (build/scenarios by default)
 
 For every script: the reference (build/bin/s32ref, or the profile's REFERENCE) writes
 build/scenarios/NAME/{executed,called,hashes}.txt, the game (build/bin/GAME_game_headless, from
-tools/decompile.py) writes game_hashes.txt, and the two hash lists are compared. Then the static analysis (tools/disassemble.py, symbols.txt, no traces) is run once,
+tools/decompile.py) writes game_hashes.txt, and the two hash lists are compared (with the profile's
+STATE_REFERENCE, the game's against the reference state_references.py made from the game's own state). Then the static analysis (tools/disassemble.py, symbols.txt, no traces) is run once,
 and every address the reference executed in any scenario has to be among the instructions it found:
 the ones that are not are listed by the place they are entered from, which is where symbols.txt or the
 analysis falls short.
 """
-import os
 import importlib
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -61,6 +63,14 @@ CONTROLS = ROOT / "tests" / "controls"
 RESULTS = ROOT / "build" / "scenarios"
 BIN = ROOT / "build" / "bin"
 SOUND_TIMING = ROOT / "build" / "sound" / "timing.txt"
+SOUND_CHECK = getattr(game_profile, "SOUND_CHECK", None)
+# scenario -> the frame the board's test of its chips runs in: the C has its own (memory.BOARD_TESTS), which leaves none of
+# what the board's leaves in the memories it copies, so the state is compared up to it
+BOARD_TEST_FRAMES = getattr(game_profile, "BOARD_TEST_FRAMES", {})
+# the file of each scenario's state reference made from the game's own state (state_references.py: the game keeps
+# its state in its own memories, not the board's), compared whole; None: MAME's state (hashes.txt), up to the board's
+# test. The picture's and the sound's references are MAME's either way
+STATE_REFERENCE = getattr(game_profile, "STATE_REFERENCE", None)
 
 
 def executable(name):
@@ -78,7 +88,7 @@ def run_reference(script, out, video, sound=False, timing=True):
                                                                              "--sound-trace", str(out / "sound_executed.txt")]
     result = subprocess.run([str(executable(REFERENCE)), "--script", str(script),
                              "--trace", str(out / "executed.txt"), "--calls", str(out / "called.txt"),
-                             "--hashes", str(out / "hashes.txt")] + extra,
+                             "--hashes", str(out / "hashes.txt"), "--eeprom", str(out / "eeprom.bin")] + extra,
                             capture_output=True, text=True)
     stopped = [line for line in result.stderr.splitlines() if line.startswith(f"{game_profile.CPU} stopped")]
     if not stopped and result.returncode != 0:
@@ -93,15 +103,17 @@ GAMES = {"decompiled": (f"{game_profile.BINARY}_game_headless", "game_hashes.txt
 
 def run_native(script, out, game, video, sound=False):
     name, hashes = GAMES[game]
+    sound = sound and not SOUND_CHECK
     extra = ["--video-hashes", str(out / "game_video_hashes.txt")] if video else []
     if sound:
         extra += ["--sound-hashes", str(out / "game_sound_hashes.txt")]
     # a run that writes nothing must not leave an earlier run's hashes to be compared
-    for stale in (hashes, "game_video_hashes.txt", "game_sound_hashes.txt"):
+    for stale in (hashes, "game_video_hashes.txt", "game_sound_hashes.txt", "game_eeprom.bin"):
         (out / stale).unlink(missing_ok=True)
     try:
         result = subprocess.run([str(executable(name)), "--script", str(script),
-                                 "--hashes", str(out / hashes)] + extra, capture_output=True, text=True, timeout=900)
+                                 "--hashes", str(out / hashes), "--eeprom", str(out / "game_eeprom.bin")] + extra,
+                                capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
         return "did not finish in 15 minutes"
     problems = [line for line in result.stderr.splitlines()
@@ -109,14 +121,36 @@ def run_native(script, out, game, video, sound=False):
     return problems[0] if problems else None
 
 
-def compare(reference_file, native_file):
-    """(frames compared, first frame whose hash differs or None)"""
+def sound_problem(name, out):
+    """Where the game's sound is not the reference's, or None: frame by frame or, for a game whose sound runs at its own
+    rates, with the profile's check (SOUND_CHECK: a module with check(name), its problem as text)."""
+    if SOUND_CHECK:
+        found = importlib.import_module(SOUND_CHECK).check(name)
+        return f"the sound: {found}" if isinstance(found, str) else None
+    differs = compare(out / "sound_hashes.txt", out / "game_sound_hashes.txt")[1]
+    return None if differs is None else f"the sound differs from frame {differs}"
+
+
+def through_sound(name):
+    """Whether the game's state parts from the reference's only in what its sound's own rates leave in it: the profile's
+    SOUND_CHECK compares the state as well, at the original's cycles with the reference's and at the game's rates with the
+    game's."""
+    return not isinstance(importlib.import_module(SOUND_CHECK).check(name), str)
+
+
+def compare(reference_file, native_file, until=None):
+    """(frames compared, first frame whose hash differs or None); with 'until', the frames from it on are not compared
+    (the board's test of its chips, game_profile.BOARD_TEST_FRAMES)"""
     if not native_file.exists():
         return 0, 0
     reference = reference_file.read_text(encoding="ascii").split("\n")
     native = native_file.read_text(encoding="ascii").split("\n")
     reference = [line for line in reference if line]
     native = [line for line in native if line]
+    if until is not None:
+        if len(native) != len(reference):
+            return len(reference), min(len(native), len(reference))
+        reference, native = reference[:until], native[:until]
     for index, (expected, actual) in enumerate(zip(reference, native)):
         if expected != actual:
             return len(reference), index
@@ -229,17 +263,24 @@ def main():
             and (not sound or (out / "sound_hashes.txt").exists())
         stopped = None if reused else run_reference(script, out, video, sound)
         problem = run_native(script, out, game, video, sound)
-        frames, differs = compare(out / "hashes.txt", out / GAMES[game][1])
+        # (the state up to the board's test of its chips, which the game has its own of: the picture and the sound whole)
+        frames, differs = compare(out / (STATE_REFERENCE or "hashes.txt"), out / GAMES[game][1],
+                                  None if STATE_REFERENCE else BOARD_TEST_FRAMES.get(name))
         video_differs = compare(out / "video_hashes.txt", out / "game_video_hashes.txt")[1] if video else None
-        sound_differs = compare(out / "sound_hashes.txt", out / "game_sound_hashes.txt")[1] if sound else None
+        sound_differs = sound_problem(name, out) if sound else None
+        # (the EEPROM's words at the run's end, where the reference wrote them: references older than --eeprom have none)
+        eeprom_differs = (out / "eeprom.bin").exists() and (out / "game_eeprom.bin").exists() \
+            and (out / "eeprom.bin").read_bytes() != (out / "game_eeprom.bin").read_bytes()
         if stopped:
             verdict = f"reference: {stopped}"
-        elif differs is not None:
+        elif differs is not None and not (SOUND_CHECK and through_sound(name)):
             verdict = f"differs from frame {differs}" + (f" ({problem})" if problem else "")
         elif video_differs is not None:
             verdict = f"the picture differs from frame {video_differs}"
         elif sound_differs is not None:
-            verdict = f"the sound differs from frame {sound_differs}"
+            verdict = sound_differs
+        elif eeprom_differs:
+            verdict = "the EEPROM's words differ at the end"
         else:
             verdict = "identical"
         return frames, verdict

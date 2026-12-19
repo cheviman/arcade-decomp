@@ -4,7 +4,7 @@ Description: makes the statements of a function read as expressions: temporaries
              uses them, constants fold, and register writes that keep bits nobody reads write the value
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    29-10-2026
+Modified:    01-12-2026
 Author:      Sebastian Toyos
 
 The lifter binds every value an instruction reads or computes to a temporary, in the order MAME's core
@@ -26,11 +26,15 @@ from . import cpu
 
 from . import cleanup
 from . import dataflow
+from . import memory
 
 # (instruction address, register) of the values symbols.txt says point at a structure ("local" lines with a
 # type): such a register stays a variable where its one use is the address of a memory access, so that the
 # access reads as the structure's field (decompile.py)
 KEEP_SITES = set()
+# the functions where a read of a device goes straight into the statement after it (held_numbers.py's: the number they
+# keep makes such reads of what the rest of the program reads through a register)
+DEVICE_READS_INLINE = set()
 
 
 # ---- simplifying one expression ----
@@ -78,12 +82,18 @@ def simplify_one(node):
         return None
     name, args, bits = node.name, node.args, node.bits
     constants = [arg.value if isinstance(arg, ir.Const) else None for arg in args]
+    if cpu.current.slot_values and name in ("f.from32", "f.from64") and isinstance(args[0], ir.Op) \
+            and args[0].name == ("f.bits32" if name == "f.from32" else "f.bits64"):
+        # a float stored as its bits and loaded again (a spill through the stack): the float, as the store
+        # rounds it
+        inner = args[0].args[0]
+        return ir.op("f.round32", (inner,), 64) if name == "f.from32" else inner
     if name in ("add", "sub", "and", "or", "xor") and all(value is not None for value in constants):
         a, b = constants
         value = {"add": a + b, "sub": a - b, "and": a & b, "or": a | b, "xor": a ^ b}[name]
-        return ir.Const(value & mask_of(bits), bits)
+        return ir.folded(value & mask_of(bits), bits, name, args)
     if name in ("zext", "trunc") and constants[0] is not None:
-        return ir.Const(constants[0] & mask_of(bits), bits)
+        return ir.folded(constants[0] & mask_of(bits), bits, name, args)
     if name in ("shl", "shr", "sar", "mul") and constants[0] is not None and constants[1] is not None \
             and bits <= 64:
         value, count = constants
@@ -94,7 +104,7 @@ def simplify_one(node):
             if name == "shl":
                 return ir.Const((value << count) & mask, bits)
             if name == "shr":
-                return ir.Const((value & mask) >> count, bits)
+                return ir.folded((value & mask) >> count, bits, name, args)
             signed = value - (1 << bits) if (value >> (bits - 1)) & 1 else value
             return ir.Const((signed >> count) & mask, bits)
     if name == "shr" and constants[1] is not None and isinstance(args[0], ir.Op) and args[0].name == "or" \
@@ -127,12 +137,12 @@ def simplify_one(node):
         inner = args[0]
         if isinstance(inner, ir.Op) and inner.name == "add" and inner.bits == bits \
                 and isinstance(inner.args[1], ir.Const):
-            return ir.op("add", (inner.args[0], ir.Const((inner.args[1].value + constants[1]) & mask_of(bits), bits)),
-                         bits)
+            return ir.op("add", (inner.args[0], ir.folded((inner.args[1].value + constants[1]) & mask_of(bits), bits,
+                                                          "add", (inner.args[1], args[1]))), bits)
         if isinstance(inner, ir.Op) and inner.name == "add" and inner.bits == bits \
                 and isinstance(inner.args[0], ir.Const):
-            return ir.op("add", (ir.Const((inner.args[0].value + constants[1]) & mask_of(bits), bits), inner.args[1]),
-                         bits)
+            return ir.op("add", (ir.folded((inner.args[0].value + constants[1]) & mask_of(bits), bits, "add",
+                                           (inner.args[0], args[1])), inner.args[1]), bits)
     if name == "trunc":
         inner = args[0]
         if isinstance(inner, ir.Op) and inner.name == "mul" and inner.bits == 2 * bits:
@@ -367,7 +377,19 @@ def temp_uses(statement, name):
     return count
 
 
-def inline_block(block, flow):
+def read_next(value, statements, index, name):
+    """True where 'value', one read of memory that may do something, set into temporary 'name' by statement 'index',
+    goes into the statement after it alone, once, and that one reads no other memory: the read stays where it is."""
+    following = statements[index + 1]
+    if following is None or isinstance(following, (ir.Call, ir.Effect)) \
+            or sum(isinstance(node, ir.Load) for node in ir.walk(value)) != 1 or temp_uses(following, name) != 1 \
+            or any(temp_uses(other, name) for other in statements[index + 2:] if other is not None):
+        return False
+    return not any(isinstance(node, ir.Load) for expression in ir.statement_expressions(following)
+                   for node in ir.walk(expression))
+
+
+def inline_block(block, flow, device_reads=False):
     """One pass over a block; returns True if a temporary went into its uses."""
     statements = block.statements
     everything = statements + [block.end]
@@ -377,7 +399,7 @@ def inline_block(block, flow):
         name = statement.temp.name
         value = statement.value
         reads, memory, effect = direct_reads(value)
-        if effect:
+        if effect and not (device_reads and read_next(value, everything, index, name)):
             continue
         uses = [(position, temp_uses(other, name)) for position, other in enumerate(everything)
                 if position > index]
@@ -411,7 +433,7 @@ def inline_block(block, flow):
 def inline_temporaries(function, flow):
     changed = 0
     for block in function.blocks.values():
-        while inline_block(block, flow):
+        while inline_block(block, flow, function.name in DEVICE_READS_INLINE):
             changed += 1
     return changed
 
@@ -548,6 +570,12 @@ def drop_repacks(function, flow):
 
 # ---- registers into their one use ----
 
+# whether a call (or an effect) that uses a register's value leaves it dead only where it always writes what is live
+# of it afterwards (always_written). Off, one that may write any of it is taken as writing all of it, and the value a
+# computed call's address needs may be lost where one of its functions leaves a part as it was
+CALLS_MUST_WRITE = False
+
+
 def register_reads(statement, index):
     """How many times a statement's expressions read register 'index'."""
     count = 0
@@ -572,6 +600,15 @@ def implicit_reads(statement, flow, index):
 def writes_register(statement, flow, index):
     written, _ = writes_of(statement, flow)
     return ("r", index) in written
+
+
+def always_written(statement, flow):
+    """The parts a call or an effect writes whatever happens in it, or None for another statement."""
+    if isinstance(statement, ir.Call):
+        return flow.call_effect(statement)[2]
+    if isinstance(statement, ir.Effect):
+        return flow.effect(statement)[2]
+    return None
 
 
 def value_bits(node, earlier, depth=0):
@@ -617,7 +654,8 @@ def reads_kept(statement, register, keep):
     for expression in ir.statement_expressions(statement):
         bits = statement.bits if isinstance(statement, ir.Store) and expression is statement.value else 32
         dataflow.demanded(expression, dataflow.width(bits), found, temps)
-    return any(variable[:2] == ("r", register) and keep & bits for variable in found
+    # (a flag the statement reads too, ("f", name), has no part)
+    return any(variable[:2] == ("r", register) and keep & bits for variable in found if len(variable) == 3
                for part, bits in dataflow.PARTS if variable[2] == part)
 
 
@@ -683,9 +721,11 @@ def inline_register_block(block, flow, after, context):
         if (getattr(statement, "origin", None), register) in KEEP_SITES and in_address(user, register):
             continue    # (a pointer symbols.txt types, which the access is made through)
         # dead after its use: the use writes it again, or nothing reads it later
-        if use < len(statements) and not writes_register(user, flow, register):
+        always = always_written(user, flow) if CALLS_MUST_WRITE and use < len(statements) else None
+        if use < len(statements) and (always is not None or not writes_register(user, flow, register)):
             live = after.get(id(user))
-            if live is None or any(variable[0] == "r" and variable[1] == register for variable in live):
+            if live is None or any(variable[0] == "r" and variable[1] == register and variable not in (always or ())
+                                   for variable in live):
                 continue
         if use == len(statements):
             # read by the block end: it must not be live in the blocks that follow
@@ -747,6 +787,202 @@ def inline_registers(function, flow, after, context):
     return changed
 
 
+# ---- what a stack slot holds, into what reads it ----
+
+def slot_ranges(function):
+    """The (offset, bytes) of every stack slot a function reads or writes."""
+    found = set()
+    for block in function.blocks.values():
+        for statement in block.statements + [block.end]:
+            if isinstance(statement, ir.SetStack):
+                found.add((statement.offset, statement.bits // 8))
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    if isinstance(node, ir.Stack):
+                        found.add((node.offset, node.bits // 8))
+    return found
+
+
+def whole_slots(function):
+    """The offsets of the 32-bit slots no other access overlaps: one variable each, always read and written
+    whole (a slot a double fills and two words read, or a byte of one, is not one of them)."""
+    ranges = sorted(slot_ranges(function))
+    found = set()
+    for offset, size in ranges:
+        if size == 4 and all(other == offset or offset + size <= other or other + other_size <= offset
+                             for other, other_size in ranges if (other, other_size) != (offset, size)):
+            found.add(offset)
+    return found
+
+
+def slot_reads(statement, offset):
+    """How many times a statement's expressions read the stack slot at 'offset'."""
+    count = 0
+    for expression in ir.statement_expressions(statement):
+        for node in ir.walk(expression):
+            if isinstance(node, ir.Stack) and node.offset == offset:
+                count += 1
+    return count
+
+
+def slot_live(live, offset):
+    return live is None or any(variable[0] == "s" and variable[1] == offset for variable in live)
+
+
+def implicit_slot_reads(statement, flow, offset):
+    """True if a call or effect reads the stack slot without an expression saying so."""
+    if isinstance(statement, ir.Call):
+        reads = flow.call_effect(statement)[0]
+    elif isinstance(statement, ir.Effect):
+        reads = flow.effect(statement)[0]
+    else:
+        return False
+    return any(variable[0] == "s" and variable[1] == offset for variable in reads)
+
+
+def inline_slot_block(block, flow, after, whole):
+    """One pass: a stack slot set and then read once, and dead after that read, goes into the reading
+    statement (a value that waits in the stack for the next instruction: a float stored and loaded, a
+    pointer put away for one read). Returns True if something changed."""
+    statements = block.statements
+    everything = statements + [block.end]
+    for index, statement in enumerate(statements):
+        if not isinstance(statement, ir.SetStack) or statement.offset not in whole:
+            continue
+        offset = statement.offset
+        value = statement.value
+        reads, memory, effect = direct_reads(value)
+        if effect or ("s", offset) in reads:
+            continue
+        use = None
+        for position in range(index + 1, len(everything)):
+            other = everything[position]
+            if position < len(statements) and implicit_slot_reads(other, flow, offset):
+                break
+            count = slot_reads(other, offset)
+            written = ("s", offset) in writes_of(other, flow)[0]
+            if count:
+                if use is not None or (count > 1 and not cheap(value)):
+                    use = None
+                    break
+                use = position
+                if position == len(statements) or written:
+                    break
+                continue
+            if position < len(statements) and written:
+                break
+        if use is None:
+            continue
+        user = everything[use]
+        # dead after its use: the use writes it again, or nothing reads it later
+        if use < len(statements):
+            if ("s", offset) not in writes_of(user, flow)[0] and slot_live(after.get(id(user)), offset):
+                continue
+        elif slot_live(after.get(("end", id(block))), offset):
+            continue
+        movable = True
+        for between in everything[index + 1:use]:
+            written, writes_memory = writes_of(between, flow)
+            if reads & written or (memory and writes_memory):
+                movable = False
+                break
+        if not movable:
+            continue
+
+        def change(node, offset=offset, value=value):
+            return value if isinstance(node, ir.Stack) and node.offset == offset else None
+        ir.map_statement(user, change)
+        del statements[index]
+        return True
+    return False
+
+
+def inline_slots(function, flow, after):
+    """Each 32-bit stack slot set and read once in a block goes into its reader (inline_slot_block)."""
+    whole = whole_slots(function)
+    changed = 0
+    if not whole:
+        return changed
+    for block in function.blocks.values():
+        while inline_slot_block(block, flow, after, whole):
+            changed += 1
+    return changed
+
+
+def forward_slot_copies(function, flow, context):
+    """A stack slot that holds a copy of a register or a constant (an argument put away, a pointer saved
+    for after a call) reads as the register, or the constant, where the register has not been written since
+    on any way there: the slot is a place the compiler needed, not a variable of the function. What is left
+    of the slot's stores, nothing reading them, goes with the dead statements (cleanup.py). Returns how many
+    reads changed."""
+    whole = whole_slots(function)
+    if not whole:
+        return 0
+
+    def kill(state, written):
+        for variable in written:
+            if variable[0] == "r":
+                for offset in [offset for offset, held in state.items()
+                               if isinstance(held, ir.Reg) and held.index == variable[1]]:
+                    del state[offset]
+            elif variable[0] == "s":
+                state.pop(variable[1], None)
+
+    def step(statement, state):
+        written = writes_of(statement, flow)[0]
+        if isinstance(statement, ir.SetStack):
+            # (the value of this statement was read before it, with the state of before it)
+            kill(state, written)
+            held = statement.value
+            if statement.offset in whole and statement.bits == 32 and (
+                    isinstance(held, ir.Const) and held.bits == 32 or isinstance(held, ir.Reg) and held.bits == 32
+                    and cpu.kept(held.index) and held.index not in context):
+                state[statement.offset] = held
+        else:
+            kill(state, written)
+
+    def replace(statement, state):
+        if not state:
+            return 0
+        done = [0]
+
+        def change(node):
+            if isinstance(node, ir.Stack) and node.bits == 32 and node.offset in state:
+                done[0] += 1
+                return state[node.offset]
+            return None
+        ir.map_statement(statement, change)
+        return done[0]
+
+    start = {function.entry: {}}
+    pending = [function.entry]
+    while pending:
+        label = pending.pop()
+        state = dict(start[label])
+        for statement in function.blocks[label].statements:
+            # (a write that replaces a read of what the state holds: the state is of before the statement)
+            step(statement, state)
+        for successor in function.blocks[label].successors():
+            old = start.get(successor)
+            if old is None:
+                start[successor] = dict(state)
+                pending.append(successor)
+                continue
+            merged = {offset: held for offset, held in old.items() if state.get(offset) == held}
+            if merged != old:
+                start[successor] = merged
+                pending.append(successor)
+    changed = 0
+    for label, state in start.items():
+        state = dict(state)
+        block = function.blocks[label]
+        for statement in block.statements:
+            changed += replace(statement, state)
+            step(statement, state)
+        changed += replace(block.end, state)
+    return changed
+
+
 # ---- the index of a jump table ----
 
 def scaled_register(value, register):
@@ -775,7 +1011,8 @@ def switch_values(function, flow):
                    if isinstance(statement, ir.Call) and statement.choices and statement.address is not None]
         for position, holder in places:
             address = holder.address
-            if isinstance(holder, ir.Switch) and table_read_index(statements, position, holder, flow):
+            if (isinstance(holder, ir.Switch) or memory.INDEX_SWITCHES) \
+                    and table_read_index(statements, position, holder, flow):
                 changed += 1
                 continue
             if not isinstance(address, ir.Op) or address.name != "add":
@@ -793,10 +1030,12 @@ def switch_values(function, flow):
 
 
 def table_read_index(statements, position, switch, flow):
-    """"r0 = table[index]; ...; jump to r0" (a table of code addresses, 099C1C): the index is kept in a
-    temporary where the table is read, and the jump goes to table + index * 4 read with it, so that the
-    switch reads the index (emit.switch_index) even when what the index was worked out from changes before
-    the jump. True if it did that."""
+    """"r0 = table[index]; ...; jump to r0" (a table of code addresses, 099C1C), or a call through r0 so
+    (road_object_stream_read's command, with memory.INDEX_SWITCHES): the index is kept in a temporary where the table is read, and the jump
+    goes to table + index * 4 read with it, so that the switch reads the index (emit.switch_index) even when what
+    the index was worked out from changes before the jump. The read has to be in the jump's block (a temporary
+    lives in its block); one in the block before is emit.FunctionWriter.index_switch_across's. True if it did
+    that."""
     address = switch.address
     if not isinstance(address, ir.Reg):
         return False
@@ -883,24 +1122,48 @@ def scaled(value):
 
 def propagate_constants(function, call_results, context):
     """Inside each block, a register set to a constant reads as that constant until something writes it
-    (a call that hands it back, an effect, or the global context registers after any call). Returns how
-    many reads changed."""
+    (a call that hands it back, an effect, or the global context registers after any call). With
+    memory.CONSTANTS_ACROSS, a constant the register holds at the end of every block that leads to a block
+    (blocks_in_order's order: a loop's way back says nothing is known) is the address of that block's reads and
+    writes of memory at the register alone. Returns how many reads changed."""
     changed = 0
-    for block in function.blocks.values():
+    across = memory.CONSTANTS_ACROSS
+    order, predecessors = blocks_in_order(function) if across else (list(function.blocks), {})
+    out = {}
+    for label in order:
+        block = function.blocks[label]
         known = {}
+        inherited = {}    # (the constants held on every way in: memory.CONSTANTS_ACROSS)
+        sources = predecessors.get(label, [])
+        if across and label != function.entry and sources and all(source in out for source in sources):
+            inherited = {index: value for index, value in out[sources[0]].items()
+                         if all(out[source].get(index) == value for source in sources[1:])}
 
         def change(node, known=known):
             if isinstance(node, ir.Reg) and node.index in known:
                 return known[node.index]
             return None
+
+        def at_address(node, inherited=inherited):
+            if isinstance(node, ir.Load) and isinstance(node.address, ir.Reg) and node.address.index in inherited:
+                return ir.Load(inherited[node.address.index], node.bits)
+            return None
         for statement in block.statements:
             before = repr(statement)
+            if inherited:
+                ir.map_statement(statement, at_address)
+                if isinstance(statement, ir.Store) and isinstance(statement.address, ir.Reg) \
+                        and statement.address.index in inherited:
+                    statement.address = inherited[statement.address.index]
+                if repr(statement) != before:
+                    function.addresses_across = getattr(function, "addresses_across", 0) + 1
             if known:
                 ir.map_statement(statement, change)
                 ir.map_statement(statement, simplify_node)
             if repr(statement) != before:
                 changed += 1
             if isinstance(statement, ir.SetReg):
+                inherited.pop(statement.index, None)
                 if isinstance(statement.value, ir.Const):
                     known[statement.index] = statement.value
                 else:
@@ -908,6 +1171,7 @@ def propagate_constants(function, call_results, context):
             elif isinstance(statement, ir.Call):
                 for index in set(call_results.get(id(statement), ())) | set(context):
                     known.pop(index, None)
+                    inherited.pop(index, None)
             elif isinstance(statement, ir.Effect):
                 for index in (27, 28) if statement.name in ("move_string", "move_bits_down", "move_bits_up", "search_bytes") else ():
                     known.pop(index, None)
@@ -923,13 +1187,38 @@ def propagate_constants(function, call_results, context):
                         known.pop(register.value + 1, None)
                 for index in context:
                     known.pop(index, None)
+                if inherited and statement.name not in ("z80_block", "z80_cycles"):
+                    inherited.clear()    # (an effect other than the Z80's time passing may write any register)
         if known:
             before = repr(block.end)
             ir.map_statement(block.end, change)
             ir.map_statement(block.end, simplify_node)
             if repr(block.end) != before:
                 changed += 1
+        out[label] = {**inherited, **known}
     return changed
+
+
+def blocks_in_order(function):
+    """(the labels of the function's blocks, each reached from its entry before the blocks it leads to but by a loop's
+    way back, reverse postorder, then those not reached; {label: the labels of the blocks that lead to it})."""
+    blocks = function.blocks
+    predecessors = {}
+    for label, block in blocks.items():
+        for successor in block.successors():
+            predecessors.setdefault(successor, []).append(label)
+    order, seen, stack = [], {function.entry}, [(function.entry, iter(blocks[function.entry].successors()))]
+    while stack:
+        label, children = stack[-1]
+        child = next(children, None)
+        if child is None:
+            order.append(label)
+            stack.pop()
+        elif child not in seen and child in blocks:
+            seen.add(child)
+            stack.append((child, iter(blocks[child].successors())))
+    order.reverse()
+    return order + [label for label in blocks if label not in seen], predecessors
 
 
 def constants_after(statement, known, call_results, context):
@@ -994,3 +1283,68 @@ def fold_kept_constants(function, call_results, context):
             constants_after(statement, known, call_results, context)
         out[label] = known
     return changed
+
+
+STEP_FOLDS = set()    # (the functions with a register moved on from a kept pointer plus a constant: FOLDED_STEP_PLACES)
+
+
+def fold_step_places(function, context):
+    """memory.FOLDED_STEP_PLACES: in each block, a register set to a context register plus a constant (screen + 19F),
+    read only as the whole address of a load or a store, then moved on by a constant (+1) before the block ends, with
+    no call, effect or write of either register between: the reads are of the context register plus the constant,
+    and the move sets the register to the context register plus both (screen + 1A0); the first value is then read by
+    nothing, which cleanup leaves out. Returns how many moves changed."""
+    changed = 0
+    for block in function.blocks.values():
+        held = {}    # register -> (context register, constant, [the statements that read it as an address])
+        for statement in block.statements:
+            if isinstance(statement, ir.SetReg) and statement.index in held:
+                base, constant, readers = held.pop(statement.index)
+                value = statement.value
+                if isinstance(value, ir.Op) and value.name == "add" and value.bits == 32 \
+                        and value.args[0] == ir.Reg(statement.index) and isinstance(value.args[1], ir.Const):
+                    place = ir.Op("add", (ir.Reg(base), ir.Const(constant, 32)), 32)
+                    for reader in readers:
+                        if isinstance(reader, ir.Store):
+                            reader.address = place
+                        else:
+                            reader.value = ir.Load(place, reader.value.bits)
+                    statement.value = ir.Op("add", (ir.Reg(base), ir.Const(
+                        (constant + value.args[1].value) & 0xFFFFFFFF, 32)), 32)
+                    changed += 1
+                    continue
+            for index, (base, constant, readers) in list(held.items()):
+                if isinstance(statement, (ir.SetReg, ir.SetTemp)) and getattr(statement, "index", None) == base:
+                    del held[index]
+                    continue
+                if isinstance(statement, ir.Store) and statement.address == ir.Reg(index) \
+                        and ir.Reg(index) not in ir.walk(statement.value):
+                    readers.append(statement)
+                    continue
+                if isinstance(statement, ir.SetTemp) and isinstance(statement.value, ir.Load) \
+                        and statement.value.address == ir.Reg(index):
+                    readers.append(statement)
+                    continue
+                if not isinstance(statement, (ir.SetReg, ir.SetTemp, ir.SetFlag, ir.Store)) \
+                        or any(node == ir.Reg(index) for expression in ir.statement_expressions(statement)
+                               for node in ir.walk(expression)):
+                    del held[index]    # (another read, or a call or an effect that may change the registers)
+            if isinstance(statement, ir.SetReg):
+                value = statement.value
+                held.pop(statement.index, None)
+                if isinstance(value, ir.Op) and value.name == "add" and value.bits == 32 \
+                        and isinstance(value.args[0], ir.Reg) and value.args[0].index in context \
+                        and value.args[0].index != statement.index and statement.index not in context \
+                        and isinstance(value.args[1], ir.Const):
+                    held[statement.index] = (value.args[0].index, value.args[1].value & 0xFFFFFFFF, [])
+    if changed:
+        STEP_FOLDS.add(function.name)
+    return changed
+
+
+def check_step_places():
+    """Stops the decompile where a function of memory.FOLDED_STEP_PLACES has no register moved on from a context
+    register plus a constant."""
+    for name in sorted(memory.FOLDED_STEP_PLACES - STEP_FOLDS):
+        raise SystemExit(f"FOLDED_STEP_PLACES: {name}: no register set to a context register plus a constant, read only "
+                         "as an address, is moved on by a constant in a block")
