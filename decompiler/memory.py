@@ -106,6 +106,16 @@ STATE_MEMORY = "the work RAM"
 # are the board's memory itself, which the board's devices read as the program runs (projection.c points it
 # there). Empty: each variable a macro over its address (BOARD16(NAME_ADDRESS))
 BOARD_AREAS = {}
+# the game's own rewrite of the C before it is written, a module with rewrite(function, text), check() (stops where a
+# rule took nothing) and clean_ram(out_dir) (ram.h without what the C no longer names): a board's registers as a
+# layer's calls where the game writes them by name (SegaSonic's video_layer_rules.py). None: the C as it is
+SOURCE_REWRITE = None
+# the links between records (a halfword that holds an object's place) through accessors typed struct object *, and a
+# record read as a player or an object without its address (object_links.py). Needs STATE and TYPED_POINTERS
+OBJECT_LINKS = False
+# the game's own types over the C of all its functions, after SOURCE_REWRITE: (texts, game.h, the functions called
+# through slots) -> (game.h, counts); None keeps the types as they come
+SOURCE_TYPES = None
 # of those, the areas whose memory keeps 16-bit words in the host's order: a byte there sits at its lane of the
 # word (BYTE_LANES, game/support.h)
 LANE_AREAS = frozenset()
@@ -785,6 +795,18 @@ def block_owner(address):
     return area[0] if area is not None else STATE
 TYPED_MOVES = False    # write a copy of a constant count as typed C when its ends are each one exact thing
 TYPED_POINTERS = False # carry proven state pointers through local values
+# the variables that only ever hold an object typed struct object * (object_types.py), each web of a register typed by
+# its own (variables.WEBS_APART). Needs OBJECT_LINKS
+OBJECT_TYPES = False
+# registers that pass objects around, which a callee that makes none hands back as it found them. With WEBS_APART the
+# value that comes back is a variable apart from the one that went in wherever the callee reads it only to hand it
+# back, and object_types.py puts the two together again where their types are the same. Where they are not (a number
+# went in, an object is read after), the number is taken as never read as that object: an assumption, not proved
+OBJECT_LEFTOVERS = ()
+# functions whose by-value object parameter is only handed back when they make none: no number goes in
+OBJECT_ALLOCATORS = frozenset()
+# functions object_types.py and WEBS_APART leave as they were
+OBJECT_UNTYPED = frozenset()
 ZERO_BLOCK = None      # (start, end) of a block of zeros in the ROM: a copy from inside it is a memset
 # write a string move out of the program's data from its table, never from its address (rom_copies.py): a fill (from
 # ZERO_BLOCK), a structure's assignment, or a copy of the table's values; what is none of them stops the decompiler
@@ -803,6 +825,31 @@ INTERRUPT_TABLE = None
 # the routines that reach memory by its address) and HOST_unproject takes them back from. None: none
 HOST = None
 HOST_VARIABLES = frozenset()
+# {function: (C expression, ...)} of its reads at another width than the value's (program_joins.py): each is written as
+# the parts joined by shifts, through game/support.h's readers, which on a little-endian host are the plain reads. Empty:
+# none
+PROGRAM_JOINS = {}
+# the structures ("STATE"'s name, "object", "player") a big-endian host declares mirrored where names share bytes at
+# more than one width or place (host_order.py): a value and its halves, bytes and straddles then agree. Empty: none
+STATE_HOST_ORDER = frozenset()
+# {structure: {name: bits}} of the names read and written by their halves or bytes (state_split.py): they stay where
+# they are. And {address expression: where} of what the C lays over the state (state_overlays.py). Empty: none
+STATE_HOST_SPLIT = {}
+STATE_OVERLAYS = {}
+STATE_HOST_BLOCKS = ()
+STATE_RECORD_UNIONS = {}
+# the variables and parameters that only walk the program's data become const pointers (data_cursors.py, with
+# ROM_ACCESSORS), but in the files of DATA_CURSORS_KEPT and in ROM_ACCESSORS_KEPT
+DATA_CURSORS = False
+DATA_CURSORS_KEPT = frozenset()
+# the memory with places turned into named state (named_state.py): arrays of records declared over a hole of STATE's
+# structure ((member, record, the structure it is the start of, offset, size, count)), the lists whose heads are an
+# array of its ((member, NAME_ADDRESS)), the links between objects through object_from_link/link_of_object, and
+# the functions' own rewrites (as PROGRAM_JOINS' pairs). Empty or False: none
+STATE_PIECE_ARRAYS = ()
+STATE_HEAD_ARRAYS = ()
+OBJECT_LINK_PAIR = False
+STATE_REWRITES = {}
 # the generated functions whose body HOST_project and HOST_unproject bracket (they reach memory by its address)
 HOST_SYNCED = frozenset()
 # the walks over memory by its address that cross the places HOST's variables keep in STATE's structure, in a
@@ -840,6 +887,37 @@ V70_ORDER_INDEXES = {}
 # into game_functions[]) and the generated projection (src/projection.c) puts the address in its place for the
 # state's hash. Empty: off
 CODE_FIELDS = frozenset()
+# True: a code field compared with a function's address is compared with its number (FUNCTION_name). Off: none
+CODE_COMPARES = False
+# True: where a function keeps its return address as data (needs_return_address), the callers' return addresses
+# are numbers too (FUNCTION_SPAWNED_BY_caller, rows of the code table with no function), a stored number stays
+# as it is (function_number gives a number back as it is) and the parameter is spawned_by. Off: none
+CODE_RETURNS = False
+# functions that add an offset of the program data's to a function's address and keep the sum: the constant is
+# function_address(FUNCTION_name), which projection.c has. Empty: none
+CODE_OFFSET_FUNCTIONS = frozenset()
+# members of CODE_FIELDS ("object.handler") whose bytes keep the original's address and share it with what else the
+# program stores there (a family's halfword over half of it): the C takes the function's number from them with
+# STRUCT_MEMBER(pointer) and puts a function into them with STRUCT_set_MEMBER(pointer, FUNCTION_x), both written into
+# projection.c; any other store or copy is of the bytes as they are. The projection leaves them alone. Empty: none
+CODE_ACCESSORS = frozenset()
+# True: table.c also describes the program's data for the game's loader (data_layout.py, data_layout.h): each loaded
+# table's element type and count, and the fields of the data's structures with their links. Off: the registry only
+DATA_LAYOUT = False
+# True: rom_pointer(NAME_ADDRESS) of a loaded table is its pointer (NAME_data), with bytes added record_at(NAME_data,
+# bytes). With LOADED_TABLES. Off: the address
+TABLES_BY_NAME = False
+# the fields of the state that hold the address of a place of the program's data, each with the C type of what it
+# leads to ("object.animation": "struct frame_animation", "object.FAMILY.member", "player.member", "game.member"):
+# the C reads and stores such a place through a generated pair, STRUCT_MEMBER(pointer) and STRUCT_set_MEMBER(pointer,
+# place), over the bytes, which keep the original's address (field_accessors.py). With LOADED_TABLES. Empty: none
+ROM_ACCESSORS = {}
+# True: the copies of a function's statements the ways of writing it make keep pointers.py's notes of where the
+# registers point, so that a variable that walks a record is a pointer in them too. Off: only with ROM fields, tables
+# of links or STATE_WALK_HANDED
+ROM_ACCESSORS_KEPT = ()    # (functions ROM_ACCESSORS leaves as they are)
+ROM_OR_RAM = ()    # ((function, variable): a pointer whose address is not always the data's, read with data_at())
+WALK_NOTES_COPIED = False
 # the scoped fields of the state's objects that hold an address in the program ROM ("struct.family.member", a
 # scoped field whose target is a ROM structure or elements kind): the C keeps a typed pointer for each in the
 # object's host part (union object_host in struct HOST, reached with host_of(object)), and the generated projection
@@ -1659,6 +1737,9 @@ STATE_BANK_WRAPS = {}
 # links as pointers in them (sound->next_voice, player->position), no host part and no projection, its fills as the
 # records they clear. Needs a C without the original's time. False: the RAM the original shares, byte for byte
 STATE_OWN = False
+# ... and the sound program's C with the original's time and structures of its own (game_profile.SOUND_OWN_LAYOUT:
+# z80/own_layout.py): its links are members of the state itself
+STATE_OWN_LAYOUT = False
 # structure of the state -> (the runtime's name of it, of its array): the records the game asks for its sounds through,
 # which are the runtime's (sound/requests.h: sound_screens[0].command) and not the state's. Needs STATE_OWN. Empty: none
 STATE_REQUESTS = {}
@@ -1676,6 +1757,16 @@ STATE_BYTE_WALKS = False
 # as a pointer of the line's kind, inside the function too (the sound program's load_fm_patch: register_list,
 # patch_data). False: a handback line is of a register the function both takes and hands back
 RESULT_HANDBACKS = False
+# links the original follows while they are empty, to the data its program has at address 0: {(caller, callee):
+# record}, where 'record' is the C initializer of the fields the callee reads there. The call passes that record in
+# place of the NULL pointer an empty link converts to (its first argument made from a number). Empty: none
+EMPTY_LINKS = {}
+# the functions whose result pointers hand back places of the work RAM (the object allocate_object takes): a variable
+# only they write through a result pointer (no other call, no value a call returns, no constant outside the work RAM)
+# that the caller reaches the state's structures through is a typed pointer too. The call takes a number of its own,
+# converted from the pointer before it and back after it, so a way the callee writes nothing leaves the pointer as it
+# was. Empty: such a variable is a number, and the structure is reached by a cast of it
+CONVERTED_CALL_RESULTS = frozenset()
 # the sound program's 16-bit places (a variable's name, or STRUCT.FIELD) the Z80 reads and writes a byte at a time
 # through a register pair with nothing between, as one 16-bit access of the pair (z80/pair_accesses.py:
 # engine_sweep_position, a sequence player's position and playlist). Empty: two byte accesses
@@ -2744,7 +2835,8 @@ class Memory:
             else:
                 blocks.append((address, pointers.STRUCTS[struct] * count,
                                f"struct {struct} {member}" + (f"[{count}]" if count > 1 else "") + ";", member))
-        members = list(blocks) + item_members(self.state_items(), blocks, end)
+        # (families that give a place the same name and type share one member)
+        members = list(blocks) + list(dict.fromkeys(item_members(self.state_items(), blocks, end)))
         names = [member[3] for member in members]
         if len(set(names)) != len(names):
             raise SystemExit("the game's state has two places of one name: " +

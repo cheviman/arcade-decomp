@@ -37,6 +37,7 @@ def set_up(emitter, known):
     pointers.LINK_TABLE_KINDS = {}
     emitter.link_tables = {}
     emitter.link_counts = {}
+    emitter.link_addresses = {}
     for name in sorted(memory.ROM_LINK_TABLES):
         if not memory.LOADED_TABLES:
             raise SystemExit("SOUND_LINK_TABLES: the runtime makes them from the loaded tables (SOUND_LOADED_TABLES)")
@@ -54,6 +55,7 @@ def set_up(emitter, known):
         pointers.LINK_TABLES[name] = emitter.pointer_ctype(kind[0])
         emitter.link_tables[name] = kind[0]
         emitter.link_counts[name] = known.counts[address]
+        emitter.link_addresses[address] = name
     for name, count in sorted(REACH.items()):
         if name not in emitter.link_counts:
             raise SystemExit(f"SOUND_LINK_REACH: {name} is no table of links (SOUND_LINK_TABLES)")
@@ -64,6 +66,18 @@ def set_up(emitter, known):
     emitter.link_elements = {
         kind: emitter.link_tables[name] for name, kind in known.record_tables.values() if name in emitter.link_tables
         and all(other in emitter.link_tables for other, its in known.record_tables.values() if its == kind)}
+
+
+def constant_element(emitter, node):
+    """(C, structure) of an element of a table of links read at a constant address past its first entry
+    (part_templates[1], whose index the constants folded into the address), or None."""
+    if not isinstance(node, ir.Load) or node.bits != pointers.POINTER_BITS or not isinstance(node.address, ir.Const):
+        return None
+    for address, name in getattr(emitter, "link_addresses", {}).items():
+        index, odd = divmod(node.address.value - address, pointers.POINTER_BITS // 8)
+        if not odd and 0 < index < emitter.link_counts[name]:
+            return f"{name}[{index}]", emitter.link_tables[name]
+    return None
 
 
 def counts(emitter, loaded):

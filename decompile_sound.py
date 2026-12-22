@@ -37,7 +37,13 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
+from decompiler import emit as _emit, memory as _memory, pointers as _pointers  # noqa: E402
+_MODULES = {"emit": _emit, "memory": _memory, "pointers": _pointers}
+_DEFAULTS = {f"{module}.{name}": value for module, found in _MODULES.items() for name, value in vars(found).items()
+             if name.isupper()}
 import game_profile  # noqa: E402  (the game's: its root, its ROM set, its settings)
+for _name in getattr(game_profile, "SOUND_IGNORES", ()):    # (the settings of the game's C alone)
+    setattr(_MODULES[_name.split(".")[0]], _name.split(".")[1], _DEFAULTS[_name])
 ROOT = game_profile.ROOT
 import disassemble  # noqa: E402
 from decompile import call_results  # noqa: E402
@@ -74,6 +80,7 @@ from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
 from z80 import host_links  # noqa: E402
 from z80 import links  # noqa: E402
+from z80 import own_layout  # noqa: E402
 from z80 import own_state  # noqa: E402
 from z80 import pair_accesses  # noqa: E402
 from z80 import pairs  # noqa: E402
@@ -83,10 +90,14 @@ from z80 import carries  # noqa: E402
 from z80 import products  # noqa: E402
 from z80 import copies  # noqa: E402
 from z80 import handbacks  # noqa: E402
+from z80 import rewrites  # noqa: E402
+from z80 import sound_rules  # noqa: E402
+from z80 import sound_tidy  # noqa: E402
 from z80 import high_bytes  # noqa: E402
 from z80 import leftovers  # noqa: E402
 from z80 import record_walks  # noqa: E402
 from z80 import carry_tests  # noqa: E402  (step 9, r9d)
+from z80 import untime  # noqa: E402
 
 SYMBOLS = ROOT / "sound_symbols.txt"
 ROM_SET = ROOT / "rom"
@@ -166,6 +177,7 @@ def configure():
     memory.INTERRUPT_TABLE = None
     # (the main program's board: its memories as areas and its registers by number; the sound board's are its own)
     memory.BOARD_AREAS = {}
+    memory.REGISTER_PLACES = False    # (the game's, step 9 b9b: the sound board's registers keep their table)
     memory.LANE_AREAS = frozenset()
     memory.HALF_AREAS = frozenset()
     memory.ARRAY_NAMES = frozenset()
@@ -181,6 +193,7 @@ def configure():
     # the functions whose stack slots, used for things apart, are a slot for each (SOUND_SLOT_WEBS: z80/pairs.py,
     # before the pairs are split)
     pairs.SLOT_WEBS = frozenset(getattr(game_profile, "SOUND_SLOT_WEBS", ()))
+    pairs.SLOT_WEB_BYTES = getattr(game_profile, "SOUND_SLOT_WEB_BYTES", False)
     # and the split bytes that hold the pair's on every way into a block not put back there (SOUND_PAIRS_ACROSS_BLOCKS)
     pairs.SAME_ACROSS_BLOCKS = getattr(game_profile, "SOUND_PAIRS_ACROSS_BLOCKS", False)
     # a register's constant the address of memory reads and writes in the blocks after its block too
@@ -202,6 +215,7 @@ def configure():
     # ... and, without the original's time, its state in structures of its own, the records the game asks through the
     # runtime's (SOUND_OWN_STATE, SOUND_REQUESTS: z80/own_state.py)
     memory.STATE_OWN = not TIMED and getattr(game_profile, "SOUND_OWN_STATE", False)
+    memory.STATE_OWN_LAYOUT = TIMED and getattr(game_profile, "SOUND_OWN_LAYOUT", None) is not None
     memory.STATE_REQUESTS = dict(getattr(game_profile, "SOUND_REQUESTS", {})) if memory.STATE_OWN else {}
     memory.STATE_OWN_NAMES = frozenset(getattr(game_profile, "SOUND_OWN_NAMES", ()))
     # ... and one function for every screen where the original has a copy for each (SOUND_SCREEN_*: z80/screens.py)
@@ -378,6 +392,9 @@ def registers_written(program, entries):
 # comparison with the reference, which is exact only at the original's cycles
 TIMED = getattr(game_profile, "SOUND_PROGRAM_TIME", True)
 UNTIMED_GONE = set()    # the entries of the functions the C without time leaves out
+# the C with its timing calls (z80_block, z80_cycles, interrupts_on and off); where the profile says not, the same C
+# with those lines out of its text (z80/untime.py), and --timed writes it with them, for the comparison
+TIME_CALLS = getattr(game_profile, "SOUND_TIME_CALLS", True)
 
 
 def write_c(program, out_dir, variables_path=None):
@@ -503,6 +520,12 @@ def write_c(program, out_dir, variables_path=None):
             hints.setdefault(entries_by_name[function], {})[register] = (struct, 0)
         elif spot != "entry":
             site_hints[(spot, register)] = (struct, 0)
+    # a POP of a paged record's start, its low byte known 0 and so written (slot >> 8) << 8: the slot whole
+    # (SOUND_PAGE_POPS' functions: PUSH IX; POP DE of the player)
+    for function_name in sorted(getattr(game_profile, "SOUND_PAGE_POPS", ())):
+        entry = next((entry for entry, name in names.items() if name == function_name), None)
+        if entry is None or entry not in built or not whole_page_pops(built[entry]):
+            raise SystemExit(f"SOUND_PAGE_POPS: {function_name} pops no page's start")
     typing = pointers.Program(built, flow, found,
                               {entry: call_results(function, found, flow) for entry, function in built.items()},
                               signatures.CONTEXT, known.targets, hints, site_hints)
@@ -643,6 +666,15 @@ def write_c(program, out_dir, variables_path=None):
                     and not any(re.search(rf"\b{symbol.name}\b", text) for text in code):
                 del named.tables[address]
                 emitter.data_labels[address] = symbol.name
+    # (an entry of a table of links read at a constant index is the table's, part_templates[1]: its address,
+    # named as data while the functions were written, is no table of its own when nothing reads it)
+    inside = {start + 2 * index for start, name in getattr(emitter, "link_addresses", {}).items()
+              for index in range(1, emitter.link_counts[name])}
+    for address in sorted(inside & set(named.tables)):
+        symbol = named.tables[address]
+        name = symbol if isinstance(symbol, str) else getattr(symbol, "name", f"rom_{address:04X}")
+        if not any(re.search(rf"\b{name}\b", text) for text in texts.values()) and name.startswith("rom_"):
+            del named.tables[address]
     state_arrays.check(texts.values())    # (memory.STATE_VALUE_ARRAYS: a pointer into each of its arrays)
     for function, kind in sorted(memory.ROM_TEMPS - emitter.temps_used):
         raise SystemExit(f"SOUND_TEMPS: {function} has no temporary that is a pointer to {kind}")
@@ -665,6 +697,38 @@ def write_c(program, out_dir, variables_path=None):
         high_bytes.apply(texts, names)
         leftovers.apply(texts, names)
         carry_tests.apply(texts, names)    # (memory.STATE_CARRY_TESTS, step 9 r9d)
+    # (general rules over the text, z80/sound_rules.py: state and data by address, parameters nothing needs)
+    signatures_changed = {}
+    if getattr(game_profile, "SOUND_DEAD_NAMES", None) is not None:
+        signatures_changed = sound_rules.parameters(texts, names, dict(game_profile.SOUND_DEAD_NAMES))
+    sound_rules.state(texts, names, dict(getattr(game_profile, "SOUND_STATE_ARRAYS", {})))
+    sound_rules.data(texts, names, dict(getattr(game_profile, "SOUND_DATA_RUNS", {})),
+                     dict(getattr(game_profile, "SOUND_DATA_STEPS", {})))
+    # (lines the profile says in another form, z80/rewrites.py)
+    replaced = dict(getattr(game_profile, "SOUND_REWRITES", {}))
+    rewrites.apply(texts, names, replaced, getattr(game_profile, "SOUND_REWRITE_DROPS", {}))
+    # (the functions whose bodies are the sound layer's, not the program's: game_profile.SOUND_LAYER_FUNCTIONS)
+    # (and the drivers nothing calls, each with why: game_profile.SOUND_UNUSED_DRIVERS)
+    gone |= layer_functions(texts, names, set(getattr(game_profile, "SOUND_LAYER_FUNCTIONS", ()))
+                            | set(getattr(game_profile, "SOUND_UNUSED_DRIVERS", {})))
+    # (the functions whose whole bodies are the runtime's, which the C goes on calling:
+    # game_profile.SOUND_RUNTIME_FUNCTIONS)
+    for name in sorted(getattr(game_profile, "SOUND_RUNTIME_FUNCTIONS", ())):
+        entry = next((entry for entry, named_so in names.items() if named_so == name and entry in texts), None)
+        if entry is None:
+            raise SystemExit(f"SOUND_RUNTIME_FUNCTIONS: {name} is no function of the C")
+        del texts[entry]
+        gone.add(entry)
+    if getattr(game_profile, "SOUND_DEAD_NAMES", None) is not None:
+        sound_rules.locals(texts)    # (what the rules and the profile's lines left unread)
+    if getattr(game_profile, "SOUND_TIDY", False):
+        # (the processor's ways: copies, count-down loops, carries, packed bytes, casts: z80/sound_tidy.py)
+        records = "\n".join(emitter.layouts.declarations() + named.state_declaration())
+        tidied = sound_tidy.apply(texts, names, sound_tidy.member_widths(records), dict(game_profile.SOUND_CALL_TYPES),
+                         dict(getattr(game_profile, "SOUND_LOCAL_NAMES", {})),
+                         dict(getattr(game_profile, "SOUND_KEPT_COPIES", {})),
+                         dict(getattr(game_profile, "SOUND_DIFFERENCE_NAMES", {})))
+        sound_rules.locals(texts)
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
     # the reports of the sound program's source go beside the build; those of another copy, with it
@@ -680,7 +744,8 @@ def write_c(program, out_dir, variables_path=None):
         prototypes = [own_state.requests(line) for line in prototypes]
         prototypes = high_bytes.prototypes(handbacks.prototypes(products.prototypes(screens.prototypes(prototypes))))
     emitter.layouts.drop_unread(texts.values())
-    host = emit.host_links.LINKS and not memory.STATE_OWN    # (the links' own part, and its projection)
+    # (the links' own part, and its projection; with a layout of the C's own the links are the state's members)
+    host = emit.host_links.LINKS and not memory.STATE_OWN and not memory.STATE_OWN_LAYOUT
     records = "\n".join(emitter.layouts.declarations())
     state = "\n".join(memory.NOTES.get("state", []) + named.state_declaration()) if memory.STATE else ""
     if memory.STATE_OWN:
@@ -690,6 +755,10 @@ def write_c(program, out_dir, variables_path=None):
                                          frozenset(getattr(game_profile, "SOUND_COPIED_RECORDS", ())))
         records = screens.declarations(records)
         state = ""
+    projection_source, renamed = None, None
+    if memory.STATE_OWN_LAYOUT:
+        records, state, projection_source, renamed = own_layout.apply(records, state, memory.STATE, texts, game_profile.SOUND_OWN_LAYOUT,
+                                                             file_header)
     header = (
         file_header("sound.h", f"the sound program's {'ports, ' if TIMED else ''}variables, tables, structures and functions")
         + f"#ifndef {game_profile.GUARD}_SOUND_H\n#define {game_profile.GUARD}_SOUND_H\n\n"
@@ -703,7 +772,23 @@ def write_c(program, out_dir, variables_path=None):
         + (state + "\n\n" if state else "")
         + "".join(line + "\n" for line in (emit.host_links.declarations() + [""] if host else []))
         + "\n".join(prototypes) + "\n\n#endif\n")
-    loaded = named.loaded_tables()
+    header = sound_rules.header(header, signatures_changed)
+    header = rewrites.header(header, replaced)
+    if getattr(game_profile, "SOUND_TIDY", False):
+        header = sound_tidy.header(header, getattr(game_profile, "SOUND_LOCAL_NAMES", {}), tidied)
+    if renamed:
+        header = renamed(header)
+    # (a table of the data the C no longer reads, as the profile says, is no longer loaded for it)
+    unread = getattr(game_profile, "SOUND_UNREAD_TABLES", ())
+    read = re.sub(r"/\*.*?\*/", "", "\n".join(texts.values()), flags=re.S)
+    for name in unread:
+        if re.search(rf"\b{name}\b", read):
+            raise SystemExit(f"SOUND_UNREAD_TABLES: the C reads {name}")
+    loaded = [(address, name) for address, name in named.loaded_tables() if name not in unread]
+    if TIMED and getattr(game_profile, "SOUND_HEADER_USED_ONLY", False):
+        # (no address, port or macro the C does not use; the tables stay, the runtime sets them)
+        code = "\n".join(texts.values()) + (emit.host_links.source(file_header) if host else "")
+        header = without_unused(header, re.sub(r"/\*.*?\*/", "", code, flags=re.S), [name for _, name in loaded])
     if not TIMED:
         # (the tables and the macros only the chips' runs and the Z80's bus used)
         code = "\n".join(texts.values()) + (emit.host_links.source(file_header) if host else "")
@@ -711,9 +796,28 @@ def write_c(program, out_dir, variables_path=None):
         loaded = [(address, name) for address, name in loaded if re.search(rf"\b{name}\b", code)]
         header = without_unused(header, code, [name for _, name in loaded])
     (out_dir / "sound.h").write_text(header, encoding="ascii")
+    if projection_source:
+        # (the projection is the runtime's, where game_profile.SOUND_PROJECTION_FILE says; a copy written elsewhere
+        # keeps its own)
+        projection = getattr(game_profile, "SOUND_PROJECTION_FILE", None)
+        projection = ROOT / projection if projection and out_dir.resolve() == (ROOT / "src" / "sound").resolve() \
+            else out_dir / "sound_projection.c"
+        projection.write_text(projection_source, encoding="ascii")
+    if not TIME_CALLS:
+        texts = {entry: untime.strip(text) for entry, text in texts.items()}
     write_sources(out_dir, files, texts, "sound.h", header=file_header)
     if host:
-        (out_dir / "host.c").write_text(emit.host_links.source(file_header), encoding="ascii")
+        # (the links' projection into the state's bytes, the original's: in a file of the runtime where
+        # game_profile.SOUND_PROJECTION_FILE names one, from the game's root; a copy written elsewhere keeps its own)
+        source = emit.host_links.source(file_header)
+        projection = getattr(game_profile, "SOUND_PROJECTION_FILE", None)
+        if projection and out_dir.resolve() == (ROOT / "src" / "sound").resolve():
+            projection = ROOT / projection
+            source = source.replace("host.c", projection.name)
+            (out_dir / "host.c").unlink(missing_ok=True)
+        else:
+            projection = out_dir / "host.c"
+        projection.write_text(source, encoding="ascii")
     if loaded or memory.DEVICE_NUMBERS:
         # (and with DEVICE_NUMBERS where each register of the sound board is on the Z80's bus)
         (out_dir / "tables.c").write_text(
@@ -732,6 +836,24 @@ def write_c(program, out_dir, variables_path=None):
     print(f"branches:   {flow.conditions_recovered} now compare values instead of flags")
     print(f"gotos:      {gotos}")
     return 0
+
+
+def layer_functions(texts, names, layer):
+    """Takes the functions named in 'layer' out of 'texts' and hands back their entries; a call of one that is left
+    stops the decompile (the profile's rewrites say each as an event of the layer)."""
+    gone = set()
+    for name in sorted(layer):
+        entry = next((entry for entry, named in names.items() if named == name and entry in texts), None)
+        if entry is None:
+            raise SystemExit(f"SOUND_LAYER_FUNCTIONS: {name} is no function of the C")
+        del texts[entry]
+        gone.add(entry)
+    for entry, text in sorted(texts.items()):
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        for name in sorted(layer):
+            if re.search(rf"\b{name}\b", code):
+                raise SystemExit(f"SOUND_LAYER_FUNCTIONS: {names[entry]} still uses {name}")
+    return gone
 
 
 def without_unused(header, code, tables):
@@ -852,13 +974,31 @@ def write_timing(program, path):
     Path(path).write_text("\n".join(lines) + "\n", encoding="ascii")
 
 
+def whole_page_pops(function):
+    """Writes SetReg(pair, (zext(fits(slot >> 8))) << 8) as SetReg(pair, slot): the same value, as the low byte the
+    expression leaves out is one the constants proved 0. How many it wrote."""
+    found = 0
+    for block in function.blocks.values():
+        for statement in block.statements:
+            value = statement.value if isinstance(statement, ir.SetReg) else None
+            if not (isinstance(value, ir.Op) and value.name == "shl" and value.args[1] == ir.Const(8, 8)):
+                continue
+            inner = pointers.stripped(value.args[0])
+            if isinstance(inner, ir.Op) and inner.name == "shr" and isinstance(inner.args[0], ir.Stack) \
+                    and isinstance(inner.args[1], ir.Const) and inner.args[1].value == 8:
+                statement.value = inner.args[0]
+                found += 1
+    return found
+
+
 def main():
     global SYMBOLS
     global TIMED
+    global TIME_CALLS
     arguments = sys.argv[1:]
     if "--timed" in arguments:
         arguments.remove("--timed")
-        TIMED = True
+        TIMED = TIME_CALLS = True
     out_dir = ROOT / "src" / "sound"
     if "--out" in arguments:
         position = arguments.index("--out")

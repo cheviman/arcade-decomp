@@ -63,6 +63,16 @@ FULL_PARTS = (0, 1, 2)
 # Whether a register that an address reads only through an operation of 16 bits or fewer ((int8_t)x added to a
 # table: an index) points at nothing, and so does not keep the two variables of a partial write apart (record).
 INDEXES_ARE_NO_POINTERS = False
+# memory.OBJECT_TYPES: each web the function reads is a variable of its own, whatever name it shares with another;
+# function -> {the variable: the one it would be without this}, so that object_types.py puts back together the ones
+# whose types come out the same (two webs of one register never hold their values at the same time)
+WEBS_APART = False
+# memory.OBJECT_UNTYPED: the functions both settings leave as they were
+UNTYPED = frozenset()
+SIBLINGS = {}
+# memory.OBJECT_LEFTOVERS; function -> {call: {(the variable it hands back, the one that went in)}}
+LEFTOVERS = ()
+HANDED = {}
 
 
 def outside_loads(expression):
@@ -326,8 +336,15 @@ class Variables:
                     # the same variable goes in (copied in, or divided) and comes out; not where what comes out is a
                     # new value (a register taken as one value and handed back as another, handback lines: what
                     # goes in is an argument of its own)
-                    for previous in self.implicit.get((id(statement), index), ()):
-                        self.webs.join(previous, definition)
+                    # (never a register the function hands back: the emitter may write such a variable through
+                    # its own result pointer, and the value that goes on would be lost)
+                    if WEBS_APART and self.function.name not in UNTYPED and index in LEFTOVERS and isinstance(statement, ir.Call) \
+                            and self.passes_only(statement, index) \
+                            and index not in set(self.end_reads(ir.Return())):
+                        self.apart_calls.append((id(statement), index))
+                    else:
+                        for previous in self.implicit.get((id(statement), index), ()):
+                            self.webs.join(previous, definition)
 
     def link(self, definitions):
         definitions = list(definitions)
@@ -376,12 +393,25 @@ class Variables:
             self.scratch_handed = handed
             self.handed_locals = (everything - self.global_roots) & {self.webs.find(item) for item in self.read}
         self.name_webs()
+        handed = {}
+        for call, index in self.apart_calls:
+            after = self.names.get(self.webs.find(("def", call, index)))
+            found = {self.names.get(self.webs.find(definition)) for definition in self.implicit.get((call, index), ())}
+            found.discard(None)
+            if after is None or found <= {after}:
+                continue
+            if len(found) != 1:
+                raise SystemExit(f"OBJECT_LEFTOVERS: {self.function.name}: {after} is handed back from {found}")
+            handed.setdefault(call, set()).add((after, found.pop()))
+        if WEBS_APART:
+            HANDED[self.function.name] = handed
 
     def record(self):
         """The webs, from the definitions that reach each block's start (and the low parts)."""
         self.webs = Union()
         self.uses, self.use_statement, self.implicit, self.defined = {}, {}, {}, {}
         self.through_pointer, self.addressed, self.kept_joins, self.returned_bits = set(), set(), [], {}
+        self.apart_calls = []
         blocks = self.function.blocks
         for label, state in self.block_start.items():
             state = dict(state)
@@ -397,6 +427,8 @@ class Variables:
         for index in self.registers:
             self.webs.find(("entry", index))
         self.read = self.read_definitions()
+        for call in self.apart_calls:    # (what goes in is the caller's variable, to be named as one that is read)
+            self.read |= self.implicit.get(call, frozenset())
         self.global_roots = self.crossing_webs()
 
     # ---- the low parts of the scratch context registers (memory.SCRATCH_LOW_PARTS) ----
@@ -612,6 +644,7 @@ class Variables:
                                        or register not in self.entry_registers, self.first_position(web[1])))
             own = self.entry_names.get(register) if register in self.entry_registers else None
             by_width = {}
+            by_register_family = {}
             own_taken = False
             for root, items in webs:
                 width = self.width(register, items)
@@ -636,16 +669,29 @@ class Variables:
                 else:
                     key = (width, None, root if self.split and any(item in self.read for item in items)
                            else "plain")
+                apart = None
+                if WEBS_APART and self.function.name not in UNTYPED and not entry and any(item in self.read for item in items):
+                    apart = (width, "own") if key[1] == "own" else (width, key[1]) if key[1] is not None \
+                        else (width, "plain")
+                    key = (width, None, root, apart)
                 if key not in by_width:
                     if key[1] == "own":
                         by_width[key] = own if own is not None else self.unused(cpu.variable_name(register))    # reserved above
                         own_taken = True
+                        by_register_family[width, "own"] = by_width[key]
                     elif key[1] is None:
-                        by_width[key] = self.unused(cpu.variable_name(register))
+                        base = apart[1] if apart is not None and apart[1] not in ("own", "plain") else None
+                        if apart is not None and apart[1] == "own" and own is not None:
+                            base = own
+                        by_width[key] = self.unused(base or cpu.variable_name(register))
                     else:
                         by_width[key] = self.unused(named)
                 self.names[root] = by_width[key]
                 self.widths[root] = width
+                if apart is not None:
+                    family = by_register_family.setdefault(apart, by_width[key])
+                    if family != by_width[key]:
+                        SIBLINGS.setdefault(self.function.name, {})[by_width[key]] = family
 
     def ignored(self, items):
         """True for a web nothing reads whose every value is what a call hands back without reading what

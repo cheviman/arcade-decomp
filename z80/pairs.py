@@ -511,6 +511,7 @@ def split_slots(function):
 
 WEB_SLOTS = -0x20000    # a web of a slot after its first one: WEB_SLOTS * n + the slot's offset (split_slot_webs)
 SLOT_WEBS = frozenset()    # the functions split_slot_webs splits the slots of (game_profile.SOUND_SLOT_WEBS)
+SLOT_WEB_BYTES = False    # ... a slot that keeps bytes too (PUSH BC split into B and C; POP HL then L alone) among them
 
 
 def split_slot_webs(function):
@@ -519,6 +520,8 @@ def split_slot_webs(function):
     the first one a slot of its own: its stores and its reads at WEB_SLOTS * n + the offset (n = 1, 2, ... in the
     order of the webs' first stores, in the blocks' order). Only a slot every store and read of which is of
     16 bits, with nothing at the byte above or below it. Returns how many webs it moved."""
+    if SLOT_WEB_BYTES:
+        return split_slot_byte_webs(function)
     blocks = function.blocks
     labels = list(blocks)
     widths, order = {}, {}
@@ -625,6 +628,132 @@ def split_slot_webs(function):
             here = readers.get(id(statement))
             if here:
                 ir.map_statement(statement, reader(here))
+        here = readers.get(id(block.end)) if block.end is not None else None
+        if here:
+            ir.map_statement(block.end, reader(here))
+    return len(moved_to)
+
+
+def split_slot_byte_webs(function):
+    """split_slot_webs (SLOT_WEB_BYTES) for slots that keep a word and at other times its two bytes, or are read a
+    byte of the word: the webs are of the slot's two bytes together, each byte reached by the stores of its own."""
+    blocks = function.blocks
+    labels = list(blocks)
+
+    def all_statements(block):
+        return block.statements + ([block.end] if block.end is not None else [])
+
+    def accesses(statement):
+        """(the (offset, bits) read, the (offset, bits) written or None)"""
+        expressions = [statement.value] if isinstance(statement, ir.SetStack) else ir.statement_expressions(statement)
+        reads = [(node.offset, node.bits) for expression in expressions for node in ir.walk(expression)
+                 if isinstance(node, ir.Stack)]
+        write = (statement.offset, statement.bits) if isinstance(statement, ir.SetStack) else None
+        return reads, write
+
+    words, order = set(), {}
+    every = []
+    for label in labels:
+        for statement in all_statements(blocks[label]):
+            reads, write = accesses(statement)
+            every += reads + ([write] if write else [])
+            if write:
+                order.setdefault(id(statement), len(order))
+    words = {offset for offset, bits in every if bits == 16 and BYTE_SLOTS < offset < -1}
+    # (a slot whose two bytes nothing else takes as another word, nor as anything wider)
+    slots = {offset for offset in words
+             if all(bits in (8, 16) and (bits == 8 or place == offset)
+                    for place, bits in every if place - 1 <= offset + 1 and offset <= place + bits // 8 - 1
+                    and place + bits // 8 > offset and place <= offset + 1)}
+    slot_of = {byte: offset for offset in slots for byte in (offset, offset + 1)}
+    if not slots:
+        return 0
+
+    def cells(offset, bits):
+        return [byte for byte in range(offset, offset + bits // 8) if byte in slot_of]
+
+    def walk(label, state, record=None):
+        state = dict(state)
+        for statement in all_statements(blocks[label]):
+            reads, write = accesses(statement)
+            if record is not None:
+                for offset, bits in reads:
+                    for byte in cells(offset, bits):
+                        record.append((statement, offset, byte, state[byte]))
+            if write:
+                for byte in cells(*write):
+                    state[byte] = frozenset([id(statement)])
+        return state
+
+    start = {function.entry: {byte: frozenset(["entry"]) for byte in slot_of}}
+    pending = [function.entry]
+    while pending:
+        label = pending.pop()
+        state = walk(label, start[label])
+        for successor in blocks[label].successors():
+            old = start.get(successor)
+            new = state if old is None else {byte: old[byte] | state[byte] for byte in slot_of}
+            if new != old:
+                start[successor] = new
+                pending.append(successor)
+    reads = []
+    for label in labels:
+        if label in start:
+            walk(label, start[label], reads)
+
+    parent = {}
+
+    def find(key):
+        while parent.setdefault(key, key) != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    stores = {id(statement): slot_of[statement.offset] for label in labels if label in start
+              for statement in blocks[label].statements
+              if isinstance(statement, ir.SetStack) and statement.offset in slot_of}
+    for key in stores:
+        find(("write", key))
+    for statement, offset, byte, writes in reads:
+        for write in writes:
+            parent[find(("read", id(statement), offset))] = find(("write", write) if write != "entry"
+                                                                 else ("entry", slot_of[byte]))
+    webs = {}
+    for key, slot in stores.items():
+        root = find(("write", key))
+        first = webs.setdefault(slot, {}).get(root)
+        webs[slot][root] = order[key] if first is None else min(first, order[key])
+    moved_to = {}
+    for slot, roots in webs.items():
+        entry = find(("entry", slot)) if ("entry", slot) in parent else None
+        others = sorted((first, root) for root, first in roots.items() if root != entry)
+        for number, (_first, root) in enumerate(others[0 if entry in roots else 1:], 1):
+            moved_to[root] = WEB_SLOTS * number
+    if not moved_to:
+        return 0
+    readers = {}
+    for statement, offset, _byte, _writes in reads:
+        root = find(("read", id(statement), offset))
+        if root in moved_to:
+            readers.setdefault(id(statement), {})[offset] = moved_to[root] + offset
+
+    def reader(places):
+        def change(node):
+            if isinstance(node, ir.Stack) and node.offset in places:
+                return ir.Stack(places[node.offset], node.bits)
+            return None
+        return change
+    for label in labels:
+        block = blocks[label]
+        for statement in block.statements:
+            moved = None
+            if isinstance(statement, ir.SetStack) and id(statement) in stores:
+                moved = moved_to.get(find(("write", id(statement))))
+            here = readers.get(id(statement))
+            if here:
+                ir.map_statement(statement, reader(here))
+            if moved is not None:
+                statement.offset += moved
         here = readers.get(id(block.end)) if block.end is not None else None
         if here:
             ir.map_statement(block.end, reader(here))

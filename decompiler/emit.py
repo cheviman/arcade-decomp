@@ -48,6 +48,7 @@ from . import device_places
 from . import expressions
 from . import floats
 from . import link_temps
+from . import variables as webs_apart
 from . import held_records
 from . import made_places
 from . import memory
@@ -905,6 +906,10 @@ class Printer(cprint.Printer):
             raise EmitError(f"{self.writer.function.name}: a stack address is used as a value")
         if isinstance(node, ir.EntryPoint):
             return cprint.Value("entry_point", cprint.PRIMARY, True, "u32")
+        if isinstance(node, ir.Op) and memory.CODE_FIELDS:
+            coded = self.writer.code_operation(self, node)
+            if coded is not None:
+                return coded    # (memory.CODE_COMPARES, CODE_OFFSET_FUNCTIONS)
         if isinstance(node, ir.Op) and node.name in ("eq", "ne") and node.args[1] == ir.Const(0, node.args[1].bits):
             test = self.writer.bit_test(node.args[0]) or self.writer.all_zero(node.args[0])
             if test is not None:
@@ -2252,6 +2257,8 @@ class FunctionWriter:
         shadows = {index: found[1] for index, found in self.emitter.handbacks.get(self.entry, {}).items() if found[2]}
         excluded -= {self.vars.entry_name(index) for index in shadows}
         writing = self.current
+        by_call = set()    # (excluded only for a call's result pointer: memory.CONVERTED_CALL_RESULTS)
+        unlisted = set()    # (written through one by a function that may hand back a number that is no place)
         for block in self.function.blocks.values():
             for statement in block.statements + ([block.end] if block.end is not None else []):
                 if isinstance(statement, (ir.Call, ir.TailCall)) and statement.target is not None:
@@ -2259,8 +2266,12 @@ class FunctionWriter:
                     target = self.emitter.resolve(statement.target & 0xFFFFFF, getattr(statement, "entry", None))[0]
                     self.current = statement
                     # (but one a handback line types: the pointer the callee hands back, a variable of that kind)
-                    excluded |= {self.vars.def_name(statement, value[1]) for value in self.emitter.by_pointer(target)
-                                 if value[0] == "r" and self.emitter.handback_struct(target, value[1]) is None}
+                    written = {self.vars.def_name(statement, value[1]) for value in self.emitter.by_pointer(target)
+                               if value[0] == "r" and self.emitter.handback_struct(target, value[1]) is None}
+                    by_call |= written - excluded
+                    excluded |= written
+                    if self.emitter.names.get(target) not in memory.CONVERTED_CALL_RESULTS:
+                        unlisted |= written
                 accesses = [statement] if isinstance(statement, ir.Store) and id(statement) in self.fields else []
                 for expression in ir.statement_expressions(statement):
                     accesses += [node for node in ir.walk(expression)
@@ -2299,7 +2310,9 @@ class FunctionWriter:
                     found.setdefault(name, set()).add(kind)
         self.current = writing
         kinds = {name: next(iter(structs)) for name, structs in found.items()
-                 if len(structs) == 1 and name not in mixed and name not in excluded and name is not None
+                 if len(structs) == 1 and name not in mixed and name is not None
+                 and (name not in excluded or name in by_call and name not in unlisted
+                      and memory.CONVERTED_CALL_RESULTS and next(iter(structs)) in {block[2] for block in memory.STATE_BLOCKS})
                  and not self.half_unnamed(name, next(iter(structs)))}
         if memory.TYPED_POINTERS:
             definitions, other_definitions = {}, set()
@@ -2331,8 +2344,17 @@ class FunctionWriter:
                         elif local and held_records.result_kind(self, statement, index) is not None:
                             # (a call that returns a pointer of a kind memory.STATE_RESULT_LOCALS names)
                             results.setdefault(name, set()).add(held_records.result_kind(self, statement, index))
-                        elif not self.rom_result_gone(statement, index):
+                        elif not (name in by_call and isinstance(statement, (ir.Call, ir.TailCall))
+                                  and statement.target is not None and ("r", index) in self.emitter.by_pointer(
+                                      self.emitter.resolve(statement.target & 0xFFFFFF,
+                                                           getattr(statement, "entry", None))[0])) \
+                                and not self.rom_result_gone(statement, index):
                             other_definitions.add(name)
+            for name in by_call & set(kinds):
+                if name in other_definitions or any(
+                        isinstance(value, ir.Const) and value.value and value.value >> 16 != 0x20
+                        for value, _ in definitions.get(name, ()) if not isinstance(value, tuple)):
+                    del kinds[name]    # (memory.CONVERTED_CALL_RESULTS: a number that may be no place)
             kinds.update(held_records.result_locals(self, results, kinds, mixed | excluded | other_definitions,
                                                     definitions))
             passed_kinds = memory.array_kinds() | (memory.STATE_ELEMENT_PARAMS if memory.STATE_PASSED_ELEMENTS
@@ -8430,6 +8452,52 @@ class FunctionWriter:
                 return True
         return False
 
+    def accessed(self, text):
+        """(struct, member, pointer) where 'text' is the C of a member of memory.CODE_ACCESSORS, else None."""
+        for entry in memory.CODE_ACCESSORS:
+            struct, member = entry.split(".", 1)
+            for reach in ("->", "."):
+                if text.endswith(reach + member):
+                    pointer = text[:-len(reach + member)]
+                    return struct, member, pointer if reach == "->" else f"&{pointer}"
+        return None
+
+    def code_read(self, text):
+        """The C of the function's number a code field read as 'text' holds."""
+        accessed = self.accessed(text)
+        return text if accessed is None else f"{accessed[0]}_{accessed[1]}({accessed[2]})"
+
+    def code_constant(self, node):
+        """FUNCTION_name where 'node' is the address of a function, else None."""
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc", "sext") and node.bits == 32:
+            node = node.args[0]
+        if isinstance(node, ir.Const) and node.bits == 32:
+            return self.emitter.code_addresses.get(node.value)
+        return None
+
+    def code_operation(self, printer, node):
+        """The C of an operation with a function's address in it: a code field compared with it
+        (memory.CODE_COMPARES), or an offset added to it (CODE_OFFSET_FUNCTIONS); None for any other."""
+        offsets = self.function.name in memory.CODE_OFFSET_FUNCTIONS
+        if len(node.args) != 2 or not (node.name == "add" and offsets or node.name in ("eq", "ne")
+                                       and memory.CODE_COMPARES):
+            return None
+        for constant, other in ((node.args[1], node.args[0]), (node.args[0], node.args[1])):
+            name = self.code_constant(constant)
+            if name is None:
+                continue
+            if node.name == "add":
+                return cprint.Value(f"function_address({name}) + {printer.wrap(printer.any(other), cprint.ADD)}",
+                                    cprint.ADD, True, "u32")
+            load = other
+            while isinstance(load, ir.Op) and load.name in ("zext", "fits", "trunc"):
+                load = load.args[0]
+            if not isinstance(load, ir.Load) or not self.code_field(id(load), load.address):
+                raise SystemExit(f"CODE_COMPARES: {self.function.name}: {name} compared with what is no code field")
+            sign = "==" if node.name == "eq" else "!="
+            return cprint.Value(f"{self.code_read(printer.any(other).text)} {sign} {name}", cprint.EQUALITY, True, "int")
+        return None
+
     def statement(self, statement):
         self.current = statement
         if isinstance(statement, ir.SetTemp):
@@ -8587,7 +8655,25 @@ class FunctionWriter:
                 # (a halfword written to a byte of a memory of HALF_AREAS: the byte keeps its low one)
                 return [f"{target[0]} = {self.stored(statement.value, 8)};"]
             if target is not None and target[2] and (address is None or not memory.bus_only(address, statement.bits)):
-                if self.code_field(id(statement), statement.address):
+                if (statement.bits == 32 or not memory.CODE_ACCESSORS) \
+                        and self.code_field(id(statement), statement.address):
+                    accessed = self.accessed(target[0])
+                    if accessed is not None:
+                        # (the bytes keep the original's address: a function by its name, the number a spawner
+                        # was handed, or the bytes as they come)
+                        constant = statement.value
+                        while isinstance(constant, ir.Op) and constant.name in ("zext", "fits", "trunc"):
+                            constant = constant.args[0]
+                        text = self.emitter.code_addresses.get(constant.value) \
+                            if isinstance(constant, ir.Const) else None
+                        if text is None:
+                            text = self.stored(statement.value, statement.bits)
+                            bracket = text.find("[")    # (a table of code holds numbers already)
+                            if text != "return_address" and not (bracket > 0 and text.endswith("]")
+                                                                 and text[:bracket] in self.emitter.code_table_names):
+                                return [f"{target[0]} = {text};"]
+                        struct, member, pointer = accessed
+                        return [f"{struct}_set_{member}({pointer}, {text});"]
                     # a code field holds a function's number: a constant is its name, anything else its number
                     constant = statement.value
                     while isinstance(constant, ir.Op) and constant.name in ("zext", "fits", "trunc"):
@@ -8595,6 +8681,9 @@ class FunctionWriter:
                     if isinstance(constant, ir.Const) and constant.value in self.emitter.code_addresses:
                         return [f"{target[0]} = {self.emitter.code_addresses[constant.value]};"]
                     text = self.stored(statement.value, statement.bits)
+                    if memory.CODE_RETURNS and (isinstance(constant, ir.Const) or text == "return_address"
+                                                or text.startswith("address_of(")):    # (the player object keeps its block there)
+                        return [f"{target[0]} = {text};"]    # (a value that is no function's, or a number already)
                     if isinstance(constant, ir.Load) and self.emitter.code_table_names:
                         bracket = text.find("[")
                         if bracket > 0 and text.endswith("]") and text[:bracket] in self.emitter.code_table_names:
@@ -9185,6 +9274,8 @@ class FunctionWriter:
 
     def compound(self, lvalue, operation, right):
         """'lvalue op= right;', or ++ and --; adding 0xFFFFFFFA takes 6 away, as the expressions say it."""
+        if operation == "add" and self.function.name in memory.CODE_OFFSET_FUNCTIONS and self.code_constant(right):
+            return f"{lvalue} += function_address({self.code_constant(right)});"
         named = self.rom_address_name(right) if operation in ("add", "sub") else None
         if (named is None and operation in ("add", "sub") and isinstance(right, ir.Const) and right.value != 1
                 and not (right.value >> (right.bits - 1) and (1 << right.bits) - right.value < 0x10000)):
@@ -9926,7 +10017,8 @@ class FunctionWriter:
             if return_address is None:
                 values.append("return_address")
             else:
-                values.append(f"0x{return_address:06X}u")
+                values.append(self.emitter.code_addresses[return_address] if memory.CODE_RETURNS
+                              else f"0x{return_address:06X}u")
         widths = self.emitter.widths_before(target, self.entry)
         for value in self.emitter.by_value(target):
             if value[0] != "r":
@@ -9987,7 +10079,12 @@ class FunctionWriter:
             # a parameter narrower than the variable takes its low bits, and says so
             values.append(name if self.widths.get(name, 32) <= width else f"({cprint.UNSIGNED[width]}){name}")
         for value in self.emitter.by_pointer(target):
-            values.append("&" + (self.register_set(value[1]) if value[0] == "r" else self.use(value)))
+            name = self.register_set(value[1]) if value[0] == "r" else self.use(value)
+            if memory.CONVERTED_CALL_RESULTS and name in self.local_pointers \
+                    and self.emitter.handback_struct(target, value[1]) is None:
+                self.converted_outs.append(name)
+                name = f"result_{name}"
+            values.append("&" + name)
         return ", ".join(values)
 
     def never_set(self, index):
@@ -10006,10 +10103,33 @@ class FunctionWriter:
         handed = draw_handed.argument(self, target) if memory.DRAW_HANDED else None    # (the image: DRAW_HANDED)
         if handed is not None:
             arguments = f"{handed}, {arguments}" if arguments else handed
+        record = memory.EMPTY_LINKS.get((self.function.name, self.emitter.names[target]))
+        if record is not None:
+            struct = self.emitter.param_structs.get(target, {})
+            found = re.search(r"pointer_to\((\w+)\)", arguments)
+            if found is None or len(set(struct.values())) != 1:
+                raise SystemExit(f"EMPTY_LINKS: {self.function.name}: {self.emitter.names[target]} takes no link")
+            kind = next(iter(struct.values()))
+            arguments = (f"{arguments[:found.start()]}{found.group(1)} != 0u ? {found.group(0)} : "
+                         f"&(struct {kind}){{ {record} }}{arguments[found.end():]}")
         return f"{self.emitter.names[target]}({arguments})"
 
     def call_text(self, target, return_address, entry=None):
-        """The call as a statement; the value it returns goes to its variable."""
+        """The call as a statement, in a block of its own where a pointer is handed back as a number
+        (memory.CONVERTED_CALL_RESULTS); the value it returns goes to its variable."""
+        self.converted_outs = []
+        line = self.plain_call_text(target, return_address, entry)
+        names, self.converted_outs = list(dict.fromkeys(self.converted_outs)), []
+        # (memory.OBJECT_LEFTOVERS: what this call only hands back, for object_types.py to type and write)
+        handed = webs_apart.HANDED.get(self.function.name, {}).get(id(self.current), ())
+        marks = [f"{after} = handed({before});" for after, before in sorted(handed)]
+        if not names:
+            return "\n".join([*marks, line])
+        before = [f"\tuint32_t result_{name} = address_of({name});" for name in names]
+        after = [f"\t{name} = {self.pointer_from(self.local_pointers[name])}(result_{name});" for name in names]
+        return "\n".join([*marks, "{", *before, f"\t{line}", *after, "}"])
+
+    def plain_call_text(self, target, return_address, entry=None):
         returned = self.emitter.returned(self.emitter.resolve(target, entry)[0])
         call = self.call_expression(target, return_address, entry)
         if returned is None or id(self.current) in self.unread_calls:
@@ -10073,7 +10193,7 @@ class FunctionWriter:
         if statement.target is not None:
             line = self.call_text(statement.target & 0xFFFFFF, statement.return_address)
             callee = self.emitter.names.get(self.emitter.resolve(statement.target & 0xFFFFFF)[0])
-            return [line] + self.call_syncs(callee, line)
+            return line.split("\n") + self.call_syncs(callee, line)
         if statement.slot is not None:
             if memory.CODE_FIELDS:
                 # the slot holds a function's number: the runtime's call_function runs it from game_functions[],
@@ -10086,7 +10206,7 @@ class FunctionWriter:
                 else:
                     found = self.code_field(id(statement), statement.address)
                 if found:
-                    return [f"call_function({self.expr(statement.address)});"]
+                    return [f"call_function({self.code_read(self.expr(statement.address))});"]
                 raise SystemExit(f"{self.function.name}: call_code of a value that is not a code field "
                                  f"(memory.CODE_FIELDS)")
             return [f"call_code({self.expr(statement.address)});"]
@@ -10099,7 +10219,8 @@ class FunctionWriter:
             lines = [f"switch ({self.exact(index)})", "{"]
             for choice in sorted(statement.choices, key=lambda choice: min(numbers[choice])):
                 lines += [f"case {number}:" for number in sorted(numbers[choice])]
-                lines += ["\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
+                lines += ["\t" + each for each in self.call_text(choice, statement.return_address).split("\n")]
+                lines += ["\tbreak;"]
             lines += checked_default("", self.expr(statement.address)) + ["}"]
             return lines
         offsets = offset_switch(statement.address, statement.choices)
@@ -10108,8 +10229,9 @@ class FunctionWriter:
             offset, positions = offsets
             lines = [f"switch ({self.exact(offset)})", "{"]
             for choice in sorted(statement.choices, key=lambda choice: positions[choice]):
-                lines += [f"case 0x{positions[choice]:X}u:", "\t" + self.call_text(choice, statement.return_address),
-                          "\tbreak;"]
+                lines += [f"case 0x{positions[choice]:X}u:"]
+                lines += ["\t" + each for each in self.call_text(choice, statement.return_address).split("\n")]
+                lines += ["\tbreak;"]
             lines += checked_default("", self.expr(statement.address)) + ["}"]
             return lines
         across = self.index_switch_across(statement.address, statement.choices, statement)
@@ -10119,7 +10241,8 @@ class FunctionWriter:
             lines = [f"switch ({self.exact(index)})", "{"]
             for choice in sorted(statement.choices, key=lambda choice: min(numbers[choice])):
                 lines += [f"case {number}:" for number in sorted(numbers[choice])]
-                lines += ["\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
+                lines += ["\t" + each for each in self.call_text(choice, statement.return_address).split("\n")]
+                lines += ["\tbreak;"]
             lines += checked_default("", self.expr(statement.address)) + ["}"]
             return lines
         labels = self.function_labels(statement.address, statement.choices)
@@ -10131,7 +10254,9 @@ class FunctionWriter:
             target = self.fresh("jump_target")
             lines = [f"{target} = {value};", f"switch ({target})", "{"]
         for choice in statement.choices:
-            lines += [f"case {labels[choice]}:", "\t" + self.call_text(choice, statement.return_address), "\tbreak;"]
+            lines += [f"case {labels[choice]}:"]
+            lines += ["\t" + each for each in self.call_text(choice, statement.return_address).split("\n")]
+            lines += ["\tbreak;"]
         lines += checked_default("", target, statement.choices) + ["}"]
         return lines
 
@@ -10146,13 +10271,16 @@ class FunctionWriter:
                     and self.emitter.returned(self.emitter.resolve(end.target, end.entry)[0]) == self.returned:
                 self.not_copied.update(self.results)
                 callee = self.emitter.resolve(end.target, end.entry)[0]
+                self.converted_outs = []
                 call = self.call_expression(end.target, None, end.entry)
+                if self.converted_outs:
+                    raise SystemExit(f"CONVERTED_CALL_RESULTS: {self.function.name}: {call} returns its value")
                 if self.call_syncs(self.emitter.names.get(callee), call):
                     raise SystemExit(f"ROM_FIELDS: {self.function.name}: {call} returns its value, no line after it")
                 return [f"return {self.converted(call, self.emitter.result_structs.get(callee), self.emitter.result_structs.get(self.entry))};"]
             line = self.call_text(end.target, None, end.entry)
             callee = self.emitter.names.get(self.emitter.resolve(end.target, end.entry)[0])
-            return [line] + self.call_syncs(callee, line) + self.copy_out() + [self.return_text()]
+            return line.split("\n") + self.call_syncs(callee, line) + self.copy_out() + [self.return_text()]
         if isinstance(end, ir.InterruptReturn):
             if not (isinstance(end.frame, ir.Const) and end.frame.value == 0):
                 raise EmitError(f"{self.function.name}: RETIS drops stack")
@@ -10295,7 +10423,10 @@ class FunctionWriter:
         if call is None:
             return self.exact(node.condition)
         self.current = call
+        self.converted_outs = []
         self.tested_text = self.call_expression(call.target & 0xFFFFFF, call.return_address)
+        if self.converted_outs:
+            raise SystemExit(f"CONVERTED_CALL_RESULTS: {self.function.name}: {self.tested_text} is tested in a condition")
         return self.exact(tested_calls.with_value(node.condition, ir.Control(TESTED_CALL)))
 
     def node(self, node, depth, last):

@@ -604,7 +604,7 @@ def copy_note(note, made):
     for key in [key for key in note if isinstance(key, int) and key in made]:
         note[id(made[key])] = copied_note(note[key], made)
     moves = getattr(note, "moves", None)
-    if moves and memory.ROM_LINK_TABLES:
+    if moves and (memory.ROM_LINK_TABLES or memory.WALK_NOTES_COPIED):
         for key in [key for key in moves if key in made]:
             moves[id(made[key])] = moves[key]
 

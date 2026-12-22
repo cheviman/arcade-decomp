@@ -26,6 +26,7 @@ from v60 import ir
 from z80 import byte_walks
 from z80 import events
 from z80 import host_links
+from z80 import links
 from z80 import own_state
 from z80 import queues
 from z80 import rom_moves
@@ -74,6 +75,8 @@ def use_memory_map(names, arrays):
     # and the sequence players, one per page, as pointers that walk them within a page and onto the next
     # (SOUND_PAGED_WALKS: ld l,n; inc l; dec l; inc h)
     memory.STATE_PAGED_WALKS = getattr(game_profile, "SOUND_PAGED_WALKS", False)
+    # ... a parameter that walks its record's fields one too (SOUND_TYPED_POINTERS: memory.TYPED_POINTERS)
+    memory.TYPED_POINTERS = getattr(game_profile, "SOUND_TYPED_POINTERS", memory.TYPED_POINTERS)
     # ... and moved by a number of pages worked out (SOUND_PAGE_STEPS: add a,h; ld h,a)
     memory.STATE_PAGE_STEPS = getattr(game_profile, "SOUND_PAGE_STEPS", False)
     # ... and any pointer moved by a register that holds a whole number of its records (SOUND_HELD_MOVES: add ix,de)
@@ -111,6 +114,8 @@ def use_memory_map(names, arrays):
     # PUSH HL keeps across a loop's body)
     memory.STATE_SLOTS = frozenset(getattr(game_profile, "SOUND_STATE_SLOTS", ()))
     pointers.SLOTS = memory.STATE_SLOTS
+    # and its variables only handed on or stored into a link that are pointers (SOUND_PASSED_RECORDS: kinds)
+    memory.STATE_PASSED_RECORDS = frozenset(getattr(game_profile, "SOUND_PASSED_RECORDS", memory.STATE_PASSED_RECORDS))
     # and its temporaries that are pointers to the state's records (SOUND_TEMPS: (function, kind), ex de,hl's)
     memory.ROM_TEMPS = frozenset(getattr(game_profile, "SOUND_TEMPS", ()))
     # and its parameters that come in past their record's start (SOUND_ENTRY_OFFSETS: the voice at its chip_channel),
@@ -462,7 +467,8 @@ class SoundWriter(emit.FunctionWriter):
         return steps
 
     def link_element(self, node):
-        found = host_links.field_load(self, node)    # (a field of a record that links into the data)
+        found = links.constant_element(self.emitter, node) \
+            or host_links.field_load(self, node)    # (a field of a record that links into the data)
         return found if found is not None else super().link_element(node)
 
     def pointer_value(self, value, struct, shift=0):

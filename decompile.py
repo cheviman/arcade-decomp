@@ -88,6 +88,9 @@ from decompiler import loop_clears  # noqa: E402
 from decompiler import low_link_arrays  # noqa: E402
 from decompiler import which_blocks  # noqa: E402
 from decompiler import object_host_slots  # noqa: E402
+from decompiler import object_links  # noqa: E402
+from decompiler import data_layout  # noqa: E402
+from decompiler import field_accessors  # noqa: E402
 from decompiler import row_places  # noqa: E402
 from decompiler import record_copies  # noqa: E402
 from decompiler import read_tables  # noqa: E402
@@ -100,6 +103,14 @@ from decompiler import task_places  # noqa: E402  (step 9, r9d)
 from decompiler import low_bytes  # noqa: E402  (step 9, r9e)
 from decompiler import queue_kinds  # noqa: E402  (step 9, v9k)
 from decompiler import native_halves  # noqa: E402  (step 9, v9k)
+from decompiler import host_order  # noqa: E402
+from decompiler import named_state  # noqa: E402
+from decompiler import program_joins  # noqa: E402
+from decompiler import data_cursors  # noqa: E402
+from decompiler import object_types  # noqa: E402
+from decompiler import variables  # noqa: E402
+from decompiler import state_overlays  # noqa: E402
+from decompiler import state_split  # noqa: E402
 from decompiler import host_records  # noqa: E402  (step 9, v9k)
 from decompiler import dead_parts  # noqa: E402  (step 9, r9f)
 from decompiler import field_values  # noqa: E402  (step 9, r9g)
@@ -1273,7 +1284,7 @@ def twin(function, notes, made=None):
             elif isinstance(key, tuple) and len(key) == 2 and key[0] == "end" and key[1] in made:
                 note[("end", id(made[key[1]]))] = note[key]
         moves = getattr(note, "moves", None)
-        if moves and (memory.ROM_FIELDS or memory.STATE_WALK_HANDED):
+        if moves and (memory.ROM_FIELDS or memory.STATE_WALK_HANDED or memory.WALK_NOTES_COPIED):
             # (where the registers point, by statement, for the copy's statements as for the original's: a
             # variable that walks a record is then a pointer in every way of writing the function, as a ROM
             # field's has to be, road_row_hit_check's item_hit_box. Only with ROM fields, so that the C of a
@@ -2254,6 +2265,10 @@ def state_link_tables(program, emitter, named, known):
 
 
 def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False, fields_path=None):
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    variables.WEBS_APART, variables.SIBLINGS = memory.OBJECT_TYPES, {}
+    variables.UNTYPED = memory.OBJECT_UNTYPED
+    variables.LEFTOVERS, variables.HANDED = memory.OBJECT_LEFTOVERS, {}
     built, failures = build_functions(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
@@ -2710,13 +2725,28 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     emitter.param_pointers = {entry: set(kinds) for entry, kinds in hints.items()}
     emitter.referenced = referenced_addresses(program)
     table = code_table(program, flow)
+    returns = {}    # (memory.CODE_RETURNS: the return addresses the program keeps, each a row with no function)
+    if memory.CODE_RETURNS:
+        keeping = needs_return_address(built)
+        callers = {}
+        for entry, function in built.items():
+            for block in function.blocks.values():
+                for statement in block.statements:
+                    if isinstance(statement, ir.Call) and statement.target is not None \
+                            and (statement.target & 0xFFFFFF) in keeping and statement.return_address is not None:
+                        callers.setdefault(names[entry], set()).add(statement.return_address)
+        for caller, addresses in sorted(callers.items()):
+            for index, address in enumerate(sorted(addresses)):
+                returns[address] = f"SPAWNED_BY_{caller}" + (f"_{index + 1}" if index else "")
+        table = sorted(set(table) | set(returns))
+    code_names = {**{address: names[address] for address in table if address in names}, **returns}
     if memory.CODE_FIELDS:
         # the state holds a function's number (its place in 'table' + 1: an index into game_functions[]), not its
         # address, which only the projection (world_project, src/projection.c) puts back
         if memory.HOST is None:
             raise SystemExit("CODE_FIELDS: the projection that puts the addresses back is HOST's (memory.HOST)")
-        emitter.code_addresses = {address: "FUNCTION_" + names[address] for address in table
-                                  if address >= 0x1000 and address in names}
+        emitter.code_addresses = {address: "FUNCTION_" + code_names[address] for address in table
+                                  if address >= 0x1000 and address in code_names}
     else:
         emitter.code_addresses = {address: names[address] + "_ADDRESS" for address in table
                                   if address >= 0x1000 and address in names}
@@ -3889,10 +3919,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         code_lines = ["/* the number of each function the game's state holds in a slot: an index into game_functions[] */",
                       "enum game_function", "{", "\tNO_FUNCTION,"]
         for address in table:
-            code_lines.append(f"\tFUNCTION_{names[address]},")
+            code_lines.append(f"\tFUNCTION_{code_names[address]},")
         code_lines += ["\tFUNCTION_COUNT    /* (how many numbers there are) */", "};",
                        "uint32_t function_number(uint32_t address);     /* the number of the function at a V70 address read",
                        "                                                   out of the program ROM's tables (the projection's) */"]
+        for entry in sorted(memory.CODE_ACCESSORS):    # (projection.c writes them: memory.CODE_ACCESSORS)
+            struct, member = entry.split(".", 1)
+            code_lines += [f"uint32_t {struct}_{member}(const struct {struct} *{struct});",
+                           f"void {struct}_set_{member}(struct {struct} *{struct}, uint32_t function);"]
         if named.code_tables:
             code_lines.append("")
             code_lines.append("/* the program's tables of code: the numbers (enum game_function) of the functions they hold */")
@@ -3903,8 +3937,10 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             code_lines.append("/* the program's lists of code: a count, then the numbers (enum game_function) of the functions */")
             for address, (name, count, words) in sorted(emitter.code_lists.items()):
                 code_lines.append(f"extern const uint32_t {name}[{count + 1}];")
+        if memory.CODE_OFFSET_FUNCTIONS:
+            code_lines.append("uint32_t function_address(uint32_t number);    /* where the original has a function (projection.c) */")
         for address in table:
-            if emitter.wrapper(address) is not None:
+            if address not in returns and emitter.wrapper(address) is not None:
                 code_lines.append(f"void call_{names[address]}(void);")
         code_section = "\n".join(code_lines)
     else:
@@ -4397,12 +4433,107 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         row_places.check_used(emitter, texts, names)
     order_texts(texts, names)
     board_outside.code(texts)    # (what the game asks the sound for: memory.BOARD_OUTSIDE)
+    if memory.TABLES_BY_NAME:
+        print(f"by name:    {data_layout.by_name(texts, named.loaded_tables())} tables reached by their pointer")
+    webs_together = None
+    if memory.OBJECT_TYPES:    # (the first pass over the C's text; the webs are put together below)
+        header_text, counts, webs_together = object_types.rewrite(
+            texts, (out_dir / "game.h").read_text(encoding="ascii"),
+            "".join(path.read_text(encoding="utf-8", errors="ignore")
+                    for path in sorted((ROOT / "runtime").rglob("*.c"))),
+            variables.SIBLINGS, memory.OBJECT_ALLOCATORS, memory.OBJECT_UNTYPED,
+            (out_dir / "ram.h").read_text(encoding="ascii"))
+        (out_dir / "game.h").write_text(header_text, encoding="ascii")
+    if webs_together:    # (but those data_cursors.py types on their own stay apart)
+        apart = set()
+        if memory.DATA_CURSORS:
+            found = (out_dir / "ram.h").read_text(encoding="ascii")
+            data = {name for name, address in re.findall(r"^#define (\w+)_ADDRESS 0x([0-9A-F]+)u$", found, re.M)
+                    if int(address, 16) < 0x200000} | set(emitter.data_labels.values())
+            made = data_cursors.Pass(
+                {entry: texts[entry] for _, _, part in game_files(entries) for entry in part},
+                dict(re.findall(r"^#define (\w+)\(address\) \(\(const ([^)]*?) \*\)data_at\(address\)\)", found, re.M)),
+                data, {names[address] for address in table if address not in returns and emitter.wrapper(address)},
+                set(memory.ROM_ACCESSORS_KEPT) | memory.OBJECT_UNTYPED)
+            apart = made.run()[0]
+        print("objects:    " + ", ".join(f"{what} {count}" for what, count in sorted(webs_together(apart).items())))
+    if memory.SOURCE_REWRITE:
+        texts.update({entry: memory.SOURCE_REWRITE.rewrite(names[entry], texts[entry]) for entry in entries})
+        memory.SOURCE_REWRITE.check()
+    accessor_tables = []    # (memory.ROM_ACCESSORS: the labels the C comes to reach by a pointer)
+    if memory.ROM_ACCESSORS:
+        casts = dict(re.findall(r"^#define (\w+)\(address\) \(\(const ([^)]*?) \*\)data_at\(address\)\)", ram_h, re.M))
+        sizes = {f"struct {name}": size for name, size in pointers.STRUCTS.items()}
+        sizes.update({"int8_t": 1, "uint8_t": 1, "int16_t": 2, "uint16_t": 2, "int32_t": 4, "uint32_t": 4})
+        loaded_names = {name for _, name in named.loaded_tables()}
+        labels = {name: int(address, 16) for name, address
+                  in re.findall(r"^#define (\w+)_ADDRESS 0x([0-9A-F]+)u$", ram_h, re.M) if int(address, 16) < 0x200000}
+        labels.update({name: address for address, name in emitter.data_labels.items()})
+        counts = field_accessors.rewrite(texts, memory.ROM_ACCESSORS, casts, sizes, loaded_names | set(labels),
+                                         memory.ROM_ACCESSORS_KEPT)
+        header_text = (out_dir / "game.h").read_text(encoding="ascii")
+        if memory.DATA_CURSORS:    # (what only walks the program's data, const pointers: data_cursors.py)
+            wrapped = {names[address] for address in table if address not in returns and emitter.wrapper(address)}
+            written = {entry: texts[entry] for _, _, part in game_files(entries) for entry in part}
+            kept_files = {entry for path, _, part in game_files(entries)
+                          if Path(path).name in memory.DATA_CURSORS_KEPT for entry in part}
+            kept = set(memory.ROM_ACCESSORS_KEPT) | memory.OBJECT_UNTYPED | {names[entry] for entry in kept_files}
+            # (and every rom_pointer of a name of the data alone, the label)
+            open_texts = {entry: text for entry, text in written.items() if names.get(entry) not in kept}
+            print(f"by label:   {data_layout.by_name(open_texts, [(address, name) for name, address in labels.items()])}")
+            written.update(open_texts)
+            header_text, counts_cursors, left = data_cursors.rewrite(written, casts, set(labels), wrapped, kept,
+                                                                      header_text)
+            texts.update(written)
+            print(f"cursors:    {counts_cursors['variables']} variables, {counts_cursors['parameters']} parameters")
+            (REPORTS / "data_cursors.txt").write_text("".join(f"{count:5} {why}\n" for why, count in left.most_common()),
+                                                      encoding="ascii")
+        accessor_tables = field_accessors.added(texts, labels, loaded_names)
+        end = header_text.rindex("\n#endif")
+        (out_dir / "game.h").write_text(header_text[:end] + "\n" + "\n".join(
+            ["/* (labels of the data the C reaches by a pointer: the loader gives them as it gives the tables) */"]
+            + [f"extern const void *{name}_data;" for _, name in accessor_tables] + [""]
+            + field_accessors.definitions(memory.ROM_ACCESSORS, counts, texts,
+                                           split=memory.STATE_HOST_SPLIT)) + header_text[end:], encoding="ascii")
+        print("accessors:  " + ", ".join(f"{entry} {count}" for entry, count in counts.items()))
+    if memory.SOURCE_TYPES is not None:
+        header_text = (out_dir / "game.h").read_text(encoding="ascii")
+        wrapped = {names[address] for address in table if address not in returns and emitter.wrapper(address)}
+        # (only the functions that are written: not those merged into another)
+        written = {entry: texts[entry] for _, _, part in game_files(entries) for entry in part}
+        header_text, counts = memory.SOURCE_TYPES(written, header_text, wrapped)
+        texts.update(written)
+        (out_dir / "game.h").write_text(header_text, encoding="ascii")
+        print("types:      " + ", ".join(f"{what} {count}" for what, count in sorted(counts.items())))
+    if memory.OBJECT_LINKS:
+        header_text = (out_dir / "game.h").read_text(encoding="ascii")
+        lines, counts = object_links.rewrite(texts, (out_dir / "ram.h").read_text(encoding="ascii"), header_text)
+        end = header_text.rindex("\n#endif")
+        (out_dir / "game.h").write_text(header_text[:end] + "\n" + "\n".join(lines) + header_text[end:], encoding="ascii")
+        print("links:      " + ", ".join(f"{what} {count}" for what, count in sorted(counts.items())))
+    if memory.ROM_OR_RAM:
+        print(f"either:     {field_accessors.either(texts, memory.ROM_OR_RAM)} pointers of the data or the RAM")
+    program_joins.rewrite(texts, emitter.names, memory.PROGRAM_JOINS)
+    program_joins.rewrite(texts, emitter.names, memory.STATE_REWRITES)
+    if memory.STATE_HEAD_ARRAYS or memory.OBJECT_LINK_PAIR:
+        counts = named_state.rewrite(texts, memory.STATE_HEAD_ARRAYS, memory.OBJECT_LINK_PAIR)
+        print("named:      " + ", ".join(f"{what} {count}" for what, count in sorted(counts.items())))
+    state_split.rewrite(texts, memory.STATE_HOST_SPLIT)
+    if memory.OBJECT_TYPES:    # (after the links' accessors, which take some conversions away)
+        header_text, counts = object_types.safe_conversions(
+            texts, (out_dir / "game.h").read_text(encoding="ascii"), memory.OBJECT_UNTYPED)
+        (out_dir / "game.h").write_text(header_text, encoding="ascii")
+        print("pointers:   " + ", ".join(f"{what} {count}" for what, count in sorted(counts.items())))
     write_sources(out_dir, game_files(entries), texts, "game.h", keep=("sound",))
 
     wrappers = []
     rows = []
     func_rows = []
     for address in table:
+        if address in returns:
+            rows.append(f"\t{{ 0x{address:06X}u, NULL }},")
+            func_rows.append("\tNULL,")
+            continue
         wrapper = emitter.wrapper(address)
         if wrapper is None:
             rows.append(f"\t{{ 0x{address:06X}u, {names[address]} }},")
@@ -4417,7 +4548,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     if emitter.wrapper(RESET_ADDRESS) is not None:
         raise SystemExit("the reset code takes parameters")
     entry_text = f"/* the code at the reset vector */\nvoid game_entry(void)\n{{\n\t{names[RESET_ADDRESS]}();\n}}\n"
-    loaded = named.loaded_tables()
+    loaded = sorted(named.loaded_tables() + accessor_tables)
     registry = ("\n".join(memory.table_registry(loaded, 6)) + "\n\n") if loaded else ""
     if memory.CODE_FIELDS:
         # (game_code[] and the projection live in projection.c: the only file with code addresses)
@@ -4457,10 +4588,15 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         (out_dir / "ram.h").write_text(read_tables.header(ram_text, unread_tables), encoding="ascii")
         loaded = [(address, name) for address, name in loaded if name not in unread_tables]
         registry = ("\n".join(memory.table_registry(loaded, 6)) + "\n\n") if loaded else ""
+    if memory.DATA_LAYOUT:
+        (out_dir / "data_layout.h").write_text(
+            file_header("data_layout.h", "what the program's data holds, for the game's loader") + "\n"
+            + data_layout.HEADER, encoding="ascii")
+        registry += data_layout.generate(known, named, loaded)
     (out_dir / "table.c").write_text(
         file_header("table.c", "the registers the whole program shares, the code calls through memory "
                     "slots reach (by address), and the reset entry")
-        + '#include "game.h"\n\n'
+        + '#include "game.h"\n' + ('#include "data_layout.h"\n' if memory.DATA_LAYOUT else "") + "\n"
         f"uint32_t {defined}\n\n"
         "/* the same, for the runtime to keep a copy for each of the game's tasks (1: a pointer into the game's\n"
         "   state, where the original holds its address) */\n"
@@ -4485,6 +4621,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 "{",
                 "\tconst uint32_t rows = FUNCTION_COUNT - 1;",
                 "\tuint32_t low = 0, high = rows;",
+                *(["\tif (address <= rows)", "\t\treturn address;    /* (a number already: no code is so low) */"]
+                  if memory.CODE_RETURNS else []),
                 "\twhile (low < high)",
                 "\t{",
                 "\t\tconst uint32_t middle = (low + high) / 2;",
@@ -4499,7 +4637,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 "}", "",
                 "/* a function's number as the original's address, for the state's hash; anything else (NO_FUNCTION",
                 "   and what records not in use or other union members hold there) as it is */",
-                "static uint32_t function_address(uint32_t number)",
+                ("" if memory.CODE_OFFSET_FUNCTIONS else "static ") + "uint32_t function_address(uint32_t number)",
                 "{",
                 "\tconst uint32_t rows = FUNCTION_COUNT - 1;",
                 "\tif (number != NO_FUNCTION && number <= rows)",
@@ -4546,7 +4684,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 """C lines converting each code field of the state's records through 'function' (or each of
                 'entries', fields of the state's records)."""
                 lines = []
-                for entry in sorted(memory.CODE_FIELDS if entries is None else entries):
+                for entry in sorted(memory.CODE_FIELDS - memory.CODE_ACCESSORS if entries is None else entries):
                     if "." not in entry:
                         if entry not in memory.HOST_VARIABLES:
                             raise SystemExit(f"CODE_FIELDS: no HOST variable {entry}")
@@ -5352,9 +5490,30 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             for member in sorted(set(memory.board_array_named()) - memory.board_array_numbers_used):
                 raise SystemExit(f"BOARD_ARRAY_NUMBERS: table.c names no address of {member}")
             proj += board_array_bounds()
+        for entry in sorted(memory.CODE_ACCESSORS):
+            struct, member = entry.split(".", 1)
+            proj += [f"/* the function a struct {struct}'s {member} leads to: its number, from the original's address, which the",
+                     "   bytes hold (they are a family's too, at other times) */",
+                     f"uint32_t {struct}_{member}(const struct {struct} *{struct})", "{",
+                     f"\treturn function_number({struct}->{member});", "}", "",
+                     f"void {struct}_set_{member}(struct {struct} *{struct}, uint32_t function)", "{",
+                     f"\t{struct}->{member} = function_address(function);", "}", ""]
+        if memory.STATE_HOST_ORDER:    # (the big-endian declarations of ram.h, and where they are, for the runtime)
+            if memory.STATE_PIECE_ARRAYS:
+                named_state.declare(out_dir / "ram.h", memory.STATE, memory.WORK_RAM[0], memory.STATE_PIECE_ARRAYS)
+            ram_text = (out_dir / "ram.h").read_text(encoding="ascii")
+            proj += host_order.apply(out_dir / "ram.h", memory.STATE_HOST_ORDER, memory.STATE, memory.WORK_RAM[0],
+                                     split=memory.STATE_HOST_SPLIT, reports_dir=REPORTS,
+                                     blocks=memory.STATE_HOST_BLOCKS,
+                                     pieces={record: of for _, record, of, *_ in memory.STATE_PIECE_ARRAYS})
+            state_overlays.check(texts, ram_text, memory.STATE_OVERLAYS, memory.STATE_HOST_SPLIT, reports_dir=REPORTS,
+                                 unions=memory.STATE_RECORD_UNIONS,
+                                 accessors=(out_dir / "game.h").read_text(encoding="ascii"))
         read_tables.check_unread(unread_tables, proj + order_lines)
         (out_dir / "projection.c").write_text("\n".join(proj + order_lines + [""] * bool(order_lines and order_lines[-1]))
                                               + "\n", encoding="ascii")
+    if memory.SOURCE_REWRITE:    # (after every .c is written: it reads them to know which #defines of ram.h are named)
+        memory.SOURCE_REWRITE.clean_ram(out_dir)
     branches = sum(isinstance(block.end, ir.Branch) for function in built.values() for block in function.blocks.values())
     gotos = sum(text.count("goto ") for text in texts.values())
     with_gotos = sum(1 for text in texts.values() if "goto " in text)

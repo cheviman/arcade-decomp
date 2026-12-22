@@ -187,7 +187,7 @@ SOUND_KINDS = {
     "sound_structures": "structures of the shared RAM reached by casting its address (SEQUENCE_PLAYER(x)->field)",
     "sound_variables": "variables and arrays src/sound/sound.h keeps at a fixed address of the shared RAM "
                        "(SOUND_RAM8(NAME_ADDRESS)), once, where it defines them",
-    "sound_ram_addresses": "addresses of the shared RAM used as values (NAME_ADDRESS, VOICE_ADDRESS(n), 0xE100u)",
+    "sound_ram_addresses": "addresses of the shared RAM used as values (NAME_ADDRESS, VOICE_ADDRESS(n), 0xE100u, a place in the state: SOUND_PLACE, SOUND_BYTE, SOUND_PAIR)",
     "sound_table_addresses": "tables of the sound program's ROM reached through their address (instruments_ADDRESS)",
     "sound_page_links": "places worked out within a page of the shared RAM (IN_PAGE)",
     "sound_pointer_conversions": "pointers the C keeps turned back into the address the original holds, or made "
@@ -197,6 +197,16 @@ if getattr(game_profile, "SOUND_EVENT_DEVICES", ()):    # (the chips are a sound
     SOUND_KINDS["sound_chips"] = "the sound chips' registers and the ports the sound program writes itself " \
                                  "(sound_device_write8, port_out; the ROM's window, SOUND_PROGRAM_PORTS, is none)"
     SOUND_KINDS["sound_time"] = "calls that keep the Z80's time in the sound program's C (z80_block, z80_cycles)"
+# (the board's ports and copies, and reads of the state's bytes by their place: game_profile.SOUND_BOARD_MEASURES)
+SOUND_BOARD_MEASURES = getattr(game_profile, "SOUND_BOARD_MEASURES", False)
+if SOUND_BOARD_MEASURES:
+    SOUND_KINDS["sound_ports"] = "the Z80's I/O ports and block copies by address in the sound program's C " \
+                                 "(port_in, port_out, move_block)"
+    SOUND_KINDS["sound_byte_walks"] = "the state's bytes reached by their place, where the original walks past its " \
+                                      "records (walk_byte or walk_read/walk_write, sound_image_*, clear_channel, " \
+                                      "SOUND_BYTE, SOUND_PLACE)"
+    SOUND_KINDS["sound_layout"] = "the state laid out as the board's: unions, pack(1), pads, a voice or a player " \
+                                  "reached as bytes or cast to another kind of voice (sound.h's lines too)"
 if SOUND_MODEL:
     KINDS.update({kind: (what, None) for kind, what in SOUND_KINDS.items()})
 INFORMATION = {
@@ -500,7 +510,7 @@ def memory_model(source):
                                                                            | casts.get("board_byte", set())))
                                    + r")\(" + (r"|\b(?:" + "|".join(sorted(board_names)) + r")\b" if board_names else "")
                                    + (r"|\b" + area_address if area_address else "")),
-        "pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at)\("
+        "pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|pointer_if_any|rom_pointer|record_at)\("
                                           + (r"(?!&(?:" + "|".join(owners) + r")->)" if owners else "")
                                           + (r"|\((?:const )?struct (?:" + "|".join(sorted(memory.ROM_STRUCT_KIN))
                                              + r") \*\)" if memory.ROM_STRUCT_KIN else "")),
@@ -693,13 +703,23 @@ def sound_model(source):
     patterns = {
         "sound_bus": re.compile(r"\bz80_(?:read|write)(?:8|16)\("),
         "sound_structures": words(casts, r"\("),
-        "sound_ram_addresses": words(ram_names),
+        # (and a byte of the state by its place, the same position by another name: support.h's SOUND_PLACE and the two
+        # that read it)
+        "sound_ram_addresses": words(ram_names | {"SOUND_BYTE", "SOUND_PLACE", "SOUND_PAIR"}),
         "sound_table_addresses": words(table_names),
         "sound_page_links": re.compile(r"\b(?:LINKED|PAGE_ADD|IN_PAGE)\("),
-        "sound_pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|rom_pointer|record_at|record_in_page"
+        "sound_pointer_conversions": re.compile(r"\b(?:address_of|pointer_to|pointer_if_any|rom_pointer|record_at|record_in_page"
                                                 r"|sound_place)\("),
     }
     patterns = {kind: pattern for kind, pattern in patterns.items() if pattern is not None}
+    if SOUND_BOARD_MEASURES:
+        patterns["sound_ports"] = re.compile(r"\b(?:port_in|port_out|move_block)\(")
+        patterns["sound_byte_walks"] = re.compile(r"\b(?:walk_byte|walk_read|walk_write|sound_image_read|"
+                                                  r"sound_image_write|clear_channel|SOUND_BYTE|SOUND_PLACE)\b")
+        patterns["sound_layout"] = re.compile(r"\bunion\b|#pragma pack\(push|\bpad_[0-9A-Fa-f]+\b|"
+                                              r"\(struct (?:sample_|fm_)?voice \*\)|offsetof\(struct (?:sample_|fm_)?voice\b|"
+                                              r"\((?:const )?uint8_t \*\)\s*&?(?:sound->)?\w*(?:voice|player)\w*")
+        counts["sound_layout"] += len(patterns["sound_layout"].findall(re.sub(r"/\*.*?\*/", "", header, flags=re.S)))
     if "sound_chips" in SOUND_KINDS:    # (counted apart: they are no part of the memory's model)
         kept = "|".join(re.findall(rf"^#define (\w+) +0x(?:{'|'.join(f'{port:02X}' for port in game_profile.SOUND_PROGRAM_PORTS)})u",
                                    header, re.M)) or "NONE"

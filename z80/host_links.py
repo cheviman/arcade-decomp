@@ -450,7 +450,7 @@ def rom_place(writer, name, address, value):
 
 def host(name):
     """The C name of the pointer 'name' in the host part: sound_host->NAME."""
-    return f"{memory.STATE}->{name}" if memory.STATE_OWN else f"{memory.STATE}_host->{name}"
+    return f"{memory.STATE}->{name}" if memory.STATE_OWN or memory.STATE_OWN_LAYOUT else f"{memory.STATE}_host->{name}"
 
 
 def covered(first, size):
@@ -469,6 +469,12 @@ def load(writer, node, struct, shift):
     unless LINKS and node is an ir.Load whose address is an ir.Const in LINKS; a load of another width, to
     another struct or as far into it as the link is not raises SystemExit; else the pointer's name in the host
     part, marked as read."""
+    if LINKS and isinstance(node, ir.Op) and node.name == "add" and isinstance(node.args[0], ir.Load) \
+            and isinstance(node.args[1], ir.Const) and isinstance(node.args[0].address, ir.Const) \
+            and node.args[0].address.value in LINKS and node.args[1].value < pointers.STRUCTS.get(struct, 0) \
+            and shift == -(LINKS[node.args[0].address.value][2] + node.args[1].value):
+        # (the link taken at a field of its record, where the C pointer is the record's: ld hl,(new_fm_voice) + 7)
+        node, shift = node.args[0], shift + node.args[1].value
     if not LINKS or not isinstance(node, ir.Load) or not isinstance(node.address, ir.Const) \
             or node.address.value not in LINKS:
         return None
@@ -501,11 +507,33 @@ def store(writer, statement):
     if address in ROM and isinstance(statement.value, ir.Const):
         writer.emitter.host_links_used.add((name, "store"))
         return [f"{host(name)} = {rom_place(writer, name, address, statement.value.value)};"]
+    stepped = link_step(statement.value, address, struct)
+    if stepped is not None and not offset:    # (the link moved on by whole records)
+        writer.emitter.host_links_used.update(((name, "read"), (name, "store")))
+        return [f"{host(name)} {'+' if stepped > 0 else '-'}= {abs(stepped)};"]
     text = writer.pointer_value(statement.value, struct, -offset)
     if text.startswith(("pointer_to(", "record_in_page(", "rom_pointer(")):
         raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: {name} stored from a number ({text})")
     writer.emitter.host_links_used.add((name, "store"))
     return [f"{host(name)} = {text};"]
+
+
+def link_step(value, address, struct):
+    """How many records of 'struct' the value stored into the link at 'address' is on from what the link holds, or
+    None where it is no constant number of them added to it (next_fm_voice += 12h, one voice)."""
+    if not (isinstance(value, ir.Op) and value.name in ("add", "sub")):
+        return None
+    held, amount = value.args
+    if value.name == "add" and isinstance(held, ir.Const):
+        held, amount = amount, held
+    size = pointers.STRUCTS.get(struct)
+    if not size or not isinstance(amount, ir.Const) or not isinstance(held, ir.Load) \
+            or held.bits != pointers.POINTER_BITS or held.address != ir.Const(address, held.address.bits):
+        return None
+    half = 1 << (pointers.POINTER_BITS - 1)
+    moved = (amount.value + half) % (2 * half) - half
+    moved = -moved if value.name == "sub" else moved
+    return moved // size if moved and not moved % size else None
 
 
 def reached(writer, node):
@@ -579,6 +607,10 @@ def low_byte_test(writer, node):
             raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: the low byte {constant.value:02X} of "
                              f"{name} is {len(numbers)} records' of {struct}s")
         place = writer.pointer_value(ir.Const(first + numbers[0] * size, pointers.POINTER_BITS), struct)
+        if numbers[0] == count and place.startswith("pointer_to("):
+            # (one past the last record: the end a walk wraps at, &sound->fm_voices[12])
+            start = writer.pointer_value(ir.Const(first, pointers.POINTER_BITS), struct)
+            place = start[:-len("[0]")] + f"[{count}]" if start.endswith("[0]") else place
         if place.startswith("pointer_to("):
             raise SystemExit(f"SOUND_HOST_LINKS: {writer.function.name}: the low byte {constant.value:02X} of "
                              f"{name} is past the array")
