@@ -225,6 +225,8 @@ class Names(NamedTuple):
                         # NAME'): the C's control variable for the jumps there (decompiler/gotos.py)
     windows: dict        # (function name, low, high) -> (macro, its other arguments): the function's unsigned test
                          # of a value against that range, as the runtime's MACRO(value, ...) (window lines)
+    runs: dict           # (struct, offset) or ("global", address) -> the elements line whose values lie one after another
+                         # from there on (a field, var or io line whose STRUCT is NAME[])
 
 
 def load_names(path, registers=None):
@@ -248,6 +250,8 @@ def load_names(path, registers=None):
                                          hexadecimal) an array of N in the record, TYPE[] (a record of the
                                          program ROM) one that goes on past the record's end, read
                                          STRUCT(p)->name[i]
+        (for a var, io or field, NAME[] in place of the last STRUCT: from there on lie the values of the elements line
+        NAME, as wide as this one, which the code reaches at an offset it works out: what it reads there is NAME(p + n))
     A second var or field at the same place with another width names the first bytes of the wider one
     (x_fraction, the low half of the 16.16 x).
     A struct name after the type says the value points at one: a u32 its address, a u16 the low half of
@@ -301,8 +305,9 @@ def load_names(path, registers=None):
     'registers' ({name: number}) lets param and local lines name a register by its name (hl, iy) on a
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
-                  set(), {}, set(), set(), {}, {}, {}, {}, {})
+                  set(), {}, set(), set(), {}, {}, {}, {}, {}, {})
     registers = registers or {}
+    runs = []    # (where, key, bits): the places whose link says NAME[], a run of an elements line's values
 
     def register_number(text):
         """The number of the register 'text' names (RN, or a name of 'registers'), or None."""
@@ -482,7 +487,9 @@ def load_names(path, registers=None):
                 raise SystemExit(f"{where}: expected 'field STRUCT OFFSET NAME TYPE [STRUCT]' with TYPE in {VALUE_TYPES}")
             declare(names.fields, (parts[1], int(parts[2], 16)), (parts[1], int(parts[2], 16)), parts[3], parts[4],
                     where)
-            if len(parts) == 6:
+            if len(parts) == 6 and parts[5].endswith("[]"):
+                runs.append((where, (parts[1], int(parts[2], 16)), parts[5][:-2], int(parts[4][1:])))
+            elif len(parts) == 6:
                 names.targets[(parts[1], int(parts[2], 16))] = (parts[5], int(parts[4][1:]))
             continue
         if len(parts) >= 2 and parts[1] == "anchor":
@@ -522,8 +529,18 @@ def load_names(path, registers=None):
             declare(target, address, ("global", address), parts[2], parts[3], where)
         else:
             target[address] = (parts[2], parts[3])
-        if len(parts) == 5:
+        if len(parts) == 5 and parts[4].endswith("[]"):
+            runs.append((where, ("global", address), parts[4][:-2], int(parts[3][1:])))
+        elif len(parts) == 5:
             names.targets[("global", address)] = (parts[4], int(parts[3][1:]))
+    for where, key, elements, bits in runs:
+        # (NAME[]: no link, but the first of a run of the values the elements line NAME describes, which the code reaches at
+        # an offset it works out; what one of them leads to, that line says)
+        if elements not in names.arrays or int(names.arrays[elements][1:]) != bits:
+            raise SystemExit(f"{where}: '{elements}[]' is no run of an elements line's values as wide as this one")
+        names.runs[key] = elements
+        if (elements, 0) in names.targets:
+            names.targets[key] = names.targets[(elements, 0)]
     def structure(pointed):
         """True for STRUCT or STRUCT.FAMILY, STRUCT+OFFSET or STRUCT@BASE (a byte offset from BASE to one)."""
         pointed = pointed.partition("@")[0].partition("+")[0]

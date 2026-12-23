@@ -8,7 +8,8 @@ Author:      Sebastian Toyos
 
 Usage: python tools/coverage.py [rom folder or .zip] [--trace executed.txt ...] [--reads FOLDER ...]
        (default ROM: rom/)
-Writes build/listing/coverage.txt.
+Writes build/listing/coverage.txt (the profile's LISTING folder, for a game of several programs, whose SYMBOLS and
+READS_FILE say where each one's names are and what the reference calls its reads).
 
 Runs the same analysis as tools/disassemble.py (the profile's ANALYSIS, the V60's by default) and gives
 every byte of the program image one class:
@@ -25,6 +26,8 @@ every byte of the program image one class:
                    read that no table describes: every one of them is a format or a table still to find
   referenced data  from a place the code reads or takes the address of, a data symbol, or the first
                    byte of a run the reference read, up to the next known thing
+  unused           (when the profile's data walk names some of its kinds so: "unused", "unused code") bytes the walk
+                   knows and nothing reads or runs; with --reads, the ones the reference did read are listed
   fill             what the analysis says only fills the program (the 68000's zeros between its vectors
                    and its code); runs of at least 16 bytes of 0xFF, the erased state of an EPROM, and the
                    0xFF that end an area even after referenced data (a table read on into them keeps the
@@ -59,7 +62,12 @@ READ = "read data"
 DATA = "referenced data"
 FILL = "fill"
 UNKNOWN = "unknown"
-CLASSES = (CODE, DESCRIBED, READ, DATA, FILL, UNKNOWN)
+UNUSED = "unused"
+CLASSES = (CODE, DESCRIBED, READ, DATA, UNUSED, FILL, UNKNOWN)
+SYMBOLS = getattr(game_profile, "SYMBOLS", ROOT / "symbols.txt")
+LISTING = getattr(game_profile, "LISTING", ROOT / "build" / "listing")
+READS_FILE = getattr(game_profile, "READS_FILE", "rom_reads.txt")
+SUMMING_READERS = getattr(game_profile, "SUMMING_READERS", ())      # ... of a part of an area: a chip's worth
 
 FILL_BYTE = 0xFF
 FILL_MINIMUM = 16
@@ -95,7 +103,7 @@ def load_reads(folders):
     rom_reads.txt under the folders; and the instructions left out because they read a whole area, {pc: bytes}"""
     by_reader = defaultdict(set)
     for folder in folders:
-        for path in sorted(Path(folder).rglob("rom_reads.txt")):
+        for path in sorted(Path(folder).rglob(READS_FILE)):
             for line in path.read_text(encoding="ascii").splitlines():
                 if not line.strip() or line.startswith("#"):
                     continue
@@ -105,7 +113,8 @@ def load_reads(folders):
     reads = defaultdict(list)
     summing = {}
     for pc, read in sorted(by_reader.items()):
-        if any(all(address in read for address in range(start, end)) for start, end in game_profile.rom.PROGRAM_AREAS):
+        if pc in SUMMING_READERS or any(all(address in read for address in range(start, end))
+                                        for start, end in game_profile.rom.PROGRAM_AREAS):
             summing[pc] = len(read)
             continue
         for address in read:
@@ -144,7 +153,7 @@ def data_references(analysis, reads=None):
     return references
 
 
-def classify(analysis, references, reads=None):
+def classify(analysis, references, reads=None, unused=()):
     """One class per byte of the program image: {address: class}, areas in PROGRAM_AREAS only"""
     image = analysis.image
     reads = reads or {}
@@ -152,6 +161,7 @@ def classify(analysis, references, reads=None):
     for first, stop in analysis.described:
         described.update(range(first, stop))
     fill = {address for first, stop in getattr(analysis, "fill", ()) for address in range(first, stop)}
+    unused = {address for first, stop in unused for address in range(first, stop)}
     classes = {}
     for start, end in game_profile.rom.PROGRAM_AREAS:
         current = UNKNOWN
@@ -164,6 +174,9 @@ def classify(analysis, references, reads=None):
                 current = UNKNOWN
             elif address in fill:
                 classes[address] = FILL
+                current = UNKNOWN
+            elif address in unused:
+                classes[address] = UNUSED
                 current = UNKNOWN
             else:
                 # referenced data runs from its reference to the next known thing
@@ -336,7 +349,8 @@ def address_runs(addresses):
 def write_coverage(analysis, references, classes, path, reads=None, summing=None):
     image = analysis.image
     # (the read data only when the reference's reads were given)
-    shown = CLASSES if reads is not None else tuple(name for name in CLASSES if name != READ)
+    shown = tuple(name for name in CLASSES if (name != READ or reads is not None)
+                  and (name != UNUSED or UNUSED in classes.values()))
     lines = ["Program ROM coverage", "====================", ""]
     header = f"{'area':<14}" + "".join(f"{name:>16}" for name in shown) + f"{'total':>10}"
     lines.append(header)
@@ -378,6 +392,10 @@ def write_coverage(analysis, references, classes, path, reads=None, summing=None
         lines.append(f"  code read as data: {len(code_reads)} bytes"
                      + "".join(f", {address:06X} by " + " ".join(f"{pc:06X}" for pc in sorted(set(reads[address])))
                                for address in code_reads[:20]))
+        if UNUSED in shown:
+            wrong = sorted(address for address in reads if classes[address] in (UNUSED, FILL))
+            lines.append(f"  read, and the walk says unused or fill: {len(wrong)} bytes"
+                         + "".join(f", {first:06X}-{last:06X} by {reads[first][0]:06X}" for first, last in address_runs(wrong)[:40]))
         by_reader = reader_reads(reads, classes)
         for name, (read, missing) in by_reader.items():
             lines.append(f"  read by the {name}: {len(read)} bytes, {len(missing)} no table describes")
@@ -440,19 +458,22 @@ def main():
 
     image = game_profile.rom.build_program(game_profile.rom.load_set(source))
     executed, _ = disassemble.load_trace(trace_paths)
-    analysis = disassemble.Analysis(image, disassemble.load_symbols(ROOT / "symbols.txt"), executed)
+    analysis = disassemble.Analysis(image, disassemble.load_symbols(SYMBOLS), executed)
     analysis.run()
     # the data the game's engines read, walked from where the code hands it over (the profile's DATA_WALK:
     # a module of the game's tools whose spans(analysis) gives {first: (stop, kind)}) is described data
-    walked = {}
+    walked, unused = {}, []
     if getattr(game_profile, "DATA_WALK", None):
         walked = importlib.import_module(game_profile.DATA_WALK).spans(analysis)
-        analysis.described.extend((first, stop) for first, (stop, _) in walked.items())
+        unused = [(first, stop) for first, (stop, kind) in walked.items() if kind.startswith(UNUSED)]
+        blank = [(first, stop) for first, (stop, kind) in walked.items() if kind == FILL]
+        analysis.fill = [*getattr(analysis, "fill", ()), *blank]
+        analysis.described.extend((first, stop) for first, (stop, _) in walked.items() if (first, stop) not in unused + blank)
     reads, summing = load_reads(read_folders) if read_folders else (None, None)
     references = data_references(analysis, reads)
-    classes = classify(analysis, references, reads)
+    classes = classify(analysis, references, reads, unused)
 
-    out_dir = ROOT / "build" / "listing"
+    out_dir = LISTING
     out_dir.mkdir(parents=True, exist_ok=True)
     lines = write_coverage(analysis, references, classes, out_dir / "coverage.txt", reads, summing)
     if walked:

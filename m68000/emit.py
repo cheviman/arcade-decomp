@@ -213,6 +213,14 @@ def use_memory_map(names):
                 elements = kinds.get((kind, target[0]))
                 if elements is not None:
                     pointers.LISTS[address] = address + count * (int(kind[1:]) // 8), elements
+    # (the runs symbols.txt names itself, NAME[]: a variable's or a board's place's for its COUNT, and a field's)
+    pointers.RUN_FIELDS = {}
+    for (start, offset), elements in names.runs.items():
+        if start == "global":
+            width = int(names.arrays[elements][1:]) // 8
+            pointers.LISTS[offset] = offset + names.counts.get(offset, 1) * width, elements
+        else:
+            pointers.RUN_FIELDS[start, offset] = elements
     pointers.RECORD_TABLES = dict(names.record_tables)
     pointers.RECORD_COUNTS = {address: names.counts[address] for address in names.record_tables
                               if address in getattr(names, "counts", {})}

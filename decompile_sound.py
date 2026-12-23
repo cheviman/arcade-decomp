@@ -434,8 +434,10 @@ def write_c(program, out_dir, variables_path=None):
             hints.setdefault(entries_by_name[function], {})[register] = pointers.link_kind(struct)
     site_hints = {}
     for (function, spot, value), struct in known.local_structs.items():
+        if value.startswith("t") and spot != "entry":
+            site_hints[(spot, value)] = pointers.link_kind(struct)    # (a value on the way)
         if not value.startswith("r"):
-            continue    # (a temporary or a stack slot: the structure is for registers only)
+            continue    # (a stack slot: the structure is for registers and the values worked out on the way)
         register = int(value[1:])
         if spot == "entry" and function in entries_by_name:
             hints.setdefault(entries_by_name[function], {})[register] = pointers.link_kind(struct)

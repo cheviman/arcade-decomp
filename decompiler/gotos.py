@@ -29,6 +29,8 @@ Then what nothing needs goes: a setting nothing reads before the next one (the c
 never comes back to), a variable that is true wherever it is read, and "if (x) found = true; else { ...;
 found = y; }" reads "found = x; if (!found) { ...; found = y; }".
 """
+import threading
+
 from v60 import ir
 
 from .structure import Break, Continue, End, Goto, If, Label, Loop, Mark, Switch, contains_break, negate
@@ -42,15 +44,16 @@ class GotoError(Exception):
     pass
 
 
-fresh_names = set()    # the names the loops new_loop makes have used in the tree being done
+in_hand = threading.local()    # .names: the names the loops new_loop makes have used in the tree being done (each thread's
+                               # own: functions are written several at a time)
 
 
 def fresh(name):
     """'name', or name_2, name_3... the first the tree has not used yet."""
     found, number = name, 2
-    while found in fresh_names:
+    while found in in_hand.names:
         found, number = f"{name}_{number}", number + 1
-    fresh_names.add(found)
+    in_hand.names.add(found)
     return found
 
 
@@ -140,7 +143,7 @@ def reads(node, name):
 def eliminate(tree, control_name):
     """'tree' without gotos; control_name(label) is the name of the control variable for jumps to it."""
     normalize(tree)
-    fresh_names.clear()
+    in_hand.names = set()
     names = {}
     for node in walk(tree):
         if is_goto(node) and node.then[0].label not in names:

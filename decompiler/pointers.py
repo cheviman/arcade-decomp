@@ -68,6 +68,7 @@ This only decides how accesses are written, never what they do: the C reads and 
 The structures, places and rules above are the V60 program's. Another program sets its own in the module's
 names below (tools/decompile_sound.py: the Z80's sound channels in its shared RAM, 16-bit pointers).
 """
+import re
 import sys
 
 from v60 import ir
@@ -118,6 +119,8 @@ SHORT_LINKS = False            # a halfword that holds a structure's address, si
 LISTS = {}                     # {address: (its end, the elements)} of the work RAM's arrays of pointers (symbols.txt: a var
                                # NAME[COUNT] of a TYPE and STRUCT an "elements" line has): a pointer that walks one, or that
                                # is one place of it on one path and another on the other, is at one of its elements
+RUN_FIELDS = {}                # {(struct, offset): the elements} of the fields a run of values starts at (symbols.txt: a field
+                               # whose STRUCT is NAME[]), which the code reaches at an offset it works out
 ROM_DATA = (0x1000, 0x200000)  # where the program ROM's data can be (the vectors and first code are below)
 ARRAYS = {}                    # struct -> (first, count): structures one after another, so that a pointer
                                # moved by the size of one points at the next (PLAYERS has its own rules)
@@ -531,6 +534,29 @@ def walks_variable_block(node, state):
     return isinstance(node, ir.Op) and any(walks_variable_block(arg, state) for arg in node.args)
 
 
+def run_kind(node, state, zeros):
+    """The kind of a place in a run of values that starts at a field of a structure (RUN_FIELDS): a pointer to the
+    structure plus the field's place plus how far into the run, which the code works out; or None"""
+    terms, constant = [], 0
+    pending = [node]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, ir.Const):
+            constant += part.value
+        elif isinstance(part, ir.Op) and part.name == "add" and part.bits == POINTER_BITS:
+            pending += part.args
+        else:
+            terms.append(part)
+    if not 2 <= len(terms) <= 3:
+        return None
+    for term in terms:
+        kind = kind_of(term, state, zeros)
+        if kind is not None and kind[0] in STRUCTS and (kind[0], signed(kind[1] + constant)) in RUN_FIELDS \
+                and all(offset_sized(other, state) for other in terms if other is not term):
+            return RUN_FIELDS[kind[0], signed(kind[1] + constant)], 0
+    return None
+
+
 def list_kind(*kinds):
     """The kind of a pointer into one of LISTS that 'kinds' are all places of, by address or as elements; or None"""
     found = set()
@@ -655,6 +681,15 @@ def short_link(node, state):
     if isinstance(node, ir.Op) and node.name == "trunc" and node.bits == 16 and isinstance(node.args[0], ir.Reg):
         kind = state.get(node.args[0].index)
         return kind if kind is not None and kind[0] in STRUCTS and kind[0] not in ELEMENTS else None
+    if isinstance(node, ir.Op) and node.name == "add" and node.bits == 16:
+        # (added up as halfwords before it is extended: a link plus a field's place, or plus how far into a list of values)
+        for link, offset in (node.args, node.args[::-1]):
+            start = short_link(link, state)
+            if start is not None and start[0] in ELEMENTS and start[1] == 0:
+                return start
+            if start is not None and isinstance(offset, ir.Const) and start[0] in STRUCTS \
+                    and 0 <= start[1] + offset.value < STRUCTS[start[0]]:
+                return (start[0], start[1] + offset.value) + tuple(start[2:])
     return None
 
 
@@ -716,6 +751,10 @@ def kind_of(node, state, zeros):
                 size = STRUCTS[start[0]]
                 if size & (size - 1) == 0 and low_zeros(offset, zeros) >= size.bit_length() - 1:
                     return start
+    if RUN_FIELDS and name == "add" and node.bits == POINTER_BITS:
+        found = run_kind(node, state, zeros)
+        if found is not None:
+            return found
     if LISTS and name == "add" and not any(isinstance(arg, ir.Const) for arg in args[1:]):
         # (a list's start plus how far into it: one of its elements)
         place = list_kind(kind_of(args[0], state, zeros) or UNKNOWN)
@@ -960,6 +999,10 @@ def access(address, state, zeros=None):
         found = instance_of(address.value & ADDRESS_MASK)
         return (found[1], found[2], ir.Const(found[0], POINTER_BITS), 0, INSTANCE_FAMILIES.get(found[0])) \
             if found is not None else None
+    if RUN_FIELDS and isinstance(address, ir.Op) and address.name == "add":
+        found = run_kind(address, state, {})
+        if found is not None:
+            return found[0], 0, address, 0, None
     base, displacement = address, 0
     if isinstance(address, ir.Op) and address.name in ("add", "sub") and isinstance(address.args[1], ir.Const):
         base = address.args[0]
@@ -970,7 +1013,8 @@ def access(address, state, zeros=None):
         kind = state.get(base.index)
     elif isinstance(base, ir.Temp):
         kind = state.get(("temp", base.name))
-    elif isinstance(base, ir.Op) and (base.name == "or" or base.name == "add" and isinstance(base.args[0], ir.Const)):
+    elif isinstance(base, ir.Op) and (base.name == "or" or SHORT_LINKS and base.name == "sext"
+                                      or base.name == "add" and isinstance(base.args[0], ir.Const)):
         kind = kind_of(base, state, {})
     elif isinstance(base, ir.Load):
         kind = kind_of(base, state, {})    # a pointer read where it is used (22[4[R20]])
@@ -1538,6 +1582,10 @@ class Program:
     def step(self, statement, state, zeros, record):
         if isinstance(statement, ir.SetTemp):
             kind = kind_of(statement.value, state, zeros)
+            # (what symbols.txt says a value worked out on the way points at: a local line's tN with a structure)
+            spot = re.fullmatch(r"(t)([0-9A-F]+)_(\d+)(?:_\w+)?", statement.temp.name) if self.site_hints else None
+            if spot is not None:
+                kind = self.site_hints.get((int(spot.group(2), 16), spot.group(1) + spot.group(3)), kind)
             if ENTRY_BY_USE:
                 was = self.by_use_records and kind is not None and kind[0] in ROM_STRUCTS and self.tainted(statement.value, state)     # (before its own taint goes: t = t + 4)
                 state.pop(("taint", ("temp", statement.temp.name)), None)
@@ -1578,6 +1626,8 @@ class Program:
         elif isinstance(statement, ir.SetStack):
             # a pointer kept on the function's own stack keeps its kind there (car_select_run's setup_bits)
             kind = kind_of(statement.value, state, zeros) if statement.bits == POINTER_BITS else None
+            if statement.bits == POINTER_BITS:
+                kind = self.site_hints.get((getattr(statement, "origin", None), ("stack", statement.offset)), kind)
             if ENTRY_BY_USE:
                 was = self.by_use_records and kind is not None and kind[0] in ROM_STRUCTS and self.tainted(statement.value, state)     # (before its own taint goes)
                 state.pop(("taint", ("stack", statement.offset)), None)

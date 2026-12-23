@@ -56,7 +56,10 @@ from decompiler import cpu  # noqa: E402  (the Z80's register names, for param l
 from z80 import analysis  # noqa: E402
 
 ROOT = game_profile.ROOT
-SYMBOLS = ROOT / "sound_symbols.txt"
+SYMBOLS = getattr(game_profile, "SOUND_SYMBOLS", ROOT / "sound_symbols.txt")
+# what the reference calls the files of what it ran and read of the sound program
+TRACE_FILE = getattr(game_profile, "SOUND_TRACE_FILE", "sound_executed.txt")
+READS_FILE = getattr(game_profile, "SOUND_READS_FILE", "sound_rom_reads.txt")
 USAGE = "Usage: python tools/sound_coverage.py [rom folder or .zip] [--trace FILE|FOLDER ...] [--reads FOLDER ...]"
 
 CODE = "code"
@@ -317,7 +320,7 @@ def load_executed(paths):
     executed = set()
     for path in paths:
         path = Path(path)
-        files = sorted(path.rglob("sound_executed.txt")) if path.is_dir() else [path]
+        files = sorted(path.rglob(TRACE_FILE)) if path.is_dir() else [path]
         for file in files:
             executed.update(int(line, 16) for line in file.read_text(encoding="ascii").splitlines()
                             if line.strip() and not line.startswith("#"))
@@ -328,7 +331,7 @@ def load_reads(folders, end):
     """{pc: bytes it read}, every sound_rom_reads.txt under the folders; the summing readers apart"""
     by_reader = defaultdict(set)
     for folder in folders:
-        for path in sorted(Path(folder).rglob("sound_rom_reads.txt")):
+        for path in sorted(Path(folder).rglob(READS_FILE)):
             for line in path.read_text(encoding="ascii").splitlines():
                 if not line.strip() or line.startswith("#"):
                     continue

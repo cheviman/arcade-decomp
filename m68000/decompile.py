@@ -1069,6 +1069,10 @@ def write_c(program, out_dir, variables_path=None, trace=False):
             hints.setdefault(entries_by_name[function_name], {})[register] = pointers.link_kind(struct)
     site_hints = {}
     for (function_name, spot, value), struct in known.local_structs.items():
+        if getattr(game_profile, "STACK_POINTERS", False) and value.startswith("s") and spot != "entry":
+            # (STACK_POINTERS, off by default: a pointer the function keeps on its stack takes its type from its line,
+            # sN, the slot N bytes below where the stack was)
+            site_hints[(spot, ("stack", -int(value[1:], 16)))] = hinted_kind(struct)
         if not value.startswith("r"):
             continue
         if spot == "entry" and function_name in entries_by_name:
