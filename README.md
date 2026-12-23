@@ -16,6 +16,8 @@ Each game keeps this repository in its `tools/core/` (a git submodule: the game'
 commit of the core it uses, not the core), and its own `tools/game_profile.py` tells the core about it.
 Nothing here is a game's: no ROM, no names, no data.
 
+The order a game follows, what each step has to show and when it is finished: [ROADMAP.md](ROADMAP.md).
+
 ## What is here
 
 - `v60/`: the NEC V60 and V70's decoder, disassembler and lift into the decompiler's IR (the V70's extra
