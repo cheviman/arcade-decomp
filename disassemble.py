@@ -42,6 +42,7 @@ SYMBOL_KINDS = ("func", "code", "data")
 FORK = -1                       # a record kind (kinds=) that ends its array with a table of arrays
 STACK_POINTER = 31
 MAX_RECORDS = 4096
+SELF = "self"                 # a code field's base: the address of the field itself
 CODE_CHIPS = game_profile.rom.PROGRAM_AREAS[:2]
 
 
@@ -74,12 +75,13 @@ class Symbol(NamedTuple):
 
 
 def parse_code_fields(text, where):
-    """'8,12' or '2:973B4': field offsets, each with the base its 16-bit offset is added to, if any"""
+    """'8,12' or '2:973B4': field offsets, each with the base its 16-bit offset is added to, if any (or "self",
+    for the field's own address: m68000/analysis.py reads it)"""
     fields = []
     for field in text.split(","):
         offset, _, base = field.partition(":")
         try:
-            fields.append((int(offset), int(base, 16) if base else None))
+            fields.append((int(offset), SELF if base == SELF else int(base, 16) if base else None))
         except ValueError:
             raise SystemExit(f"{where}: bad code field '{field}'") from None
     return tuple(fields)

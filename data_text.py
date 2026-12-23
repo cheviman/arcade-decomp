@@ -1,9 +1,9 @@
 r"""
 Name:        data_text.py
 Description: a program's data pieces as text by name, and back byte for byte
-Version:     0.4.0
+Version:     0.5.0
 Created:     27-11-2026
-Modified:    27-11-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 A folder holds layout.txt, a line a piece (NAME PLACE LENGTH FAMILY, PLACE hex, LENGTH decimal), and a FAMILY.txt a
@@ -18,6 +18,11 @@ character and \xNN for any byte (a # or a " in a text is \x23 or \x22). What a f
 SystemExit and a message that says the file, the section and the line. sound_data_text.py is the Z80's format over
 this (little endian, 16-bit refs, 4 hex digits); the 68000's is Format("big", 4, 6, ...) (Sunset Riders'
 tools/data_assets.py, with its colours and characters).
+
+A program whose data says where things are by 16-bit offsets has three more items: rel NAME[+0xN], how far that is
+from the item itself, from BASE NAME[+0xN], how far it is from another piece, and low NAME[+0xN], the address's low
+word. A Format with a code_name (a prefix) takes PREFIXxxxxxx, six hex digits, as the place in the code at that
+address, and names.name gives it for an address no piece holds.
 
 A kind whose lines say what its bytes give rather than the bytes (a packed map's cells) has a packer: read's
 packers, {KIND: pack(data, lines, where)}, the bytes of a section whose [NAME] line's comment is that KIND from the
@@ -39,16 +44,18 @@ VALUE = re.compile(r"(0[xX][0-9A-Fa-f]+|-?\d+)(?:\*(\d+))?")
 # anything else but blanks
 TOKEN = re.compile(r'"(?:[^"\\]|\\x[0-9A-Fa-f]{2})*"|[^\s"]+')
 ESCAPE = re.compile(r"\\x([0-9A-Fa-f]{2})|(.)", re.S)
-# the boards' colour words: the bit each of red, green and blue starts at, 5 bits each, the top bit clear
-COLOURS = {"xBGR_555": (0, 5, 10)}
+# the boards' colour words: the bits of red, green and blue, 5 each from the lowest, the top bit clear
+COLOURS = {"xBGR_555": (range(0, 5), range(5, 10), range(10, 15)),
+           "xBGRBBBBGGGGRRRR": ((12, 0, 1, 2, 3), (13, 4, 5, 6, 7), (14, 8, 9, 10, 11))}
 
 
 class Names:
     """The pieces' names ({start: (stop, name)}) and the functions' ({address: name}), both ways"""
 
-    def __init__(self, pieces, functions):
+    def __init__(self, pieces, functions, code_name=None):
         self.pieces = pieces
         self.functions = functions
+        self.code_name = code_name      # the prefix of a place in the code no name is given for
         self.starts = sorted(pieces)
         self.addresses = {name: start for start, (_, name) in pieces.items()}
         self.addresses.update({name: address for address, name in functions.items()})
@@ -63,7 +70,7 @@ class Names:
             stop, name = self.pieces[start]
             if start <= value < stop:
                 return name if value == start else f"{name}+0x{value - start:X}"
-        return None
+        return f"{self.code_name}{value:06x}" if self.code_name else None
 
     def start(self, value):
         """The name of the piece that starts at the address, or None"""
@@ -74,6 +81,9 @@ class Names:
     def value(self, text, where):
         """The address NAME or NAME+0xN names"""
         base, _, offset = text.partition("+")
+        if self.code_name and base not in self.addresses and not offset \
+                and re.fullmatch(re.escape(self.code_name) + "[0-9a-f]{6}", base):
+            return int(base[-6:], 16)
         if base not in self.addresses:
             raise SystemExit(f"{where}: no piece or function named {base}")
         if offset:
@@ -87,7 +97,8 @@ class Names:
 class Format:
     """The format: order "little" or "big", ref_bytes 2 or 4, place_digits, program, module"""
 
-    def __init__(self, order, ref_bytes, place_digits, program, module, colour=None, characters=None):
+    def __init__(self, order, ref_bytes, place_digits, program, module, colour=None, characters=None,
+                 code_name=None):
         if order not in ("little", "big"):
             raise SystemExit(f"Format: no order {order}")
         if ref_bytes not in (2, 4):
@@ -97,6 +108,7 @@ class Format:
         self.place_digits = place_digits
         self.program = program
         self.module = module
+        self.code_name = code_name
         if colour is not None and colour not in COLOURS:
             raise SystemExit(f"Format: no colour {colour}")
         self.colour = colour            # the colour words' format (COLOURS), for rgb values
@@ -180,17 +192,17 @@ class Format:
         if self.colour is None or word >> 15:
             return None
         value = 0
-        for shift in COLOURS[self.colour]:
-            five = word >> shift & 0x1F
+        for bits in COLOURS[self.colour]:
+            five = sum((word >> bit & 1) << place for place, bit in enumerate(bits))
             value = value << 8 | five << 3 | five >> 2
         return f"0x{value:06X}"
 
     def colour_word(self, value):
         """An rgb value's colour word: each 8-bit part to the nearest of 5 bits"""
         word = 0
-        for number, shift in enumerate(COLOURS[self.colour]):
-            eight = value >> 8 * (2 - number) & 0xFF
-            word |= (eight * 31 + 127) // 255 << shift
+        for number, bits in enumerate(COLOURS[self.colour]):
+            five = ((value >> 8 * (2 - number) & 0xFF) * 31 + 127) // 255
+            word |= sum((five >> place & 1) << bit for place, bit in enumerate(bits))
         return word
 
     def colour_lines(self, data, each=8):
@@ -255,15 +267,15 @@ class Format:
             lines += self.byte_lines(data[pos:])
         return lines
 
-    def read_lines(self, lines, names, where):
-        """The bytes the lines give, in order"""
+    def read_lines(self, lines, names, where, place=0):
+        """The bytes the lines give, in order; 'place' is where they go (for rel)"""
         out = bytearray()
         for number, line in enumerate(lines, 1):
             here = f"{where}, line {number}"
             tokens = TOKEN.findall(line.split("#", 1)[0])
             if not tokens:
                 continue
-            if not (tokens[0] in TYPES or tokens[0] in ("ref", "rgb", "text") or tokens[0].startswith('"')
+            if not (tokens[0] in TYPES or tokens[0] in ("ref", "rel", "from", "low", "rgb", "text") or tokens[0].startswith('"')
                     or VALUE.fullmatch(tokens[0])):
                 tokens = tokens[1:]
             kind = None
@@ -289,6 +301,15 @@ class Format:
                     if at >= len(tokens):
                         raise SystemExit(f"{here}: ref with no name")
                     out += names.value(tokens[at], here).to_bytes(self.ref_bytes, self.order)
+                elif token in ("rel", "from", "low"):
+                    needed = 2 if token == "from" else 1
+                    if at + needed >= len(tokens):
+                        raise SystemExit(f"{here}: {token} with no name")
+                    base = {"rel": place + len(out), "low": 0}.get(token)
+                    if base is None:
+                        base = names.value(tokens[at + 1], here)
+                    at += needed
+                    out += (names.value(tokens[at], here) - base & 0xFFFF).to_bytes(2, self.order)
                 elif found:
                     if kind is None:
                         raise SystemExit(f"{here}: value {token} with no type")
@@ -369,7 +390,8 @@ class Format:
         the pieces of the families 'elsewhere' left out)"""
         out = Path(out)
         layout = self.layout(out)
-        names = Names({place: (place + length, name) for name, (place, length, _) in layout.items()}, functions)
+        names = Names({place: (place + length, name) for name, (place, length, _) in layout.items()}, functions,
+                      self.code_name)
         families = {}
         for name, (_, _, family) in layout.items():
             if family not in elsewhere:
@@ -405,7 +427,7 @@ class Format:
             if family in elsewhere:
                 continue
             where = f"{family}.txt [{name}]"
-            data = self.read_lines(sections[family][name], names, where)
+            data = self.read_lines(sections[family][name], names, where, place)
             pack = (packers or {}).get(kinds[family, name])
             if pack is not None:
                 data = pack(data, sections[family][name], where)

@@ -333,7 +333,9 @@ struct memory_access
 	};
 };
 
-// an address map: the host decodes the Z80's itself
+// an address map: the host decodes the Z80's itself (a board whose chips give their own map defines
+// K_ADDRESS_MAP_GIVEN and an address_map of its own)
+#ifndef K_ADDRESS_MAP_GIVEN
 class address_map
 {
 public:
@@ -349,6 +351,9 @@ public:
 private:
 	entry m_entry;
 };
+#else
+class address_map;
+#endif
 
 // ---- devices ----
 

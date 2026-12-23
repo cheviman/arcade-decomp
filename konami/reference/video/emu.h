@@ -186,6 +186,11 @@ public:
 	device_delegate(R2 (C::*method)(A2...), C *object)
 		: m_function([object, method](Args... args) -> R { return R((object->*method)(args...)); }) {}
 
+	// (a member of the owner itself: its tag is DEVICE_SELF)
+	template <typename C, typename R2, typename... A2>
+	device_delegate(C &object, const char *tag, R2 (C::*method)(A2...), const char *name)
+		: device_delegate(object, method, name) { (void)tag; }
+
 	void set(std::function<R (Args...)> function) { m_function = std::move(function); }
 	template <typename C, typename R2, typename... A2>
 	void set(C &object, R2 (C::*method)(A2...), const char *name) { *this = device_delegate(object, method, name); }
@@ -275,7 +280,13 @@ private:
 template <typename T> using required_device = device_finder<T>;
 template <typename T> using optional_device = device_finder<T>;
 
-class memory_share {};
+// (no device of the Konami boards is given one: the hosts hand them their memories)
+class memory_share
+{
+public:
+	void *ptr() const { return nullptr; }
+	size_t bytes() const { return 0; }
+};
 
 // The memory a tilemap device decodes from (tilemap_device, which no Konami chip uses)
 class memory_array
@@ -523,7 +534,8 @@ public:
 	void set_visible_area(int left, int right, int top, int bottom) { m_visible_area.set(left, right, top, bottom); }
 	void register_vblank_callback(vblank_state_delegate callback) { m_vblank_callbacks.push_back(std::move(callback)); }
 	bool started() const { return true; }
-	int vpos() const { return 0; }
+	int vpos() const { return m_vpos; }
+	void update_partial(int scanline) { if (m_partial_update) m_partial_update(scanline); }
 	attotime time_until_pos(int vpos, int hpos = 0) const { (void)vpos; (void)hpos; return attotime::zero; }
 	// the raw screen's size (the host's priority bitmap's) and its bitmaps' format: indexed, 16 bits
 	int width() const { return m_priority.width(); }
@@ -532,6 +544,8 @@ public:
 
 	// host API
 	void vblank(bool state) { for (auto &callback : m_vblank_callbacks) callback(*this, state); }
+	int m_vpos = 0;                                 // the line the beam is on
+	std::function<void (int)> m_partial_update;     // draws what is left up to a line (a change in mid-frame)
 
 private:
 	bitmap_ind8 m_priority;

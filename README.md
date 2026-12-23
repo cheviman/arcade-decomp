@@ -24,11 +24,17 @@ Nothing here is a game's: no ROM, no names, no data.
   analysis takes from the profile what differs from System 32's sound board (`SOUND_ENTRIES`,
   `SOUND_CODE_END`), and with `SOUND_FOLLOW_VALUES` follows what the registers hold (`z80/values.py`, no
   traces) into the jumps through them: jump tables, and the handlers a driver keeps in its channels' records.
+  `z80/translate.py` is its translation scaffold: the program an instruction at a time, each with its cycles, which goes
+  back to the board when an interrupt or a timer is due.
 - `m68000/`: the Motorola 68000's decoder and disassembler, ported from MAME's (Musashi's) and checked
   against it at every even offset of a program and of an image of every opcode
   (`konami/reference/compare_m68k_with_mame.py`), with each instruction's operands and control flow; and
   its static analysis (`m68000/analysis.py`): the program's code from its vectors and `symbols.txt`, without
-  traces, following what the address registers can hold into the tables of handlers it jumps through. A
+  traces, following what the address registers can hold into the tables of handlers it jumps through. Four
+  settings of the profile, off by default (its header says what each does), follow what Sega's programs add:
+  `JUMP_SLOTS` (jumps into slots of code, empty slots included), `HANDLER_VARIABLES`, `RAM_AT_TOP` and
+  `CODE_IN_DATA` (the routines a game's own data names); and a table's field can be `code=A:self`, an offset from
+  the field itself. A
   game uses it with `ANALYSIS = "m68000.analysis"` and `DISASSEMBLER = "m68000.disassembler"` in its
   profile, which `check_scenarios.py` reads (the V70's `disassemble` and `v60.disassembler` by default).
   `m68000/lift.py` lifts every 68000 instruction into the IR with what MAME's core does, its bus cycles in
@@ -37,7 +43,10 @@ Nothing here is a game's: no ROM, no names, no data.
   instructions or every valid opcode (`--all-opcodes`), and the C the translator writes of them too (`--c`).
   `m68000/emit_c.py` writes the IR as C, and `m68000/translate.py` is the 68000's translation scaffold, which
   `recompile.py` runs for a game whose profile says `TRANSLATOR = "m68000.translate"` (with `FRAME_WAIT`, the
-  instruction where the game's main loop idles, and `OTHER_FRAME_WAITS`, where else it waits for a frame). The 68000's decompiler is `m68000/decompile.py`, which
+  instruction where the game's main loop idles, and `OTHER_FRAME_WAITS`, where else it waits for a frame). With `TIMED`, for a board whose 68000s work on the same
+  memory at once, each instruction takes its cycles (`m68000/cycles.py`, checked against what the reference measures) and
+  the runtime runs the CPUs in turns; `SYMBOLS`, `GENERATED`, `FUNCTION_PREFIX` and `GENERATED_PREAMBLE` keep several
+  programs apart. The 68000's decompiler is `m68000/decompile.py`, which
   `decompile.py` runs for a game whose profile says `DECOMPILER = "m68000.decompile"`: `m68000/function.py`
   splits the program into functions and lifts them into the decompiler's blocks (calls and returns as C has
   them, the jumps through registers as switches of the code they reach, the boot's routines that keep their
@@ -176,6 +185,11 @@ Nothing here is a game's: no ROM, no names, no data.
   game's CMake includes it, after its board runtime (`s32runtime`) and with its data library
   (`S32_GAME_DATA`). MAME's and ymfm's sources are in `mame/` and `ymfm/`. Today they are Multi 32's
   (OutRunners': two screens, the MultiPCM).
+- `yboard/reference/`: the reference of a game on Sega's Y-Board (Galaxy Force 2): `yref` runs its three 68000s and
+  its Z80 on MAME's cores with MAME's sprites, rotation, YM2151 and 315-5218, and writes the hashes, traces and dumps
+  its header lists. A turn of a CPU ends between two instructions; `--mame-cycles` gives some instructions the times of
+  the core MAME's driver uses, to compare with MAME. It takes the 68000, ymfm and the stand-ins from `konami/reference/` and the Z80 from
+  `system32/reference/`.
 - `konami/reference/`: the reference of a game on Konami's 68000 boards: `kref` runs the original program
   on MAME's 68000 core against the game's board model (its runtime's `tmnt/machine.h`), with frame timing
   by default as `s32ref` (the board's next frame where the game's main loop idles, its runtime's
@@ -256,6 +270,6 @@ and a commit of `tools/core`. A clone of a game takes its core with `git clone -
 ## Legal
 
 BSD 3-Clause License (see `LICENSE`). `system32/reference/mame/`, `system32/reference/ymfm/`,
-`konami/reference/mame/` and `konami/reference/ymfm/` are MAME's and ymfm's code, BSD 3-Clause too, under
+`konami/reference/mame/`, `konami/reference/ymfm/` and `yboard/reference/mame/` are MAME's and ymfm's code, BSD 3-Clause too, under
 their copyright holders' terms (`mame/LICENSE`, `ymfm/LICENSE`): they go into the reference tools only, never
 into a game.

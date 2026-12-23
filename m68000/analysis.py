@@ -3,9 +3,9 @@
 """
 Name:        analysis.py
 Description: recursive-descent disassembly of a 68000 program without traces, into a listing and a report
-Version:     0.1.0
+Version:     0.2.0
 Created:     29-10-2026
-Modified:    13-11-2026
+Modified:    22-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/disassemble.py [rom folder or .zip] [--trace executed.txt ...]   (the game's shim; default
@@ -48,6 +48,22 @@ index from a word ("move.w SOURCE, Dn", scaled by "add.w Dn, Dn" or "lsl.w #k, D
 ("cmpi.w #N, SOURCE; blt; clr.w SOURCE": N entries) or a register a loop counts from 0 to N ("cmpi.w #N, Dk;
 blt" back around the read). Sonic Spinball's colour cycles and two pointer tables its collision code walks came
 out this way; TMNT and The Simpsons have none (their coverage the same before and after).
+
+With the profile's JUMP_SLOTS, a jump or call into slots of code, "jmp (2,PC,Dn.w)", goes to each slot: one after
+another from the place the index is added to, all as long as the first (2 bytes: a short bra; 4: "jmp (d16,PC)", a
+word bra, an rts and its nop, or two nops between others), up to the first that is none of these. The place after the
+last slot is one more when it decodes (an index past the slots runs into it: Galaxy Force 2's 001EEE), and the report
+lists those. The address a "pea (d16,PC)" pushes before such a jump is where the slot's rts goes back to: code, when
+it decodes. Where the first slot is none of these (the slots hold the code itself), the "andi.w #MASK, Dn" right
+before the jump says where they are: a slot for each value the mask lets through (Galaxy Force 2's sub X, 00AF70).
+
+With the profile's RAM_AT_TOP, a pointer moved on past FFFFFF is dropped, not taken as a place in the program.
+
+The profile's CODE_IN_DATA, a function of the program's image, gives the routines that data only the game knows how to
+read names (the enemies a level's list places).
+
+With the profile's HANDLER_VARIABLES, a jump or call through a variable, movea.l VARIABLE, Am then jsr (Am), makes the
+addresses the code stores in it (move.l #code, VARIABLE) code, as a handler slot does with a structure's field.
 """
 import sys
 from bisect import bisect_left, bisect_right
@@ -90,6 +106,16 @@ ENDS_BEFORE_UNUSED = getattr(game_profile, "TABLE_ENDS_BEFORE_UNUSED", False)
 # the longs a table of handlers holds for a state with no handler: zero, and the profile's TABLE_UNUSED_ENTRIES
 # (TMNT's Rocksteady bullet, 04BFBE: FFFFFFFF for its state 3, and its state 4 after it)
 UNUSED_ENTRIES = frozenset(getattr(game_profile, "TABLE_UNUSED_ENTRIES", (0,)))
+# whether a jump into slots of code after it, "jmp (2,PC,Dn.w)", and the address a pea pushes are followed
+JUMP_SLOTS = getattr(game_profile, "JUMP_SLOTS", False)
+# whether an address stored in a variable the code jumps through is code
+HANDLER_VARIABLES = getattr(game_profile, "HANDLER_VARIABLES", False)
+# whether the work RAM is at the top of the memory: a loop over its records that moves a pointer on, whose end the
+# analysis does not know, stops at the top and does not come round to the program at 0
+RAM_AT_TOP = getattr(game_profile, "RAM_AT_TOP", False)
+# the code that lists only the game can read name (a level's enemies): a function of the image that gives its addresses
+CODE_IN_DATA = getattr(game_profile, "CODE_IN_DATA", None)
+RTS, NOP, JMP_PC, BRA_W = 0x4E75, 0x4E71, 0x4EFA, 0x6000
 ADDRESS_REGISTERS = frozenset(f"A{number}" for number in range(8))
 NO_WRITE = {"cmp", "cmpa", "cmpi", "cmpm", "tst", "btst", "chk"}   # an address register last, and not written
 
@@ -115,6 +141,11 @@ def merge(first, second):
         union = merged.get(register, frozenset()) | values
         merged[register] = TOO_MANY if TOO_MANY <= union or len(union) > MAX_VALUES else union
     return merged
+
+
+def past_top(base, offset):
+    """Whether a pointer into the RAM at the top of the memory, moved on, is past its end (RAM_AT_TOP)"""
+    return RAM_AT_TOP and base >= 0xFF0000 and base + offset > 0xFFFFFF
 
 
 def known(values):
@@ -155,6 +186,11 @@ class Analysis:
         self.fill = []              # (first, stop) of the bytes that are only there to fill the program
         self.slots = set()
         self.field_tables = {}      # {(table, offset): entries} of the tables of records symbols.txt describes
+        self.handler_variables = set()  # the variables a jump or call goes through (HANDLER_VARIABLES)
+        self.variable_stores = {}   # {variable: {addresses stored there}}
+        self.slot_tables = {}       # {first slot: (slots, bytes of each)} of the jumps into slots of code
+        self.masked_slots = {}      # {first slot: slots} of the ones that hold the code itself
+        self.after_slots = set()    # places after the last slot that decode as code
         self.undescribed = set()    # (table, offset) of the ones it does not
         self.stores = {}            # handler slot candidates: {offset: {addresses stored there}}
         self.fields_found = {}      # {offset: what this walk saw stored in that field of the object}
@@ -244,6 +280,66 @@ class Analysis:
         self.code_tables[table] = entries
         for value in entries:
             self.enter(value, kind="loc")
+
+    def read_offset_fields(self, table, layout):
+        """The 16-bit code offsets of a described table, from their base or from the field itself (code=A:self)"""
+        for offset, base in layout.code:
+            if base is not None and layout.count is not None:
+                for index in range(layout.count):
+                    field = table + layout.record * index + offset
+                    value = self.mem.r16(field)
+                    value = ((field if base == disassemble.SELF else base) + value - (value >> 15 << 16)) & 0xFFFFFF
+                    if not self.clean(value):
+                        raise SystemExit(f"{table:06X}: the offset at {field:06X} leads to no code ({value:06X})")
+                    self.enter(value, kind="loc")
+
+    def slot_length(self, address):
+        """The bytes of a slot of code, or 0 where there is none"""
+        if not self.plausible(address) or not self.plausible(address + 2):
+            return 0
+        word, after = self.mem.r16(address), self.mem.r16(address + 2)
+        if word & 0xFF00 == BRA_W and word & 0xFF:
+            return 2
+        return 4 if word in (JMP_PC, BRA_W) or (word, after) == (RTS, NOP) else 0
+
+    def read_slots(self, first, state, kind, block):
+        """A jump into slots of code: each one, and what follows the last"""
+        if first in self.slot_tables:
+            count, length = self.slot_tables[first]
+        else:
+            length, count = self.slot_length(first), 0
+            while length:
+                empty = 0       # slots of two nops between others: they run into the next one
+                while length == 4 and self.mem.r32(first + length * (count + empty)) == NOP << 16 | NOP:
+                    empty += 1
+                if self.slot_length(first + length * (count + empty)) != length:
+                    break
+                count += empty + 1
+            if count == 0:
+                self.read_masked_slots(first, state, kind, block)
+                return
+            self.slot_tables[first] = count, length
+            if self.clean(first + length * count):
+                self.after_slots.add(first + length * count)
+        for index in range(count):
+            self.enter(first + length * index, state, kind)
+        if first + length * count in self.after_slots:
+            self.enter(first + length * count, state, kind)
+
+    def read_masked_slots(self, first, state, kind, block):
+        """Slots that hold the code itself, one for each value the index's mask lets through"""
+        index = block[-1].operands[0].index if len(block) > 1 else None
+        mask = block[-2] if index is not None else None
+        if mask is None or mask.mnemonic not in ("and", "andi") or mask.operands[0].mode != "immediate" \
+                or mask.operands[1].mode != "dreg" or mask.operands[1].reg != index:
+            return
+        bits = mask.operands[0].value & 0xFFFF
+        places = [first + value for value in range(bits + 1) if value & ~bits == 0]
+        if len(places) > MAX_TABLE or not all(self.clean(place) for place in places):
+            return
+        self.masked_slots[first] = len(places)
+        for place in places:
+            self.enter(place, state, kind)
 
     def read_field_table(self, table, offset):
         """A code address in a field of a table of records: as long as symbols.txt describes the records"""
@@ -346,7 +442,8 @@ class Analysis:
             return None
         offset = operand.disp if operand.mode in ("disp", "index") else 0
         values = frozenset(((CURSOR if operand.mode == "index" or kind == CURSOR else CONSTANT), (base + offset) & 0xFFFFFF)
-                           for kind, base in known(state.get(operand.reg)) if kind in TABLE_BASES)
+                           for kind, base in known(state.get(operand.reg))
+                           if kind in TABLE_BASES and not past_top(base, offset))
         return values or None
 
     def step(self, instruction, state):
@@ -393,7 +490,8 @@ class Analysis:
             current = known(state.get(target))
             amount = source.value if mnemonic in ("adda", "addq") else -source.value
             if len(current) == 1 and next(iter(current))[0] == CONSTANT:
-                values = frozenset({(CONSTANT, (base + amount) & 0xFFFFFF) for kind, base in current})
+                values = frozenset({(CONSTANT, (base + amount) & 0xFFFFFF) for kind, base in current
+                                    if not past_top(base, amount)}) or None
             else:
                 values = frozenset((CURSOR, base) for kind, base in current if kind in TABLE_BASES) or None
         elif mnemonic in ("adda", "suba") and source.mode == "dreg":
@@ -409,14 +507,20 @@ class Analysis:
     def note_store(self, instruction, state):
         """An address stored in a field of a structure: a handler there, if the field is a handler slot"""
         operands = instruction.operands
-        if instruction.mnemonic != "move" or instruction.size != "l" or len(operands) != 2 or operands[1].mode != "disp":
+        variable = HANDLER_VARIABLES and len(operands) == 2 and operands[1].mode in ("abs_short", "abs_long")
+        if instruction.mnemonic != "move" or instruction.size != "l" or len(operands) != 2 \
+                or operands[1].mode != "disp" and not variable:
             return
         source = operands[0]
         values = {(CONSTANT, source.value & 0xFFFFFF)} if source.mode == "immediate" else \
             known(state.get(source.reg)) if source.mode == "areg" else ()
         for kind, value in values:
-            if kind == CONSTANT and self.plausible(value):
+            if kind == CONSTANT and self.plausible(value) and variable:
+                self.variable_stores.setdefault(operands[1].value & 0xFFFFFF, set()).add(value)
+            elif kind == CONSTANT and self.plausible(value):
                 self.stores.setdefault(operands[1].disp, set()).add(value)
+        if variable:
+            return
         # a field of the object the profile's OBJECT_REGISTER holds (TMNT's A0): what is stored there, for the
         # next walk to read back (objects keep their animations and records at +24, +46...)
         if OBJECT_REGISTER and operands[1].reg == OBJECT_REGISTER and state.get(OBJECT_REGISTER) is None:
@@ -428,6 +532,9 @@ class Analysis:
         """A jump or call through a register: where it can go"""
         operand = instruction.operands[0]
         kind = "func" if instruction.flow == dis.FLOW_CALL else "loc"
+        if JUMP_SLOTS and operand.mode == "pc_index":
+            self.read_slots((operand.base + operand.disp) & 0xFFFFFF, state, kind, block)
+            return
         if operand.mode not in ("indirect", "disp"):
             return
         values = state.get(operand.reg)
@@ -438,6 +545,9 @@ class Analysis:
                         and previous.operands[1].reg == operand.reg:
                     if previous.mnemonic == "movea" and previous.operands[0].mode == "disp":
                         self.slots.add(previous.operands[0].disp)
+                    elif HANDLER_VARIABLES and previous.mnemonic == "movea" \
+                            and previous.operands[0].mode in ("abs_short", "abs_long"):
+                        self.handler_variables.add(previous.operands[0].value & 0xFFFFFF)
                     break
         offset = operand.disp if operand.mode == "disp" else 0
         for held, value in known(values):
@@ -488,6 +598,10 @@ class Analysis:
                 return
             else:
                 self.step(instruction, state)
+                if JUMP_SLOTS and instruction.mnemonic == "pea" and instruction.operands[0].mode == "pc_disp":
+                    back = instruction.operands[0].value & 0xFFFFFF
+                    if self.clean(back):
+                        self.enter(back, kind="loc")
             address += instruction.length
             if address in self.entry_states and address != start:
                 self.enter(address, state)
@@ -575,7 +689,13 @@ class Analysis:
             if symbol.kind in ("func", "code"):
                 self.enter(address, kind="func" if symbol.kind == "func" else "loc")
             elif symbol.kind == "data" and symbol.layout is not None and symbol.layout.code:
-                self.read_code_table(address)
+                if any(base is None for _, base in symbol.layout.code):
+                    self.read_code_table(address)
+                self.read_offset_fields(address, symbol.layout)
+        for address in CODE_IN_DATA(self.image) if CODE_IN_DATA else ():
+            if not self.clean(address):
+                raise SystemExit(f"CODE_IN_DATA: no code at {address:06X}")
+            self.enter(address, kind="func")
         handled = set()
         while True:
             while self.work:
@@ -583,6 +703,8 @@ class Analysis:
             # the addresses stored in the handler slots found so far
             new = [(offset, value) for offset in self.slots for value in self.stores.get(offset, ())
                    if (offset, value) not in handled]
+            new += [((variable,), value) for variable in self.handler_variables
+                    for value in self.variable_stores.get(variable, ()) if ((variable,), value) not in handled]
             if not new:
                 break
             for offset, value in new:
@@ -613,12 +735,12 @@ class Analysis:
             if symbol.kind != "data" or layout is None:
                 continue
             if layout.count is None or layout.lists is not None or layout.pointers is not None or layout.kinds is not None \
-                    or any(base is not None for _, base in layout.code):
-                raise SystemExit(f"{symbol.name}: only record=, count=, 32-bit code= and data= fields are read for the 68000")
+                    or layout.end is not None or layout.prefixed:
+                raise SystemExit(f"{symbol.name}: only record=, count=, code= and data= fields are read for the 68000")
             for index in range(layout.count):
                 record = address + layout.record * index
-                for offset, _ in layout.code:
-                    if self.mem.r32(record + offset):
+                for offset, base in layout.code:
+                    if base is None and self.mem.r32(record + offset):
                         self.data_words[record + offset] = self.mem.r32(record + offset) & 0xFFFFFF
                 for offset in layout.data:
                     value = self.mem.r32(record + offset) & 0xFFFFFF
@@ -825,6 +947,21 @@ def write_report(analysis, path, executed=None):
              + ", ".join(f"{table:06X} {entries} x {stride}" for table, (entries, stride, *_)
                          in sorted(analysis.bounded_tables.items())) + ")",
              f"handler slots: {sorted(analysis.slots)}"]
+    if JUMP_SLOTS:
+        lines.append(f"jumps into slots of code: {len(analysis.slot_tables)} "
+                     f"({sum(count for count, _ in analysis.slot_tables.values())} slots), code after the last slot: "
+                     + " ".join(f"{address:06X}" for address in sorted(analysis.after_slots)))
+        lines.append(f"slots that hold the code itself: {sum(analysis.masked_slots.values())} in "
+                     f"{len(analysis.masked_slots)} jumps")
+    if HANDLER_VARIABLES:
+        lines.append("handler variables: " + " ".join(f"{address:06X} ({len(analysis.variable_stores.get(address, ()))})"
+                                                      for address in sorted(analysis.handler_variables)))
+        lines.append("computed jumps and calls not followed: " + " ".join(
+            f"{address:06X}" for address, instruction in sorted(instructions.items())
+            if instruction.flow in (dis.FLOW_CALL, dis.FLOW_JUMP) and instruction.target is None
+            and not (instruction.operands[0].mode == "pc_index"
+                     and (instruction.operands[0].base + instruction.operands[0].disp) & 0xFFFFFF
+                     in (analysis.slot_tables.keys() | analysis.masked_slots.keys()))))
     for table, offset in sorted(analysis.undescribed):
         lines.append(f"a table of records symbols.txt does not describe: {table:06X}, its code field at +{offset}")
     if executed is not None:
