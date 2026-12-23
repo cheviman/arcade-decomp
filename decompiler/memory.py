@@ -40,6 +40,10 @@ from . import pointers
 WORK_RAM = (0, 0)
 ROM_AREAS = ((0x000000, 0x200000), (0xF00000, 0x1000000))    # the program ROM, the first area holding it whole
 ADDRESS_MASK = 0xFFFFFF
+# the bits above the bus that the program's own addresses of its work RAM have (a 68000's short absolute addresses are
+# sign-extended: FF9800 is 0xFFFF9800 in a register): the names of the work RAM's addresses are defined with them, so that
+# a pointer the code keeps is that name. 0, as the bus sees them, by default
+WORK_RAM_SPELLING = 0
 ADDRESS_DIGITS = 6
 RAM_MACRO, ROM_MACRO = "RAM", "ROM"          # the lvalue and rvalue macros (game/support.h) ...
 RAM_FUNCTION, ROM_FUNCTION = "ram", "rom"    # ... and what gives a pointer into either
@@ -282,6 +286,10 @@ class Memory:
                 self.tables[address].indexed = True
         for address, (name, kind) in names.hardware.items():
             self.hardware[address] = Item(address, name, SIGNED[kind][0])
+            count = getattr(names, "counts", {}).get(address)
+            if count is not None:    # (io NAME[COUNT]: an array of one of the board's plain memories)
+                self.hardware[address].count = count
+                self.hardware[address].indexed = True
 
         widths = {"variables": {}, "tables": {}, "hardware": {}}
         indexed = set()
@@ -433,6 +441,11 @@ class Memory:
                     overlay = self.overlays.get((value, bits)) if ram else None
                     if item is not None and item.bits != bits and overlay is not None:
                         return text, overlay.signed, ram
+                    if item is None and SIGNED_ELEMENTS:
+                        # (an element of an array past its first: signed as the array's are)
+                        found = self.element(items, value)
+                        if found is not None and found[2] == 0:
+                            item = found[0]
                     return text, item is not None and item.signed and item.bits == bits, ram
             return None
         parts = based(address) or paged(address)
@@ -582,7 +595,8 @@ class Memory:
         if item.signed:
             kind = kind[1:]
         constness = "const " if macro == ROM_MACRO else ""
-        lines = [f"#define {item.name}_ADDRESS 0x{item.address:0{ADDRESS_DIGITS}X}u"]
+        spelled = item.address | (WORK_RAM_SPELLING if work_ram(item.address) else 0)
+        lines = [f"#define {item.name}_ADDRESS 0x{spelled:0{ADDRESS_DIGITS}X}u"]
         if macro == ROM_MACRO and LOADED_TABLES:
             lines.append(f"extern const void *{item.name}_data;")
             if item.indexed:
@@ -639,6 +653,9 @@ BOUNDED_INDEXES = False
 # whether an array of the work RAM read with a sign-extended word ("(A5,D7.w)") reads its element by that number,
 # whatever the number's range: the 68000's, with the profile's SIGNED_OFFSETS (m68000/emit.py)
 SIGNED_INDEXES = False
+# an element of a signed array at a constant index is signed too (ship_movement(1)), and cut where only its bits go (the
+# profile's SIGNED_ELEMENTS, off by default)
+SIGNED_ELEMENTS = False
 
 
 def offset_bound(node):

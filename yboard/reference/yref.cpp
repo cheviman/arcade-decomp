@@ -32,9 +32,13 @@
  *    --shared FILE writes who reads and writes the shared RAM: "FIRST-LAST READERS WRITERS" with m, x and y for
  *    the CPUs, and then, by CPU and instruction, what it reads and writes there.
  *    --watch CPU FIRST-LAST prints that CPU's writes there. --sound-commands writes "FRAME COMMAND" lines;
- *    --sound-writes what the Z80 writes to its chips. --instructions CPU FIRST-LAST prints the instructions that CPU
+ *    --sound-writes what the Z80 writes to its chips. --sound-timing FILE runs the Z80 on the decompiled sound program's
+ *    time (build/sound/timing.txt), and leaves its stack out of the RAM's hash. --instructions CPU FIRST-LAST prints the instructions that CPU
  *    runs in those frames, "CYCLE PC". --mame-cycles gives some instructions the cycles MAME's driver gives them, to
  *    compare with MAME: a frame's work then ends where MAME's does.
+ *    --timing frames runs the programs as the decompiled game does (game/timing.h, the game's): instructions take no
+ *    time, and the board moves on only where the three programs wait; the hashes leave their stacks out. --stacks
+ *    says how far down each stack went.
  */
 #include "emu.h"
 #include "m68000.h"
@@ -45,6 +49,7 @@
 
 #include "game/data.h"
 #include "game/extract.h"
+#include "game/timing.h"
 #include "yboard/inputs.h"
 #include "yboard/script.h"
 
@@ -58,6 +63,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -99,6 +105,7 @@ uint64_t g_time = 0;                    // where the three CPUs are, all of them
 uint64_t g_quantum = kQuantum;
 uint64_t g_short_turns_until = 0;
 uint64_t g_frame = 0;
+bool g_frame_timing = false;              // --timing frames
 
 // the first cycle of a line, counting from power on
 uint64_t line_start(uint64_t line)
@@ -153,6 +160,36 @@ public:
 	}
 	void forget_turn() { m_over = 0; }
 
+	// frame timing: runs until pause(), which an instruction that is about to start calls; false if it never comes
+	bool run_to_pause()
+	{
+		m_budget = 200000000;
+		m_paused = false;
+		m_running = true;
+		try
+		{
+			run(m_budget);
+		}
+		catch (const turn_done &)
+		{
+		}
+		m_running = false;
+		return m_paused;
+	}
+	void pause()
+	{
+		m_paused = true;
+		throw turn_done();
+	}
+	// the interrupt whose line has just gone up comes before the instruction it is paused at
+	void take_interrupt_first()
+	{
+		if (m_int_next_state)
+			m_inst_state = m_next_state = m_int_next_state;
+	}
+	int mask() const { return m_sr >> 8 & 7; }
+	uint32_t stack_pointer() const { return m_da[m_sp] & 0xFFFFFF; }
+
 	// --mame-cycles: this instruction's cycles as MAME's driver counts them, with Musashi's core. Of what these
 	// programs run, it gives less to addq.w on an address register and to the shifts of a data register
 	// (nothing for each bit), and more to tas in memory and to bset, bclr and bchg on a register's low word
@@ -182,6 +219,7 @@ private:
 	uint64_t m_over = 0;    // what the last turn's last instruction took of the next one
 	int m_budget = 0;
 	bool m_running = false;
+	bool m_paused = false;
 };
 
 struct cpu_state
@@ -192,6 +230,13 @@ struct cpu_state
 	uint32_t previous_pc = 0xFFFFFFFF;
 	uint64_t instructions = 0;
 	uint64_t previous_cycle = 0;
+	// frame timing
+	int wait = GAME_NO_WAIT;                        // where it stopped; no wait: it can go on
+	int let_through = 0;                            // the instruction it stopped at goes on now, so many times
+	int waiting_at = GAME_NO_WAIT;                  // the wait it is at, and the frame it came to it
+	uint64_t waiting_since = 0;
+	int handling = 0;                               // the interrupt's level it is taking
+	uint32_t deepest = 0x1000000;                   // its stack
 	std::map<uint32_t, std::map<uint32_t, uint64_t>> cycles;    // --trace: by address, how long it took and how many times
 	std::vector<uint8_t> executed = std::vector<uint8_t>((kAddressMask + 1) / 8);
 	std::vector<uint8_t> called = std::vector<uint8_t>((kAddressMask + 1) / 8);
@@ -203,7 +248,7 @@ cpu_state *g_cpus = nullptr;
 
 uint64_t present()
 {
-	return g_cpus && g_cpus[MAIN].cpu.running() ? g_cpus[MAIN].cpu.present() : g_time;
+	return !g_frame_timing && g_cpus && g_cpus[MAIN].cpu.running() ? g_cpus[MAIN].cpu.present() : g_time;
 }
 
 // what the main CPU does to the rest of the board waits for them to reach the moment it did it
@@ -211,7 +256,8 @@ std::vector<std::function<void ()>> g_pending;
 
 void synchronize(std::function<void ()> action)
 {
-	if (g_cpus && g_cpus[MAIN].cpu.running())
+	// (with frame timing the others are at a wait of theirs)
+	if (!g_frame_timing && g_cpus && g_cpus[MAIN].cpu.running())
 	{
 		g_pending.push_back(std::move(action));
 		g_cpus[MAIN].cpu.end_turn();
@@ -231,6 +277,9 @@ void hold_reset(int cpu, bool held)
 	{
 		state.cpu.reset();
 		state.cpu.forget_turn();
+		state.wait = GAME_NO_WAIT;
+		state.let_through = 0;
+		state.handling = 0;
 	}
 	state.held = held;
 }
@@ -392,8 +441,12 @@ void bus_write(offs_t address, u16 data, u16 mem_mask)
 	unmapped(Cpu, address);
 }
 
+int g_turn_of = MAIN;                               // the CPU that runs, with frame timing
+
 u16 acknowledge(offs_t address, u16)
 {
+	if (g_frame_timing)
+		g_cpus[g_turn_of].handling = -g_cpus[g_turn_of].irq_level;
 	return u16(0x18 + ((address >> 1) & 7));
 }
 
@@ -410,11 +463,62 @@ bool g_record_cycles = false;
 int g_timed_cpu = -1;    // --instructions: the CPU and the frames whose instructions are printed
 uint64_t g_timed_first = 0, g_timed_last = 0;
 
+uint8_t read_byte(int cpu, uint32_t address)
+{
+	const u16 mask = (address & 1) ? 0x00FF : 0xFF00;
+	const offs_t even = address & ~1u;
+	const u16 word = cpu == MAIN ? bus_read<MAIN>(even, mask) : cpu == SUBX ? bus_read<SUBX>(even, mask) : bus_read<SUBY>(even, mask);
+
+	return uint8_t((address & 1) ? word : word >> 8);
+}
+
+// with frame timing: a program stops where an interrupt's handler has gone back, and at a wait for what has not come
+void stop_at_waits(int cpu, uint32_t pc)
+{
+	cpu_state &state = g_cpus[cpu];
+
+	if (state.handling < 0)
+	{
+		// its handler's first instruction: one for each interrupt, so its line goes down here
+		state.handling = -state.handling;
+		state.let_through = 0;
+		state.cpu.set_input_line(state.handling, CLEAR_LINE);
+	}
+	else if (state.handling && state.cpu.mask() < state.handling)
+	{
+		state.handling = 0;
+		state.wait = GAME_NO_WAIT;
+		state.cpu.pause();
+	}
+	else if (state.let_through)
+		state.let_through--;
+	else
+	{
+		const int wait = game_wait_at(cpu, pc);
+		if (wait && wait != state.waiting_at)
+		{
+			state.waiting_at = wait;
+			state.waiting_since = g_frame;
+		}
+		if (wait && game_wait_idle(cpu, wait, g_frame - state.waiting_since, read_byte))
+		{
+			state.wait = wait;
+			state.cpu.pause();
+		}
+		if (wait)
+			state.waiting_at = GAME_NO_WAIT;
+	}
+}
+
 template <int Cpu>
 void on_instruction(offs_t pc)
 {
 	cpu_state &state = g_cpus[Cpu];
-	state.cpu.before_instruction();
+	if (g_frame_timing)
+		stop_at_waits(Cpu, pc & kAddressMask);
+	else
+		state.cpu.before_instruction();
+	state.deepest = std::min(state.deepest, state.cpu.stack_pointer() ? state.cpu.stack_pointer() : 0x1000000u);
 	state.instructions++;
 	if (Cpu == g_timed_cpu && g_frame >= g_timed_first && g_frame <= g_timed_last)
 		std::printf("%" PRIu64 " %06X\n", state.cpu.present(), pc & 0xFFFFFF);
@@ -474,12 +578,67 @@ void run_to(uint64_t target)
 	}
 }
 
+// ---- frame timing (game/timing.h) ----
+
+void run_one(int cpu)
+{
+	g_turn_of = cpu;
+	if (!g_cpus[cpu].cpu.run_to_pause())
+	{
+		char text[80];
+		std::snprintf(text, sizeof(text), "%s goes on without waiting, at %06X", kCpuNames[cpu], g_cpus[cpu].cpu.pc());
+		throw std::runtime_error(text);
+	}
+}
+
+// the programs, until the three wait for something that has not come
+void run_to_waits()
+{
+	for (bool went_on = true; went_on;)
+	{
+		went_on = false;
+		for (int cpu = 0; cpu < CPUS; cpu++)
+		{
+			cpu_state &state = g_cpus[cpu];
+			if (state.held || (state.wait && game_wait_idle(cpu, state.wait, g_frame - state.waiting_since, read_byte)))
+				continue;
+			run_one(cpu);
+			went_on = true;
+		}
+	}
+}
+
+// an interrupt's handlers, one program after the other
+void interrupt(int level)
+{
+	for (int cpu = 0; cpu < CPUS; cpu++)
+	{
+		cpu_state &state = g_cpus[cpu];
+		if (state.held)
+			continue;
+		state.irq_level = level;
+		state.cpu.set_input_line(level, ASSERT_LINE);
+		// (it looks once more at what it waits for, and then the interrupt comes: but a time is not looked at)
+		if (state.wait == GF2_LONG_TEST_WAIT)
+			state.cpu.take_interrupt_first();
+		else
+			state.let_through = state.wait == GF2_STOP ? 2 : 1;     // (STOP, and then the wait it is itself)
+		run_one(cpu);
+		state.cpu.set_input_line(level, CLEAR_LINE);
+		state.irq_level = 0;
+	}
+}
+
 void reset_board()
 {
 	g_pending.clear();
 	yio_reset();
 	for (int cpu = 0; cpu < CPUS; cpu++)
+	{
 		g_cpus[cpu].cpu.reset();
+		g_cpus[cpu].wait = GAME_NO_WAIT;
+		g_cpus[cpu].handling = 0;
+	}
 	ys_reset(g_time);
 }
 
@@ -497,6 +656,12 @@ uint64_t hash_words(const uint16_t *words, size_t count, uint64_t hash = kHashSt
 	return hash;
 }
 
+// a program's work RAM: with frame timing, without its stack, which is at its end
+uint64_t hash_ram(int cpu, const uint16_t *words, size_t count)
+{
+	return hash_words(words, g_frame_timing ? count - (0x1000000u - game_stack_start(cpu)) / 2 : count);
+}
+
 std::string state_hashes()
 {
 	uint64_t video = hash_words(g_board.ysprites, std::size(g_board.ysprites));
@@ -506,8 +671,8 @@ std::string state_hashes()
 	video = hash_words(g_board.palette, std::size(g_board.palette), video);
 	char line[160];
 	std::snprintf(line, sizeof(line), "%016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64,
-		hash_words(g_board.main_ram, std::size(g_board.main_ram)), hash_words(g_board.subx_ram, std::size(g_board.subx_ram)),
-		hash_words(g_board.suby_ram, std::size(g_board.suby_ram)), hash_words(g_board.shared, std::size(g_board.shared)),
+		hash_ram(MAIN, g_board.main_ram, std::size(g_board.main_ram)), hash_ram(SUBX, g_board.subx_ram, std::size(g_board.subx_ram)),
+		hash_ram(SUBY, g_board.suby_ram, std::size(g_board.suby_ram)), hash_words(g_board.shared, std::size(g_board.shared)),
 		video, yio_state_hash(kHashStart ^ uint64_t(yv_display_enabled())));
 	return line;
 }
@@ -707,17 +872,19 @@ static int run(int argc, char **argv)
 	const char *usage = "Usage: yref [--frames N] [--script FILE] [--rom SOURCE] [--quantum CYCLES] [--hashes FILE]"
 		" [--video-hashes FILE] [--sound-hashes FILE] [--dump FRAME ... --dump-dir DIR] [--video-dump FRAME ... --video-dir DIR]"
 		" [--sound-wav FILE] [--sound-commands FILE] [--trace DIR] [--rom-reads DIR] [--shared FILE] [--watch CPU FIRST-LAST]\n"
-		" [--sound-writes FILE] [--instructions CPU FIRST-LAST] [--mame-cycles]\n";
+		" [--sound-writes FILE] [--instructions CPU FIRST-LAST] [--mame-cycles] [--timing frames|cycles] [--stacks]\n"
+		" [--sound-timing FILE]\n";
 	std::string rom = "rom", script_path, hashes_path, video_hashes_path, sound_hashes_path, dump_folder = ".", video_folder = ".";
-	std::string wav_path, commands_path, chip_writes_path, trace_folder, rom_reads_folder, shared_path;
+	std::string wav_path, commands_path, chip_writes_path, trace_folder, rom_reads_folder, shared_path, sound_timing_path;
 	std::set<uint64_t> dump_frames, video_dump_frames;
 	uint64_t frames = 600;
-	bool frames_given = false;
+	bool frames_given = false, say_stacks = false;
 	const std::pair<const char *, std::string *> texts[] = {
 		{ "--script", &script_path }, { "--rom", &rom }, { "--hashes", &hashes_path }, { "--video-hashes", &video_hashes_path },
 		{ "--sound-hashes", &sound_hashes_path }, { "--dump-dir", &dump_folder }, { "--video-dir", &video_folder },
 		{ "--sound-wav", &wav_path }, { "--sound-commands", &commands_path }, { "--sound-writes", &chip_writes_path }, { "--trace", &trace_folder },
-		{ "--rom-reads", &rom_reads_folder }, { "--shared", &shared_path } };
+		{ "--rom-reads", &rom_reads_folder }, { "--shared", &shared_path },
+		{ "--sound-timing", &sound_timing_path } };
 
 	for (int index = 1; index < argc; index++)
 	{
@@ -750,6 +917,10 @@ static int run(int argc, char **argv)
 		}
 		else if (argument == "--mame-cycles")
 			g_mame_cycles = true;
+		else if (argument == "--timing" && has_value)
+			g_frame_timing = std::string(argv[++index]) == "frames";
+		else if (argument == "--stacks")
+			say_stacks = true;
 		else if (argument == "--instructions" && index + 2 < argc)
 		{
 			for (int cpu = 0; cpu < CPUS; cpu++)
@@ -818,6 +989,11 @@ static int run(int argc, char **argv)
 
 	yv_start({ g_board.rotate, g_board.bsprites, g_board.ysprites, g_board.palette });
 	ys_start(kClock);
+	if (!sound_timing_path.empty() && !ys_use_timing(sound_timing_path.c_str()))
+	{
+		std::fprintf(stderr, "%s has no timing of the sound program\n", sound_timing_path.c_str());
+		return 1;
+	}
 	yio_start({ cabinet_output, misc_output, lamp_output, present, kClock });
 	reset_board();
 	yboard_script_apply(script, 0);
@@ -839,11 +1015,22 @@ static int run(int argc, char **argv)
 	for (g_frame = 0; g_frame < frames; g_frame++)
 	{
 		const uint64_t first_line = g_frame * kLines;
-		run_to(line_start(first_line + kTimerLine));
-		set_interrupt(2);
-		run_to(line_start(first_line + kTimerLine + 1));
-		set_interrupt(0);
-		run_to(line_start(first_line + kVblankLine));
+		if (g_frame_timing)
+		{
+			run_to_waits();
+			g_time = line_start(first_line + kTimerLine);
+			interrupt(2);
+			run_to_waits();
+			g_time = line_start(first_line + kVblankLine);
+		}
+		else
+		{
+			run_to(line_start(first_line + kTimerLine));
+			set_interrupt(2);
+			run_to(line_start(first_line + kTimerLine + 1));
+			set_interrupt(0);
+			run_to(line_start(first_line + kVblankLine));
+		}
 
 		if (hashes.is_open())
 			hashes << g_frame << ' ' << state_hashes() << '\n';
@@ -866,9 +1053,17 @@ static int run(int argc, char **argv)
 			sound.insert(sound.end(), mix, mix + count);
 		}
 
-		set_interrupt(4);
-		run_to(line_start(first_line + kVblankLine + 1));
-		set_interrupt(0);
+		if (g_frame_timing)
+		{
+			interrupt(4);
+			g_time = line_start(first_line + kVblankLine + 1);
+		}
+		else
+		{
+			set_interrupt(4);
+			run_to(line_start(first_line + kVblankLine + 1));
+			set_interrupt(0);
+		}
 		// (every frame is drawn: the screen sprites' generator writes its scratch words in their RAM)
 		yv_finish_picture();
 		if (video_hashes.is_open())
@@ -922,6 +1117,8 @@ static int run(int argc, char **argv)
 			addresses += size_t(std::popcount(bits));
 		std::printf("%s: %" PRIu64 " instructions, %zu addresses, at %06X\n", name.c_str(), state.instructions, addresses,
 			state.previous_pc);
+		if (say_stacks)
+			std::printf("  its stack went down to %06X\n", state.deepest);
 		if (!state.unmapped.empty())
 		{
 			std::printf("  %zu accesses to nothing, by instruction and address:", state.unmapped.size());

@@ -55,10 +55,13 @@ from decompile import name_params_by_use  # noqa: E402
 from decompiler import carried  # noqa: E402
 from decompiler import cleanup  # noqa: E402
 from decompiler import conditions  # noqa: E402
+from decompiler import constant_params  # noqa: E402
 from decompiler import cpu  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
+from decompiler import half_swaps  # noqa: E402
+from decompiler import register_values  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import pointers  # noqa: E402
 from decompiler import threads  # noqa: E402
@@ -78,8 +81,11 @@ from . import lift  # noqa: E402
 from . import stack_report  # noqa: E402
 
 ROOT = game_profile.ROOT
-SYMBOLS = ROOT / "symbols.txt"
-REPORTS = ROOT / "build" / "decompile"
+# (a game of several programs says each one's names, C, reports and assets' layout; the usual places by default)
+SYMBOLS = getattr(game_profile, "SYMBOLS", ROOT / "symbols.txt")
+SOURCE = getattr(game_profile, "SOURCE", ROOT / "src")
+REPORTS = getattr(game_profile, "DECOMPILE_REPORTS", ROOT / "build" / "decompile")
+LAYOUT = getattr(game_profile, "DATA_LAYOUT", ROOT / "assets" / "data" / "layout.txt")
 CREATED = getattr(game_profile, "DECOMPILED", "29-10-2026")    # when src/ was first written
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 REGISTERS = {name: index for index, name in cpu.M68000.register_names.items()}    # param and local lines
@@ -95,6 +101,8 @@ def configure():
     a read of a device that does something when read (the profile's EFFECT_READ_AREAS) stays even where its value
     goes unused"""
     cpu.use(cpu.M68000)
+    decompiler_emit.load_control_names(SYMBOLS)
+    decompiler_emit.PLAIN_NUMBERS = frozenset(getattr(game_profile, "PLAIN_NUMBERS", ()))
     flow_cache.install()    # (dataflow.Program.solve keeps what it settles between runs: m68000/flow_cache.py)
     areas = list(getattr(game_profile, "EFFECT_READ_AREAS", ()))
     cleanup.EFFECT_READS = lambda address: any(start <= (address & 0xFFFFFF) < end for start, end in areas)
@@ -131,6 +139,13 @@ def configure():
                                     register_bits={**profile.register_bits, **{index: 32 for index in added}},
                                     register_names={**profile.register_names, **added},
                                     variable_names={**profile.variable_names, **added}))
+        # (and what some functions read of their callers' stack: STACK_ARGUMENTS)
+        given = {number: name for name, number in functions.STACK_ARGUMENT_REGISTERS.items()}
+        profile = cpu.current
+        cpu.use(dataclasses.replace(profile, registers=profile.registers + tuple(sorted(given)),
+                                    register_bits={**profile.register_bits, **{index: 32 for index in given}},
+                                    register_names={**profile.register_names, **given},
+                                    variable_names={**profile.variable_names, **given}))
         stack.IMPLICIT_RETURN_ADDRESS = True
         signatures.CONTEXT = (stack.MEMORY_SP,)
 
@@ -342,6 +357,31 @@ def load_program(source):
     return program
 
 
+# the profile's HALF_SWAPS, off by default: "swap D3", a use of its low word, "swap D3" is a use of D3's high word
+# (decompiler/half_swaps.py)
+HALF_SWAPS = getattr(game_profile, "HALF_SWAPS", False)
+# the profile's LATE_STEPS and OWN_VALUES, both off by default: a pointer's steps through a record as one at the end of the
+# block, and a value a register takes read from the register (decompiler/register_values.py)
+LATE_STEPS = getattr(game_profile, "LATE_STEPS", False)
+
+
+# the profile's FIXED_REGISTERS, none by default: {address register: the address it holds}, of a program that sets it once
+# as it starts and never again (its chips' base, kept at hand): what reads it reads the address
+FIXED_REGISTERS = getattr(game_profile, "FIXED_REGISTERS", {})
+
+
+def fix_registers(function):
+    """The profile's FIXED_REGISTERS in 'function', in place. Stops at a write that is neither the address nor a pop"""
+    values = {ir.Reg(8 + int(name[1])): ir.const(value) for name, value in FIXED_REGISTERS.items()}
+    for block in function.blocks.values():
+        for statement in block.statements + [block.end]:
+            if isinstance(statement, ir.SetReg) and ir.Reg(statement.index) in values \
+                    and statement.value != values[ir.Reg(statement.index)] \
+                    and not isinstance(statement.value, (ir.Load, ir.Temp)):
+                raise SystemExit(f"FIXED_REGISTERS: {function.entry:06X} writes A{statement.index - 8}: {statement.value}")
+            ir.map_statement(statement, values.get)
+
+
 def build_functions(program):
     builder = functions.Builder(program)
     built = {}
@@ -349,6 +389,11 @@ def build_functions(program):
     for entry in sorted(program.entries):
         try:
             built[entry] = builder.build(entry)
+            if FIXED_REGISTERS:
+                fix_registers(built[entry])
+            if HALF_SWAPS:
+                # (any call, and any effect, may write any register: a pair does not go across one)
+                half_swaps.settle(built[entry], lambda statement: range(16))
         except lift.Unsupported as problem:
             failures.append((entry, str(problem)))
     return built, failures
@@ -384,13 +429,20 @@ def declared_results(program, open_entries):
     return found
 
 
+# the profile's MEMORY_STACKS, none by default: the functions whose stack is in memory though the slots could follow it
+# (ASSEMBLY_STACKS): they use a place of it at two widths, or its address (a list they put together on the stack)
+MEMORY_STACKS = frozenset(getattr(game_profile, "MEMORY_STACKS", ()))
+
+
 def follow_stacks(built):
     """The functions' stack as slots or, with ASSEMBLY_STACKS, in memory, in place, and the returns after the calls of
     those that leave their caller: (the stack.Returns of the program, None without ASSEMBLY_STACKS; the functions
     that may leave their caller; what the C cannot say of the stack, a line each)"""
     originals = {entry: copy.deepcopy(function.blocks) for entry, function in built.items()} if ASSEMBLY_STACKS else {}
-    for function in built.values():
-        stack.analyse(function)
+    # (the profile's SPLIT_SLOTS, none by default: the functions that push a word and use a byte of it)
+    stack.SPLIT_SLOTS = frozenset(getattr(game_profile, "SPLIT_SLOTS", ()))
+    for entry, function in built.items():
+        stack.analyse(function, force=entry in MEMORY_STACKS)
     returns, problems = None, []
     if ASSEMBLY_STACKS:
         try:
@@ -401,6 +453,11 @@ def follow_stacks(built):
         for function in built.values():
             returns.mark(function)
     return returns, stack.link_caller_exits(built), problems
+
+
+# the profile's CONSTANT_PARAMS, off by default: a register that holds the same constant every time a function is called is
+# that constant in it, and no parameter (decompiler/constant_params.py)
+CONSTANT_PARAMS = getattr(game_profile, "CONSTANT_PARAMS", False)
 
 
 def analyse(program, built):
@@ -415,6 +472,11 @@ def analyse(program, built):
     handler_reads = CARRIED and CARRIED_HANDLER_READS
     while sum(len(preserved.analyse(function, flow.call_writes, context=signatures.CONTEXT, interrupted=handler_reads))
               for function in built.values()):
+        flow.solve()
+    if CONSTANT_PARAMS:
+        found = constant_params.settle(flow, built, {*signatures.OPEN, *program.handlers} & set(built))
+        print(f"constants:  {found[1]} reads of registers that always hold one, in {found[0]} functions")
+        flow.reset()
         flow.solve()
     changed = sum(conditions.recover(function, flow) for function in built.values())
     if handler_reads:
@@ -774,6 +836,12 @@ def check(program):
     return 1 if failures else 0
 
 
+def names_file():
+    """The file of the names, as the C says it: symbols.txt, or its place in the project"""
+    path = Path(SYMBOLS).resolve()
+    return path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.name
+
+
 def file_header(name, description):
     """The header every file of the project starts with, for a file this program writes."""
     return ("/**\n"
@@ -785,7 +853,7 @@ def file_header(name, description):
             " *    Author:      Sebastian Toyos\n"
             " *\n"
             f" *    {game_profile.GAME}: the game's {game_profile.CPU} program decompiled into C by\n"
-            " *    tools/decompile.py, with the names of symbols.txt.\n"
+            f" *    tools/decompile.py, with the names of {names_file()}.\n"
             " */\n")
 
 
@@ -941,7 +1009,10 @@ def write_c(program, out_dir, variables_path=None, trace=False):
 
     def is_base(value):
         return is_table(value) or emit.WORK_RAM_AREA[0] <= value < emit.WORK_RAM_AREA[1]
+    own_values = getattr(game_profile, "OWN_VALUES", False)
     for entry, function in built.items():
+        if LATE_STEPS:
+            register_values.late_steps(function, range(8, 15))
         expressions.drop_repacks(function, flow)
         after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
         expressions.tidy(function, flow, after, whole)
@@ -957,6 +1028,9 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         if expressions.inline_registers(function, flow, after, whole):
             expressions.simplify_function(function)
         if expressions.switch_values(function, flow):
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            expressions.tidy(function, flow, after, whole)
+        if own_values and register_values.own_values(function):
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             expressions.tidy(function, flow, after, whole)
         live_after[entry] = after
@@ -1184,6 +1258,17 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         raise SystemExit(f"{SYMBOLS.name}: a file of the program in sound/, which is the sound program's")
     prototypes = grouped_prototypes(files, lambda entry: emitter.prototype(entry) + (
         ";\n" + emitter.definition(entry) if names[entry] in emitter.replaced else ""))
+    returned_to = {}
+    for target in sorted(set(functions.INTERRUPT_RETURNS.values())):
+        # (what an interrupt goes back to in place of what it interrupted takes nothing: the runtime starts it)
+        wrapper = emitter.wrapper(target)
+        if wrapper is not None:
+            declared = f"void {names[target]}_from_interrupt(void)"
+            body = wrapper[wrapper.index("{\n"):]
+            returned_to[target] = (declared, "\n".join(decompiler_emit.comment_lines(
+                f"Runs {names[target]} where an interrupt goes back to it.")) + f"\n{declared}\n{body}")
+    if returned_to:
+        prototypes += ["", "/* table.c */"] + [f"{declared};" for declared, _ in returned_to.values()]
     addresses = [f"#define {name} 0x{address:06X}u"
                  for address, name in sorted({**emitter.case_addresses, **emitter.code_addresses}.items())]
     guard = game_profile.GUARD
@@ -1210,6 +1295,10 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         "   addresses */\n" + "\n".join(addresses) + "\n\n"
         + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
     labels = [f"#define {name}_ADDRESS 0x{address:06X}u" for address, name in sorted(emitter.data_labels.items())]
+    if getattr(game_profile, "USED_LABELS_ONLY", False):
+        # (off by default: only the labels some function's C says, NAME_ADDRESS or the NAME a macro makes it from)
+        said = set(re.findall(r"\w+", "\n".join(texts.values() if isinstance(texts, dict) else texts)))
+        labels = [label for label in labels if label.split()[1] in said or label.split()[1].removesuffix("_ADDRESS") in said]
     unused = sorted([f"constant {function} {value:X} {name}" for (function, value), name in emitter.constants.items()
                      if (function, value) not in emitter.constants_used]
                     + [f"window {function} {low:X} {high:X}" for function, low, high in emitter.windows
@@ -1223,8 +1312,8 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     (out_dir / "ram.h").write_text(
         file_header("ram.h", "the game's variables, tables, board registers and structures")
         + f"#ifndef {guard}_RAM_H\n#define {guard}_RAM_H\n\n"
-        + "\n".join(named.declarations()) + "\n\n/* data in the program symbols.txt and the assets label */\n"
-        + "\n".join(labels) + "\n\n/* numbers the code uses, by name (symbols.txt constant lines) */\n"
+        + "\n".join(named.declarations()) + f"\n\n/* data in the program {names_file()} and the assets label */\n"
+        + "\n".join(labels) + f"\n\n/* numbers the code uses, by name ({names_file()} constant lines) */\n"
         + "\n".join(numbers) + "\n\n/* the game's structures in work RAM */\n"
         + "\n".join(emitter.layouts.declarations()) + "\n\n#endif\n", encoding="ascii")
     write_sources(out_dir, files, texts, "game.h", header=file_header, keep=("sound",))
@@ -1236,6 +1325,8 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         raise SystemExit("the reset code takes parameters")
     wrappers = []
     for handler in sorted(set(program.handlers)):
+        if functions.NO_CODE_STOPS and handler not in names:
+            continue    # (an error's vector that leads to no instruction)
         wrapper = emitter.wrapper(handler)
         if wrapper is None:
             continue
@@ -1245,6 +1336,8 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         wrappers.append(wrapper)
         row = f"\t{{ 0x{handler:06X}u, {names[handler]} }},"
         rows = [f"\t{{ 0x{handler:06X}u, call_{handler:06X} }}," if other == row else other for other in rows]
+    for target, (declared, wrapper) in returned_to.items():
+        wrappers.append(wrapper)
     loaded = named.loaded_tables()
     context_text = ""
     if CARRIED or ASSEMBLY_STACKS:
@@ -1268,7 +1361,7 @@ def write_c(program, out_dir, variables_path=None, trace=False):
         f"/* the code at the reset vector */\nvoid game_entry(void)\n{{\n\t{names[reset]}();\n}}\n\n"
         + "\n".join(table_registry(named, loaded)) + "\n", encoding="ascii")
 
-    reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir
+    reports = REPORTS if out_dir.resolve() == SOURCE.resolve() else out_dir
     reports.mkdir(parents=True, exist_ok=True)
     write_index(reports, program, built, flow, names, texts, entries, files)
     # the program's addresses the C uses as numbers, which nothing names yet (the meter counts them)
@@ -1439,7 +1532,7 @@ def piece_names():
     tools/extract_assets.py writes): the names the tables the C reads take. The pieces of the profile's
     PIECE_GROUPS_UNNAMED families give no name (a byte of code the program reads as data, which the C reaches only
     through the pointer that leads there: a number that equals its address is a number)"""
-    layout = ROOT / "assets" / "data" / "layout.txt"
+    layout = LAYOUT
     unnamed = set(getattr(game_profile, "PIECE_GROUPS_UNNAMED", ()))
     found = {}
     if not layout.exists():
@@ -1455,7 +1548,7 @@ def main(arguments):
     global SYMBOLS
     arguments = list(arguments)
     decompiler_emit.CHECKED_JUMPS = "--checks" in arguments
-    out_dir = ROOT / "src"
+    out_dir = SOURCE
     variables_path = None
     for option in ("--out", "--symbols", "--variables", "--threads"):
         if option in arguments:

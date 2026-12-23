@@ -860,7 +860,11 @@ def do_scc(lifter, instruction):
     location = lifter.location(instruction.operands[0], 8)
     if location.address is not None:
         lifter.load(location.address, 8, "unused")    # (the core reads the destination first)
-    value = ir.op("select", (condition_of(instruction.condition), const(0xFF, 8), const(0, 8)), 8)
+    condition = condition_of(instruction.condition)
+    if isinstance(condition, ir.Const):
+        value = const(0xFF if condition.value else 0, 8)    # (ST and SF)
+    else:
+        value = ir.op("select", (condition, const(0xFF, 8), const(0, 8)), 8)
     lifter.write(location, 8, lifter.temp(value, "value"))
 
 

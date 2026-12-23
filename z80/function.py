@@ -54,6 +54,7 @@ def leaders(program):
     found = set(program.entries)
     instructions = program.analysis.instructions
     windows = interrupt_windows()
+    found |= set(program.analysis.pushed_returns.values())
     for address, instruction in instructions.items():
         following = (address + instruction.length) & 0xFFFF
         for target in program.successors(instruction):
@@ -92,6 +93,7 @@ class Builder:
         body = self.program.bodies[entry]
         function = Function(entry, self.program.names[entry])
         self.extra_blocks = []
+        self.stacks = self.pushed_stacks(entry, body)
         order = sorted(body)
         current = None
         for position, address in enumerate(order):
@@ -112,6 +114,8 @@ class Builder:
             for block in self.extra_blocks[extra:]:
                 for statement in block.statements:
                     statement.origin = address
+                if self.stacks:
+                    block.end.origin = address
             if current.end is not None and not hasattr(current.end, "origin"):
                 current.end.origin = address
             following = (address + instruction.length) & 0xFFFF
@@ -128,7 +132,64 @@ class Builder:
         for block in self.extra_blocks:
             function.blocks[block.label] = block
         self.close_transfers(function)
+        if self.stacks:
+            for block in list(function.blocks.values()):
+                end = getattr(block.end, "origin", None)
+                if block.addresses:
+                    self.back_to_pushed(entry, block.addresses[-1], block)
+                elif end is not None and isinstance(block.end, (ir.Return, ir.TailCall)):
+                    self.back_to_pushed(entry, end, block)
+            self.close_transfers(function)
         return function
+
+    def pushed_stacks(self, entry, body):
+        """What each instruction of the function finds on the stack, over its return address: the code address of
+        each push of one (analysis.pushed_returns), None for anything else pushed; {} when it pushes none, or
+        when two ways meet with different ones (the RETs are then the stack pass's to say)"""
+        pushed = self.program.analysis.pushed_returns
+        if not any(address in pushed for address in body):
+            return {}
+        found = {entry: ()}
+        pending = [entry]
+        while pending:
+            address = pending.pop()
+            instruction, stack = body[address], found[address]
+            if instruction.mnemonic == "push":
+                stack += (pushed.get(address),)
+            elif instruction.mnemonic == "pop":
+                stack = stack[:-1]
+            ways = [(target, stack) for target in self.program.successors(instruction)]
+            if instruction.mnemonic == "ret" and stack and stack[-1] is not None:
+                ways.append((stack[-1], stack[:-1]))
+            for target, left in ways:
+                if target not in body:
+                    continue
+                if target not in found:
+                    found[target] = left
+                    pending.append(target)
+                elif found[target] != left:
+                    return {}
+        return found
+
+    def back_to_pushed(self, entry, address, block):
+        """The end of 'block', a RET at 'address' or a jump into another function, when what is on the stack there is
+        a code address the function pushed: it goes on there, after the other function if it is a jump"""
+        stack = self.stacks.get(address, ())
+        if not stack or stack[-1] is None:
+            return
+        target = stack[-1]
+        popped = ir.SetReg(lift.SP, ir.op("add", (lift.reg(lift.SP), lift.c16(2)), 16))
+        popped.origin = address
+        if isinstance(block.end, ir.TailCall):
+            call = ir.Call(target=block.end.target, return_address=target)
+            call.origin = address
+            block.statements += [popped, call]
+        elif isinstance(block.end, ir.Return):
+            block.statements.append(popped)
+        else:
+            return
+        block.end = self.transfer(entry, target)
+        block.end.origin = address
 
     def block_cycles(self, body, block):
         """The block's time: every instruction, a conditional one the short way."""
@@ -160,7 +221,9 @@ class Builder:
                     function.blocks[label] = Block(label, end=ir.Return())
                 return label
             if target in self.entries:
-                label = ("tail", target)
+                # (one for each way the stack is left: back_to_pushed)
+                stack = self.stacks.get(origin)
+                label = ("tail", target, stack) if stack else ("tail", target)
                 if label not in function.blocks:
                     function.blocks[label] = Block(label, end=ir.TailCall(target))
                     function.blocks[label].end.origin = origin
@@ -169,7 +232,7 @@ class Builder:
 
         for block in list(function.blocks.values()):
             end = block.end
-            origin = block.addresses[-1] if block.addresses else None
+            origin = block.addresses[-1] if block.addresses else getattr(end, "origin", None)
             if isinstance(end, ir.Goto):
                 end.target = resolve(end.target, origin)
             elif isinstance(end, ir.Branch):

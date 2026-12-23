@@ -62,6 +62,26 @@ def settings():
             getattr(game_profile, "SOUND_FOLLOW_VALUES", False))
 
 
+def unused_entries():
+    """The profile's SOUND_UNUSED_ENTRIES, off by default: whether an entry of 0 of a table of code addresses is one the
+    program's data never asks for (Galaxy Force 2: a track's command 18), not a way back to the reset"""
+    try:
+        import game_profile
+    except ImportError:
+        return False
+    return getattr(game_profile, "SOUND_UNUSED_ENTRIES", False)
+
+
+def pushed_returns():
+    """The profile's SOUND_PUSHED_RETURNS, off by default: whether a code address the program pushes is where the RET
+    that takes it goes on (Galaxy Force 2: a track's commands return to the reader of the next one)"""
+    try:
+        import game_profile
+    except ImportError:
+        return False
+    return getattr(game_profile, "SOUND_PUSHED_RETURNS", False)
+
+
 @dataclass
 class Symbol:
     kind: str
@@ -115,6 +135,7 @@ class Analysis:
     push_jumps: dict = field(default_factory=dict)
     pointer_writes: list = field(default_factory=list)
     described_targets: dict = field(default_factory=dict)
+    pushed_returns: dict = field(default_factory=dict)   # address of a PUSH of a code address -> that address
     slot_jumps: dict = field(default_factory=dict)       # address of a JP (rr) through a slot -> its slots
     slots: dict = field(default_factory=dict)            # (register, offset) -> the handlers stored there
     handler_tables: dict = field(default_factory=dict)   # table of handlers stored in a slot -> its handlers
@@ -137,7 +158,7 @@ class Program:
             if symbol.table not in tables:
                 raise SystemExit(f"sound_symbols.txt: {address:04X} uses '{symbol.table}', which is not a jumps table")
             start = tables[symbol.table]
-            self.analysis.jump_tables[address] = self.table_entries(start, skip_unused=False)
+            self.analysis.jump_tables[address] = self.table_entries(start, skip_unused=unused_entries())
 
         self.entries = set(self.entry_points) | {address for address, symbol in symbols.items()
                                                  if symbol.kind in ("func", "loop")}
@@ -145,6 +166,8 @@ class Program:
             self.follow_values()
         else:
             self.decode_all()
+        if pushed_returns():
+            self.find_pushed_returns()
         self.entries |= {instruction.target for instruction in self.analysis.instructions.values()
                          if instruction.flow == dis.FLOW_CALL and instruction.target is not None}
         # code nothing reaches from the reset and the interrupt is decompiled too, from its "func" lines
@@ -153,6 +176,25 @@ class Program:
         self.bodies = {entry: self.walk(entry) for entry in sorted(self.entries)}
         self.split_shared_code()
         self.names = self.choose_names()
+
+    def find_pushed_returns(self):
+        """The addresses of code the program pushes for a RET to go on at (LD HL,nnnn / PUSH HL): those
+        sound_symbols.txt names, a func, or a code line for a place of the function that pushes it"""
+        while True:
+            found = {}
+            for address, instruction in self.analysis.instructions.items():
+                following = self.analysis.instructions.get((address + instruction.length) & 0xFFFF)
+                if instruction.mnemonic != "ld" or following is None or following.mnemonic != "push" \
+                        or instruction.operands[0].mode != "reg" or instruction.operands[1].mode != "immediate" \
+                        or instruction.operands[0].reg != following.operands[0].reg:
+                    continue
+                target = instruction.operands[1].value
+                if target in self.symbols and self.symbols[target].kind in ("func", "code"):
+                    found[following.address] = target
+            if found == self.analysis.pushed_returns:
+                return
+            self.analysis.pushed_returns = found
+            self.decode_all()
 
     def table_entries(self, start, skip_unused=True):
         """The code addresses of the jumps table at 'start' (its jumps line's), from its first=; an entry of
@@ -199,7 +241,7 @@ class Program:
     def decode_all(self, strict=True):
         """Decodes everything the entries reach. A jump through a register that goes nowhere known stops it
         when 'strict'; else it is left for follow_values()."""
-        work = sorted(self.entries)
+        work = sorted(self.entries) + sorted(self.analysis.pushed_returns.values())
         if not strict:
             # (follow_values: the tables found for jumps already decoded)
             work += [target for targets in self.analysis.jump_tables.values() for target in targets]
@@ -311,6 +353,8 @@ class Program:
                 continue
             body[address] = self.analysis.instructions[address]
             stack += self.successors(body[address])
+            if address in self.analysis.pushed_returns:
+                stack.append(self.analysis.pushed_returns[address])
         return body
 
     def choose_names(self):

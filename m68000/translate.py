@@ -367,7 +367,7 @@ def main(arguments):
             raise SystemExit(f"game_profile.py: FRAME_WAIT {wait:06X} is no branch back to a loop")
     for wait in OTHER_FRAME_WAITS:
         instruction = program.analysis.instructions.get(wait)
-        if instruction is None or instruction.flow != dis.FLOW_NORMAL:
+        if instruction is None or instruction.flow != dis.FLOW_NORMAL and not (TIMED and instruction.flow == dis.FLOW_JUMP):
             raise SystemExit(f"game_profile.py: OTHER_FRAME_WAITS {wait:06X} is no instruction of the program that "
                              "goes on to the next one")
 

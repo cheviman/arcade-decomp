@@ -81,6 +81,8 @@ def use_memory_map(names):
     memory.WORK_RAM = WORK_RAM_AREA
     memory.ROM_AREAS = (PROGRAM_AREA,)
     memory.ADDRESS_MASK = 0xFFFFFF
+    # (the profile's WORK_RAM_SPELLING, 0 by default: the bits above the bus in the program's addresses of its work RAM)
+    memory.WORK_RAM_SPELLING = getattr(game_profile, "WORK_RAM_SPELLING", 0)
     memory.ADDRESS_DIGITS = 6
     memory.RAM_MACRO, memory.ROM_MACRO = "RAM", "DATA"
     memory.RAM_FUNCTION, memory.ROM_FUNCTION = "ram", "data_at"
@@ -152,6 +154,9 @@ def use_memory_map(names):
     # itself, are not written; cprint.py)
     cprint.CAST_BOUNDS = getattr(game_profile, "CAST_BOUNDS", False)
     cprint.CAST_IMPLICIT = getattr(game_profile, "CAST_IMPLICIT", False)
+    cprint.SHIFTED_OUT = getattr(game_profile, "SHIFTED_OUT", False)
+    # (and SIGNED_ELEMENTS: what a signed array's element and a named number compared as a signed one are)
+    memory.SIGNED_ELEMENTS = cprint.SIGNED_NUMBERS = getattr(game_profile, "SIGNED_ELEMENTS", False)
     # (and SIGNED_OFFSETS: a place plus a sign-extended word keeps its type, (d8,An,Dn.w) into the tile RAM)
     pointers.SIGNED_OFFSETS = getattr(game_profile, "SIGNED_OFFSETS", False)
     memory.SIGNED_INDEXES = pointers.SIGNED_OFFSETS    # (and an array of the work RAM by a signed word, by its element)    emit.INDEXES_NOT_POINTERS = pointers.SIGNED_OFFSETS    # (and the number such a record is reached by is no pointer)
@@ -194,6 +199,20 @@ def use_memory_map(names):
     # (records of the program's data and the work RAM's structures alike: past one, the next)
     pointers.RUNS = set(names.structs)
     pointers.ELEMENTS = dict(names.arrays)
+    # (the profile's SHORT_LINKS, off by default: a word that holds a structure's address, sign-extended, is a pointer to
+    # it; and the arrays of such words are LISTS a pointer walks, each by the elements line of its type and structure)
+    pointers.SHORT_LINKS = getattr(game_profile, "SHORT_LINKS", False)
+    pointers.LISTS = {}
+    if pointers.SHORT_LINKS:
+        kinds = {(names.arrays[struct], names.targets.get((struct, 0), (None,))[0]): struct for struct in names.arrays}
+        for address, count in names.counts.items():
+            target = names.targets.get(("global", address))
+            place = names.variables.get(address) or names.hardware.get(address)
+            if target is not None and place is not None:
+                kind = place[1]
+                elements = kinds.get((kind, target[0]))
+                if elements is not None:
+                    pointers.LISTS[address] = address + count * (int(kind[1:]) // 8), elements
     pointers.RECORD_TABLES = dict(names.record_tables)
     pointers.RECORD_COUNTS = {address: names.counts[address] for address in names.record_tables
                               if address in getattr(names, "counts", {})}
@@ -425,6 +444,17 @@ class Writer(emit.FunctionWriter):
         if name == "frame_wait":
             return [f"frame_wait_at({OTHER_FRAME_WAITS[statement.args[0].value]});" if statement.args
                     else "frame_wait();"]
+        if name == "interrupt_returns_to":
+            target = statement.args[0].value
+            # (one that takes parameters: through a function of table.c that gives it 0 for each)
+            taker = self.emitter.wrapper(target) is not None
+            return [f"interrupt_returns_to({self.emitter.names[target]}{'_from_interrupt' if taker else ''});"]
+        if name == "start_over":
+            target = statement.args[0].value
+            if self.emitter.wrapper(target) is not None:
+                raise emit.EmitError(f"{self.function.name}: starts over in {self.emitter.prototype(target)}, which takes "
+                                     "parameters or gives results")
+            return [f"start_over({self.emitter.names[target]});"]
         if name == "write_sr":
             return [f"write_status({self.status_text(statement.args[0])});"]
         if name == "return_from_exception":

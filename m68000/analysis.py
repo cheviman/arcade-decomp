@@ -108,6 +108,9 @@ ENDS_BEFORE_UNUSED = getattr(game_profile, "TABLE_ENDS_BEFORE_UNUSED", False)
 UNUSED_ENTRIES = frozenset(getattr(game_profile, "TABLE_UNUSED_ENTRIES", (0,)))
 # whether a jump into slots of code after it, "jmp (2,PC,Dn.w)", and the address a pea pushes are followed
 JUMP_SLOTS = getattr(game_profile, "JUMP_SLOTS", False)
+# the first slots of the jumps whose index the code keeps inside them (JUMP_SLOTS): what follows the last is no place of
+# theirs (Galaxy Force 2's test menu, 0070B4: the index goes back to 0 after the tenth)
+BOUNDED_SLOTS = frozenset(getattr(game_profile, "BOUNDED_SLOTS", ()))
 # whether an address stored in a variable the code jumps through is code
 HANDLER_VARIABLES = getattr(game_profile, "HANDLER_VARIABLES", False)
 # whether the work RAM is at the top of the memory: a loop over its records that moves a pointer on, whose end the
@@ -178,6 +181,7 @@ class Analysis:
         self.table_ends = {}        # {table: where it stops} of the tables read without symbols.txt
         # what the coverage reads (made by finish()): every byte of code -> its instruction; the code addresses
         # the tables hold, by where they hold them; (first, stop) of the vectors and the tables; the data
+        self.offset_tables = {}     # {table: the places its 16-bit code offsets lead to}, of the tables symbols.txt describes
         # addresses the described tables' data= fields hold, by where they hold them
         self.owner = {}
         self.data_words = {}
@@ -190,6 +194,7 @@ class Analysis:
         self.variable_stores = {}   # {variable: {addresses stored there}}
         self.slot_tables = {}       # {first slot: (slots, bytes of each)} of the jumps into slots of code
         self.masked_slots = {}      # {first slot: slots} of the ones that hold the code itself
+        self.masked_places = {}     # {first slot: the places} of those
         self.after_slots = set()    # places after the last slot that decode as code
         self.undescribed = set()    # (table, offset) of the ones it does not
         self.stores = {}            # handler slot candidates: {offset: {addresses stored there}}
@@ -291,6 +296,7 @@ class Analysis:
                     value = ((field if base == disassemble.SELF else base) + value - (value >> 15 << 16)) & 0xFFFFFF
                     if not self.clean(value):
                         raise SystemExit(f"{table:06X}: the offset at {field:06X} leads to no code ({value:06X})")
+                    self.offset_tables.setdefault(table, []).append(value)
                     self.enter(value, kind="loc")
 
     def slot_length(self, address):
@@ -319,7 +325,7 @@ class Analysis:
                 self.read_masked_slots(first, state, kind, block)
                 return
             self.slot_tables[first] = count, length
-            if self.clean(first + length * count):
+            if first not in BOUNDED_SLOTS and self.clean(first + length * count):
                 self.after_slots.add(first + length * count)
         for index in range(count):
             self.enter(first + length * index, state, kind)
@@ -338,6 +344,7 @@ class Analysis:
         if len(places) > MAX_TABLE or not all(self.clean(place) for place in places):
             return
         self.masked_slots[first] = len(places)
+        self.masked_places[first] = places
         for place in places:
             self.enter(place, state, kind)
 

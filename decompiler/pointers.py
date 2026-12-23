@@ -113,6 +113,11 @@ WORK_RAM = (0, 0)
 ADDRESS_MASK = 0xFFFFFF
 POINTER_BITS = 32              # a value read at this width holds a whole address
 PAGE_LINKS = True              # structures linked by the low halves of their addresses, in the work RAM page
+SHORT_LINKS = False            # a halfword that holds a structure's address, sign-extended, is that address (the 68000's
+                               # "movea.w (A1)+, A0", with the structures in the last 32 KB)
+LISTS = {}                     # {address: (its end, the elements)} of the work RAM's arrays of pointers (symbols.txt: a var
+                               # NAME[COUNT] of a TYPE and STRUCT an "elements" line has): a pointer that walks one, or that
+                               # is one place of it on one path and another on the other, is at one of its elements
 ROM_DATA = (0x1000, 0x200000)  # where the program ROM's data can be (the vectors and first code are below)
 ARRAYS = {}                    # struct -> (first, count): structures one after another, so that a pointer
                                # moved by the size of one points at the next (PLAYERS has its own rules)
@@ -526,6 +531,17 @@ def walks_variable_block(node, state):
     return isinstance(node, ir.Op) and any(walks_variable_block(arg, state) for arg in node.args)
 
 
+def list_kind(*kinds):
+    """The kind of a pointer into one of LISTS that 'kinds' are all places of, by address or as elements; or None"""
+    found = set()
+    for kind in kinds:
+        if kind[0] == "global":
+            found.add(next((elements for start, (end, elements) in LISTS.items() if start <= kind[1] < end), None))
+        else:
+            found.add(kind[0] if kind[0] in ELEMENTS and kind[1] == 0 else None)
+    return (found.pop(), 0) if len(found) == 1 and None not in found else None
+
+
 def merge(a, b):
     """Kinds two paths agree on. A pointer to a variable in the work RAM on one and to a structure on the
     other points at that structure: a list's head is reached as the link field of a structure that is not
@@ -543,6 +559,8 @@ def merge(a, b):
             # records laid one after another: past the end of one is the start of the next (time_digits_draw's
             # digit_record, the next digit's record once it has walked through one)
             found[index] = (kind[0], kind[1] % STRUCTS[kind[0]])
+        elif LISTS and other is not None and list_kind(kind, other):
+            found[index] = list_kind(kind, other)
         elif other is not None and {kind[0], other[0]} & {"global"}:
             pointer, structure = (kind, other) if kind[0] == "global" else (other, kind)
             if structure[0] in STRUCTS and structure[1] == 0 and in_work_ram(pointer[1]):
@@ -570,6 +588,8 @@ def gather(a, b):
             found[index] = CONFLICT if other[0] == "global" else other
         elif old[:2] == kind[:2] and old[0] in STRUCTS:
             found[index] = old[:2]    # one structure, of two families: of none
+        elif LISTS and list_kind(old, kind):
+            found[index] = list_kind(old, kind)
         else:
             found[index] = CONFLICT
     return found
@@ -578,6 +598,8 @@ def gather(a, b):
 def outward(kind):
     """What a function tells its callees and callers about a register: a pointer into the ROM, or an offset,
     stays inside the function (a constant that happens to be a ROM address is not news to anyone)."""
+    if LISTS and kind[0] == "global":
+        kind = list_kind(kind) or kind    # (a place of a list: what walks it from there, whichever place it is)
     return UNKNOWN if kind[0] == "rom" or kind == OFFSET or kind[0] == "const" else kind
 
 
@@ -624,6 +646,18 @@ def low_zeros(node, zeros):
     return 0
 
 
+def short_link(node, state):
+    """The kind of the structure a halfword holds the low half of the address of (SHORT_LINKS): one read from where
+    symbols.txt says there is one, or the low half of a register that points at one"""
+    if isinstance(node, ir.Load) and node.bits == 16:
+        target = target_of(node.address, state, 16)
+        return link_kind(target) if target is not None else None
+    if isinstance(node, ir.Op) and node.name == "trunc" and node.bits == 16 and isinstance(node.args[0], ir.Reg):
+        kind = state.get(node.args[0].index)
+        return kind if kind is not None and kind[0] in STRUCTS and kind[0] not in ELEMENTS else None
+    return None
+
+
 def kind_of(node, state, zeros):
     """The kind of the value 'node' computes, or None."""
     if isinstance(node, ir.Reg):
@@ -643,6 +677,8 @@ def kind_of(node, state, zeros):
                     found += (INSTANCE_FAMILIES[instance[0]],)
         if found is None and in_work_ram(value):
             found = ("global", value)
+        if found is None and LISTS:
+            found = list_kind(("global", value))    # (a list in a memory of the board's)
         if found is None and DATA_KEY is not None and node.value >= 1 << POINTER_BITS \
                 and DATA_KEY(node.value) is not None:
             found = record_table(DATA_KEY(node.value)) or ("rom", 0)    # (a key of DATA_KEY's, wider than a pointer)
@@ -670,6 +706,21 @@ def kind_of(node, state, zeros):
         found = kind_of(args[0], state, zeros)
         if records_kind(found):
             return found    # (a pointer to a record in the ROM's first 64 KB, known to fit 16 bits)
+    if SHORT_LINKS and name == "sext":
+        return short_link(args[0], state)
+    if SHORT_LINKS and name == "add" and not any(isinstance(arg, ir.Const) for arg in args):
+        # (a structure plus a whole number of them, the number with its low bits masked away: one of a run)
+        for whole, offset in (args, args[::-1]):
+            start = kind_of(whole, state, zeros)
+            if start is not None and start[0] in RUNS and start[0] not in ELEMENTS and start[1] == 0:
+                size = STRUCTS[start[0]]
+                if size & (size - 1) == 0 and low_zeros(offset, zeros) >= size.bit_length() - 1:
+                    return start
+    if LISTS and name == "add" and not any(isinstance(arg, ir.Const) for arg in args[1:]):
+        # (a list's start plus how far into it: one of its elements)
+        place = list_kind(kind_of(args[0], state, zeros) or UNKNOWN)
+        if place is not None and offset_sized(args[1], state):
+            return place
     if PAGED and name in ("and", "or", "shl"):
         found = page_parts(node, state, zeros)
         if found is not None:
@@ -756,7 +807,7 @@ def kind_of(node, state, zeros):
                     return "io", 0
     if name == "or" and PAGE_LINKS:
         kept, low = args
-        page = isinstance(kept, ir.Const) and (kept.value & 0xFFFF) == 0 and in_work_ram(kept.value)
+        page = isinstance(kept, ir.Const) and (kept.value & 0xFFFF) == 0 and (SHORT_LINKS or in_work_ram(kept.value))
         masked = isinstance(kept, ir.Op) and kept.name == "and" and isinstance(kept.args[1], ir.Const) \
             and kept.args[1].value == 0xFFFF0000
         if page or masked:
@@ -765,6 +816,8 @@ def kind_of(node, state, zeros):
             link = low
             while isinstance(link, ir.Op) and link.name in ("zext", "fits"):
                 link = link.args[0]
+            if SHORT_LINKS and masked and short_link(link, state) is not None:
+                return short_link(link, state)
             if isinstance(link, ir.Load) and link.bits == 16:
                 target = target_of(link.address, state, 16)
                 if target is not None:

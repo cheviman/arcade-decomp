@@ -42,6 +42,8 @@ slots), so a write of the status register is the interrupt mask and the flags (w
 but in the stretch left out.
 """
 import contextlib
+import copy
+import dataclasses
 import time
 
 from decompiler.function import Block, Function
@@ -97,6 +99,54 @@ SIGNED_CODE_TABLES = getattr(game_profile, "SIGNED_CODE_TABLES", False)
 # left there), stops the program at invalid_jump() of the register's value, as a jump through a table past its
 # entries does. Without it the C writer refuses the function (structure.py: "block end ComputedJump")
 UNKNOWN_JUMPS_STOP = getattr(game_profile, "UNKNOWN_JUMPS_STOP", False)
+# the profile's NO_CODE_STOPS, off by default: a way that goes on into bytes that are no instruction (what an error's
+# check falls into: Galaxy Force 2's 002494 "dbra" runs into the 4848 of a breakpoint at 002498, which no 68000 has)
+# stops the program at invalid_jump() of that place. Without it such a way stops the decompiler
+NO_CODE_STOPS = getattr(game_profile, "NO_CODE_STOPS", False)
+# the profile's HANDLER_CALLS, none by default: a call or jump through a field of a structure ("movea.l ($1e,A5), A0",
+# "jsr (A0)") or, with HANDLER_VARIABLES, through a variable goes to any of the code the program stores there: the
+# addresses the analysis saw stored, and the code of the tables symbols.txt describes that HANDLER_CALLS says the program
+# copies from, {the field's offset or the variable's address: (table, ...)} (Galaxy Force 2's objects keep the routine
+# that runs them at +1E). With an instruction's address for the key, that jump goes to its tables' code ("adda.w (A0),
+# A0", "jmp (A0)", from a table of distances). A function in place of a table is given the program's image and says the
+# code that data only the game knows how to read names, as CODE_IN_DATA (m68000/analysis.py)
+HANDLER_CALLS = getattr(game_profile, "HANDLER_CALLS", None)
+# the profile's SLOT_SWITCHES, off by default: a jump into slots of code ("jmp (2,PC,Dn.w)", which the analysis follows with
+# JUMP_SLOTS) is a switch of the function it is in, its slots places of that function; and an address of the program the
+# code pushes to come back to ("pea back(pc)", then a jump into slots or to a routine) is where the C goes on: the way
+# on to a routine is a call of it, and an rts a jump to the place (PushedReturns). Without it the slots are functions,
+# and the jump one to code nothing knows
+SLOT_SWITCHES = getattr(game_profile, "SLOT_SWITCHES", False)
+# the profile's PUSHED_CONSTANTS, none by default: {an instruction: what it reads}, where that is a number the function has
+# just pushed for it, read through another register than the stack's (an ABCD, which only adds from memory)
+PUSHED_CONSTANTS = dict(getattr(game_profile, "PUSHED_CONSTANTS", {}))
+# the profile's INTERRUPT_RETURNS, none by default: where an interrupt's handler writes over the address it will go back to,
+# {the instruction: the function the program goes on in, from its start, instead of where it was}
+INTERRUPT_RETURNS = dict(getattr(game_profile, "INTERRUPT_RETURNS", {}))
+# the profile's STACK_RESTARTS, none by default: functions that begin with the stack anew, or that code deep in calls jumps
+# to, for good. A jump to one is start_over(function): what was running is left, and the program goes on there. (Code that
+# runs into one calls it as its last thing, as any other)
+STACK_RESTARTS = frozenset(getattr(game_profile, "STACK_RESTARTS", ()))
+# the profile's RETURN_WRITES, none by default: where a function writes one of those over the address it goes back to,
+# {the instruction: the function}: its return is that start_over(), and a variable remembers it up to there
+RETURN_WRITES = dict(getattr(game_profile, "RETURN_WRITES", {}))
+# the profile's SLOTS_PAST, none by default: the places an index past every slot goes to, in the middle of the code that
+# follows them, {the first slot: (each place, 4 bytes on from the one before)}; each one a function (a func line)
+SLOTS_PAST = getattr(game_profile, "SLOTS_PAST", {})
+# the profile's STACK_ARGUMENTS, none by default: the bytes a function reads of what its caller has on the stack, {the
+# function: {a name for each: (where it is, in bytes over SP at the call; the instructions that read it)}}: parameters of
+# those names, in registers the processor has not
+STACK_ARGUMENTS = getattr(game_profile, "STACK_ARGUMENTS", {})
+STACK_ARGUMENT_REGISTERS = {name: 240 + number for number, name in enumerate(
+    sorted({name for names in STACK_ARGUMENTS.values() for name in names}))}
+STACK_ARGUMENT_READS = {address: STACK_ARGUMENT_REGISTERS[name] for names in STACK_ARGUMENTS.values()
+                        for name, (_, reads) in names.items() for address in reads}
+RETURN_WRITTEN = -0x200     # (that variable's place: "local FUNCTION INSTRUCTION s200 NAME")
+# the profile's CASE_LOOPS, none by default: the loops that jump into slots for each thing they go over, whose cases jump
+# back to the loop's last step and to one another's code, {the step's address: (the function the loop is in, the variable
+# the loop keeps the copy of on the stack that its cases read as "(A7)", or None)}. Each case (a func line of the
+# symbols) is a function that returns where it jumps to the step, and the loop calls it
+CASE_LOOPS = getattr(game_profile, "CASE_LOOPS", {})
 # the profile's LINK_JUMPS_RETURN, no register by default: a "jmp (An)" of one of those registers that the analysis finds
 # no target of, in a function that never writes the register, is the function's return: the register holds the address
 # its caller left to go back to ("lea back(pc),A6; bra routine", the routines of the EEPROM, the sound editor's text
@@ -132,10 +182,14 @@ class Found(analysis.Analysis):
         self.computed_targets = set()
         self.computed_values = {}       # {address of the jump or call: what the register can hold}
         self.in_computed = False
+        self.pushed = None              # (how many instructions, what their peas push) (pushed_places)
+        self.handler_calls = {}         # {address of the jump or call: the field's offset or the variable's address}
         self.effect_reads = set()       # instructions that may read a device that does something when read
 
     def note_store(self, instruction, state):
         super().note_store(instruction, state)
+        if not EFFECT_READ_AREAS:
+            return
         # a read through an address register that can hold a place in a device that does something when read
         for operand in instruction.operands[:1] if instruction.mnemonic not in ("cmpm", "addx", "subx", "abcd", "sbcd")                 else instruction.operands:
             if operand.mode in MEMORY_MODES and any(
@@ -148,14 +202,49 @@ class Found(analysis.Analysis):
         values = state.get(operand.reg) if operand.mode in ("indirect", "disp") else None
         found = self.computed_values.setdefault(instruction.address, set())
         found.update(analysis.known(values))
+        if HANDLER_CALLS is not None and operand.mode == "indirect" and not found:
+            for previous in reversed(block[:-1]):
+                if operand.reg in analysis.writes(previous):
+                    source = previous.operands[0]
+                    if previous.mnemonic == "movea" and source.mode == "disp":
+                        self.handler_calls[instruction.address] = source.disp
+                    elif previous.mnemonic == "movea" and source.mode in ("abs_short", "abs_long"):
+                        self.handler_calls[instruction.address] = key(source.value)
+                    break
         self.in_computed = True
+        self.slot_jump = operand.mode == "pc_index" and instruction.flow == dis.FLOW_JUMP
         try:
             super().computed(instruction, state, block)
         finally:
             self.in_computed = False
 
+    def slots_of(self, instruction):
+        """The places a jump or call into slots of code goes to"""
+        operand = instruction.operands[0]
+        if operand.mode != "pc_index":
+            return []
+        first = key(operand.base + operand.disp)
+        if first in self.masked_slots:
+            return self.masked_places[first]
+        count, length = self.slot_tables.get(first, (0, 0))
+        places = [first + length * index for index in range(count)]
+        after = first + length * count
+        # (not what follows the slots where a pea pushes it, for them to come back to: an index past them would run it with
+        # its own address still on the stack, and again when it returns; nor a routine the program calls)
+        past = [place for place in SLOTS_PAST.get(first, ()) if self.symbols.get(place) is not None]
+        return places + [after] + past if after in self.after_slots and after not in self.pushed_places() | self.functions \
+            or after in self.after_slots and self.symbols.get(after) is not None and CASE_LOOPS else places
+
+    def pushed_places(self):
+        """The places the program's "pea place(pc)" push"""
+        if self.pushed is None or self.pushed[0] != len(self.instructions):
+            self.pushed = len(self.instructions), {
+                key(instruction.operands[0].value) for instruction in self.instructions.values()
+                if instruction.mnemonic == "pea" and instruction.operands[0].mode == "pc_disp"}
+        return self.pushed[1]
+
     def enter(self, address, state=None, kind=None):
-        if self.in_computed:
+        if self.in_computed and not (SLOT_SWITCHES and self.slot_jump):
             self.computed_targets.add(address & 0xFFFFFF)
         super().enter(address, state, kind)
 
@@ -183,7 +272,7 @@ class Found(analysis.Analysis):
         instruction = self.instructions[address]
         operand = instruction.operands[0]
         offset = operand.disp if operand.mode == "disp" else 0
-        found = set()
+        found = set(self.slots_of(instruction)) if SLOT_SWITCHES else set()
         for kind, value in self.computed_values.get(address, ()):
             if kind == analysis.CONSTANT:
                 if key(value + offset) in self.instructions:
@@ -196,6 +285,17 @@ class Found(analysis.Analysis):
                     found.update(self.code_tables.get(table, ()))
             elif kind == analysis.FIELD and offset == 0:
                 found.update(self.field_tables.get(value, ()))
+        if HANDLER_CALLS is not None:
+            place = self.handler_calls.get(address)
+            if place is not None:
+                found.update(self.stores.get(place, ()))
+                found.update(self.variable_stores.get(place, ()))
+            tables = set(HANDLER_CALLS.get(place, ())) | set(HANDLER_CALLS.get(address, ()))
+            found.update(entry for (table, _), entries in self.field_tables.items() if table in tables for entry in entries)
+            found.update(entry for table in tables for entry in self.offset_tables.get(table, ()))
+            # (a table of records is read as one of code when symbols.txt describes it, m68000/analysis.py's walk_all)
+            found.update(entry for table in tables if not callable(table) for entry in self.code_tables.get(table, ()))
+            found.update(entry for table in tables if callable(table) for entry in table(self.image))
         return sorted(target for target in found if target in self.instructions)
 
 
@@ -231,9 +331,9 @@ class Program(recompile.Program):
         self.analysis.table_targets = {}
         instructions = self.analysis.instructions
         for wait in OTHER_FRAME_WAITS:
-            if wait not in instructions or instructions[wait].flow != dis.FLOW_NORMAL:
+            if wait not in instructions or instructions[wait].flow not in (dis.FLOW_NORMAL, dis.FLOW_JUMP):
                 raise SystemExit(f"game_profile.py: OTHER_FRAME_WAITS {wait:06X} is no instruction of the program that "
-                                 "goes on to the next one")
+                                 "goes on to one place")
         self.handlers = [key(self.mem.r32(4 * vector)) for vector in VECTORS]
         self.find_register_returns()
 
@@ -248,6 +348,7 @@ class Program(recompile.Program):
         entries |= set(self.register_routines)
         self.entries = {address for address in entries if address in instructions}
 
+        self.find_cases()
         self.bodies = {entry: self.walk(entry) for entry in sorted(self.entries)}
         covered = set().union(*self.bodies.values())
         self.orphans = sorted(address for address in instructions if address not in covered)
@@ -259,9 +360,66 @@ class Program(recompile.Program):
             self.entries.add(starts[0])
             self.bodies[starts[0]] = self.walk(starts[0])
         self.split_shared_code()
+        # (the cases, and what they share: {function: the variable on the stack})
+        self.case_parts = {}
+        work = [(entry, kept) for entry, (_, kept) in self.cases.items()]
+        while work:
+            entry, kept = work.pop()
+            if entry in self.case_parts:
+                continue
+            self.case_parts[entry] = kept
+            work += [(successor, kept) for instruction in self.bodies[entry].values()
+                     for successor in self.successors(instruction)
+                     if successor in self.entries and successor not in CASE_LOOPS]
         self.name_entries()
         self.second_entries = {}
         self.inner_entries = {}
+
+    def find_cases(self):
+        """self.case_steps: {the function a loop is in: the steps of its loops}; self.cases: {a case's address: (the step
+        it goes back to, the variable on the stack)} (CASE_LOOPS)"""
+        self.case_steps, self.cases = {}, {}
+        for step, (owner, kept) in CASE_LOOPS.items():
+            if step not in self.analysis.instructions or owner not in self.entries:
+                raise SystemExit(f"game_profile.py: CASE_LOOPS {step:06X}: no code there, or no function at {owner:06X}")
+            self.case_steps.setdefault(owner, []).append(step)
+            for instruction in super().walk(owner).values():
+                if instruction.flow != dis.FLOW_JUMP or instruction.target is not None:
+                    continue
+                for slot in self.analysis.slots_of(instruction):
+                    # (the slot's jump, or the code after the last one)
+                    place = self.analysis.instructions[slot]
+                    target = slot if slot in self.entries else key(place.target) if place.target is not None else None
+                    if target in self.entries and target != owner and self.reaches(target, step):
+                        self.cases[target] = step, kept
+
+    def reaches(self, entry, step):
+        """True if the code at 'entry' goes on to 'step' in the end, through other functions too"""
+        seen, work = set(), [entry]
+        while work:
+            address = work.pop()
+            if address == step:
+                return True
+            if address in STACK_RESTARTS:
+                continue    # (that is no case's way back to its loop)
+            if address not in seen:
+                seen.add(address)
+                work += self.successors(self.analysis.instructions[address])
+        return False
+
+    def walk(self, entry):
+        """The instructions of the function at 'entry': a loop's case ends where it jumps to the loop's step"""
+        if not CASE_LOOPS:
+            return super().walk(entry)
+        body, stack = {}, [entry, *self.case_steps.get(entry, ())]
+        while stack:
+            address = stack.pop()
+            if address in body or address != entry and address in self.entries \
+                    or address in CASE_LOOPS and address not in self.case_steps.get(entry, ()):
+                continue
+            body[address] = self.analysis.instructions[address]
+            stack += self.successors(body[address])
+        return body
 
     def name_entries(self):
         """What the symbols' names say of the functions: their names, and which are the "unreached_" ones (the only
@@ -336,7 +494,21 @@ class Program(recompile.Program):
             following.append(key(address + instruction.length))
         if flow in (dis.FLOW_BRANCH, dis.FLOW_JUMP) and instruction.target is not None:
             following.append(key(instruction.target))
+        if SLOT_SWITCHES:
+            if flow == dis.FLOW_JUMP and instruction.target is None:
+                following += self.analysis.slots_of(instruction)
+            elif self.pushed_return(instruction) is not None:
+                following.append(self.pushed_return(instruction))
+        if NO_CODE_STOPS:
+            following = [address for address in following if address in self.analysis.instructions]
         return following
+
+    def pushed_return(self, instruction):
+        """The place of the program "pea back(pc)" pushes for an rts to go to, or None"""
+        if instruction.mnemonic != "pea" or instruction.operands[0].mode not in ("pc_disp", "abs_long", "abs_short"):
+            return None
+        place = key(instruction.operands[0].value)
+        return place if place in self.analysis.instructions else None
 
     def choose_names(self):
         named = {address: symbol.name for address, symbol in self.symbols.items() if symbol.kind in ("func", "code")}
@@ -434,6 +606,170 @@ def keep_status(first):
 def put_back_status():
     """RTE in such a handler: the status register it pulls, and the interrupts that lets through"""
     return [ir.Effect("write_sr", (ir.Load(ir.Reg(lift.SP), 16),)), moved_stack(2), ir.Effect("take_interrupts", ())]
+
+
+def stack_change(instruction):
+    """How many bytes an instruction that goes on to the next one moves A7 by, or None where it is not known"""
+    size = {"b": 2, "w": 2, "l": 4}.get(instruction.size, 0)
+    if instruction.mnemonic == "pea":
+        return -4
+    if instruction.mnemonic == "movem":
+        first, second = instruction.operands
+        if first.mode == "reglist":
+            return -size * len(first.registers) if second.mode == "predec" and second.reg == "A7" else 0
+        return size * len(second.registers) if first.mode == "postinc" and first.reg == "A7" else 0
+    change = 0
+    for operand in instruction.operands:
+        if operand.mode == "predec" and operand.reg == "A7":
+            change -= size
+        elif operand.mode == "postinc" and operand.reg == "A7":
+            change += size
+    last = instruction.operands[-1] if instruction.operands else None
+    if last is not None and last.mode == "areg" and last.reg == "A7":
+        first = instruction.operands[0]
+        if instruction.mnemonic in ("addq", "adda", "addi", "subq", "suba", "subi") and first.mode in ("immediate", "quick"):
+            return first.value if instruction.mnemonic.startswith("add") else -first.value
+        if instruction.mnemonic == "lea" and first.mode == "disp" and first.reg == "A7":
+            return first.disp
+        return None
+    return None if instruction.mnemonic in ("link", "unlk") else change
+
+
+class PushedReturns:
+    """The places a function pushes to come back to (SLOT_SWITCHES), as the ways its C goes: each block is copied for what
+    the stack holds there of such places, the instruction that pushes one is left out, a return with one on top goes on
+    at it, and a jump to another routine is a call that comes back to it"""
+
+    def __init__(self, builder, function):
+        self.builder = builder
+        self.program = builder.program
+        self.function = function
+        self.made = {}
+        self.dropped = set()        # the peas whose place is used in another way: they stay as they are
+
+    def run(self):
+        peas = {address for block in self.function.blocks.values() for address in block.addresses
+                if self.program.pushed_return(self.program.bodies[self.function.entry][address]) is not None}
+        while peas - self.dropped:
+            self.made = {}
+            wrong = self.follow()
+            if wrong is None:
+                self.function.blocks = self.made
+                return
+            self.dropped |= wrong
+
+    def label_of(self, label, stack):
+        """The block at 'label' with 'stack' on it: ((the pea, the bytes pushed after it), ...)"""
+        return label if not stack else ("pushed", label, stack)
+
+    def follow(self):
+        """Every way from the function's start. None, or the peas something else than a return uses"""
+        body = self.program.bodies[self.function.entry]
+        work, seen = [(self.function.entry, ())], set()
+        while work:
+            label, stack = work.pop()
+            if (label, stack) in seen:
+                continue
+            seen.add((label, stack))
+            old = self.function.blocks[label]
+            block = Block(self.label_of(label, stack), addresses=list(old.addresses))
+            left_out = set()
+            for address in old.addresses:
+                instruction = body[address]
+                if instruction.flow not in (dis.FLOW_NORMAL, dis.FLOW_CALL):
+                    continue
+                back = self.program.pushed_return(instruction)
+                if back is not None and address not in self.dropped:
+                    if len(stack) == 8:
+                        return {address}
+                    stack += ((address, 0),)
+                    left_out.add(address)
+                    continue
+                if not stack:
+                    continue
+                pea, held = stack[-1]
+                change = stack_change(instruction) if instruction.flow == dis.FLOW_NORMAL else 0
+                reads = max((operand.disp if operand.mode == "disp" else 0) + 1 if operand.mode in ("disp", "indirect")
+                            else 1000 if operand.mode == "index" else -1 for operand in instruction.operands
+                            if operand.reg == "A7") if any(operand.reg == "A7" and operand.mode in (
+                                "disp", "indirect", "index") for operand in instruction.operands) else 0
+                if held == 0 and change == 4 and instruction.mnemonic in ("addq", "adda", "addi", "lea"):
+                    stack = stack[:-1]      # (the way that does not go back: the place taken off the stack)
+                    left_out.add(address)
+                    continue
+                if change is None or held - change < 0 or reads > held or any(
+                        operand.mode == "areg" and operand.reg == "A7" for operand in instruction.operands[:-1]):
+                    return {entry[0] for entry in stack}
+                stack = stack[:-1] + ((pea, held - change),)
+            block.statements = [statement for statement in copy.deepcopy(old.statements)
+                                if getattr(statement, "origin", None) not in left_out]
+            end = copy.deepcopy(old.end)
+
+            def way(target):
+                """The label of the way on to 'target' from here"""
+                if stack and target == self.function.entry:
+                    return self.called(target, stack, work, getattr(end, "origin", None))
+                if stack and isinstance(target, tuple) and target[0] == "tail":
+                    return self.called(target[1], stack, work, getattr(end, "origin", None))
+                work.append((target, stack))
+                return self.label_of(target, stack)
+
+            if stack and isinstance(end, (ir.Return, ir.TailCall)):
+                pea, held = stack[-1]
+                if held:
+                    return {entry[0] for entry in stack}
+                if isinstance(end, ir.TailCall):
+                    call = ir.Call(target=end.target, return_address=self.back(pea))
+                    call.origin = getattr(end, "origin", None)
+                    block.statements.append(call)
+                origin = getattr(end, "origin", None)
+                end = ir.Goto(self.place(pea, stack[:-1], work, origin))
+                end.origin = origin
+            elif isinstance(end, ir.Goto):
+                end.target = way(end.target)
+            elif isinstance(end, ir.Branch):
+                end.target, end.otherwise = way(end.target), way(end.otherwise)
+            elif isinstance(end, ir.Switch):
+                end.cases = {case: way(target) for case, target in end.cases.items()}
+            elif stack and isinstance(end, ir.ComputedJump):
+                return {entry[0] for entry in stack}
+            if any(entry is None for entry in (getattr(end, "target", 0), getattr(end, "otherwise", 0))) or isinstance(
+                    end, ir.Switch) and None in end.cases.values():
+                return {entry[0] for entry in stack}
+            block.end = end
+            self.made[block.label] = block
+        return None
+
+    def back(self, pea):
+        return self.program.pushed_return(self.program.bodies[self.function.entry][pea])
+
+    def place(self, pea, stack, work, origin):
+        """The label of the place 'pea' pushed, with what is left on the stack"""
+        back = self.back(pea)
+        if back in self.function.blocks:
+            work.append((back, stack))
+            return self.label_of(back, stack)
+        label = ("tail", back)      # (another function starts there)
+        if label not in self.made and label not in self.function.blocks:
+            self.function.blocks[label] = Block(label, end=ir.TailCall(back))
+            self.function.blocks[label].end.origin = origin
+        if stack:
+            return self.called(back, stack, work, origin)
+        work.append((label, ()))
+        return label
+
+    def called(self, target, stack, work, origin):
+        """The label of a block that calls 'target' and goes on at the place on top of 'stack', or None"""
+        pea, held = stack[-1]
+        if held:
+            return None
+        label = ("called", target, stack)
+        if label not in self.made:
+            call = ir.Call(target=target, return_address=self.back(pea))
+            block = self.made[label] = Block(label, statements=[call])
+            block.end = ir.Goto(self.place(pea, stack[:-1], work, origin))
+            call.origin = block.end.origin = origin
+        return label
 
 
 class Builder:
@@ -583,6 +919,9 @@ class Builder:
             ended = self.lift(function, current, instruction)
             for statement in current.statements[before:]:
                 statement.origin = address
+                if address in PUSHED_CONSTANTS and isinstance(statement, ir.SetTemp) \
+                        and statement.temp.name.endswith("_source"):
+                    statement.value = ir.const(PUSHED_CONSTANTS[address], statement.temp.bits)
             for block in self.extra_blocks[extra:]:
                 for statement in block.statements:
                     statement.origin = address
@@ -595,13 +934,16 @@ class Builder:
                 current.end.origin = address
             following = key(address + instruction.length)
             if current.end is None and (position + 1 >= len(order) or order[position + 1] != following):
-                current.end = self.transfer(entry, following)
+                current.end = ir.TailCall(following) if following in STACK_RESTARTS else self.transfer(entry, following)
                 current.end.origin = address
             if current.end is not None:
                 current = None
         for block in self.extra_blocks:
             function.blocks[block.label] = block
         self.close_transfers(function)
+        self.start_over_at_returns(function, body)
+        if SLOT_SWITCHES:
+            PushedReturns(self, function).run()
         if entry in self.status_handlers:
             if any(isinstance(block.end, ir.TailCall) or entry in block.successors()
                    for block in function.blocks.values()):
@@ -683,23 +1025,117 @@ class Builder:
                            for other in body if popped < other < jump.address)
         return False
 
+    def kept_variable(self, function, instruction):
+        """'instruction' of a loop's case with the variable the loop pushed for "(A7)" (CASE_LOOPS)"""
+        reads = [operand for operand in instruction.operands if operand.reg == "A7"]
+        if not reads or function.entry not in self.program.case_parts:
+            return instruction
+        kept = self.program.case_parts[function.entry]
+        if kept is None:
+            return instruction    # (the loop pushes nothing: what the case has on the stack is its own)
+        if len(reads) > 1 or reads[0] is not instruction.operands[0] or reads[0].mode != "indirect" \
+                or instruction.mnemonic != "movea" or instruction.size != "l":
+            raise lift.Unsupported(f"{instruction.address:06X}: a loop's case uses the stack in another way than reading "
+                                   "what the loop pushed")
+        changed = copy.copy(instruction)
+        changed.operands = [dataclasses.replace(reads[0], mode="abs_long", reg="", value=kept), *instruction.operands[1:]]
+        return changed
+
     def transfer(self, entry, target):
         """How execution gets to 'target': a jump in this function, or into another one"""
         target = key(target)
-        if target != entry and target in self.entries:
+        if target != entry and target in self.entries and target not in CASE_LOOPS:
             return ir.TailCall(target)
         return ir.Goto(target)
+
+    def starts_over(self, entry, target):
+        """True if a jump of the function at 'entry' to 'target' leaves everything for it (STACK_RESTARTS)"""
+        if target not in STACK_RESTARTS or target == entry or target in CASE_LOOPS and entry in self.program.case_parts:
+            return False
+        # (one that also runs into it calls it either way)
+        return not any(key(address + instruction.length) == target and instruction.flow not in (dis.FLOW_JUMP, dis.FLOW_RETURN)
+                       for address, instruction in self.program.bodies[entry].items())
+
+    @staticmethod
+    def start_over(target):
+        """The statements of a jump to one of STACK_RESTARTS: a stack of its own, and the program goes on there"""
+        return [ir.SetReg(lift.SP, ir.const(0)), ir.Effect("start_over", (ir.const(target),))]
+
+    @staticmethod
+    def never_returns():
+        """The end of the code after a start_over(): for the C, a return"""
+        end = ir.Return()
+        end.never = True
+        return end
+
+    def start_over_at_returns(self, function, body):
+        """The returns of a function that may have written over its return address (RETURN_WRITES)"""
+        written = [address for address in body if address in RETURN_WRITES and address not in self.ends_there(body)]
+        if not written:
+            return
+        targets = {RETURN_WRITES[address] for address in written}
+        entry = function.blocks[function.entry]
+        if len(targets) != 1 or any(function.entry in block.successors() for block in function.blocks.values()):
+            raise lift.Unsupported(f"{function.entry:06X}: writes over its return address in a way the C has not")
+        for label, block in list(function.blocks.items()):
+            address = block.addresses[-1] if block.addresses else None
+            if not isinstance(block.end, ir.Return) or address is None or body[address].flow != dis.FLOW_RETURN:
+                continue
+            over, back = Block(("over", label), self.start_over(*targets), self.never_returns()), Block(("back", label), [], block.end)
+            over.end.origin = address
+            for statement in over.statements:
+                statement.origin = address
+            block.end = ir.Branch(ir.op("ne", (ir.Stack(RETURN_WRITTEN), ir.const(0)), 1), over.label, back.label)
+            block.end.origin = address
+            function.blocks[over.label], function.blocks[back.label] = over, back
+        begins = ir.SetStack(RETURN_WRITTEN, ir.const(0))
+        begins.origin = function.entry
+        entry.statements.insert(0, begins)
+
+    def ends_there(self, body):
+        """The RETURN_WRITES of 'body' with the return right after them"""
+        return {address for address in body if address in RETURN_WRITES
+                and getattr(body.get(key(address + body[address].length)), "flow", None) == dis.FLOW_RETURN}
 
     def close_transfers(self, function):
         """Branch and switch targets in other functions get a block of their own with the tail call"""
         def resolve(target, origin):
             if target in function.blocks:
                 return target
+            if self.starts_over(function.entry, target):
+                label = ("restart", target)
+                if label not in function.blocks:
+                    function.blocks[label] = Block(label, self.start_over(target), self.never_returns())
+                    function.blocks[label].end.origin = origin
+                    for statement in function.blocks[label].statements:
+                        statement.origin = origin
+                return label
+            if target in CASE_LOOPS and function.entry != CASE_LOOPS[target][0]:
+                label = ("step", target)
+                if label not in function.blocks:
+                    function.blocks[label] = Block(label, end=ir.Return())
+                    function.blocks[label].end.origin = origin
+                return label
+            if target in self.program.cases and function.entry == CASE_LOOPS[self.program.cases[target][0]][0]:
+                label = ("case", target)
+                if label not in function.blocks:
+                    step = self.program.cases[target][0]
+                    call = ir.Call(target=target, return_address=step)
+                    function.blocks[label] = Block(label, statements=[call], end=ir.Goto(step))
+                    call.origin = function.blocks[label].end.origin = origin
+                return label
             if target in self.entries:
                 label = ("tail", target)
                 if label not in function.blocks:
                     function.blocks[label] = Block(label, end=ir.TailCall(target))
                     function.blocks[label].end.origin = origin
+                return label
+            if NO_CODE_STOPS and target not in self.analysis.instructions:
+                label = ("nowhere", target)
+                if label not in function.blocks:
+                    statement = ir.Effect("invalid_jump", (ir.const(target),))
+                    function.blocks[label] = Block(label, statements=[statement], end=ir.Return())
+                    statement.origin = function.blocks[label].end.origin = origin
                 return label
             raise lift.Unsupported(f"function {function.entry:06X}: no code at {target:06X}")
 
@@ -713,6 +1149,8 @@ class Builder:
                 end.otherwise = resolve(end.otherwise, origin)
             elif isinstance(end, ir.Switch):
                 end.cases = {case: resolve(target, origin) for case, target in end.cases.items()}
+            elif isinstance(end, ir.TailCall) and CASE_LOOPS and end.target in self.program.cases:
+                block.end = ir.Goto(resolve(end.target, origin))
 
     # ---- one instruction ----
 
@@ -723,6 +1161,18 @@ class Builder:
         mnemonic = instruction.mnemonic
         following = key(address + instruction.length)
         statements = block.statements
+        if CASE_LOOPS:
+            instruction = self.kept_variable(function, instruction)
+        if address in INTERRUPT_RETURNS:
+            statements.append(ir.Effect("interrupt_returns_to", (ir.const(INTERRUPT_RETURNS[address]),)))
+            return None
+        if address in RETURN_WRITES:
+            if address in self.ends_there({address: instruction, following: self.analysis.instructions[following]}):
+                statements += self.start_over(RETURN_WRITES[address])
+                block.end = self.never_returns()
+            else:
+                statements.append(ir.SetStack(RETURN_WRITTEN, ir.const(1)))
+            return None
         if address in self.saved:
             return None    # (the interrupted code's registers, which the C keeps in its own variables)
         if INTERRUPT_STACK_SWITCH and INTERRUPT_STACK_SWITCH[0] <= address < INTERRUPT_STACK_SWITCH[1]:
@@ -745,6 +1195,11 @@ class Builder:
         if address in self.program.register_returns:
             block.end = ir.Return()
             return None
+        if mnemonic in ("bra", "jmp") and instruction.target is not None \
+                and self.starts_over(function.entry, key(instruction.target)):
+            statements += self.start_over(key(instruction.target))
+            block.end = self.never_returns()
+            return None
         if mnemonic == "bra" or (mnemonic == "jmp" and instruction.target is not None):
             block.end = self.transfer(function.entry, instruction.target)
             return None
@@ -753,6 +1208,9 @@ class Builder:
             return None
         if mnemonic in ("bsr", "jsr"):
             if instruction.target is not None:
+                for name, (offset, _) in STACK_ARGUMENTS.get(key(instruction.target), {}).items():
+                    place = ir.op("add", (ir.Reg(lift.SP, 32), ir.const(offset)), 32)
+                    statements.append(ir.SetReg(STACK_ARGUMENT_REGISTERS[name], ir.zext(ir.Load(place, 8), 32)))
                 statements.append(ir.Call(target=key(instruction.target), return_address=following))
                 return None
             lifter = lift.Lifter(instruction, prefix=f"t{address:06X}_")
@@ -783,6 +1241,12 @@ class Builder:
                 statements.append(ir.Effect("invalid_jump", (target,)))
                 block.end = ir.Return()
                 return None
+            if SLOT_SWITCHES and choices and instruction.operands[0].mode == "pc_index":
+                # (the switch is on the index, what the code adds to where the slots are)
+                operand = instruction.operands[0]
+                first = key(operand.base + operand.disp)
+                block.end = ir.Switch(lift.Lifter(instruction).index_value(operand), {choice - first: choice for choice in choices})
+                return None
             block.end = ir.Switch(target, {choice: choice for choice in choices}) if choices else ir.ComputedJump(target)
             return None
         if mnemonic in ("rts", "rtr", "rte"):
@@ -811,6 +1275,17 @@ class Builder:
             # (the device's reads stay, their values used or not: Effect read keeps each one)
             lifted += [ir.Effect("read", (statement.temp,)) for statement in lifted
                        if isinstance(statement, ir.SetTemp) and isinstance(statement.value, ir.Load)]
+        if address in STACK_ARGUMENT_READS:
+            given = ir.trunc(ir.Reg(STACK_ARGUMENT_READS[address], 32), 8)
+            before = repr(lifted)
+            places = {statement.temp.name for statement in lifted if isinstance(statement, ir.SetTemp)
+                      and ir.Reg(lift.SP, 32) in ir.walk(statement.value)}
+            for statement in lifted:
+                ir.map_statement(statement, lambda node: given if isinstance(node, ir.Load) and node.bits == 8 and any(
+                    part == ir.Reg(lift.SP, 32) or isinstance(part, ir.Temp) and part.name in places
+                    for part in ir.walk(node.address)) else None)
+            if repr(lifted) == before:
+                raise lift.Unsupported(f"{address:06X}: {instruction.text} reads no byte of the stack (STACK_ARGUMENTS)")
         ended = None
         writes_sr = False
         exception = None    # (condition, handler, where it goes on) of the exception the instruction may take
@@ -858,7 +1333,10 @@ class Builder:
                 block.statements += [ir.SetFlag(name, kept) for name, kept in flags]
                 return None
             taken = ("exception", address)
-            self.extra_blocks.append(Block(taken, [ir.Call(target=handler, return_address=resume)], ir.Goto(resume)))
+            # (NO_CODE_STOPS: a vector that leads to no instruction)
+            call = ir.Effect("invalid_jump", (ir.const(handler),)) if NO_CODE_STOPS and handler not in self.entries \
+                else ir.Call(target=handler, return_address=resume)
+            self.extra_blocks.append(Block(taken, [call], ir.Goto(resume)))
             if control.kind != "next":
                 raise lift.Unsupported(f"{address:06X}: {instruction.text} takes an exception and changes the flow")
             block.end = ir.Branch(condition, taken, following)

@@ -19,6 +19,9 @@
 
 /* The Z80's program and the samples are game/data.h's; 'clock': the 68000s' cycles a second */
 void ys_start(uint64_t clock);
+/* The decompiled sound program's time (ysound.cpp), from the table tools/decompile_sound.py writes; before anything runs.
+   False if there is no table there */
+bool ys_use_timing(const char *path);
 /* The board's reset at 'time': the Z80 (which ys_hold_reset then holds) */
 void ys_reset(uint64_t time);
 /* What the main CPU does to it at 'time': a command in the latch (the Z80's NMI), the Z80's reset line, the mute */

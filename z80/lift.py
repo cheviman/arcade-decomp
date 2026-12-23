@@ -290,6 +290,11 @@ def lift_data(lifter, instruction):
         lifter.emit(ir.SetReg(A, ir.op("not", (reg(A),), 8)))
         return True
 
+    if mnemonic in ("scf", "ccf"):
+        # (sign, zero and P/V stay; bits 3 and 5 are not followed)
+        lifter.flag("cy", ir.const(1, 1) if mnemonic == "scf" else lnot(lifter.known_carry or ir.Flag("cy")))
+        return True
+
     if mnemonic == "neg":
         value = lifter.temp(reg(A), "negated")
         lifter.emit(ir.SetReg(A, c8(0)))

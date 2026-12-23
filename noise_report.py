@@ -50,8 +50,9 @@ CPU_REGISTER = getattr(game_profile, "NOISE_REGISTERS", r"r\d+")
 # 0x048F62u:), whatever its variable is called: the profile's CODE_SWITCH_CASES (TMNT's, whose switches on the handler a
 # table holds name their cases after the functions they run); by default, by its variable (jump_target)
 CODE_CASE = re.compile(r"\bcase 0x0[0-9A-F]{5}u:") if getattr(game_profile, "CODE_SWITCH_CASES", False) else None
-BASELINE = ROOT / "tools" / "noise_baseline.txt"
-UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
+# (a game of several programs has a baseline and a folder of reports for each: the profile's NOISE_BASELINE, DECOMPILE_REPORTS)
+BASELINE = getattr(game_profile, "NOISE_BASELINE", ROOT / "tools" / "noise_baseline.txt")
+UNNAMED_ADDRESSES = getattr(game_profile, "DECOMPILE_REPORTS", ROOT / "build" / "decompile") / "unnamed_addresses.txt"
 
 FUNCTION = re.compile(r"^(?:static )?\w[\w ]*?\b(\w+)\((.*)\)$")
 # a result written back through its pointer from the function's variable for it, whole or the part the
@@ -389,7 +390,7 @@ def main():
             found = count([path])
             if found["rom_reads"] or found["rom_names"]:
                 print(f"{found['rom_reads']:9d} {found['rom_names']:9d}  {path.relative_to(source).as_posix()}")
-    if "--save" in arguments and source == ROOT / "src":
+    if "--save" in arguments and (source == ROOT / "src" or ROOT / "src" in source.parents):
         BASELINE.write_text("# KIND COUNT: tools/noise_report.py --save writes it\n" +
                             "".join(f"{kind} {value}\n" for kind, value in counts.items()), encoding="ascii")
         print(f"saved in {BASELINE.relative_to(ROOT)}")

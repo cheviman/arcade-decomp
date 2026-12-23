@@ -33,6 +33,7 @@ The functions the game's sound board puts its own in place of (runtime/sound_rep
 runtime/replaced.txt is for the main program: TMNT's ROM test) are written as BOARD_ORIGINAL(name), and declared
 both ways in sound.h.
 """
+import dataclasses
 import re
 import sys
 import time
@@ -62,6 +63,7 @@ from decompiler import pointers  # noqa: E402
 from decompiler import conditions  # noqa: E402
 from decompiler import cpu  # noqa: E402
 from decompiler import dataflow  # noqa: E402
+from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import preserved  # noqa: E402
@@ -119,15 +121,27 @@ def load_program():
     return analysis.load_program(game_profile.rom.build_sound(game_profile.rom.load_set(ROM_SET)), SYMBOLS)
 
 
+# the profile's SOUND_CALLER_EXITS, off by default: a function that drops its return address and returns goes back past its
+# caller, which returns too (decompiler/stack.py, link_caller_exits: Galaxy Force 2's end of a track, 1507)
+CALLER_EXITS = getattr(game_profile, "SOUND_CALLER_EXITS", False)
+
+
 def configure():
     """The Z80 profile, and the sound program's own: no registers it keeps for the whole program. With the
     profile's SOUND_KEEP_HARDWARE_READS, a read of the board's registers (SOUND_HARDWARE) stays even where its
     value goes unused: reading one may do something (TMNT's K007232 starts a channel when its key is read)."""
     cpu.use(cpu.Z80)
+    if CALLER_EXITS:
+        added = {stack.LEFT_CALLER: "left_caller"}
+        cpu.use(dataclasses.replace(cpu.Z80, registers=cpu.Z80.registers + tuple(added),
+                                    register_bits={**cpu.Z80.register_bits, stack.LEFT_CALLER: 8},
+                                    register_names={**cpu.Z80.register_names, **added},
+                                    variable_names={**cpu.Z80.variable_names, **added}))
     if getattr(game_profile, "SOUND_KEEP_HARDWARE_READS", False):
         areas = [(start, end) for start, end, _ in game_profile.SOUND_HARDWARE]
         cleanup.EFFECT_READS = lambda address: any(start <= (address & 0xFFFF) < end for start, end in areas)
     conditions.DIRECT_FLAGS = True
+    decompiler_emit.load_control_names(SYMBOLS)
     # (the profile's SOUND_STACK_RESTARTS, off by default: a loop back to an LD SP takes any SP in, decompiler/stack.py)
     stack.RESTARTS = getattr(game_profile, "SOUND_STACK_RESTARTS", False)
     # (the profile's SOUND_CONTEXT, none by default: registers the whole program keeps, global variables in C by the
@@ -194,6 +208,8 @@ def analyse(program, built):
     """Stack slots, preserved registers and the data flow summaries, in place."""
     for function in built.values():
         stack.analyse(function)
+    if CALLER_EXITS:
+        stack.link_caller_exits(built)
     flow = dataflow.Program(built, program.analysis, [INTERRUPT_HANDLER], signatures.CONTEXT)
     signatures.OPEN = open_entries(program, built)
     flow.declared = declared_results(program, signatures.OPEN)
@@ -256,6 +272,12 @@ def check(program):
     return 0
 
 
+def names_file():
+    """The file of the names, as the headers of the C write it"""
+    path = SYMBOLS.resolve()
+    return path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.name
+
+
 def file_header(name, description):
     """The header every file of the project starts with, for a file this program writes."""
     return ("/**\n"
@@ -267,7 +289,7 @@ def file_header(name, description):
             " *    Author:      Sebastian Toyos\n"
             " *\n"
             f" *    {game_profile.GAME}: the Z80 sound program decompiled into C by\n"
-            " *    tools/decompile_sound.py, with the names of sound_symbols.txt.\n"
+            f" *    tools/decompile_sound.py, with the names of {names_file()}.\n"
             " */\n")
 
 
@@ -307,6 +329,10 @@ def write_c(program, out_dir, variables_path=None):
     pairs.WORDS_IN_MEMORY = getattr(game_profile, "SOUND_WORDS_IN_MEMORY", False)
     for entry, function in built.items():
         pairs.split(function, flow, found[entry])
+        # (the profile's SOUND_SLOTS_BY_WIDTH, off by default: a place of the stack used for a byte and, at another
+        # time, for a word is two variables)
+        if getattr(game_profile, "SOUND_SLOTS_BY_WIDTH", False):
+            stack.separate_widths(function)
 
     before = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     arguments = {}
@@ -353,8 +379,9 @@ def write_c(program, out_dir, variables_path=None):
     if getattr(game_profile, "SOUND_INDEXED_JUMPS", False):
         jump_tables = {address: (symbol.first, symbol.count) for address, symbol in program.symbols.items()
                        if symbol.kind == "jumps"}
-        from decompiler import emit as decompiler_emit
         decompiler_emit.WORD_TABLES = jump_tables
+        # (and SOUND_INDEXED_SUMS, off too: a table's address reached in several sums)
+        indexes.THROUGH_SUMS = getattr(game_profile, "SOUND_INDEXED_SUMS", False)
         decompiler_emit.WORD_READER = program.mem.r16
     for entry, function in built.items():
         expressions.drop_repacks(function, flow)
@@ -441,7 +468,6 @@ def write_c(program, out_dir, variables_path=None):
     # (the profile's SOUND_CODE_VALUES, off by default: the handlers the program stores in its channels' records, a
     # function's address it loads as a value, by name, NAME_ADDRESS, and the switches on them case by case)
     if getattr(game_profile, "SOUND_CODE_VALUES", False):
-        from decompiler import emit as decompiler_emit
         emitter.code_addresses = {value: names[value] + "_ADDRESS" for value in code_values(program)}
         decompiler_emit.NAMED_CODE_CASES = True
     emitter.comments = dict(known.comments)
@@ -464,7 +490,6 @@ def write_c(program, out_dir, variables_path=None):
                            if spot == "entry" and function in entries_by_name}
     # what a routine's flag says where it hands it back (flag lines), and the callers whose flag only comes from those
     # (decompiler/emit.py inherited_flag_names, as the 053248's)
-    from decompiler import emit as decompiler_emit
     unknown = sorted(function for function, _ in known.flags if function not in entries_by_name)
     if unknown:
         raise SystemExit(f"sound_symbols.txt: flag lines for what is no function: {', '.join(unknown[:5])}")
@@ -487,7 +512,6 @@ def write_c(program, out_dir, variables_path=None):
         structure.split_loop_entries(function, notes)
     if getattr(game_profile, "SOUND_LOOP_COUNTERS", False):
         # (the profile's SOUND_LOOP_COUNTERS, off by default: the variable a DJNZ counts down is the loop's count)
-        from decompiler import emit as decompiler_emit
         decompiler_emit.COUNTER_SITES = frozenset(address for body in program.bodies.values()
                                                   for address, instruction in body.items()
                                                   if instruction.mnemonic == "djnz")
@@ -564,7 +588,7 @@ def write_c(program, out_dir, variables_path=None):
            + "\n".join(f"extern {context_type(index)} {emitter.context_name(index)};" for index in signatures.CONTEXT)
            + "\n\n" if signatures.CONTEXT else "")
         + ("/* the board's I/O ports the program uses */\n" + "\n".join(ports) + "\n\n" if ports else "")
-        + "\n".join(named.declarations()) + "\n\n/* data in the program ROM sound_symbols.txt labels */\n"
+        + "\n".join(named.declarations()) + f"\n\n/* data in the program ROM {names_file()} labels */\n"
         + "\n".join(f"#define {name}_ADDRESS 0x{address:04X}u" for address, name in sorted(emitter.data_labels.items()))
         + ("\n\n/* where the code the program holds as values is (the handlers it stores and switches on) */\n"
            + "\n".join(f"#define {name} 0x{address:04X}u" for address, name
@@ -774,7 +798,6 @@ def main():
         position = arguments.index("--variables")
         variables_path = Path(arguments[position + 1])
         del arguments[position:position + 2]
-    from decompiler import emit as decompiler_emit
     decompiler_emit.CHECKED_JUMPS = "--checks" in arguments
     timing_path = ROOT / "build" / "sound" / "timing.txt"
     if "--timing" in arguments:

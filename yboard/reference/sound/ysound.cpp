@@ -1,9 +1,9 @@
 /**
  *    Name:        ysound.cpp
  *    Description: the Y-Board's sound board on MAME's code (ysound.h)
- *    Version:     0.1.0
+ *    Version:     0.2.0
  *    Created:     22-12-2026
- *    Modified:    22-12-2026
+ *    Modified:    23-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -11,6 +11,10 @@
  *    their own over the stand-in emu.h; the YM2151 is ymfm's (konami/reference/ymfm). The map, the clocks, the
  *    latch and the levels are segaybd.cpp's (MAME 0.289, Aaron Giles, BSD-3-Clause). The way the Z80 and the
  *    YM2151's timers take turns is konami/reference/sound/ksound.cpp's.
+ *
+ *    With ys_use_timing the Z80 runs on the decompiled sound program's time instead (ksound.cpp's timing model, the
+ *    table tools/decompile_sound.py writes): what a basic block reads and writes happens as it starts, its cycles pass
+ *    after it, and what the main CPU does and the YM2151's timers are looked at only there.
  */
 #include "ysound.h"
 
@@ -24,6 +28,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <list>
 #include <map>
@@ -53,6 +58,7 @@ constexpr uint64_t kSoundClock = 32215900 / 8;    // the Z80, the YM2151 and the
 constexpr uint64_t kFmCycles = 64;                // Z80 cycles a sample
 constexpr uint64_t kPcmCycles = 128;
 constexpr uint32_t kRamSize = 0x800;
+constexpr uint32_t kStackStart = 0x790;           // the program's variables end there: the stack comes down from the end
 
 uint64_t g_board_clock = 1;
 
@@ -74,6 +80,34 @@ bool g_running = false;
 uint64_t g_slice_start = 0;
 int g_slice_budget = 0;
 uint64_t g_now_override = UINT64_MAX;       // while a timer fires, its own time
+
+// ---- the timing model ----
+
+constexpr int kCommandCycles = 11;          // the NMI's acknowledge
+constexpr int kRepeatCycles = 21;           // another round of a block move
+
+struct block_timing
+{
+	int cycles;
+	uint16_t last;                          // the block's last instruction
+	uint8_t length;                         // its length
+	int extra;                              // its condition's longer way
+};
+
+struct
+{
+	bool on = false;
+	std::map<uint16_t, block_timing> blocks;
+	std::set<uint16_t> repeats;
+	uint64_t clock = 0;                     // where the next block starts
+	uint64_t access = 0;                    // when the current block's accesses happen
+	uint64_t until = 0;
+	bool stop = false;                      // the hook stopped the core at a block's start
+	int stopped_at = -1;                    // and the block, which has not started
+	bool command = false;                   // the NMI, until the Z80 takes it
+	int previous = -1;                      // the instruction before this one
+	const block_timing *current = nullptr;
+} g_model;
 
 class sound_cpu : public ys::z80_device
 {
@@ -97,6 +131,24 @@ public:
 		return done - m_cut;
 	}
 
+	// the timing model takes the NMI itself, as the core's take_nmi does
+	void command_to(uint16_t handler)
+	{
+		m_sp.w = uint16_t(m_sp.w - 1);
+		space(ys::AS_PROGRAM).write(m_sp.w, m_pc.b.h);
+		m_sp.w = uint16_t(m_sp.w - 1);
+		space(ys::AS_PROGRAM).write(m_sp.w, m_pc.b.l);
+		m_pc.w = handler;
+		m_iff1 = false;
+		m_r++;
+	}
+	// back to the start of the instruction whose opcode the core was about to read as the slice ended (ksound.cpp's)
+	void restart_at(uint16_t address)
+	{
+		m_pc.w = address;
+		m_ref = 0xffff00;
+	}
+
 private:
 	int m_cut = 0;
 };
@@ -117,6 +169,8 @@ uint64_t now()
 {
 	if (g_now_override != UINT64_MAX)
 		return g_now_override;
+	if (g_model.on)
+		return g_model.access;
 	return g_running ? g_slice_start + uint64_t(g_z80->cycles_done()) : g_time;
 }
 
@@ -199,7 +253,7 @@ public:
 		}
 		m_deadline[number] = now() + uint64_t(clocks);
 		// a running Z80 stops by then, for the timer to run out on time
-		if (g_running && g_now_override == UINT64_MAX && m_deadline[number] < g_slice_start + uint64_t(g_slice_budget))
+		if (!g_model.on && g_running && g_now_override == UINT64_MAX && m_deadline[number] < g_slice_start + uint64_t(g_slice_budget))
 		{
 			const uint64_t at = g_slice_start + uint64_t(g_z80->cycles_done());
 			g_slice_budget -= g_z80->cut_slice(m_deadline[number] > at ? int(m_deadline[number] - at) : 0);
@@ -209,7 +263,8 @@ public:
 	bool ymfm_is_busy() override { return now() < m_busy_until; }
 	void ymfm_update_irq(bool asserted) override
 	{
-		g_z80->set_input_line(ys::INPUT_LINE_IRQ0, asserted ? ys::ASSERT_LINE : ys::CLEAR_LINE);
+		if (!g_model.on)    // (the program never lets it in)
+			g_z80->set_input_line(ys::INPUT_LINE_IRQ0, asserted ? ys::ASSERT_LINE : ys::CLEAR_LINE);
 	}
 
 private:
@@ -294,6 +349,11 @@ void set_latch_pending(bool pending)
 	if (pending == g_latch_pending)
 		return;
 	g_latch_pending = pending;
+	if (g_model.on)
+	{
+		g_model.command = g_model.command || pending;
+		return;
+	}
 	g_z80->set_input_line(ys::INPUT_LINE_NMI, pending ? ys::ASSERT_LINE : ys::CLEAR_LINE);
 }
 
@@ -321,10 +381,112 @@ void port_write(ys::offs_t port, uint8_t data)
 	g_fm->write(int(port & 1), data);
 }
 
+// ---- the timing model's hook ----
+
+void note_executed(uint16_t pc)
+{
+	g_executed[pc >> 3] |= uint8_t(1u << (pc & 7));
+	g_instruction = pc;
+}
+
+// a block starts at 'pc': the timers due, the main CPU's command if one came in, then the block's time; or, at the
+// time the main CPU is known to, the board takes over, and the block starts when the Z80 goes on
+void start_block(uint16_t pc)
+{
+	for (;;)
+	{
+		if (g_model.clock >= g_model.until)
+		{
+			g_model.stop = true;
+			g_model.stopped_at = pc;
+			g_model.previous = -1;
+			g_slice_budget -= g_z80->cut_slice(0);
+			return;
+		}
+		g_fm->fire(g_model.clock);
+		if (!g_model.command)
+			break;
+		g_model.command = false;
+		pc = 0x0066;
+		g_z80->command_to(pc);
+		note_executed(pc);
+		g_model.previous = pc;
+		g_model.clock += kCommandCycles;
+	}
+	const auto found = g_model.blocks.find(pc);
+	if (found == g_model.blocks.end())
+		throw std::runtime_error("the Z80 starts a block the timing model does not have");
+	g_model.current = &found->second;
+	g_model.access = g_model.clock;
+	g_model.clock += uint64_t(found->second.cycles);
+}
+
+void on_instruction(ys::offs_t address)
+{
+	const uint16_t pc = uint16_t(address);
+	note_executed(pc);
+	if (!g_model.on)
+		return;
+	const int previous = g_model.previous;
+	g_model.previous = pc;
+	if (previous == pc && g_model.repeats.count(pc))
+	{
+		g_model.clock += kRepeatCycles;
+		return;
+	}
+	if (!g_model.blocks.count(pc))
+		return;
+	// the way the last block left: its condition's longer way adds its extra cycles
+	const block_timing *last = g_model.current;
+	if (last != nullptr && previous == last->last && pc != uint16_t(last->last + last->length))
+		g_model.clock += uint64_t(last->extra);
+	g_model.current = nullptr;
+	start_block(pc);
+}
+
 // ---- running ----
+
+// the timing model: every block that starts before 'until'
+void run_model(uint64_t until)
+{
+	if (g_held)
+		g_model.clock = std::max(g_model.clock, until);
+	while (g_model.clock < until)
+	{
+		g_model.until = until;
+		g_model.stop = false;
+		if (g_model.stopped_at >= 0)
+			g_z80->restart_at(uint16_t(g_model.stopped_at));
+		g_model.stopped_at = -1;
+		while (!g_model.stop)
+		{
+			g_slice_start = g_model.clock;
+			g_slice_budget = 1 << 20;
+			g_running = true;
+			g_z80->run_slice(g_slice_budget);
+			g_running = false;
+		}
+	}
+	g_fm->fire(until);
+}
+
+// the Z80 begins again
+void reset_z80(uint64_t cycle)
+{
+	g_z80->reset();
+	g_model.command = false;
+	g_model.previous = g_model.stopped_at = -1;
+	g_model.current = nullptr;
+	g_model.clock = std::max(g_model.clock, cycle);
+}
 
 void run_to(uint64_t until)
 {
+	if (g_model.on)
+	{
+		run_model(until);
+		return;
+	}
 	while (g_time < until)
 	{
 		g_fm->fire(g_time);
@@ -378,11 +540,7 @@ void ys_start(uint64_t clock)
 	g_z80->space(ys::AS_IO).read = port_read;
 	g_z80->space(ys::AS_IO).write = port_write;
 	g_z80->irq_vector = []() { return 0xff; };
-	g_z80->instruction_hook = [](ys::offs_t address) {
-		const uint16_t pc = uint16_t(address);
-		g_executed[pc >> 3] |= uint8_t(1u << (pc & 7));
-		g_instruction = pc;
-	};
+	g_z80->instruction_hook = on_instruction;
 	g_z80->start();
 	g_z80->reset();
 	g_fm = std::make_unique<fm_chip>();
@@ -393,7 +551,32 @@ void ys_start(uint64_t clock)
 void ys_reset(uint64_t time)
 {
 	run_to(z80_time(time));
-	g_z80->reset();
+	reset_z80(z80_time(time));
+}
+
+bool ys_use_timing(const char *path)
+{
+	std::ifstream file(path);
+	std::string line;
+	while (std::getline(file, line))
+	{
+		std::istringstream words(line);
+		std::string kind;
+		unsigned address = 0;
+		words >> kind >> std::hex >> address;
+		if (kind == "repeat")
+			g_model.repeats.insert(uint16_t(address));
+		else if (kind == "block")
+		{
+			block_timing block{};
+			unsigned last = 0, length = 0;
+			words >> std::dec >> block.cycles >> std::hex >> last >> std::dec >> length >> block.extra;
+			block.last = uint16_t(last);
+			block.length = uint8_t(length);
+			g_model.blocks[uint16_t(address)] = block;
+		}
+	}
+	return g_model.on = !g_model.blocks.empty();
 }
 
 void ys_latch_write(uint64_t time, uint8_t data)
@@ -407,7 +590,7 @@ void ys_hold_reset(uint64_t time, bool held)
 {
 	run_to(z80_time(time));
 	if (g_held && !held)
-		g_z80->reset();
+		reset_z80(z80_time(time));
 	g_held = held;
 }
 
@@ -452,7 +635,8 @@ void ys_record_chip_writes() { g_record_chip_writes = true; }
 const std::vector<ys_chip_write> &ys_chip_writes() { return g_chip_writes; }
 
 uint64_t ys_pcm_hash() { return g_pcm_hash; }
-uint64_t ys_ram_hash() { return hash_bytes(g_ram, sizeof(g_ram)); }
+// (on the decompiled program's time, without the Z80's stack, which its C does not have)
+uint64_t ys_ram_hash() { return hash_bytes(g_ram, g_model.on ? kStackStart : kRamSize); }
 const uint8_t *ys_ram() { return g_ram; }
 
 const int16_t *ys_frame_mix(size_t *count)

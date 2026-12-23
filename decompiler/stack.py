@@ -289,7 +289,9 @@ class Returns:
             else:
                 ends.setdefault(label, set()).add(sp)
                 end = block.end
-                if isinstance(end, ir.Return) and getattr(end, "return_popped", False):
+                if getattr(end, "never", False):
+                    pass    # (after the 68000's start_over(): it goes back nowhere)
+                elif isinstance(end, ir.Return) and getattr(end, "return_popped", False):
                     ways.add((0, moved(sp, -size)))
                 elif isinstance(end, ir.Return):
                     ways.add((sp, sp))
@@ -491,7 +493,152 @@ def slots(function):
                     continue
             start[successor] = sp
             pending.append(successor)
+    if function.entry in SPLIT_SLOTS:
+        split_slots(function)
     return start
+
+
+# the functions that push a word and read or write a byte of it, or a long and one of its words (the profile's SPLIT_SLOTS,
+# m68000/decompile.py): what they push there is a slot for each part
+SPLIT_SLOTS = frozenset()
+OWN_PLACE = 0x40
+
+
+def split_slots(function):
+    """The slots 'function' uses at two widths, as the parts any of its accesses tells apart (the high one at the lower
+    offset, as the 68000 keeps them). One that goes back past its caller may use its return address's place for its own
+    values first (Galaxy Force 2's 009EAA): slots of its own, OWN_PLACE bytes further down"""
+    uses = set()
+    if function.exits_caller:
+        def own(node):
+            if isinstance(node, ir.Stack) and 0 <= node.offset < cpu.current.return_address_bytes:
+                return ir.Stack(node.offset - OWN_PLACE, node.bits)
+            return None
+        for block in function.blocks.values():
+            for statement in block.statements + [block.end]:
+                ir.map_statement(statement, own)
+                if isinstance(statement, ir.SetStack) and 0 <= statement.offset < cpu.current.return_address_bytes:
+                    statement.offset -= OWN_PLACE
+
+    def note(node):
+        if isinstance(node, ir.Stack) and node.offset < 0:
+            uses.add((node.offset, node.offset + node.bits // 8))
+    for block in function.blocks.values():
+        for statement in block.statements + [block.end]:
+            if isinstance(statement, ir.SetStack) and statement.offset < 0:
+                uses.add((statement.offset, statement.offset + statement.bits // 8))
+            for expression in ir.statement_expressions(statement):
+                for node in ir.walk(expression):
+                    note(node)
+    cuts = {}    # {(first, past the last) of an access: its parts}
+    for first, past in uses:
+        inside = sorted({edge for use in uses for edge in use if first < edge < past
+                         and any(other != (first, past) and other[0] < past and other[1] > first
+                                 and any(start == other[0] and end != other[1] for start, end in uses) for other in uses)})
+        edges = [first, *inside, past]
+        cuts[first, past] = list(zip(edges, edges[1:]))
+
+    def read(node):
+        if not isinstance(node, ir.Stack) or node.offset >= 0:
+            return None
+        parts = cuts[node.offset, node.offset + node.bits // 8]
+        if len(parts) == 1:
+            return None
+        value = None
+        for first, past in parts:
+            part = ir.zext(ir.Stack(first, 8 * (past - first)), node.bits)
+            if past < node.offset + node.bits // 8:
+                part = ir.op("shl", (part, ir.const(8 * (node.offset + node.bits // 8 - past), 8)), node.bits)
+            value = part if value is None else ir.op("or", (value, part), node.bits)
+        return value
+    for block in function.blocks.values():
+        statements = []
+        for statement in block.statements:
+            ir.map_statement(statement, read)
+            parts = cuts[statement.offset, statement.offset + statement.bits // 8] \
+                if isinstance(statement, ir.SetStack) and statement.offset < 0 else ()
+            if len(parts) < 2:
+                statements.append(statement)
+                continue
+            # (the value once: a part of it may be what the next one is worked out from)
+            whole = ir.Temp(f"slot{-statement.offset:X}_{len(statements)}_{getattr(statement, 'origin', 0):06X}", statement.bits)
+            made = [ir.SetTemp(whole, statement.value)]
+            for first, past in parts:
+                shift = 8 * (statement.offset + statement.bits // 8 - past)
+                value = ir.op("shr", (whole, ir.const(shift, 8)), statement.bits) if shift else whole
+                made.append(ir.SetStack(first, ir.trunc(value, 8 * (past - first)), 8 * (past - first)))
+            for part in made:
+                if hasattr(statement, "origin"):
+                    part.origin = statement.origin
+            statements += made
+        block.statements = statements
+        ir.map_statement(block.end, read)
+
+
+def separate_widths(function):
+    """A place of the stack 'function' uses at two widths at different times (a PUSH AF's bytes, then a PUSH HL's word)
+    is a slot for each width: the words' go OWN_PLACE bytes further down. Only when every read finds what a write of
+    its own place and width left; True when it did."""
+    blocks = function.blocks
+    uses = {}
+
+    def slots(statement):
+        return [node for expression in ir.statement_expressions(statement) for node in ir.walk(expression)
+                if isinstance(node, ir.Stack) and node.offset < 0]
+    for block in blocks.values():
+        for statement in block.statements + [block.end]:
+            for node in slots(statement):
+                uses.setdefault((node.offset, node.bits), 0)
+            if isinstance(statement, ir.SetStack) and statement.offset < 0:
+                uses.setdefault((statement.offset, statement.bits), 0)
+    covered = {}
+    for offset, bits in uses:
+        for byte in range(offset, offset + bits // 8):
+            covered.setdefault(byte, set()).add((offset, bits))
+    moved = {use for places in covered.values() if len(places) > 1 for use in places if use[1] == 16}
+    if not moved:
+        return False
+    sound = True
+
+    def walk(label, state, checking=False):
+        nonlocal sound
+        state = dict(state)
+        for statement in blocks[label].statements + [blocks[label].end]:
+            if checking:
+                for node in slots(statement):
+                    if any(state.get(byte, frozenset(("entry",))) != {(node.offset, node.bits)}
+                           for byte in range(node.offset, node.offset + node.bits // 8)):
+                        sound = False
+            if isinstance(statement, ir.SetStack) and statement.offset < 0:
+                for byte in range(statement.offset, statement.offset + statement.bits // 8):
+                    state[byte] = frozenset(((statement.offset, statement.bits),))
+        return state
+    start = {function.entry: {byte: frozenset(("entry",)) for byte in covered}}
+    pending = [function.entry]
+    while pending:
+        label = pending.pop()
+        state = walk(label, start[label])
+        for successor in blocks[label].successors():
+            old = start.get(successor)
+            after = state if old is None else {byte: old[byte] | state[byte] for byte in covered}
+            if after != old:
+                start[successor] = after
+                pending.append(successor)
+    for label in start:
+        walk(label, start[label], True)
+    if not sound:
+        return False
+
+    def read(node):
+        if isinstance(node, ir.Stack) and (node.offset, node.bits) in moved:
+            return ir.Stack(node.offset - OWN_PLACE, node.bits)
+        return None
+    for block in blocks.values():
+        for statement in block.statements + [block.end]:
+            ir.map_statement(statement, read)
+            if isinstance(statement, ir.SetStack) and (statement.offset, statement.bits) in moved:
+                statement.offset -= OWN_PLACE
+    return True
 
 
 def sets_sp_first(block):

@@ -43,6 +43,12 @@ CAST_BOUNDS = False
 # the casts C makes by itself (off by default; the profile's CAST_IMPLICIT, read by emit.py): a value that goes into
 # a narrower variable, or is passed to a narrower parameter, is not cast to its width first
 CAST_IMPLICIT = False
+# a part of a value that a shift leaves nothing of, left out (off by default; the 68000's, m68000/emit.py, the profile's
+# SHIFTED_OUT): (x << 16) | (x >> 16) of a 16-bit x is x << 16
+SHIFTED_OUT = False
+# a number a "constant" line names, compared as a signed one, is cast (its #define has no sign); m68000/emit.py sets it
+# from the profile's SIGNED_ELEMENTS, off by default
+SIGNED_NUMBERS = False
 BOOLEAN = ("eq", "ne", "lt", "le", "ult", "ule", "lor", "land")
 
 
@@ -513,6 +519,13 @@ class Printer:
             if isinstance(link, ir.Load) and link.bits == 16 and self.names.link(link):
                 # an object reached through a link field from no object: in the work RAM's page
                 return Value(f"LINKED(WORK_RAM, {self.any(link).text})", PRIMARY, True, "u32")
+        if name == "or" and SHIFTED_OUT and isinstance(right_node, ir.Op) and right_node.name == "shr" \
+                and isinstance(right_node.args[1], ir.Const):
+            # (x << 16) | (x >> 16), an exchange of halves, of a variable that only has the low one
+            low = self.exact(right_node.args[0])
+            below = low.bound if low.bound is not None else self.limit(low, right_node.args[0])
+            if below is not None and below <= right_node.args[1].value:
+                return self.any(left_node)
         left, right = self.any(left_node), self.any(right_node)
         symbol, prec = {"and": ("&", BIT_AND), "or": ("|", BIT_OR), "xor": ("^", BIT_XOR)}[name]
         if name == "and" and isinstance(right_node, ir.Const) and (bits in (32, 64) or left.exact):
@@ -625,7 +638,9 @@ class Printer:
             if isinstance(operand, ir.Const):
                 number = self.number_name(operand)
                 if number is not None:
-                    return number    # a number of the function by its name (a screen's edge)
+                    # a number of the function by its name: a macro of the runtime's (a screen's edge) is an int, one
+                    # of symbols.txt's constant lines has no sign ("0x40u"), and would take it from the other side
+                    return number if "(" in number or not SIGNED_NUMBERS else f"({SIGNED[width]}){number}"
                 named = self.constant_name(operand)
                 if named is not None:
                     return f"({SIGNED[width]}){named}"    # (an address compared as a signed number)

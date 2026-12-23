@@ -133,7 +133,7 @@ def parse_layout(attributes, where):
 
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
-              "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "flag",
+              "file", "anchor", "comment", "elements", "constant", "control", "window", "task", "unread", "flag",
               "label")    # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
@@ -231,7 +231,8 @@ def load_names(path, registers=None):
     """Read the var, io, table, struct and field lines of symbols.txt:
         ADDRESS  var    NAME  TYPE [STRUCT]  a variable in work RAM (TYPE: u8 s8 u16 s16 u32 s32); NAME[COUNT]:
                                          an array of COUNT of them, which the C reads as NAME[n]
-        ADDRESS  io     NAME  TYPE       a hardware register
+        ADDRESS  io     NAME  TYPE [STRUCT]  a hardware register, or a place of a memory of the board (NAME[COUNT] an
+                                         array of them; STRUCT: what it points at, as for a var)
         ADDRESS  table  NAME  TYPE [STRUCT]  data in the program ROM the code reads by index, TYPE per element
         ADDRESS  table  NAME  STRUCT     a table of the program ROM's records (a structure or an array
                                          "rom", or elements), read by index: name[i].field
@@ -505,11 +506,11 @@ def load_names(path, registers=None):
                 names.counts[int(parts[0], 16)] = int(count[:-1])
             names.record_tables[int(parts[0], 16)] = (name, parts[3])
             continue
-        if len(parts) not in (4, 5) or parts[3] not in VALUE_TYPES or (len(parts) == 5 and parts[1] == "io"):
+        if len(parts) not in (4, 5) or parts[3] not in VALUE_TYPES:
             raise SystemExit(f"{where}: expected 'ADDRESS {parts[1]} NAME TYPE' with TYPE in {VALUE_TYPES}")
         address = int(parts[0], 16)
         target = {"var": names.variables, "io": names.hardware, "table": names.tables}[parts[1]]
-        if parts[1] in ("var", "table") and "[" in parts[2]:
+        if "[" in parts[2]:
             # an array: NAME[COUNT], its elements one after another (a table's: the code may read one of them by its
             # own address, which is that element of the table: krang_animations[3])
             name, _, count = parts[2].partition("[")

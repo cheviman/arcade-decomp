@@ -26,6 +26,10 @@ The profile's SOUND_INDEXED_JUMPS turns it on (decompile_sound.py).
 from decompiler import expressions
 from v60 import ir
 
+# the profile's SOUND_INDEXED_SUMS, off by default (decompile_sound.py sets it): the table's address may come in several sums
+# (followed_offset)
+THROUGH_SUMS = False
+
 
 def switch_indexes(function, flow, tables, after):
     """Every switch of 'function' that reads a table of 'tables' ({address: (first entry, count)}) by an offset in
@@ -57,26 +61,34 @@ def table_jump_index(statements, switch, flow, tables, live_out):
         else:
             return False
         address = holder.value
-    if not isinstance(address, ir.Load) or address.bits != 16 or not isinstance(address.address, ir.Reg):
+    if not isinstance(address, ir.Load) or address.bits != 16:
         return False
-    pointer = address.address
-    # the instruction that set the register the table is read through: "hl = TABLE + offset"
-    for index in range(position - 1, -1, -1):
-        statement = statements[index]
-        if isinstance(statement, ir.SetReg) and statement.index == pointer.index:
-            break
-        if expressions.writes_register(statement, flow, pointer.index):
+    if THROUGH_SUMS:
+        found = followed_offset(address.address, statements, position, flow, tables)
+        if found is None:
             return False
+        base, offset, statement, place, pointer = found
     else:
-        return False
-    place = index
-    value = statement.value
-    if not isinstance(value, ir.Op) or value.name != "add":
-        return False
-    left, right = value.args
-    base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)
-    if not isinstance(base, ir.Const) or base.value not in tables or isinstance(offset, ir.Const):
-        return False
+        if not isinstance(address.address, ir.Reg):
+            return False
+        pointer = address.address
+        # the instruction that set the register the table is read through: "hl = TABLE + offset"
+        for index in range(position - 1, -1, -1):
+            statement = statements[index]
+            if isinstance(statement, ir.SetReg) and statement.index == pointer.index:
+                break
+            if expressions.writes_register(statement, flow, pointer.index):
+                return False
+        else:
+            return False
+        place = index
+        value = statement.value
+        if not isinstance(value, ir.Op) or value.name != "add":
+            return False
+        left, right = value.args
+        base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)
+        if not isinstance(base, ir.Const) or base.value not in tables or isinstance(offset, ir.Const):
+            return False
     index_value = half(offset, statements, place, flow)
     if index_value is None:
         index_value = ir.op("shr", (offset, ir.const(1, 8)), offset.bits)
@@ -100,6 +112,47 @@ def table_jump_index(statements, switch, flow, tables, live_out):
         return True
     take_out(statements, [holder if holder is not None else statement], flow, live_out)
     return True
+
+
+def summed(value):
+    """The constant and the other terms a value adds up: (number, [term, ...])"""
+    if isinstance(value, ir.Const):
+        return value.value, []
+    if isinstance(value, ir.Op) and value.name == "add":
+        number, terms = 0, []
+        for part in value.args:
+            part_number, part_terms = summed(part)
+            number, terms = number + part_number, terms + part_terms
+        return number, terms
+    return 0, [value]
+
+
+def followed_offset(address, statements, position, flow, tables):
+    """For THROUGH_SUMS: the table and the offset the word at 'address' is read with, where the register that points at it
+    was a table's address plus the offset and has had numbers added since ("hl = VALUES + offset; hl += 1; hl += 17F", which
+    is the table 180 further on): (its address, the offset, the statement that added the offset, its place, the
+    register), or None."""
+    number, terms = summed(address)
+    if len(terms) != 1 or not isinstance(terms[0], ir.Reg):
+        return None
+    pointer = terms[0]
+    for place in range(position - 1, -1, -1):
+        statement = statements[place]
+        if isinstance(statement, ir.SetReg) and statement.index == pointer.index:
+            added, terms = summed(statement.value)
+            number += added
+            if len(terms) == 1 and isinstance(terms[0], ir.Reg) and terms[0].index == pointer.index:
+                continue
+            base = number & 0xFFFF
+            if base not in tables or not terms:
+                return None
+            offset = terms[0]
+            for term in terms[1:]:
+                offset = ir.op("add", (offset, term), 16)
+            return ir.const(base, 16), offset, statement, place, pointer
+        if expressions.writes_register(statement, flow, pointer.index):
+            return None
+    return None
 
 
 def read_after(statements, start, flow, register, ignoring=()):

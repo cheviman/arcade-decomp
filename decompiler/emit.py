@@ -978,6 +978,25 @@ def comment_lines(text, width=105):
     return lines
 
 
+# places of the program's data whose number the code holds as a number and never as their address: written as they are (the
+# profile's PLAIN_NUMBERS, none by default)
+PLAIN_NUMBERS = frozenset()
+# what a control variable says, by the label of the code it leads to: the "control L_0012A4 NAME" lines of the names' file
+# (load_control_names); none by default, and it is called as the label
+CONTROL_NAMES = {}
+
+
+def load_control_names(path):
+    """Takes the names' file's "control" lines into CONTROL_NAMES."""
+    CONTROL_NAMES.clear()
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        parts = line.split("#", 1)[0].split()
+        if parts and parts[0] == "control":
+            if len(parts) != 3 or not parts[2].isidentifier():
+                raise SystemExit(f"{path.name}:{number}: expected 'control LABEL NAME'")
+            CONTROL_NAMES[parts[1]] = parts[2]
+
+
 CONTROL_MARK = "\x01"    # around a control variable's name while the body is written (name_controls)
 CONTROL_PATTERN = "\x01([^\x01]*)\x01"
 
@@ -2811,9 +2830,10 @@ class FunctionWriter:
         text = "\n".join([self.prototype()] + body)
         taken = set(re.findall(r"[A-Za-z_]\w*", re.sub(CONTROL_PATTERN, " ", text)))
         for name in sorted(self.controls):
-            found, number = name, 2
+            chosen = CONTROL_NAMES.get(name, name)
+            found, number = chosen, 2
             while found in taken or self.emitter.local_name(found) is None:
-                found, number = f"{name}_{number}", number + 1
+                found, number = f"{chosen}_{number}", number + 1
             self.controls[name] = found
             taken.add(found)
         return [re.sub(CONTROL_PATTERN, lambda match: self.controls[match.group(1)], line) for line in body]
@@ -2875,7 +2895,8 @@ class FunctionWriter:
             field = self.fields.get(id(statement))
             if field is not None and field[0] == "io":
                 # (through a pointer into a device of the board: the bus, at the address the code works out)
-                return [f"io_write{statement.bits}({self.printer.any(field[2]).text}, "
+                named = self.emitter.memory.device(field[2].value & 0xFFFFFF) if isinstance(field[2], ir.Const) else None
+                return [f"io_write{statement.bits}({named or self.printer.any(field[2]).text}, "
                         f"{self.stored(value, statement.bits)});"]
             target = self.memory(statement.address, statement.bits, id(statement))
             address = memory.constant_address(statement.address)
@@ -3621,6 +3642,19 @@ class FunctionWriter:
                     lines += self.nodes(body, depth + 1)
                 lines += checked_default(pad, self.expr(node.value)) + [pad + "}"]
                 return lines
+            keys = [value for values, _ in node.cases for value in values]
+            if keys and max(keys) < memory.ROM_NAMES_FROM:
+                # (its cases are below any code: numbers, what a jump into slots adds to where they are)
+                lines = [pad + f"switch ({self.exact(node.value)})", pad + "{"]
+                largest = largest_value(node.value)
+                for values, body in node.cases:
+                    # (not a case the index cannot be: its own bits keep it below)
+                    reached = [value for value in sorted(values) if largest is None or value <= largest]
+                    if not reached:
+                        continue
+                    lines += [pad + f"case 0x{value:X}u:" for value in reached]
+                    lines += self.nodes(body, depth + 1)
+                return lines + checked_default(pad, self.expr(node.value)) + [pad + "}"]
             target = self.expr(node.value)
             lines = []
             if not re.fullmatch(r"\w+", target):
@@ -4009,7 +4043,7 @@ class Emitter:
         NAME_ADDRESS), a data label, a cell of the text layer, a board register, a place in one of the
         board's memories; or None."""
         address = value & 0xFFFFFF
-        if address != value:
+        if address != value ^ (memory.WORK_RAM_SPELLING if memory.work_ram(address) else 0):
             return None
         if memory.work_ram(address):
             if address == memory.VARIABLES:
@@ -4052,7 +4086,7 @@ class Emitter:
                 # a table of records, or a column of its first record
                 return (f"{table[0]}_ADDRESS", cprint.PRIMARY) if not table[2] else \
                     (f"{table[0]}_ADDRESS + 0x{table[2]:X}u", cprint.ADD)
-            label = self.data_labels.get(canonical)
+            label = self.data_labels.get(canonical) if canonical not in PLAIN_NUMBERS else None
             after = self.memory.table_after(canonical) if label is None else None
             if after is not None:
                 # the base of a table the code indexes from past its start (memory.NAMES_BEFORE_TABLES)
