@@ -1,9 +1,9 @@
 """
 Name:        cprint.py
 Description: prints IR expressions as plain C, with casts and parentheses only where the value needs them
-Version:     0.1.0
+Version:     0.1.1
 Created:     11-10-2026
-Modified:    27-10-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 An IR value has a width; C has its integer types and promotions. Every printed value says whether it
@@ -17,6 +17,7 @@ import re
 
 from v60 import ir
 
+from . import bit_fields
 from . import cpu
 from . import floats
 
@@ -46,6 +47,12 @@ CAST_IMPLICIT = False
 # a part of a value that a shift leaves nothing of, left out (off by default; the 68000's, m68000/emit.py, the profile's
 # SHIFTED_OUT): (x << 16) | (x >> 16) of a 16-bit x is x << 16
 SHIFTED_OUT = False
+# the parts of a value a mask leaves nothing of, left out, and the mask with them where it then changes nothing (off by
+# default; the profile's MASKED_OUT): ((x << 16) | (x >> 16)) & ~0xFFFFu is x << 16, ((x & ~0xFFu) | y) & 0xFu is y & 0xFu
+MASKED_OUT = False
+# whether a value put together from parts of others, shifted as they come, is said by its parts (bit_fields.py): False by
+# default; the profile's BIT_FIELDS
+BIT_FIELDS = False
 # a number a "constant" line names, compared as a signed one, is cast (its #define has no sign); m68000/emit.py sets it
 # from the profile's SIGNED_ELEMENTS, off by default
 SIGNED_NUMBERS = False
@@ -85,6 +92,39 @@ def part_read(text):
     return f"(uint{bits}_t){inner}"
 
 
+
+
+def possible_bits(node):
+    """The bits of 'node' that may be set, from what it is made of"""
+    whole = (1 << node.bits) - 1
+    if isinstance(node, ir.Const):
+        return node.value & whole
+    if not isinstance(node, ir.Op):
+        return whole
+    name, args = node.name, node.args
+    if name in ("zext", "trunc", "fits"):
+        return possible_bits(args[0]) & whole
+    if name in ("shl", "shr") and isinstance(args[1], ir.Const) and args[1].value < 64:
+        value = possible_bits(args[0])
+        return (value << args[1].value if name == "shl" else value >> args[1].value) & whole
+    if name == "and":
+        return possible_bits(args[0]) & possible_bits(args[1]) & whole
+    if name in ("or", "xor"):
+        return (possible_bits(args[0]) | possible_bits(args[1])) & whole
+    return whole
+
+
+def masked(node):
+    """'node', a value and a constant mask, without what the mask leaves nothing of (MASKED_OUT); None as it is"""
+    value, mask = node.args
+    if not (isinstance(mask, ir.Const) and isinstance(value, ir.Op) and value.name == "or" and value.bits == node.bits):
+        return None
+    kept = [arg for arg in value.args if possible_bits(arg) & mask.value]
+    if len(kept) != 1:
+        return None
+    if not possible_bits(kept[0]) & ~mask.value:
+        return kept[0]
+    return ir.Op("and", (kept[0], mask), node.bits)
 
 
 def bitwise_merge(node):
@@ -483,6 +523,14 @@ class Printer:
 
     def bitwise(self, node):
         name, (left_node, right_node), bits = node.name, node.args, node.bits
+        if name == "or" and BIT_FIELDS:
+            parts = bit_fields.rewritten(node)
+            if parts is not None:
+                return self.any(parts)
+        if name == "and" and MASKED_OUT:
+            shorter = masked(node)
+            if shorter is not None:
+                return self.any(shorter)
         if name == "or" and bits == 32 and isinstance(left_node, ir.Op) and left_node.name == "and" \
                 and left_node.args[1] == ir.Const(0xFFFF0000, 32):
             link = right_node

@@ -4,9 +4,9 @@
 Name:        function.py
 Description: the 68000 program split into functions, and each one as a control-flow graph of IR blocks for the
              decompiler
-Version:     0.6.0
+Version:     0.6.1
 Created:     29-10-2026
-Modified:    30-11-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 Program takes what the static analysis finds (m68000/analysis.py, symbols.txt, no traces) and splits it into
@@ -103,6 +103,14 @@ UNKNOWN_JUMPS_STOP = getattr(game_profile, "UNKNOWN_JUMPS_STOP", False)
 # check falls into: Galaxy Force 2's 002494 "dbra" runs into the 4848 of a breakpoint at 002498, which no 68000 has)
 # stops the program at invalid_jump() of that place. Without it such a way stops the decompiler
 NO_CODE_STOPS = getattr(game_profile, "NO_CODE_STOPS", False)
+# the profile's BREAKPOINTS, off by default: a stop at a place that holds 4848 (a breakpoint, which a 68000 takes as an
+# illegal instruction) is the authors' own check of an error, and the C says breakpoint(), not invalid_jump() of the place
+BREAKPOINTS = getattr(game_profile, "BREAKPOINTS", False)
+BREAKPOINT = b"\x48\x48"
+# the profile's HALF_READS, off by default: a value read from memory whose low half the next instruction writes over ("move.l
+# (A2), D5; move.w ($200,A2), D5") reads as its high half alone, the only one anything sees. Not where a device that does
+# something when read may be (effect_reads)
+HALF_READS = getattr(game_profile, "HALF_READS", False)
 # the profile's HANDLER_CALLS, none by default: a call or jump through a field of a structure ("movea.l ($1e,A5), A0",
 # "jsr (A0)") or, with HANDLER_VARIABLES, through a variable goes to any of the code the program stores there: the
 # addresses the analysis saw stored, and the code of the tables symbols.txt describes that HANDLER_CALLS says the program
@@ -147,6 +155,11 @@ RETURN_WRITTEN = -0x200     # (that variable's place: "local FUNCTION INSTRUCTIO
 # the loop keeps the copy of on the stack that its cases read as "(A7)", or None)}. Each case (a func line of the
 # symbols) is a function that returns where it jumps to the step, and the loop calls it
 CASE_LOOPS = getattr(game_profile, "CASE_LOOPS", {})
+# the profile's INNER_ROUTINES, none by default: the pieces of a function that several of its ways go through on the way to
+# one place, {the function's address: {the piece's: the address it always goes on to}}. Each piece (a func line of the
+# symbols) is a function of its own, which the ways call: it returns where the code goes on to that place
+INNER_ROUTINES = getattr(game_profile, "INNER_ROUTINES", {})
+CASE_LOOPS = {**CASE_LOOPS, **{place: (owner, None) for owner, pieces in INNER_ROUTINES.items() for place in pieces.values()}}
 # the profile's LINK_JUMPS_RETURN, no register by default: a "jmp (An)" of one of those registers that the analysis finds
 # no target of, in a function that never writes the register, is the function's return: the register holds the address
 # its caller left to go back to ("lea back(pc),A6; bra routine", the routines of the EEPROM, the sound editor's text
@@ -164,6 +177,14 @@ LINK_JUMPS_RETURN = frozenset(getattr(game_profile, "LINK_JUMPS_RETURN", ()))
 TRAP_STATUS = getattr(game_profile, "TRAP_STATUS", False)
 MEMORY_MODES = ("indirect", "disp", "index", "postinc", "predec")
 SHIFTS = ("asl", "asr", "lsl", "lsr")
+
+
+def high_half(node):
+    """A load as its high half alone (HALF_READS), or None"""
+    if not isinstance(node, ir.Load):
+        return None
+    half = node.bits // 2
+    return ir.op("shl", (ir.zext(ir.Load(node.address, half), node.bits), ir.const(half, 8)), node.bits)
 
 
 def key(address):
@@ -392,6 +413,11 @@ class Program(recompile.Program):
                     target = slot if slot in self.entries else key(place.target) if place.target is not None else None
                     if target in self.entries and target != owner and self.reaches(target, step):
                         self.cases[target] = step, kept
+        for owner, pieces in INNER_ROUTINES.items():
+            for piece, place in pieces.items():
+                if piece not in self.entries or not self.reaches(piece, place):
+                    raise SystemExit(f"game_profile.py: INNER_ROUTINES {piece:06X}: no func line, or it never gets to {place:06X}")
+                self.cases[piece] = place, None
 
     def reaches(self, entry, step):
         """True if the code at 'entry' goes on to 'step' in the end, through other functions too"""
@@ -502,6 +528,13 @@ class Program(recompile.Program):
         if NO_CODE_STOPS:
             following = [address for address in following if address in self.analysis.instructions]
         return following
+
+    def stop(self, target):
+        """What the C does where the code goes to 'target', which is no code the analysis knows"""
+        if BREAKPOINTS and isinstance(target, ir.Const) and \
+                bytes(self.image[key(target.value):key(target.value) + 2]) == BREAKPOINT:
+            return ir.Effect("breakpoint", ())
+        return ir.Effect("invalid_jump", (target,))
 
     def pushed_return(self, instruction):
         """The place of the program "pea back(pc)" pushes for an rts to go to, or None"""
@@ -1025,6 +1058,19 @@ class Builder:
                            for other in body if popped < other < jump.address)
         return False
 
+    def low_half_written_over(self, instruction):
+        """True for a move of memory into a data register whose low half (a long's word, a word's byte) the next
+        instruction writes over, without reading it (HALF_READS)"""
+        after = self.analysis.instructions.get(instruction.address + instruction.length)
+        if after is None or instruction.mnemonic != "move" or after.mnemonic != "move" \
+                or (instruction.size, after.size) not in (("l", "w"), ("w", "b")) \
+                or instruction.address in self.analysis.effect_reads:
+            return False
+        source, target = instruction.operands
+        other, again = after.operands
+        return source.mode in (*MEMORY_MODES, "abs_short", "abs_long") and target.mode == again.mode == "dreg" \
+            and again.reg == target.reg and target.reg not in (other.reg, other.index)
+
     def kept_variable(self, function, instruction):
         """'instruction' of a loop's case with the variable the loop pushed for "(A7)" (CASE_LOOPS)"""
         reads = [operand for operand in instruction.operands if operand.reg == "A7"]
@@ -1133,7 +1179,7 @@ class Builder:
             if NO_CODE_STOPS and target not in self.analysis.instructions:
                 label = ("nowhere", target)
                 if label not in function.blocks:
-                    statement = ir.Effect("invalid_jump", (ir.const(target),))
+                    statement = self.program.stop(ir.const(target))
                     function.blocks[label] = Block(label, statements=[statement], end=ir.Return())
                     statement.origin = function.blocks[label].end.origin = origin
                 return label
@@ -1238,7 +1284,7 @@ class Builder:
             choices = self.analysis.targets(address)
             # (none: code no path reaches, after a stack the C cannot follow; the C writer refuses one it reaches)
             if not choices and UNKNOWN_JUMPS_STOP:
-                statements.append(ir.Effect("invalid_jump", (target,)))
+                statements.append(self.program.stop(target))
                 block.end = ir.Return()
                 return None
             if SLOT_SWITCHES and choices and instruction.operands[0].mode == "pc_index":
@@ -1271,6 +1317,9 @@ class Builder:
             raise lift.Unsupported(f"{address:06X}: {problem}") from problem
         control = lifter.control
         lifted = [self.shift(statement) for statement in lifter.statements]
+        if HALF_READS and self.low_half_written_over(instruction):
+            for statement in lifted:
+                ir.map_statement(statement, high_half)
         if address in self.analysis.effect_reads:
             # (the device's reads stay, their values used or not: Effect read keeps each one)
             lifted += [ir.Effect("read", (statement.temp,)) for statement in lifted
@@ -1334,7 +1383,7 @@ class Builder:
                 return None
             taken = ("exception", address)
             # (NO_CODE_STOPS: a vector that leads to no instruction)
-            call = ir.Effect("invalid_jump", (ir.const(handler),)) if NO_CODE_STOPS and handler not in self.entries \
+            call = self.program.stop(ir.const(handler)) if NO_CODE_STOPS and handler not in self.entries \
                 else ir.Call(target=handler, return_address=resume)
             self.extra_blocks.append(Block(taken, [call], ir.Goto(resume)))
             if control.kind != "next":

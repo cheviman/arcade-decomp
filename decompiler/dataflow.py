@@ -1,9 +1,9 @@
 """
 Name:        dataflow.py
 Description: what each function reads, writes and hands back in registers and flags, across the program
-Version:     0.2.1
+Version:     0.2.2
 Created:     11-10-2026
-Modified:    08-12-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 Variables are the parts of the V60 registers (("r", n, part): part 0 is bits 0-7, part 1 bits 8-15,
@@ -80,6 +80,52 @@ NARROW_OUTPUTS = False
 # (Program.least_outputs: handlers that hand a value back to each other through their tables, with no caller that
 # reads it). The profile's LEAST_OUTPUTS; False for the V60's, the 68000's and the Z80's programs
 LEAST_OUTPUTS = False
+# whether a function that says in the zero flag whether it did its job ("moveq #$0, D0", "rts" / "moveq #$1, D0", "rts") is
+# known apart for each answer (Summary.passes_when): a caller that branches on the flag right after the call takes what it
+# reads on each side from the exits that lead there (Galaxy Force 2's take_free_object writes A4 only where it found an
+# object, and its callers use A4 only there: none of them reads its own caller's). The profile's FLAG_OUTCOMES
+FLAG_OUTCOMES = False
+
+
+# (the profile's UNREAD_RESULTS and ANSWERED_RESULTS, none by default: what was found by reading the program about the
+# registers a function leaves, where the ways that would say otherwise are never taken.) UNREAD_RESULTS: {a function's
+# address, or the one a call goes back to: the registers nothing reads after it before writing them}, so that they are none
+# of its results. ANSWERED_RESULTS: {a function's address: the registers read after it only where it has written them}, so
+# that what they held before it goes nowhere
+UNREAD_RESULTS = {}
+ANSWERED_RESULTS = {}
+
+
+def exit_flag(block):
+    """The zero flag where 'block' returns, when its last write there is a constant; None when not known"""
+    if not isinstance(block.end, ir.Return):
+        return None
+    for statement in reversed(block.statements):
+        if isinstance(statement, (ir.Call, ir.Effect)):
+            return None
+        if isinstance(statement, ir.SetFlag) and statement.name == "z":
+            value = statement.value
+            if isinstance(value, ir.Const):
+                return bool(value.value)
+            if isinstance(value, ir.Op) and value.name == "eq" and all(isinstance(arg, ir.Const) for arg in value.args):
+                return value.args[0].value == value.args[1].value
+            return None
+    return None
+
+
+def flag_test(block):
+    """(the call, whether the taken edge means the zero flag is set) for a block that ends "call; branch on the zero
+    flag", else None"""
+    end = block.end
+    if not (isinstance(end, ir.Branch) and block.statements and isinstance(block.statements[-1], ir.Call)):
+        return None
+    condition, taken = end.condition, True
+    if isinstance(condition, ir.Op) and condition.name == "eq" and isinstance(condition.args[1], ir.Const) \
+            and condition.args[1].value == 0:
+        condition, taken = condition.args[0], False
+    if isinstance(condition, ir.Flag) and condition.name == "z":
+        return block.statements[-1], taken
+    return None
 
 
 def handler_slot():
@@ -426,6 +472,8 @@ class Summary:
         self.part_passes = {}
         # an interrupt's handler: what it reads of the registers the code it interrupts left (handler_registers)
         self.taken = set()
+        # the zero flag's value where it ends -> {variable it hands back: what it reads for it there} (FLAG_OUTCOMES)
+        self.passes_when = {}
 
     def key(self):
         outcomes = tuple(sorted((mask, zero, frozenset(value) if value is not None else None)
@@ -433,7 +481,9 @@ class Summary:
         passes = tuple(sorted((key, frozenset(value)) for key, value in self.passes.items()))
         part_passes = tuple(sorted((key, frozenset(value)) for key, value in self.part_passes.items()))
         return (frozenset(self.reads), frozenset(self.writes), frozenset(self.always), outcomes,
-                frozenset(self.base), passes, part_passes, frozenset(self.taken))
+                frozenset(self.base), passes, part_passes, frozenset(self.taken),
+                tuple(sorted((zero, tuple(sorted((variable, frozenset(reads)) for variable, reads in found.items())))
+                             for zero, found in self.passes_when.items())))
 
 
 class Program:
@@ -561,6 +611,17 @@ class Program:
 
     def call_writes(self, call):
         return {(v[0], v[1]) if v[0] == "r" else v for v in self.call_effect(call)[1]}
+
+    def unread(self, call):
+        """What nothing reads of what is live after 'call' (UNREAD_RESULTS)"""
+        if not UNREAD_RESULTS:
+            return frozenset()
+        registers = set(UNREAD_RESULTS.get(call.return_address, ()))
+        if call.slot is None:
+            targets = self.call_targets(call)
+            if targets and all(target in UNREAD_RESULTS for target in targets):
+                registers |= frozenset.intersection(*(frozenset(UNREAD_RESULTS[target]) for target in targets))
+        return frozenset(variable for index in registers for variable in register_parts(index, FULL))
 
     def outcome_kills(self, call, mask, zero):
         """What a call certainly writes on its exits where R0's 'mask' bits are zero ('zero') or not."""
@@ -716,12 +777,46 @@ class Program:
             return None
         return start - 1, test
 
+    def answered_call(self, block):
+        """(the call, whether the taken edge means its zero flag is set, its summary) for a block that ends with a call
+        to a function known apart for each answer and a branch on it (FLAG_OUTCOMES), else None"""
+        found = flag_test(block)
+        if found is None or found[0].slot is not None or found[0].target is None or found[0].address is not None:
+            return None
+        summary = self.summaries.get(found[0].target & 0xFFFFFF)
+        return None if summary is None or not summary.passes_when else (*found, summary)
+
     def block_liveness(self, block, live_in, record_calls, calls, exit_live=frozenset()):
         """Live variables at the start of 'block' given those of its successors, and 'exit_live' where the
         function ends."""
         temps = {}
+        if isinstance(exit_live, dict):
+            exit_live = exit_live.get(id(block), frozenset())    # (what is live where this block ends, FLAG_OUTCOMES)
+        answered = self.answered_call(block) if FLAG_OUTCOMES else None
         split = self.split_call(block)
-        if split is None:
+        if answered is not None:
+            call, taken_zero, summary = answered
+            live, after = set(summary.base), set()
+            unread = self.unread(call)
+            for successor, zero in ((block.end.target, taken_zero), (block.end.otherwise, not taken_zero)):
+                after |= live_in[successor] - unread
+                for variable in live_in[successor] - unread:
+                    found = summary.passes_when[zero].get(variable) if variable in summary.writes else None
+                    if found is not None:
+                        live |= found
+                    elif variable in summary.writes:
+                        live |= self.target_reads([call.target & 0xFFFFFF], {variable})
+                        if variable not in summary.always:
+                            live.add(variable)
+                    else:
+                        live.add(variable)
+            after.add(("f", "z"))
+            if ("f", "z") not in summary.writes:
+                live.add(("f", "z"))
+            if record_calls:
+                calls[id(call)] = (call, after)
+            statements = block.statements[:-1]
+        elif split is None:
             live = set()
             for successor in block.successors():
                 live |= live_in[successor]
@@ -740,6 +835,7 @@ class Program:
                 self.transfer(block.end, edge, edge_temps, end=True)
                 for statement in reversed(block.statements[call_index + 1:]):
                     self.transfer(statement, edge, edge_temps)
+                edge -= self.unread(call)
                 after |= edge
                 edge -= self.outcome_kills(call, mask, zero)
                 live |= edge
@@ -750,6 +846,8 @@ class Program:
                 demanded(call.address, FULL, live, temps)
             statements = block.statements[:call_index]
         for statement in reversed(statements):
+            if UNREAD_RESULTS and isinstance(statement, ir.Call):
+                live -= self.unread(statement)
             if record_calls and isinstance(statement, ir.Call):
                 calls[id(statement)] = (statement, set(live))
             self.transfer(statement, live, temps)
@@ -908,6 +1006,21 @@ class Program:
                     parts += some
                 found = threads.run(lambda variable: entry_reads(frozenset((variable,))), parts)
                 summary.part_passes.update(zip(parts, found))
+        if FLAG_OUTCOMES and handed:
+            exits = {id(block): exit_flag(block) for block in blocks.values() if not block.successors()}
+            if set(exits.values()) == {False, True}:
+                for zero in (False, True):
+                    summary.passes_when[zero] = {
+                        variable: frozenset(entry_reads({label: {variable} for label, flag in exits.items() if flag == zero}))
+                        for variable in handed}
+        if entry in ANSWERED_RESULTS:
+            answered = {variable for index in ANSWERED_RESULTS[entry] for variable in register_parts(index, FULL)}
+            through = answered - summary.base    # (what it would read only to hand it back as it was)
+            summary.always |= answered & summary.writes
+            summary.reads -= through
+            for found in (summary.passes, summary.part_passes, *summary.passes_when.values()):
+                for variable, reads in found.items():
+                    found[variable] = type(reads)(reads - through)
         return summary
 
     def solve_summaries(self):

@@ -110,6 +110,16 @@ The order a game follows, what each step has to show and when it is finished: [R
   parameter is not cast first, C cuts it as it goes in (MSVC says so only at /W4). `check_casts.py` tries them on made-up
   IR: with both off every program prints as 27a7101's cprint.py and emit.py print it, and with each setting the C, compiled
   and run on edge and random inputs, gives the same value as with them off and as the IR's own evaluator.
+  What is left of the CPU in the C is less with these of the profile, each off by default: `BIT_FIELDS`, a value put
+  together from parts of others as it is shifted is the "or" of those parts, each moved to its place
+  (`decompiler/bit_fields.py`; `check_bit_fields.py` tries it on made-up values); `INNER_ROUTINES`, `{function: {address:
+  where its piece ends}}`, a piece of a function entered from several places is a function of its own; `UNREAD_RESULTS`
+  and `ANSWERED_RESULTS`, `{function: "d0 a2"}`, what a function leaves in registers and nobody reads, or reads only
+  after one of its answers (what reading the program found: the analysis takes it as said), and `RETURNED_RESULTS`,
+  which of its results the C function returns; `PARAM_NAMES_STAY`, a `param` line's name stays with the register once it
+  is no parameter; `FITTING_POINTERS`, a structure's address known to fit 16 bits is still that pointer; and
+  `READ_BELOW_CODE`, the addresses under the code that are data the program reads. A `local` line with `r32` says what
+  `memory_sp` points at from there on, for the functions whose stack stays in memory.
 - `konami_cpu/`: Konami's own CPU (the 052001 and the 053248, a 6809 with Konami's opcodes: The Simpsons,
   Vendetta...): its decoder and disassembler, ported from MAME's (`6x09dasm.cpp`, konami_disassembler) and
   checked against it (`konami/reference/compare_konami_with_mame.py`: every offset of every program bank as

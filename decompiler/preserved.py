@@ -2,9 +2,9 @@
 Name:        preserved.py
 Description: finds registers a function saves on the stack and puts back before every return, and
              removes the saving and the putting back
-Version:     0.2.0
+Version:     0.2.1
 Created:     11-10-2026
-Modified:    30-11-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 A register is preserved when, on every path to every return, it holds again the value it had when the
@@ -21,6 +21,10 @@ before. Works on the stack slots stack.py makes, before data flow.
 from v60 import ir
 
 from . import cpu
+
+# (a project's setting) a save through a temporary that something else reads too is a save: the temporary stays for the
+# others ("move.l A5, -(A7)" sets the flags from what it pushes). Without it such a register is no preserved one
+SHARED_SAVES = False
 
 
 def analyse(function, call_writes, registers=None, context=(), interrupted=False):
@@ -223,6 +227,8 @@ def trace(function, register, call_writes, is_context=False):
             return None
     if not saves or (is_context and written_between):
         return None
+    if SHARED_SAVES:
+        feeders -= shared_feeders(blocks, saves, feeders)
     # the saving slots and the temporaries of the restores serve nothing else
     feeder_names = set()
     for block in blocks.values():
@@ -240,3 +246,15 @@ def trace(function, register, call_writes, is_context=False):
                     if isinstance(node, ir.Temp) and node.name in feeder_names:
                         return None
     return saves, restores, feeders
+
+
+def shared_feeders(blocks, saves, feeders):
+    """The statements of 'feeders' that read the register for a save into a temporary something else reads too"""
+    names = {}
+    for block in blocks.values():
+        for statement in block.statements:
+            if id(statement) in feeders and isinstance(statement.value, ir.Reg):
+                names[statement.temp.name] = id(statement)
+    return {names[node.name] for block in blocks.values() for statement in block.statements + [block.end]
+            if id(statement) not in saves for expression in ir.statement_expressions(statement)
+            for node in ir.walk(expression) if isinstance(node, ir.Temp) and node.name in names}

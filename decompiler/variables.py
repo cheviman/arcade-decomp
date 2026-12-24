@@ -2,9 +2,9 @@
 Name:        variables.py
 Description: splits each register of a function into the variables it really holds (one per web of
              definitions and uses), each with the width its uses need
-Version:     0.1.0
+Version:     0.1.1
 Created:     12-10-2026
-Modified:    27-10-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 Hand-written assembly reuses a register for one thing after another. A definition (an assignment, a call
@@ -96,7 +96,7 @@ class Variables:
     def __init__(self, function, context, call_info, end_reads, entry_registers, after, live_in, hint=None,
                  entry_names=None, chosen=None, really_reads=None, fresh=None, split=False, passes_only=None,
                  reads_input=None, scratch_context=None, context_effects=None, context_names=None,
-                 returned_value=None):
+                 returned_value=None, leftover_names=None):
         self.function = function
         self.context = set(context)
         # the context registers used as scratch (see the module's notes); statement -> (those it reads, or may
@@ -107,6 +107,9 @@ class Variables:
         # call -> {register it hands back as the value the C function returns (not through a pointer): the
         # bits of that value}
         self.returned_value = returned_value or (lambda statement: {})
+        # register -> symbols.txt's name for it as a parameter or result, where the function no longer has it as one: what
+        # its webs with no name of their own are called
+        self.leftover_names = leftover_names or {}
         self.returned_bits = {}    # definition -> the bits of the value a call returns into it
         self.call_info = call_info
         self.end_reads = end_reads
@@ -400,6 +403,8 @@ class Variables:
                         key = (width, None, root)    # the parameter's name went to another width
                 elif named is not None:
                     key = (width, named)
+                elif register not in self.entry_registers and register in self.leftover_names:
+                    key = (width, self.leftover_names[register])
                 else:
                     key = (width, None, root if self.split and any(item in self.read for item in items)
                            else "plain")
@@ -410,7 +415,7 @@ class Variables:
                     elif key[1] is None:
                         by_width[key] = self.unused(cpu.variable_name(register))
                     else:
-                        by_width[key] = self.unused(named)
+                        by_width[key] = self.unused(key[1])
                 self.names[root] = by_width[key]
                 self.widths[root] = width
 

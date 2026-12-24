@@ -3,9 +3,9 @@
 """
 Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
-Version:     0.6.6
+Version:     0.6.7
 Created:     29-10-2026
-Modified:    09-12-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--stacks] [--checks] [--trace] [--out DIR]
@@ -92,7 +92,7 @@ REGISTERS = {name: index for index, name in cpu.M68000.register_names.items()}  
 INTERRUPT_VECTORS = range(25, 32)    # the autovectors: the board's interrupts
 # names the runtime the decompiled code includes already uses (game/support.h, m68000/ops.h)
 TAKEN = {"frame_wait", "take_interrupts", "write_status", "return_from_exception", "stop", "reset_devices",
-         "game_code", "game_code_count", "game_entry", "game_tables", "game_table_count", "invalid_jump", "main",
+         "game_code", "game_code_count", "game_entry", "game_tables", "game_table_count", "invalid_jump", "breakpoint", "main",
          "mem_read8", "mem_read16", "mem_read32", "mem_write8", "mem_write16", "mem_write32", "ram", "data_at"}
 
 
@@ -114,10 +114,28 @@ def configure():
     dataflow.WORKLIST = True
     # (the profile's PASSES_BY_PART, off by default: what a function reads to hand back a register, part by part)
     dataflow.PASSES_BY_PART = getattr(game_profile, "PASSES_BY_PART", False)
+    # (and SHARED_SAVES: "move.l A5, -(A7)" sets the flags from what it saves, and is a save all the same)
+    preserved.SHARED_SAVES = getattr(game_profile, "SHARED_SAVES", False)
     # (and UNCHANGED_PARTS: "bset #7, D7" writes D7's low byte only)
     dataflow.UNCHANGED_PARTS = getattr(game_profile, "UNCHANGED_PARTS", False)
     # (and NARROW_OUTPUTS: what a function hands back is what its callers read once everything is known)
     dataflow.NARROW_OUTPUTS = getattr(game_profile, "NARROW_OUTPUTS", False)
+    # (and LEAST_OUTPUTS: nor what functions only hand back to each other, with no caller that reads it)
+    dataflow.LEAST_OUTPUTS = getattr(game_profile, "LEAST_OUTPUTS", False)
+    # (and FLAG_OUTCOMES: a function that answers in the zero flag hands back what it found only with one answer)
+    dataflow.FLAG_OUTCOMES = getattr(game_profile, "FLAG_OUTCOMES", False)
+    # (and UNREAD_RESULTS and ANSWERED_RESULTS, none by default, {address: "d0 d2 a4"}: what reading the program found of the
+    # registers a function leaves; and RETURNED_RESULTS, {a function's address: the register it returns, "d4", of the
+    # several it hands back, the others through pointers})
+    for name in ("UNREAD_RESULTS", "ANSWERED_RESULTS"):
+        setattr(dataflow, name, {address: tuple(REGISTERS[register] for register in registers.split())
+                                 for address, registers in getattr(game_profile, name, {}).items()})
+    decompiler_emit.RETURNED_RESULTS = {address: ("r", REGISTERS[register])
+                                        for address, register in getattr(game_profile, "RETURNED_RESULTS", {}).items()}
+    # (and OFFSET_TABLES: a jump through a table of how far each routine is, on the index the table is read with; and
+    # PLAIN_SWITCHES: a switch on an address the C reads in one place is on it, with no variable for it)
+    decompiler_emit.OFFSET_TABLES = getattr(game_profile, "OFFSET_TABLES", False)
+    decompiler_emit.PLAIN_SWITCHES = getattr(game_profile, "PLAIN_SWITCHES", False)
     # (and CHOSEN_IN_ORDER: a web symbols.txt names twice takes the name of its definition first in the program)
     variables.CHOSEN_IN_ORDER = getattr(game_profile, "CHOSEN_IN_ORDER", False)
     # (and JOIN_KEPT_PARTS: a part written into a register whose rest is read afterwards is the same variable)
@@ -125,6 +143,8 @@ def configure():
     expressions.PARTIAL_WRITES_STAY = variables.JOIN_KEPT_PARTS    # (and stays a statement: x = (x & ~0xFFu) | y)
     # (and STRUCTURE_BIGGER_COPIES, off: (TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS) more, tried where the usual and the larger
     # copies leave a jump a block cannot write, the function growing by STRUCTURE_BIGGER_GROWTH statements at most)
+    # (and NESTED_LOOP_ENTRIES, off: a loop entered at two places is split inside another loop too)
+    structure.NESTED_LOOP_ENTRIES = getattr(game_profile, "NESTED_LOOP_ENTRIES", False)
     structure.BIGGER_COPIES = tuple(tuple(copies) for copies in getattr(game_profile, "STRUCTURE_BIGGER_COPIES", ()))
     structure.BIGGER_GROWTH = getattr(game_profile, "STRUCTURE_BIGGER_GROWTH", structure.LARGER_GROWTH)
     knownbits.SIGN_EXTENSIONS = True
@@ -485,6 +505,7 @@ def analyse(program, built):
     if changed or handler_reads:
         flow.reset()
         flow.solve()
+    flow.shrink_outputs()    # (LEAST_OUTPUTS: what handlers hand back to each other with no caller that reads it)
     flow.conditions_recovered = changed
     return flow
 
@@ -789,6 +810,7 @@ def carry(program, built, flow, found):
                              if carried.virtual_of(virtual, *key, part) in used)
     flow.declared = declared_results(program, signatures.OPEN)
     flow.solve()
+    flow.shrink_outputs()
     # (what the handlers read is in the globals now: what one still read of it in a register would be 0 in its C.
     # Before the signatures, so that what starts at 0 in a function they call shows too. Parts they did not read may
     # show up here, as every carried part is live where an interrupt may come from now on: none of them matters)

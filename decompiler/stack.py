@@ -1,9 +1,9 @@
 """
 Name:        stack.py
 Description: follows the V60 stack pointer through each function and turns stack memory into slots
-Version:     0.3.1
+Version:     0.3.2
 Created:     11-10-2026
-Modified:    30-11-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 The game passes nothing on the stack: it saves registers there (PUSH, PUSHM) and the V60 keeps return
@@ -117,7 +117,10 @@ def analyse(function, force=False):
     for block in function.blocks.values():
         for index, statement in enumerate(block.statements):
             if isinstance(statement, ir.SetReg) and statement.index == cpu.current.sp:
-                block.statements[index] = statement = ir.SetReg(MEMORY_SP, statement.value)
+                moved = ir.SetReg(MEMORY_SP, statement.value)
+                if hasattr(statement, "origin"):
+                    moved.origin = statement.origin    # (where it moves: a "local" line says what it points at there)
+                block.statements[index] = statement = moved
             ir.map_statement(statement, change)
         ir.map_statement(block.end, change)
     return {label: 0 for label in function.blocks}
@@ -561,7 +564,8 @@ def split_slots(function):
                 statements.append(statement)
                 continue
             # (the value once: a part of it may be what the next one is worked out from)
-            whole = ir.Temp(f"slot{-statement.offset:X}_{len(statements)}_{getattr(statement, 'origin', 0):06X}", statement.bits)
+            # (t0 of its instruction for symbols.txt's "local" lines: the lift's temporaries start at t1)
+            whole = ir.Temp(f"t{getattr(statement, 'origin', 0):06X}_0_slot{-statement.offset:X}_{len(statements)}", statement.bits)
             made = [ir.SetTemp(whole, statement.value)]
             for first, past in parts:
                 shift = 8 * (statement.offset + statement.bits // 8 - past)

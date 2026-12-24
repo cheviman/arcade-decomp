@@ -1,9 +1,9 @@
 """
 Name:        structure.py
 Description: turns a function's blocks and jumps into if / else, loops, switch, break and continue
-Version:     0.1.0
+Version:     0.1.1
 Created:     11-10-2026
-Modified:    29-10-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 The control flow graph is read with dominators. A block a back edge jumps to heads a loop: its body is
@@ -33,6 +33,8 @@ from . import floats
 SMALL_EXIT = 4    # statements of an ending block that is copied rather than jumped to
 COPY_LATCHES = True    # a jump to the few statements a loop goes round again after is written as a copy of
                         # them ending in continue or break (copied_latch): a walk over objects or voices
+NESTED_LOOP_ENTRIES = False    # (the profile's, off by default) split_loop_entries looks at the loops inside others too: a
+                        # list walked in each round of a loop, whose empty case jumps to the count at the inner loop's end
 TAIL_COPY = 20    # statements (and block ends) of all the code a jump leads to, at most, to write it again
 WAY_OUT_BLOCKS = 4    # blocks, at most, of a short way out that ends the function, written where it is jumped to
 REGION_COPY = 16  # statements (and block ends), at most, of the code a jump leads to up to where the code the
@@ -374,7 +376,7 @@ def split_loop_entries(function, notes, limit=None, rounds_limit=8):
         changed = False
         rounds += 1
         graph = Graph(function)
-        for component in strongly_connected(blocks, graph.order):
+        for component in loop_components(blocks, graph):
             if len(component) < 2:
                 continue
             entries = {label for label in component
@@ -408,6 +410,24 @@ def split_loop_entries(function, notes, limit=None, rounds_limit=8):
                 changed = split_entry_region(function, component, entries, graph, notes, limit)
             if changed:
                 break
+
+
+def loop_components(blocks, graph):
+    """The strongly connected components, and with NESTED_LOOP_ENTRIES the ones inside each: what is left of a loop
+    entered at one place without that place"""
+    found = strongly_connected(blocks, graph.order)
+    if not NESTED_LOOP_ENTRIES:
+        return found
+    pending = list(found)
+    while pending:
+        component = pending.pop()
+        entries = [label for label in component if label == graph.entry
+                   or any(source not in component for source in graph.predecessors.get(label, ()))]
+        if len(component) > 1 and len(entries) == 1:
+            inside = strongly_connected(blocks, graph.order, component - set(entries))
+            found += inside
+            pending += inside
+    return found
 
 
 def split_entry_region(function, component, entries, graph, notes, limit=None):
@@ -466,8 +486,8 @@ def retarget(end, old, new):
         end.cases = {case: new if target == old else target for case, target in end.cases.items()}
 
 
-def strongly_connected(blocks, order):
-    """The strongly connected components of the blocks reachable from the entry (Tarjan)."""
+def strongly_connected(blocks, order, within=None):
+    """The strongly connected components of the blocks reachable from the entry (Tarjan), or of the ones in 'within'."""
     index, low, on_stack, stack, found = {}, {}, set(), [], []
     counter = [0]
 
@@ -481,6 +501,8 @@ def strongly_connected(blocks, order):
             label, children = work[-1]
             advanced = False
             for child in children:
+                if within is not None and child not in within:
+                    continue
                 if child not in index:
                     index[child] = low[child] = counter[0]
                     counter[0] += 1
@@ -507,7 +529,7 @@ def strongly_connected(blocks, order):
                 found.append(component)
 
     for label in order:
-        if label not in index:
+        if label not in index and (within is None or label in within):
             visit(label)
     return found
 
@@ -1064,7 +1086,27 @@ class Structurer:
         if not candidates:
             return None
         # the exit that the most code after the loop hangs from: it reaches the most blocks
-        return max(candidates, key=lambda label: (len(self.reachable(label)), exits[label], -self.graph.position[label]))
+        found = max(candidates, key=lambda label: (len(self.reachable(label)), exits[label], -self.graph.position[label]))
+        if _now.MEET_FOLLOW and not ends:
+            # (one that is only a few statements on the way to where another of the loop's exits goes is written where the
+            # loop leaves, before its break, and the loop goes on at that place)
+            way = self.small_way(found)
+            others = {label for exit_label in exits if exit_label != found for label in self.small_way(exit_label)}
+            meet = next((label for label in way if label in others), None)
+            if meet is not None and meet != found and all(source in body or source in way for label in way[:way.index(meet)]
+                                                          for source in self.graph.predecessors.get(label, ())):
+                self.met_past.add(header)
+                return meet
+        return found
+
+    def small_way(self, label):
+        """'label' and the blocks after it, while each is a few statements that only go on to the next (way_out_chain)"""
+        way = [label]
+        while len(way) <= 3 and isinstance(self.blocks[label].end, ir.Goto) \
+                and len(self.blocks[label].statements) <= SMALL_EXIT and self.blocks[label].end.target not in way:
+            label = self.blocks[label].end.target
+            way.append(label)
+        return way
 
     def way_out_chain(self, target, loop):
         """The few blocks of a few statements each that go on, one into the next, from 'target' to where

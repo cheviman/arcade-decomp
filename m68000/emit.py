@@ -3,9 +3,9 @@
 """
 Name:        emit.py
 Description: writes the 68000 program's functions as C, through the decompiler's writer
-Version:     0.3.2
+Version:     0.3.3
 Created:     29-10-2026
-Modified:    09-12-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the 68000's memory, its effects
@@ -148,6 +148,12 @@ def use_memory_map(names):
     # (the profile's COPY_BACK_DIRECT, off by default: a result handed back through a pointer is worked on through the
     # pointer where that is safe, with no copy to write back at every way out: decompiler/emit.py)
     emit.COPY_BACK_DIRECT = bool(getattr(game_profile, "COPY_BACK_DIRECT", False))
+    # (and BIT_FIELDS: a value put together from parts of others says which bits go where)
+    cprint.BIT_FIELDS = getattr(game_profile, "BIT_FIELDS", False)
+    # (and UNSET_NOT_COPIED: nothing is written before a call through the pointer of a result only the call sets)
+    emit.UNSET_NOT_COPIED = getattr(game_profile, "UNSET_NOT_COPIED", False)
+    # (and PARAM_NAMES_STAY: a param line's name is the local's where the register is no parameter any more)
+    emit.PARAM_NAMES_STAY = getattr(game_profile, "PARAM_NAMES_STAY", False)
     # (and MASK_FILLS: a part set to all ones with the rest kept reads x | M)
     cprint.MASK_FILLS = getattr(game_profile, "MASK_FILLS", False)
     # (the profile's CAST_BOUNDS and CAST_IMPLICIT, off by default: the casts that cut nothing, and the ones C makes by
@@ -155,6 +161,8 @@ def use_memory_map(names):
     cprint.CAST_BOUNDS = getattr(game_profile, "CAST_BOUNDS", False)
     cprint.CAST_IMPLICIT = getattr(game_profile, "CAST_IMPLICIT", False)
     cprint.SHIFTED_OUT = getattr(game_profile, "SHIFTED_OUT", False)
+    # (and MASKED_OUT: what a mask leaves nothing of)
+    cprint.MASKED_OUT = getattr(game_profile, "MASKED_OUT", False)
     # (and SIGNED_ELEMENTS: what a signed array's element and a named number compared as a signed one are)
     memory.SIGNED_ELEMENTS = cprint.SIGNED_NUMBERS = getattr(game_profile, "SIGNED_ELEMENTS", False)
     # (and SIGNED_OFFSETS: a place plus a sign-extended word keeps its type, (d8,An,Dn.w) into the tile RAM)
@@ -202,6 +210,8 @@ def use_memory_map(names):
     # (the profile's SHORT_LINKS, off by default: a word that holds a structure's address, sign-extended, is a pointer to
     # it; and the arrays of such words are LISTS a pointer walks, each by the elements line of its type and structure)
     pointers.SHORT_LINKS = getattr(game_profile, "SHORT_LINKS", False)
+    # (the profile's FITTING_POINTERS, off by default: a pointer to any structure known to fit 16 bits is that pointer)
+    pointers.FITTING_POINTERS = getattr(game_profile, "FITTING_POINTERS", False)
     pointers.LISTS = {}
     if pointers.SHORT_LINKS:
         kinds = {(names.arrays[struct], names.targets.get((struct, 0), (None,))[0]): struct for struct in names.arrays}
@@ -248,6 +258,11 @@ def use_memory_map(names):
     pointers.NESTED_FAMILIES = getattr(game_profile, "NESTED_FAMILIES", False)
 
 
+# the addresses below the code whose data the program reads by its address ("move.w $0.l, ..."), off by default: any other
+# number down there is a displacement
+READ_BELOW_CODE = set(getattr(game_profile, "READ_BELOW_CODE", ()))
+
+
 class Memory(memory.Memory):
     """The decompiler's memory names, with the tables the game loads in the host's byte order: a table read at
     another width than its elements' is read as the program has it (TABLE16(name, offset)). A variable the C
@@ -263,7 +278,9 @@ class Memory(memory.Memory):
     def add_unnamed(self, items, widths, name_of):
         if items is self.tables:
             # (a number below the code, added to a pointer, is a displacement: "(A3,D6.w)" with D6 = 0x40)
-            for address in [address for address in widths if address < memory.ROM_NAMES_FROM]:
+            # (but the ones of the profile's READ_BELOW_CODE: data down there the program does read)
+            for address in [address for address in widths
+                            if address < memory.ROM_NAMES_FROM and address not in READ_BELOW_CODE]:
                 del widths[address]
             # a base the code indexes from past its start ("lea table, A6" then "(-$10,A6,D2.w)" with D2 at least
             # 0x10): it falls in the code, and the table is the piece of data that starts after it

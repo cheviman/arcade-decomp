@@ -2,9 +2,9 @@
 Name:        pointers.py
 Description: works out which registers point at which of the game's structures, so that a memory access
              through them reads as a field: OBJECT(r20)->unk_30 instead of mem_read32(r20 + 0x30u)
-Version:     0.3.0
+Version:     0.3.1
 Created:     12-10-2026
-Modified:    09-12-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 The structures (STRUCTS) are OutRunners': the game objects (0x100 bytes, 124 of them below each screen's
@@ -114,6 +114,7 @@ WORK_RAM = (0, 0)
 ADDRESS_MASK = 0xFFFFFF
 POINTER_BITS = 32              # a value read at this width holds a whole address
 PAGE_LINKS = True              # structures linked by the low halves of their addresses, in the work RAM page
+FITTING_POINTERS = False       # a pointer to a structure known to fit 16 bits is the pointer, widened back (access)
 SHORT_LINKS = False            # a halfword that holds a structure's address, sign-extended, is that address (the 68000's
                                # "movea.w (A1)+, A0", with the structures in the last 32 KB)
 LISTS = {}                     # {address: (its end, the elements)} of the work RAM's arrays of pointers (symbols.txt: a var
@@ -1009,6 +1010,9 @@ def access(address, state, zeros=None):
         displacement = address.args[1].value if address.name == "add" else -address.args[1].value
     while isinstance(base, ir.Op) and base.name in ("zext", "fits") and records_kind(kind_of(base.args[0], state, {})):
         base = base.args[0]    # (a pointer to a record in the ROM's first 64 KB, known to fit 16 bits: the pointer)
+    while FITTING_POINTERS and isinstance(base, ir.Op) and base.name == "zext" and isinstance(base.args[0], ir.Op) \
+            and base.args[0].name == "fits" and isinstance(base.args[0].args[0], ir.Reg):
+        base = base.args[0].args[0]    # (the same for one to a structure: what fits loses nothing)
     if isinstance(base, ir.Reg):
         kind = state.get(base.index)
     elif isinstance(base, ir.Temp):

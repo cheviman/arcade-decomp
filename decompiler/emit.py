@@ -2,9 +2,9 @@
 Name:        emit.py
 Description: writes the decompiled functions as C: one C function per V60 function, registers as C
              variables, results through pointers
-Version:     0.3.0
+Version:     0.3.1
 Created:     11-10-2026
-Modified:    09-12-2026
+Modified:    23-12-2026
 Author:      Sebastian Toyos
 
 Every function becomes "void name(parameters)", or returns the one value it hands back. Its parameters
@@ -33,6 +33,7 @@ import re
 
 from v60 import ir
 
+from . import bit_fields
 from . import cpu
 from . import cprint
 from . import dataflow
@@ -122,6 +123,15 @@ FLAG_CALL_NAMES = False
 # gives the same variable as another result, or a variable that is not a local of the caller (a global some callee may
 # read itself): those keep their copy (shared_results)
 COPY_BACK_DIRECT = False
+# whether a variable the function itself never sets, only the call it ends in, is not written through the caller's pointer
+# before that call ("*p_x = x; callee(p_x);" with nothing in x): the call writes it, or no caller reads it; False by default
+UNSET_NOT_COPIED = False
+# which of the results of a function that has several is its return value, {its address: the result} (the profile's
+# RETURNED_RESULTS, none by default: all of them go through pointers)
+RETURNED_RESULTS = {}
+# whether a register symbols.txt names as a parameter or a result of a function gives that name to the function's variables
+# in it with none of their own, where the register is no longer either (the profile's PARAM_NAMES_STAY, off by default)
+PARAM_NAMES_STAY = False
 
 CONTROL_KEYWORDS = ("while", "for", "do", "switch", "goto", "case", "default")
 
@@ -331,7 +341,7 @@ LINKED IN_PAGE OBJECT PLAYER RAM8 RAM16 RAM32 ROM8 ROM16 ROM32 AS8 AS16 AS32 AT8
 interrupts_on interrupts_off divide_s8 divide_s16 divide_s32 divide_u8 divide_u16 divide_u32 remainder_s8
 remainder_s16 remainder_s32 remainder_u8 remainder_u16 remainder_u32 shift_by shift_signed_by rotate_by
 rotate_with_carry_by byte_swap32 mem_read8 mem_read16 mem_read32 mem_write8 mem_write16 mem_write32
-call_code unknown_code invalid_jump invalid_operand frame_wait take_interrupts frame_end halt move_string game_trace game_trace_block
+call_code unknown_code invalid_jump breakpoint invalid_operand frame_wait take_interrupts frame_end halt move_string game_trace game_trace_block
 GAME_VARIABLES PLAYER_BLOCK WORK_RAM VIDEO_RAM SPRITE_RAM SPRITE_CONTROL PALETTE_RAM MIXER_REGISTERS SOUND_RAM IO_PORTS
 INTERRUPT_CONTROL RANDOM_GENERATOR TEXT_LAYER TEXT_CELL RAM8S RAM16S RAM32S ROM8S ROM16S ROM32S move_bytes move_halfwords move_bytes_backward
 move_halfwords_backward set_bytes set_halfwords move_bits_down move_bits_up search_bits_up search_bytes divx_pair
@@ -476,6 +486,40 @@ SIGNED_TABLES = frozenset()
 WORD_TABLES = None
 WORD_READER = None
 
+# whether a jump to base + the signed word read from table + index (the 68000's "adda.w (A0,D1.w), A0", "jmp (A0)": a table
+# of how far from it each routine is) is a switch on that index, in bytes as the program keeps it; False by default
+OFFSET_TABLES = False
+# whether a switch on an address of code is on the expression that reads it, where nothing else in the C needs it (with
+# CHECKED_JUMPS the default does), and not on a variable set just before; False by default
+PLAIN_SWITCHES = False
+
+
+def offset_table_index(value, keys, read32):
+    """For a jump to base + the signed word at table + index: (the index, {case address: [index numbers]}), as
+    switch_index; or None (OFFSET_TABLES)."""
+    if not (isinstance(value, ir.Op) and value.name == "add"):
+        return None
+    left, right = value.args
+    base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)
+    if not (isinstance(base, ir.Const) and isinstance(offset, ir.Op) and offset.name == "sext"
+            and isinstance(offset.args[0], ir.Load) and offset.args[0].bits == 16):
+        return None
+    address = offset.args[0].address
+    if not (isinstance(address, ir.Op) and address.name == "add"):
+        return None
+    left, right = address.args
+    table, index = (left, right) if isinstance(left, ir.Const) else (right, left)
+    if not isinstance(table, ir.Const) or isinstance(index, ir.Const):
+        return None
+    numbers = {key: [] for key in keys}
+    for number in range(0, 1024, 2):
+        word = read32((table.value & 0xFFFFFF) + number) >> 16
+        target = (base.value + word - ((word & 0x8000) << 1)) & 0xFFFFFF
+        if target not in numbers:
+            break
+        numbers[target].append(number)
+    return (index, numbers) if all(numbers.values()) else None
+
 
 def word_switch_index(value, keys):
     """For a jump to a 16-bit code address read from base + index * 2 of one of WORD_TABLES: (the index, {case
@@ -507,6 +551,10 @@ def switch_index(value, keys, read32):
     read from base + index * 4 (read32 reads the program ROM)."""
     if WORD_TABLES and isinstance(value, ir.Load) and value.bits == 16:
         return word_switch_index(value, keys)
+    if OFFSET_TABLES:
+        found = offset_table_index(value, keys, read32)
+        if found is not None:
+            return found
     if isinstance(value, ir.Op) and value.name == "add":
         left, right = value.args
         base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)
@@ -1052,7 +1100,10 @@ class FunctionWriter:
                                         self.passes_only, self.reads_input, self.scratch_context,
                                         self.context_effects,
                                         {index: emitter.context_name(index) for index in self.scratch_context},
-                                        self.returned_value)
+                                        self.returned_value,
+                                        {register: name for (entry, register), name in emitter.param_names.items()
+                                         if entry == function.entry and emitter.local_name(name) is not None}
+                                        if PARAM_NAMES_STAY else None)
         self.widths = self.vars.declarations()
         self.pointer_names = self.typed_bases()
         # (and the parameters symbols.txt says point at a structure, though the function only puts an address
@@ -2819,7 +2870,12 @@ class FunctionWriter:
             if not ends or not call.startswith(indent) or call[len(indent)] == "\t" or not call.endswith(");") \
                     or len(re.findall(rf"&{name}\b", call)) != 1 or f"p_{param}" in call:
                 continue
-            found[first - 1:index + 1] = [found[index], re.sub(rf"&{name}\b", f"p_{param}", call)] + found[first:index]
+            own = UNSET_NOT_COPIED and all(re.search(rf"(?<!&)\b{name}\b", line) is None or re.fullmatch(
+                rf"\t+\*p_{param} = {name};", line) for line in body)
+            found[first - 1:index + 1] = ([] if own else [found[index]]) \
+                + [re.sub(rf"&{name}\b", f"p_{param}", call)] + found[first:index]
+            if own:
+                return FunctionWriter.handed_on(found, param)    # (a line less: the rest again)
         return found
 
     def name_controls(self, body):
@@ -2927,6 +2983,7 @@ class FunctionWriter:
     def stored(self, value, bits):
         """C for a value written to memory of 'bits' bits: a variable or a halfword that is wider than the
         destination (but narrower than an int, which converts silently) says the cut with a cast."""
+        value = self.by_parts(value, bits)
         inner = value
         while isinstance(inner, ir.Op) and inner.name in ("zext", "fits", "trunc"):
             inner = inner.args[0]
@@ -2946,9 +3003,15 @@ class FunctionWriter:
             return f"({cprint.UNSIGNED[bits]})" + self.printer.wrap(self.printer.any(value), cprint.UNARY)
         return self.expr(value)
 
+    @staticmethod
+    def by_parts(value, bits):
+        """'value', which goes into 'bits' bits, as the parts it is made of (cprint.BIT_FIELDS)"""
+        return (bit_fields.rewritten(value, bits) if cprint.BIT_FIELDS else None) or value
+
     def narrowed(self, value, bits):
         """C for a value assigned to a variable of 'bits' bits: the bits above are dead, so a constant
         drops them and a wider value says the cut with a cast."""
+        value = self.by_parts(value, bits)
         if bits >= 32:
             return self.expr(value)
         if isinstance(value, ir.Const):
@@ -3300,6 +3363,8 @@ class FunctionWriter:
             return ["halt();"]
         if name == "invalid_operand":
             return [f"invalid_operand(0x{args[0].value:06X}u);"]
+        if name == "breakpoint":
+            return ["breakpoint();"]
         if name == "invalid_jump":
             # (a return to what the function pushed: stack.py)
             return [f"{cpu.current.invalid_jump}({self.expr(args[0])});"]
@@ -3499,7 +3564,7 @@ class FunctionWriter:
             return lines
         target = self.expr(statement.address)
         lines = [f"switch ({target})", "{"]
-        if not re.fullmatch(r"\w+", target):
+        if not re.fullmatch(r"\w+", target) and (CHECKED_JUMPS or not PLAIN_SWITCHES):
             # (the address once, for the cases and the default)
             value = target
             target = self.fresh("jump_target")
@@ -3657,7 +3722,7 @@ class FunctionWriter:
                 return lines + checked_default(pad, self.expr(node.value)) + [pad + "}"]
             target = self.expr(node.value)
             lines = []
-            if not re.fullmatch(r"\w+", target):
+            if not re.fullmatch(r"\w+", target) and (CHECKED_JUMPS or not PLAIN_SWITCHES):
                 # (the address once, for the switch and the default)
                 value = target
                 target = self.fresh("jump_target")
@@ -4141,6 +4206,8 @@ class Emitter:
     def returned(self, entry):
         """The one value a function hands back, as its return value; None if it has none or several."""
         results = self.signatures[entry].results
+        if RETURNED_RESULTS.get(entry) in results:
+            return RETURNED_RESULTS[entry]
         return next(iter(results)) if len(results) == 1 else None
 
     def param_name(self, entry, value):
@@ -4235,9 +4302,7 @@ class Emitter:
 
     def by_pointer(self, entry):
         """The results a function hands back through pointers (when it has more than one)."""
-        if self.returned(entry) is not None:
-            return []
-        return ordered(self.signatures[entry].results)
+        return ordered(self.signatures[entry].results - {self.returned(entry)})
 
     def prototype(self, entry):
         params = []
