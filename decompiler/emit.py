@@ -11441,7 +11441,7 @@ class Emitter:
         by_value, by_pointer = self.by_value(entry), self.by_pointer(entry)
         if not by_value and not by_pointer and self.returned(entry) is None and not self.second_entries.get(entry):
             return None
-        lines = comment_lines(f"How call_code() runs {self.names[entry]} from a slot that holds its address: with 0 "
+        lines = comment_lines(f"How call_function() runs {self.names[entry]} from a slot that holds its address: with 0 "
                               "for what it takes, and what it hands back dropped.")
         if memory.CODE_FIELDS:
             # (the number the state holds names it: game.h declares it, table.c's game_functions[] holds it)

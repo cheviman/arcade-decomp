@@ -81,16 +81,56 @@ def accesses(text, struct, path):
 
 
 def place_of(value, loaded):
-    """The C of the pointer to the place 'value' is, NAME_ADDRESS or with bytes added, of a table of 'loaded'; None
-    for any other."""
-    place = re.fullmatch(r"(\w+)_ADDRESS(?: \+ (.+))?", value)
-    if place is None or place.group(1) not in loaded:
+    """The C of the pointer to the place 'value' is, NAME_ADDRESS or a sum with it as one term, of a table of 'loaded';
+    None for any other."""
+    found = terms(value)
+    named = [term for term in found if term.endswith("_ADDRESS") and term[:-8] in loaded]
+    if len(named) != 1 or (len(found) > 1 and weak(value)):
         return None
-    if place.group(2) is None:
-        return f"{place.group(1)}_data"
-    if weak(value):
-        return None
-    return f"record_at({place.group(1)}_data, {place.group(2)})"
+    found.remove(named[0])
+    name = named[0][:-8]
+    return f"{name}_data" if not found else f"record_at({name}_data, {' + '.join(found)})"
+
+
+def joined(text, fields, loaded):
+    """The two other ways a field takes a place: an offset stored and the table's address added to it at once, and a
+    store by halves (set_halves32) of a name the big-endian host splits."""
+    counts = {entry: 0 for entry in fields}
+    for entry in fields:
+        struct, path, _get, put = names(entry)
+        member = re.escape(path)
+
+        def added(found, entry=entry, struct=struct, put=put):
+            indent, base, value, name = found.group(1), found.group(2), found.group(3), found.group(4)
+            if name not in loaded or weak(value) or not of_struct(base, struct, text):
+                return found.group(0)
+            counts[entry] += 1
+            return f"{indent}{put}({base}, record_at({name}_data, {value}));"
+
+        text = re.sub(rf"^(\t+)([\w()]+)->{member} = ([^;\n]*);\n\1\2->{member} \+= (\w+)_ADDRESS;", added, text,
+                      flags=re.M)
+
+        def halves(found, entry=entry, struct=struct, put=put):
+            base, value = found.group(1), found.group(2)
+            pointer = place_of(value, loaded)
+            if pointer is None or not of_struct(base, struct, text):
+                return found.group(0)
+            counts[entry] += 1
+            return f"{put}({base}, {pointer});"
+
+        text = re.sub(rf"\bset_halves32\(&([\w()]+)->{member}, ([^;\n]*)\);", halves, text)
+
+        # (ordered against a place of the data: the two pointers into the one image)
+        def ordered(found, entry=entry, struct=struct, get=_get):
+            base, sign, name = found.group(1), found.group(2), found.group(3)
+            if name not in loaded or not of_struct(base, struct, text):
+                return found.group(0)
+            counts[entry] += 1
+            return f"(const uint8_t *){get}({base}) {sign} (const uint8_t *){name}_data"
+
+        text = re.sub(rf"\(int32_t\)(\w+)->{member} (>=|<=|>|<) \(int32_t\)(\w+)_ADDRESS\b(?! *[-+*])", ordered,
+                      text)
+    return text, counts
 
 
 def terms(expression):
@@ -211,6 +251,9 @@ def rewrite(texts, fields, casts, sizes, loaded, kept=()):
         if header is not None and header.group(1) in kept:
             continue
         text = carriers(text, fields, loaded)
+        text, found = joined(text, fields, loaded)
+        for entry, count in found.items():
+            counts[entry] += count
         for entry, ctype in fields.items():
             struct, path, get, put = names(entry)
             # (from the last to the first, so that the places before one stay where they are)
@@ -220,7 +263,11 @@ def rewrite(texts, fields, casts, sizes, loaded, kept=()):
                 call = f"{get}({argument})"
                 new = None
                 stored = re.match(r" = ([^;]*);", after)
-                if stored is not None and re.search(r"(?:^|[;{}:)]|\belse)\s*$", before):
+                # (the field compared with a place of the data: the field's pointer)
+                compared = re.match(r" ([=!]=) (\w+)_ADDRESS\b(?! *[-+*])", after)
+                if compared is not None and compared.group(2) in loaded:
+                    new = (start, end + compared.end(), f"{call} {compared.group(1)} {compared.group(2)}_data")
+                elif stored is not None and re.search(r"(?:^|[;{}:)]|\belse)\s*$", before):
                     pointer = place_of(stored.group(1), loaded)
                     if pointer is not None:
                         new = (start, end + stored.end(), f"{put}({argument}, {pointer});")
@@ -261,6 +308,112 @@ def either(texts, sites):
                 text, count = re.subn(rf"(?<![\w.>]){variable} = rom_pointer\(", f"{variable} = data_at(", text)
                 total += count
         texts[function] = text
+    return total
+
+
+def records(texts, casts, tables):
+    """A record of a table of 'tables' an unsigned count of bytes into it, read over the address's sum, by its pointer;
+    casts: {record macro: type}. texts changed in place; returns how many."""
+    total = 0
+
+    def one(found):
+        nonlocal total
+        if found.group(1) not in casts or found.group(2) not in tables:
+            return found.group(0)
+        total += 1
+        return f"((const {casts[found.group(1)]} *)record_at({found.group(2)}_data, {found.group(3)}))"
+
+    for entry, text in texts.items():
+        texts[entry] = re.sub(r"\b([A-Z][A-Z0-9_]*)\((\w+)_ADDRESS \+ (\w+(?:(?:->|\.)\w+)+)\)", one, text)
+    return total
+
+
+def copies(texts, labels, kept):
+    """A string move out of a table of the data, by the table's pointer (game/support.h: copy_table); labels:
+    {name: address}. The functions of 'kept' stay. texts changed in place; returns how many."""
+    total = 0
+
+    def one(found):
+        nonlocal total
+        what, backward, dest, name, added, count = found.groups()
+        halves = what == "halfwords"
+        if name not in labels or backward and not halves or halves and added:
+            return found.group(0)
+        if halves and labels[name] & 1:
+            # (halfwords at an odd place of the data: their bytes, in the same order, which no processor faults on;
+            # the data and the state never overlap, so the direction of the moves says nothing)
+            if not re.fullmatch(r"(0x[0-9A-F]+|\d+)u", count):
+                return found.group(0)
+            total += 1
+            return f"copy_table_bytes({dest}, (const uint8_t *){name}_data, {int(count[:-1], 0) * 2:#X}u)".replace("0X", "0x")
+        total += 1
+        table = f"(const {'uint16_t' if halves else 'uint8_t'} *){name}_data" + (f" + {added}" if added else "")
+        call = f"copy_table_{'backward' if backward else what}"
+        return f"{call}({dest}, {table}, {count})"
+
+    for key, text in texts.items():
+        if key not in kept:
+            texts[key] = re.sub(r"\bmove_(halfwords|bytes)(_backward)?\(([^;\n]*?), (\w+)_ADDRESS(?: \+ (0x[0-9A-F]+)u)?, "
+                                r"(\w+)\)", one, text)
+    return total
+
+
+def pointed(texts, labels, kept):
+    """A pointer made from the number of a place of the data plus an offset, as the table's pointer plus the offset.
+    An offset that could wrap below zero (a difference inside parentheses that no cast keeps positive) stays a
+    number. texts changed in place; returns how many."""
+    total = 0
+
+    def terms(text):
+        """The terms of a sum with their signs, or None."""
+        made, depth, start, sign = [], 0, 0, "+"
+        for at, char in enumerate(text):
+            depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(char, 0)
+            if not depth and char in "+-" and text[at - 1:at + 2] in (" + ", " - "):
+                made.append((sign, text[start:at - 1]))
+                sign, start = char, at + 2
+            elif not depth and text[at - 1:at + 2] in (" | ", " & ", " ^ ", " ? "):
+                return None
+        return made + [(sign, text[start:])]
+
+    def safe(term):
+        cut = re.sub(r"\(u?int(?:8|16)_t\)\([^()]*\)", "0", term)
+        return "~" not in cut and " - " not in cut
+
+    def one(found):
+        nonlocal total
+        parts = terms(found.group(1))
+        if parts is None or not all(safe(term) for _, term in parts):
+            return found.group(0)
+        bases = [index for index, (sign, term) in enumerate(parts)
+                 if sign == "+" and term.endswith("_ADDRESS") and term[:-len("_ADDRESS")] in labels]
+        if len(bases) != 1:
+            return found.group(0)
+        name = parts[bases[0]][1][:-len("_ADDRESS")]
+        rest = parts[:bases[0]] + parts[bases[0] + 1:]
+        if not rest or rest[0][0] != "+":
+            return found.group(0)
+        total += 1
+        return f"(const uint8_t *){name}_data" + "".join(f" {sign} {term}" for sign, term in rest)
+
+    call = re.compile(r"\brom_pointer\(((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*)\)(?![\[>.-])")
+    for key, text in texts.items():
+        if key not in kept:
+            texts[key] = call.sub(one, text)
+    return total
+
+
+def places(texts, numbers, fields):
+    """A field's ordered comparison with a number of memory.ROM_PLACES, as pointers; fields: {entry: C type}."""
+    total = 0
+    for entry in fields:
+        struct, path, get, _put = names(entry)
+        for number, (label, away) in numbers.items():
+            for key, text in texts.items():
+                texts[key], count = re.subn(
+                    rf"\(int32_t\)(current_{struct})->{re.escape(path)} (>=|<=|>|<) 0x{number:X}\b",
+                    rf"(const uint8_t *){get}(\1) \2 (const uint8_t *){label}_data {'-' if away < 0 else '+'} {abs(away)}", text)
+                total += count
     return total
 
 

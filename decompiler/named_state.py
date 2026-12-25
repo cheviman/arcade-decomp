@@ -35,23 +35,50 @@ def declare(path, state, base, arrays):
         found = re.search(rf"^struct {of}\s*\n\{{", text, re.M)
         end = text.index(";", host_order.closing(text, found.end() - 1)) + 1
         text = text[:end] + "\n" + "\n".join(lines) + text[end:]
-        start, last = base + offset, base + offset + size * count
-        opening = re.search(rf"^struct {state}\s*\n\{{", text, re.M)
-        close = host_order.closing(text, opening.end() - 1)
-        for pad in re.finditer(r"^\tuint8_t pad_([0-9A-F]+)\[0x([0-9A-F]+)\];\n", text[:close], re.M):
-            first, length = int(pad[1], 16), int(pad[2], 16)
-            if pad.start() > opening.start() and first <= start and last <= first + length:
-                break
-        else:
-            stop(f"{member}: no pad of struct {state} holds it")
-        new = ""
-        if start > first:
-            new += f"\tuint8_t pad_{first:06X}[0x{start - first:X}];\n"
-        new += f"\tstruct {record} {member}[0x{count:X}];\n"
-        if first + length > last:
-            new += f"\tuint8_t pad_{last:06X}[0x{first + length - last:X}];\n"
-        text = text[:pad.start()] + new + text[pad.end():]
+        text = place(text, state, member, record, base + offset, size * count, count)
     path.write_text(text, encoding="ascii")
+
+
+def declare_blocks(path, state, base, arrays):
+    """Declares each (member, record, ((part, structure, count), ...), offset, stride, count) in ram.h: struct record,
+    after the last of its structures, and in the state's structure, where a pad was, 'struct record member[count]'."""
+    text = path.read_text(encoding="ascii")
+    for member, record, parts, offset, stride, count in arrays:
+        header = host_order.Header(text)
+        size = sum(header.type_size(f"struct {struct}") * number for _part, struct, number in parts)
+        if size != stride:
+            stop(f"{member}: its parts are 0x{size:X} bytes, not 0x{stride:X}")
+        lines = [f"struct {record}", "{"]
+        lines += [f"\tstruct {struct} {part}" + (f"[0x{number:X}]" if number > 1 else "") + ";"
+                  for part, struct, number in parts]
+        lines += ["};", f'_Static_assert(sizeof(struct {record}) == 0x{size:X}, "struct {record}");']
+        end = 0
+        for _part, struct, _number in parts:
+            found = re.search(rf"^struct {struct}\s*\n\{{", text, re.M)
+            end = max(end, text.index(";", host_order.closing(text, found.end() - 1)) + 1)
+        text = text[:end] + "\n" + "\n".join(lines) + text[end:]
+        text = place(text, state, member, record, base + offset, stride * count, count)
+    path.write_text(text, encoding="ascii")
+
+
+def place(text, state, member, record, start, length_of, count):
+    """'struct record member[count]' in the state's structure, where a pad was."""
+    last = start + length_of
+    opening = re.search(rf"^struct {state}\s*\n\{{", text, re.M)
+    close = host_order.closing(text, opening.end() - 1)
+    for pad in re.finditer(r"^\tuint8_t pad_([0-9A-F]+)\[0x([0-9A-F]+)\];\n", text[:close], re.M):
+        first, length = int(pad[1], 16), int(pad[2], 16)
+        if pad.start() > opening.start() and first <= start and last <= first + length:
+            break
+    else:
+        stop(f"{member}: no pad of struct {state} holds it")
+    new = ""
+    if start > first:
+        new += f"\tuint8_t pad_{first:06X}[0x{start - first:X}];\n"
+    new += f"\tstruct {record} {member}[0x{count:X}];\n"
+    if first + length > last:
+        new += f"\tuint8_t pad_{last:06X}[0x{first + length - last:X}];\n"
+    return text[:pad.start()] + new + text[pad.end():]
 
 
 def rewrite(texts, heads, pair):

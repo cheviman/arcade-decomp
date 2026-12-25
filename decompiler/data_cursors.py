@@ -110,8 +110,15 @@ class Function:
 
 
 class Pass:
-    def __init__(self, texts, casts, labels, wrapped, kept):
+    def __init__(self, texts, casts, labels, wrapped, kept, split=frozenset(), places=(), bounds=frozenset(),
+                 numbers=frozenset(), outputs=frozenset()):
+        self.bounds, self.numbers, self.outputs = bounds, numbers, outputs
+        self.boundaries = defaultdict(list)    # function -> [(statement start, end, [(arg start, end, callee node)])]
+        self.places = [(name, re.compile(expression)) for name, expression in places]
         self.texts, self.casts, self.labels = texts, casts, labels
+        self.split = split        # (function, node name): put a place in it and hand it at once, through a cursor
+        self.sites = defaultdict(list)    # function -> [Site]
+        self.skipped = defaultdict(set)   # function -> the places of the names the sites replace
         self.functions = {}
         self.parent = {}
         self.broken = {}          # node -> why
@@ -161,6 +168,8 @@ class Pass:
         for sign, first, last in terms(code, start, end):
             word = code[first:last]
             address = ADDRESS.match(word)
+            if not offsets and self.listed(function, code[start:end]):
+                return ("listed", (start, end), [])
             if word in function.nodes:
                 term = ("node", (function.name, word))
             elif address and address.group(1) in self.labels:
@@ -174,6 +183,10 @@ class Pass:
                 return None
             found = term
         return (*found, offsets) if found else None
+
+    def listed(self, function, word):
+        """Whether 'word', in 'function', is one of memory.DATA_CURSOR_PLACES: a number that is a place of the data."""
+        return any(name in (None, function.name) and expression.fullmatch(word) for name, expression in self.places)
 
     def offset_text(self, function, render, offsets):
         code, out = function.code, ""
@@ -194,6 +207,8 @@ class Pass:
 
     def written(self, function, render, place):
         kind, what, offsets = place
+        if kind == "listed":
+            return f"rom_pointer({render(*what)})"
         added = self.offset_text(function, render, offsets)
         if kind == "node":
             return what[1] + added
@@ -220,6 +235,8 @@ class Pass:
                 if made and made.group(2) in function.nodes:
                     statements.append((made.group(2), "decl", first + made.end(), last, first + len(made.group(1))))
         for name, operator, first, last, at in statements:
+            if at in self.skipped[function.name]:
+                continue
             node = (function.name, name)
             seen.add(at)
             if operator in ("+=", "-="):
@@ -281,8 +298,38 @@ class Pass:
             callee = self.functions[found.group(1)]
             closing = pair(code, found.end() - 1)
             arguments = [trim(code, a, b) for a, b in split(code, found.end(), closing, ",")]
+            handed_at = []
+            if function.name in self.bounds:
+                self.boundaries[function.name].append((code.rfind("\n", 0, found.start()) + 1,
+                                                       code.find("\n", closing), handed_at))
             for (kind, name), (first, last) in zip(callee.params, arguments):
                 word = code[first:last]
+                # (a result only: what comes in is read by no one, so the number is not made a pointer)
+                own = word.removeprefix("p_") != word and (function.name, word) in self.outputs
+                if kind == "uint32_t *" and (callee.name, name) in self.outputs and not own:
+                    value = word[1:] if word.startswith("&") else f"*{word}"
+                    if not (word.startswith("&") and word[1:] in self.dead[function.name]):
+                        self.boundaries[function.name].append(
+                            (code.rfind("\n", 0, found.start()) + 1, code.find("\n", closing),
+                             [(first, last, (callee.name, f"*{name}"), "output")]))
+                        continue
+                if function.name in self.bounds and kind == "uint32_t *":
+                    handed_at.append((first, last, (callee.name, f"*{name}")))
+                    continue
+                if kind == "uint32_t" and (callee.name, name) in self.numbers:
+                    place = self.place(function, first, last)
+                    if place is not None:    # (memory.DATA_CURSOR_NUMBERS: the parameter stays a number)
+                        if place[0] == "node":
+                            self.put(function, (first, last), place, lambda text: f"address_of({text})", [place[1]])
+                    continue
+                if first in self.skipped[function.name]:
+                    self.sources.add((callee.name, f"*{name}"))
+                    # (a site that is not written leaves the number: the call gets a pointer of its own)
+                    if function.name not in self.bounds:
+                        self.boundaries[function.name].append((code.rfind("\n", 0, found.start()) + 1,
+                                                               code.find("\n", closing),
+                                                               [(first, last, (callee.name, f"*{name}"))]))
+                    continue
                 if kind == "uint32_t":
                     node = (callee.name, name)
                     place = self.place(function, first, last)
@@ -339,7 +386,8 @@ class Pass:
                         if not (where and where[1] in self.functions and re.match(r"\s*[,)]", code[stop:])):
                             self.broke(node, "the pointer used otherwise")
                         continue
-                if at in targets:
+                if at in targets or at in self.skipped[function.name] \
+                        or at + len(name) - len(plain) in self.skipped[function.name]:
                     continue
                 if any(first <= at < last for first, last in declared) and not any(a <= at < b for a, b in assigned):
                     continue
@@ -354,8 +402,9 @@ class Pass:
         line_end = code.find("\n", stop)
         line = code[line_start:line_end]
         if re.fullmatch(rf"\t+(\+\+|--)?\*?\(?\*?{node[1].lstrip('*')}\)?(\+\+|--)?;", line):
-            if node[1].startswith("*"):
-                self.broke(node, "an increment through a pointer")
+            # (of what a pointer names, only as "(*p)++" and "++*p")
+            if node[1].startswith("*") and re.fullmatch(rf"\t+\*{node[1][1:]}(\+\+|--);", line):
+                self.broke(node, "an increment of the pointer itself")
             return
         if at and code[at - 1] == "&":
             where = self.enclosing(code, at - 1, start)
@@ -446,7 +495,7 @@ class Pass:
 
     @staticmethod
     def parenthesised(text):
-        return text if re.fullmatch(r"\*?\w+", text) else f"({text})"
+        return text if re.fullmatch(r"\w+", text) else f"({text})"
 
     def data_read(self, function, render, place, kind):
         text = self.written(function, render, place)
@@ -458,6 +507,129 @@ class Pass:
         text = self.written(function, render, place)
         return f"*{self.parenthesised(text)}"
 
+    # ---- a place put in a variable and handed at once ----
+
+    def find_sites(self, function):
+        """"V = PLACE;" followed by calls of the same block that take V by its address, where V's node is one of
+        self.split: the calls can take a cursor of their own, and V its number back after them."""
+        code = function.code
+        start, end = function.body
+        if function.name in self.bounds:    # (its calls make their own pointers)
+            return
+        for found in re.finditer(r"^(\t+)(\*?\w+) = ([^;]*);\n", code[:end], re.M):
+            indent, name = found.group(1), found.group(2)
+            if found.start() < start or (function.name, name) not in self.split:
+                continue
+            place = self.place(function, *found.span(3))
+            if place is None or place[0] == "node":
+                continue
+            plain = name.lstrip("*")
+            handed_word = plain if name.startswith("*") else f"&{plain}"
+            calls, at, after = [], found.end(), found.end()
+            while True:
+                # (statements of the block that do not name V may stand between)
+                statement = re.compile(rf"{indent}(?=[^\t\n{{}}])[^\n]*;\n").match(code, at)
+                if not statement or re.match(r"\s*(return|break|continue|goto)\b", statement.group(0)):
+                    break
+                mentions = len(re.findall(rf"(?<![\w.>]){plain}\b", statement.group(0)))
+                if not mentions:
+                    at = statement.end()
+                    continue
+                line = re.compile(rf"{indent}(?:[\w\->.\[\]]+ = )?(\w+)\(([^\n]*)\);\n").match(code, at)
+                if not line or line.group(1) not in self.functions or mentions != 1:
+                    break
+                callee = self.functions[line.group(1)]
+                arguments = [trim(code, a, b) for a, b in split(code, line.start(2), line.end(2), ",")]
+                mine = [(first, f"*{param}") for (kind, param), (first, last) in zip(callee.params, arguments)
+                        if kind == "uint32_t *" and code[first:last] == handed_word]
+                if len(mine) != 1:
+                    break
+                calls.append((mine[0][0], (callee.name, mine[0][1])))
+                at = after = line.end()
+            if not calls:
+                continue
+            self.sites[function.name].append(dict(indent=indent, name=name, plain=plain, assign=found.span(), place=place,
+                                                  value=found.span(3), calls=calls, end=after))
+            self.skipped[function.name].add(found.start(2))
+            self.skipped[function.name].update(first for first, _ in calls)
+            if handed_word.startswith("&"):
+                self.skipped[function.name].update(first + 1 for first, _ in calls)
+
+    def place_sites(self, function, turned):
+        """The edits of the sites of 'function' (after the pass): {name} of the cursors they declare."""
+        code = function.code
+        start, end = function.body
+        cursors = {}
+        skipped = self.skipped[function.name]
+        for site in self.sites[function.name]:
+            if any(node not in turned for _, node in site["calls"]):
+                continue
+            name, plain = site["name"], site["plain"]
+            cursor = plain[2:] if plain.startswith("p_") else plain
+            if not cursor.endswith("cursor"):
+                cursor += "_cursor"
+            while re.search(rf"\b{cursor}\b", code[function.head[0]:end]) and cursor not in cursors:
+                cursor += "_data"
+            cursors[cursor] = plain
+            # (V's number is read elsewhere: it gets the cursor's after the calls)
+            elsewhere = name.startswith("*") or any(
+                found.start() >= start and found.start() not in skipped
+                and not re.match(r"\tu?int\d+_t ", code[code.rfind("\n", 0, found.start()) + 1:found.start()])
+                for found in re.finditer(rf"(?<![\w.>]){plain}\b", code[:end]))
+            line = site["assign"]
+            place = site["place"]
+            self.edits[function.name][line[0] + len(site["indent"]), line[1] - 1] = (
+                lambda render, c=cursor, p=place: f"{c} = {self.written(function, render, p)};", [])
+            for first, _node in site["calls"]:
+                length = len(name.lstrip("*")) + (0 if name.startswith("*") else 1)
+                self.edits[function.name][first, first + length] = (lambda render, c=cursor: f"&{c}", [])
+            if elsewhere:
+                after = f"{site['indent']}{name} = address_of({cursor});\n"
+                self.edits[function.name][site["end"], site["end"]] = (lambda render, a=after: a, [])
+        return cursors
+
+    def place_boundaries(self, function, turned):
+        """Calls from a function left as it is that hand a number's address to a parameter turned into a pointer's:
+        through a pointer of their own, and the number back after. Returns how many."""
+        code, count = function.code, 0
+        written = {first for site in self.sites[function.name] if all(node in turned for _, node in site["calls"])
+                   for first, _ in site["calls"]}
+        for start, end, handed_at in self.boundaries[function.name]:
+            mine = [item for item in handed_at if item[2] in turned and item[0] not in written
+                    and not self.is_pointer(function, item, turned)]
+            if not mine:
+                continue
+            line = code[start:end]
+            indent = line[:len(line) - len(line.lstrip("\t"))]
+            if not re.fullmatch(r"\t+(?:\*?\w+ = )?\w+\(.*\);", line):
+                raise SystemExit(f"DATA_CURSORS: {function.name} hands a number in the middle of an expression")
+            made = []    # (cursor, the number's lvalue)
+            output = len(mine[0]) > 3
+            for number, (first, last, *_node) in enumerate(mine):
+                word = code[first:last]
+                cursor = "cursor" if not number else f"cursor_{number + 1}"
+                value = word[1:] if word.startswith("&") else f"*{word}"
+                made.append((cursor, value))
+                self.edits[function.name][first, last] = (lambda render, c=cursor: f"&{c}", [])
+            def statement(render, a=start, b=end, tabs=indent, made=tuple(made), output=output):
+                before = "NULL" if output else "rom_pointer({})"
+                after = "if ({c} != NULL)\n" + tabs + "\t\t" if output else ""
+                return "".join([f"{tabs}{{\n"]
+                               + [f"{tabs}\tconst uint8_t *{cursor} = {before.format(value)};\n" for cursor, value in made]
+                               + [f"\t{render(a, b)}\n"]
+                               + [f"{tabs}\t{after.format(c=cursor)}{value} = address_of({cursor});\n"
+                                  for cursor, value in made]
+                               + [f"{tabs}}}"])
+            self.edits[function.name][start, end] = (statement, [])
+            count += 1
+        return count
+
+    def is_pointer(self, function, item, turned):
+        """Whether what a call hands at 'item' is a pointer already (a node of the caller's that is turned)."""
+        word = function.code[item[0]:item[1]]
+        node = word[1:] if word.startswith("&") else f"*{word}"
+        return (function.name, node) in turned
+
     # ---- the whole ----
 
     def run(self):
@@ -467,6 +639,7 @@ class Pass:
             for name in self.dead[function.name]:
                 function.nodes.pop(name, None)
                 self.parent.pop((function.name, name), None)
+            self.find_sites(function)
             self.assigned[function.name] = self.assignments(function)
         for function in self.functions.values():
             self.calls(function)
@@ -481,6 +654,14 @@ class Pass:
                 why.setdefault(self.find(node), reason)
         turned = {node for root, nodes in members.items() if root in sourced and root not in why for node in nodes}
         left = Counter(why[root] for root in sourced if root in why)
+        self.report = []
+        for root in sorted(sourced, key=str):
+            if root in why:
+                nodes = members[root]
+                self.report.append(f"group of {len(nodes)}: {why[root]}")
+                self.report += [f"    {function}:{name}  {self.broken[function, name]}"
+                                for function, name in sorted(nodes) if (function, name) in self.broken]
+                self.report.append("    nodes: " + " ".join(sorted(f"{function}:{name}" for function, name in nodes)))
         return turned, left
 
     def render(self, function, turned, text):
@@ -522,11 +703,25 @@ def declarations(text, names):
     return DECL.sub(one, text)
 
 
-def rewrite(texts, casts, labels, wrapped, kept, header):
+def rewrite(texts, casts, labels, wrapped, kept, header, report=None, sites=False, places=(), bounds=frozenset(),
+            numbers=frozenset(), outputs=frozenset()):
     """texts changed in place; casts: {record macro: type}; labels: the names of the data's places.
     Returns (header with the prototypes, {count}, Counter of why groups stayed numbers)."""
-    made = Pass(texts, casts, labels, wrapped, kept)
+    made = Pass(texts, casts, labels, wrapped, kept, places=places, bounds=bounds, numbers=numbers, outputs=outputs)
     turned, left = made.run()
+    if sites:    # (what stays a number, split where a place is handed at once, while every callee becomes a pointer)
+        wanted = frozenset(node for node in made.parent if node not in turned)
+        while True:
+            made = Pass(texts, casts, labels, wrapped, kept, wanted, places, bounds, numbers, outputs)
+            turned, left = made.run()
+            # (a variable that is a pointer's anyway needs no cursor of its own)
+            failed = {(function, site["name"]) for function, found in made.sites.items() for site in found
+                      if (function, site["name"]) in turned}
+            if not failed:
+                break
+            wanted = wanted - failed
+    if report:
+        report.write_text("\n".join(made.report) + "\n", encoding="ascii", errors="replace")
     counts = Counter()
     by_entry = defaultdict(list)
     for function in made.functions.values():
@@ -535,9 +730,22 @@ def rewrite(texts, casts, labels, wrapped, kept, header):
         text = texts[entry]
         for function in sorted(functions, key=lambda item: -item.head[0]):
             start, end = function.body
+            counts["numbers at a call"] += made.place_boundaries(function, turned)
+            cursors = made.place_sites(function, turned)
+            counts["cursors at a call"] += sum(all(node in turned for _, node in site["calls"])
+                                               for site in made.sites[function.name])
             body = made.render(function, turned, text)(start, end)
             names = {node for name, node in turned if name == function.name and node in function.locals}
             body = declarations(body, names)
+            if cursors:
+                first = re.search(r"^\t[^\n]*;\n", body, re.M)
+                body = body[:first.end()] + "".join(f"\tconst uint8_t *{name} = NULL;\n" for name in cursors) \
+                    + body[first.end():]
+                for name in cursors.values():    # (the number's variable, when nothing names it any more)
+                    if len(re.findall(rf"(?<![\w.>]){name}\b", blank(body))) == 1:
+                        body = re.sub(rf"^(\t+uint32_t (?:[^;\n]*, )?){name} = 0, ", r"\1", body, flags=re.M)
+                        body = re.sub(rf"^(\t+uint32_t [^;\n]*), {name} = 0\b", r"\1", body, flags=re.M)
+                        body = re.sub(rf"^\t+uint32_t {name} = 0;\n", "", body, flags=re.M)
             spares = [name for name, node in made.spares[function.name] if node in turned]
             if spares:
                 first = re.search(r"^\t[^\n]*;\n", body, re.M)
@@ -569,3 +777,133 @@ def rewrite(texts, casts, labels, wrapped, kept, header):
             text = text[:function.head[0]] + head + text[function.head[1]:start] + body + text[end:]
         texts[entry] = text
     return header, counts, left
+
+
+# ---- what the calls hand, checked, and the frozen callers' own versions ----
+
+PROTOTYPE = re.compile(r"^(?:static inline )?([A-Za-z_][\w \*]*?) ?\b(\w+)\(([^()\n]*)\)(?=;|\n\{)", re.M)
+CURSOR = re.compile(r"const uint8_t \*+")
+
+
+def parameters(text):
+    """[(type, name)] of a list of parameters."""
+    made = []
+    for item in [item.strip() for item in text.split(",") if item.strip() not in ("", "void")]:
+        found = re.fullmatch(r"(.*?[ \*])(\w+)", item)
+        made.append((found.group(1).strip(), found.group(2)) if found else (item, ""))
+    return made
+
+
+def declared(code, head):
+    """{name: type} of a function's parameters and locals."""
+    names = {name: kind for kind, name in parameters(head.group(3))}
+    for found in re.finditer(r"^\t+((?:const )?(?:struct )?\w+) ([^;()=\n:]*(?:=[^;\n]*)?);$", code, re.M):
+        kind = found.group(1)
+        for first, last in split(found.group(2), 0, len(found.group(2)), ","):
+            made = re.match(r"\s*(\**)(\w+)", found.group(2)[first:last])
+            if made and kind != "return":
+                names[made.group(2)] = f"{kind} {made.group(1)}".strip()
+    return names
+
+
+def mismatch(wanted, argument, names):
+    """Whether 'argument' is of another kind than the parameter, where either is a cursor's."""
+    word = re.fullmatch(r"([&*]?)(\w+)", argument)
+    found = None
+    if word and word.group(2) in names:
+        found = names[word.group(2)]
+        if word.group(1) == "&":
+            found += "*" if found.endswith("*") else " *"
+        elif word.group(1) == "*":
+            found = found[:-1].rstrip()
+    if wanted == "const uint8_t **":
+        return found != wanted
+    if found and CURSOR.fullmatch(found):
+        return not (wanted == found or wanted in ("const void *", "const char *"))
+    if wanted == "const uint8_t *":
+        bare = re.sub(r"\b(?:rom_pointer(?:_if_any)?|\(int32_t\))\((?:[^()]|\([^()]*\))*\)", "", argument)
+        return any(names.get(name) in ("uint32_t", "uint32_t *") for name in re.findall(r"(?<![\w.>])[a-z_]\w*\b", bare))
+    return False
+
+
+def check_calls(texts, header):
+    """[what] of every call that hands a cursor where a number is taken, or the other way round."""
+    taken = {found.group(2): [kind for kind, _ in parameters(found.group(3))] for found in PROTOTYPE.finditer(header)}
+    taken = {name: kinds for name, kinds in taken.items() if name not in ("if", "while", "switch", "for")}
+    wrong = []
+    for text in texts.values():
+        code = blank(text)
+        heads = list(HEAD.finditer(code))
+        for number, head in enumerate(heads):
+            end = heads[number + 1].start() if number + 1 < len(heads) else len(code)
+            body = code[:end]
+            names = declared(body[head.end():], head)
+            for found in re.finditer(r"\b(\w+)\(", body[head.end():]):
+                callee = found.group(1)
+                if callee not in taken:
+                    continue
+                opening = head.end() + found.end() - 1
+                arguments = [body[slice(*trim(body, a, b))] for a, b in
+                             split(body, opening + 1, pair(body, opening), ",")]
+                for at, (kind, argument) in enumerate(zip(taken[callee], arguments)):
+                    if mismatch(kind, argument, names):
+                        wrong.append(f"{head.group(2)}: {callee}'s argument {at + 1} ({kind}) is {argument}")
+    return wrong
+
+
+WRAPPER = re.compile(r"^(\t+)\{\n((?:\1\tconst uint8_t \*cursor(?:_\d+)? = rom_pointer\(\*?\w+\);\n)+)"
+                     r"((?:\1\t[^\n]*\n)+?)((?:\1\t\*?\w+ = address_of\(cursor(?:_\d+)?\);\n)+)\1\}$", re.M)
+
+
+def frozen_calls(texts, entries, names, header):
+    """In the functions of 'entries' (left as they are), each call with pointers of its own becomes a call of the
+    callee's twin that takes the numbers. texts changed in place; returns (header with the twins, the calls)."""
+    prototypes = {found.group(2): (found.group(1), parameters(found.group(3)))
+                  for found in PROTOTYPE.finditer(header)}
+    twins, count = {}, 0
+
+    def one(found):
+        nonlocal count
+        indent, made, body = found.group(1), found.group(2), found.group(3)
+        values = dict(re.findall(r"\*(cursor(?:_\d+)?) = rom_pointer\((\*?\w+)\)", made))
+        body = re.sub(rf"^{indent}\t", indent, body, flags=re.M)
+        called = [call for call in re.finditer(r"\b(\w+)\(", body)
+                  if call.group(1) in prototypes and "&cursor" in body[call.end():pair(body, call.end() - 1)]]
+        if len(called) != 1:
+            return found.group(0)
+        call = called[0]
+        closing = pair(body, call.end() - 1)
+        arguments = [body[slice(*trim(body, a, b))] for a, b in split(body, call.end(), closing, ",")]
+        positions = []
+        for at, argument in enumerate(arguments):
+            if argument[1:] in values and argument[0] == "&":
+                value = values[argument[1:]]
+                arguments[at] = value[1:] if value.startswith("*") else f"&{value}"
+                positions.append(at)
+        positions = tuple(positions)
+        callee = call.group(1)
+        if twins.setdefault(callee, positions) != positions:
+            return found.group(0)
+        count += 1
+        return (body[:call.start()] + f"{callee}_by_address({', '.join(arguments)})" + body[closing + 1:]).rstrip("\n")
+
+    for entry in entries:
+        texts[entry] = WRAPPER.sub(one, texts[entry])
+    lines = []
+    for callee, positions in sorted(twins.items()):
+        kind, listed = prototypes[callee]
+        named = {at: re.sub(r"^p_", "", listed[at][1]) + "_cursor" for at in positions}
+        head = [f"uint32_t *{name}" if at in named else f"{wanted}{'' if wanted.endswith('*') else ' '}{name}"
+                for at, (wanted, name) in enumerate(listed)]
+        call = f"{callee}({', '.join('&' + named[at] if at in named else name for at, (_, name) in enumerate(listed))});"
+        lines += [f"static inline {kind} {callee}_by_address({', '.join(head)})", "{"]
+        lines += [f"\tconst uint8_t *{named[at]} = rom_pointer(*{listed[at][1]});" for at in positions]
+        lines += [f"\t{call}" if kind == "void" else f"\tconst {kind} result = {call}"]
+        lines += [f"\t*{listed[at][1]} = address_of({named[at]});" for at in positions]
+        lines += [] if kind == "void" else ["\treturn result;"]
+        lines += ["}", ""]
+    if lines:
+        end = header.rindex("\n#endif")
+        note = "/* (for the callers left as they are, which keep their places in the data as numbers) */"
+        header = header[:end] + "\n" + "\n".join([note] + lines) + header[end:]
+    return header, count

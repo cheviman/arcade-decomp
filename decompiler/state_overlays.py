@@ -112,7 +112,7 @@ def record_unions(header, macros, unions):
         stop(f"STATE_RECORD_UNIONS: not listed {sorted(found - set(unions))}, not so {sorted(set(unions) - found)}")
 
 
-def check(texts, ram_header, overlays, split, reports_dir=None, unions=(), accessors=""):
+def check(texts, ram_header, overlays, split, reports_dir=None, unions=(), accessors="", gone=frozenset()):
     header, ranges, state = host_order.LAST["header"], host_order.LAST["ranges"], host_order.LAST["state"]
     for struct, members in split.items():
         for name in members:
@@ -222,7 +222,10 @@ def check(texts, ram_header, overlays, split, reports_dir=None, unions=(), acces
     if missing:
         stop("not listed:\n" + "\n".join(f"  {expression!r}: {sorted({(tag, function) for tag, _, function in uses[expression]}, key=str)[:4]}"
                                          for expression in missing))
-    stale = sorted(set(overlays) - set(uses))
+    # (those of a name the C now reaches by its member, state_cursors.py: listed for the layout's windows)
+    stale = sorted(expression for expression in set(overlays) - set(uses)
+                   if expression not in gone
+                   and not any(found in gone for found in re.findall(r"(\w+)_ADDRESS\b", expression)))
     if stale:
         stop(f"listed but not in the C: {stale}")
     wrong, compared = list(computed), 0

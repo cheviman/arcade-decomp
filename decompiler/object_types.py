@@ -90,7 +90,7 @@ class Function:
 
 
 class Program:
-    def __init__(self, texts, outside, allocators=(), untyped=()):
+    def __init__(self, texts, outside, allocators=(), untyped=(), strict=False, helpers=()):
         self.texts = texts
         self.allocators = frozenset(allocators)
         self.untyped = frozenset(untyped)
@@ -134,7 +134,9 @@ class Program:
         self.bad = {}       # node -> why it is a number
         self.needs = {}     # node -> the nodes that are numbers if it is
         self.joined = {}    # node -> the nodes its value goes to or comes from
-        self.evidence = set()
+        self.evidence = set()    # the nodes a value that is an object is written to (strict), or that are read as one
+        self.strict = strict
+        self.helpers = frozenset(helpers)    # inline functions of game.h that return struct object *
 
     def find_out_only(self):
         """The results a function never reads before it writes them: every read of *p is after a write of it, in the
@@ -194,10 +196,12 @@ class Program:
                 return True
             kind = function.types.get(name)
             return kind == (OUT if expression.startswith("*") else OBJECT)
-        match = re.match(r"(?:OBJECT|pointer_to)\(", expression)
+        match = re.match(r"(?:OBJECT|pointer_to|pointer_if_any)\(", expression)
         if match:
             return closing(expression, match.end() - 1) == len(expression) - 1
         match = re.match(r"(\w+)\(", expression)
+        if match and match.group(1) in self.helpers and closing(expression, match.end() - 1) == len(expression) - 1:
+            return True
         if match and match.group(1) in self.functions and closing(expression, match.end() - 1) == len(expression) - 1:
             return self.functions[match.group(1)].returns + "" == "struct object *"
         return False
@@ -213,10 +217,17 @@ class Program:
     def spoil(self, node, why):
         self.bad.setdefault(node, why)
 
+    def never_written(self, function, value):
+        """Whether 'value' is a local that only fills an argument's place: 0 all its life."""
+        if not re.fullmatch(r"ignored\w*", value):
+            return False
+        text = "\n".join(function.lines)
+        return not re.search(rf"&{value}\b|\b{value} (?:[-+|&^]|<<|>>)?= (?!0u?[,;])|\b{value}(?:\+\+|--)", text)
+
     def source(self, function, target, value):
         """What writing 'value' to the node 'target' says of it."""
         value = value.strip()
-        if value in ZERO:
+        if value in ZERO or self.strict and self.never_written(function, value):
             return
         match = re.match(r"address_of\(", value)
         if match and closing(value, match.end() - 1) == len(value) - 1:
@@ -233,10 +244,14 @@ class Program:
         if match and closing(value, match.end() - 1) == len(value) - 1:
             arguments = split(value[match.end():-1])
             if len(arguments) == 2 and re.fullmatch(LINK_FIELD, arguments[1]):
+                if self.strict:
+                    self.evidence.add(target)
                 return
             self.spoil(target, "a place in a page that is no link")
             return
         if re.fullmatch(FIELDS, value):
+            if self.strict:
+                self.evidence.add(target)
             return
         other = self.node(function, value)
         if other:
@@ -309,7 +324,8 @@ class Program:
         elif kind == OBJECT:
             node = self.node(function, argument)
             if node:
-                self.evidence.add(node)
+                if not self.strict:
+                    self.evidence.add(node)
 
     def scan(self, function):
         for line in function.lines[2:-1]:
@@ -355,6 +371,8 @@ class Program:
             if kind is None:
                 continue
             start, end = match.span()
+            if self.strict and line[:start].endswith("struct "):    # (the structure's tag)
+                continue
             if kind == "uint32_t *":
                 if start and line[start - 1] == "*" and (start == 1 or line[start - 2] in "(\t !~-+*&,"):
                     start -= 1
@@ -363,8 +381,9 @@ class Program:
             if any(first <= start < last for first, last in used):
                 continue
             before, after = line[:start], line[end:]
-            if before.endswith(("OBJECT(", "pointer_to(")) and after.startswith(")"):
-                self.evidence.add(key)
+            if before.endswith(("OBJECT(", "pointer_to(", "pointer_if_any(")) and after.startswith(")"):
+                if not self.strict:
+                    self.evidence.add(key)
                 continue
             if before.endswith("(uint16_t)") and not re.match(r"\s*(?:[-+*/&|^<>]|\[)", after):
                 continue
@@ -390,9 +409,30 @@ class Program:
             word = line[start:end]
             if statement.endswith(f" = {word};") and statement.count(" = ") == 1 \
                     or statement == f"return {word};" \
+                    or self.strict and statement.startswith("set_halves32(&") and statement.endswith(f", {word});") \
+                    or self.strict and re.match(r"move_(?:halfwords|words|bytes)\w*\(%s, " % word, statement) \
                     or re.match(r"mem_write(?:16|32)\(", statement) and statement.endswith(f", {word});"):
                 continue
             self.spoil(key, "worked with: " + re.sub(r"\d+", "N", statement)[:60])
+
+    def report(self, typed):
+        """(function, variable, None) of each node typed; (function, variable, why) of each that stays a number
+        and is read as an object, why as the chain's source has it."""
+        found = [(function, name, None) for function, name in sorted(typed)]
+        for function, name in sorted(set(self.nodes) - typed):
+            body = "\n".join(self.functions[function].lines)
+            uses = len(re.findall(r"(?:OBJECT|pointer_to|pointer_if_any)\(\*?%s\)" % name, body))
+            if not uses:
+                continue
+            node = (function, name)
+            for _ in range(100):
+                chain = re.match(r"with (\w+)'s (\S+)$", self.bad.get(node, ""))
+                if not chain:
+                    break
+                node = (chain.group(1), chain.group(2))
+            found.append((function, name, f"{uses} uses; {node[0]}'s {node[1]}: "
+                                          f"{self.bad.get(node, 'no object is ever written to it')}"))
+        return found
 
     def solve(self):
         for function in self.functions.values():
@@ -450,6 +490,8 @@ class Writer:
 
     def object(self, function, expression):
         """'expression', where the C wants struct object *."""
+        if self.program.strict and self.program.never_written(function, expression.strip()):
+            return "NULL"
         expression = expression.strip()
         if expression in ZERO or expression == "NULL":
             return "NULL"
@@ -464,7 +506,7 @@ class Writer:
                 return self.object(function, inner)
             if name == "OBJECT" and self.is_typed(function, inner):
                 return inner
-            if name in ("OBJECT", "pointer_to"):
+            if name in ("OBJECT", "pointer_to", "pointer_if_any"):
                 return self.number(function, expression)
             if name in self.program.functions and (self.returns_object(name)
                                                    or self.program.functions[name].returns == "struct object *"):
@@ -512,7 +554,11 @@ class Writer:
             if match is None:
                 return "".join(out) + text[position:]
             name, start, end = match.group(1), match.start(), match.end()
-            if text[end:end + 1] == "(" and name in ("OBJECT", "pointer_to"):
+            if self.program.strict and text[:start].endswith("struct "):
+                out.append(text[position:end])
+                position = end
+                continue
+            if text[end:end + 1] == "(" and name in ("OBJECT", "pointer_to", "pointer_if_any"):
                 last = closing(text, end)
                 inner = text[end + 1:last]
                 if self.is_typed(function, inner):
@@ -618,27 +664,33 @@ class Writer:
                          if found)
             names = list(holds)
             call = block[len(names)]
-            left = []
+            left, other = [], set()    # other: left, though the callee now hands back an object
             for name in names:
                 target = None
                 for callee, spans in self.program.calls(call):
                     for position, (start, stop) in enumerate(spans):
                         if call[start:stop] == f"&result_{name}":
                             target = (callee, self.program.functions[callee].params[position][1])
-                if target in self.typed:
+                if target in self.typed and (self.is_typed(function, holds[name]) or self.program.is_object(function, holds[name])):
                     call = call.replace(f"&result_{name}", f"&{holds[name]}")
                 else:
                     left.append(name)
+                    if target in self.typed:
+                        other.add(name)
             body = []
             for line in block:
                 temporary = re.match(r"^\t+uint32_t result_(\w+) = ", line)
                 if temporary and temporary.group(1) not in left:
                     continue
-                back = re.match(r"^(\t+)(\*?\w+) = pointer_to\(result_(\w+)\);$", line)
+                back = re.match(r"^(\t+)(\*?\w+) = pointer_(?:to|if_any)\(result_(\w+)\);$", line)
                 if back and back.group(3) not in left:
                     if back.group(2) != holds[back.group(3)]:
                         body.append(f"{back.group(1)}{back.group(2)} = {holds[back.group(3)]};")
                     continue
+                if temporary and temporary.group(1) in other:
+                    line = f"{line[:line.index('u')]}struct object *result_{temporary.group(1)} = (void *){holds[temporary.group(1)]};"
+                if back and back.group(3) in other:
+                    line = f"{back.group(1)}{back.group(2)} = (void *)result_{back.group(3)};"
                 body.append(line)
             body[body.index(block[len(names)])] = call
             if left:
@@ -674,7 +726,7 @@ class Writer:
                         value = self.object(function, value) if kind == OBJECT and name.count("*") == 1 \
                             else self.number(function, value)
                     kept.append(name if value is None else f"{name} = {value}")
-                if kind == OBJECT and object_line is None:
+                if kind == OBJECT and object_line is None and tab == "\t":    # (no block's own declaration)
                     object_line = len(out)
                 if kept:
                     out.append(f"{tab}{kind}{'' if kind.endswith('*') else ''}{', '.join(kept)};")
@@ -918,7 +970,7 @@ def safe_conversions(texts, header, untyped):
                     position = found.start() + len("pointer_if_any(")
             lines[index] = line
         texts[key] = "\n".join(lines)
-    helper = ["/* pointer_to() for a number that may be no address: a register a call left as it was. NULL where pointer_to()",
+    helper = ["/* pointer_to() for a number that may be no address: a value a call left as it was. NULL where pointer_to()",
               "   would stop the program. */",
               "static inline void *pointer_if_any(uint32_t address)", "{",
               "\tconst uint32_t area = (address >> 20) & 0xfu;", "",
@@ -997,10 +1049,13 @@ def plain_names(lines, reserved, apart, function):
     return pattern.sub(lambda match: renamed[match.group(0)], text).split("\n")
 
 
-def rewrite(texts, game_h, outside, siblings, allocators, untyped, ram_h):
+def rewrite(texts, game_h, outside, siblings, allocators, untyped, ram_h, strict=False, taken=None):
     """Rewrites the functions' texts in place; returns (game.h's text, the counts)."""
-    program = Program(texts, outside, allocators, untyped)
+    program = Program(texts, outside, allocators, untyped, strict,
+                      re.findall(r"^static inline struct object \*(\w+)\(", game_h, re.M))
     typed = program.solve()
+    if taken is not None:    # what became a pointer, and what stays a number that something reads as an object
+        taken.extend(program.report(typed))
     writer = Writer(program, typed)
     parameters = {name: [parameter for _, parameter in function.params] for name, function in program.functions.items()}
     reserved = set(program.functions) | GLOBALS

@@ -116,6 +116,22 @@ OBJECT_LINKS = False
 # the game's own types over the C of all its functions, after SOURCE_REWRITE: (texts, game.h, the functions called
 # through slots) -> (game.h, counts); None keeps the types as they come
 SOURCE_TYPES = None
+# the widths and signedness of the written C (c_widths.py): {"keep": (ends of the files left as they are)}; None:
+# the casts and the variables' types as they are written
+C_WIDTHS = None
+# Over the written C (c_outparams.py): {'structs': {function: {'name', 'comment'}}}: no copies of
+# locals back into out parameters before each return.
+C_OUT_PARAMS = None
+# Over the written C (c_demand.py, c_idioms.py): {'keep': (files,)}: what no read takes goes; the shift helpers,
+# counted loops and narrow negations are written as C's.
+C_DEMAND = None
+C_IDIOMS = None
+SIGNATURE_RULES = None    # a module whose apply(out_dir) drops the parameters of registers (sig_rules.py)
+AFTER_SIGNATURES = ()    # functions of the written C's folder, run after SIGNATURE_RULES
+POINTER_RESULTS = None    # a regex of functions whose single result stays a pointer (their rules take it so)
+C_PAIRS = None    # {member: "pair" | "low"}: longs over two 16-bit values written as those (c_pairs.py)
+C_RANGES = None    # {"keep": files}: upper parts that are 0 by the values' ranges go (c_ranges.py)
+C_SIGNS = None    # {"keep": files, "apart": files}: members and locals take the sign their reads want (c_signs.py)
 # of those, the areas whose memory keeps 16-bit words in the host's order: a byte there sits at its lane of the
 # word (BYTE_LANES, game/support.h)
 LANE_AREAS = frozenset()
@@ -807,6 +823,9 @@ OBJECT_LEFTOVERS = ()
 OBJECT_ALLOCATORS = frozenset()
 # functions object_types.py and WEBS_APART leave as they were
 OBJECT_UNTYPED = frozenset()
+# object_types.py once more on the finished C, after result_params.py: a number becomes struct object * only where
+# every value that reaches it is one (an object, 0, a link, a slot of the free stack, a variable that qualifies)
+OBJECT_STRICT = False
 ZERO_BLOCK = None      # (start, end) of a block of zeros in the ROM: a copy from inside it is a memset
 # write a string move out of the program's data from its table, never from its address (rom_copies.py): a fill (from
 # ZERO_BLOCK), a structure's assignment, or a copy of the table's values; what is none of them stops the decompiler
@@ -841,7 +860,59 @@ STATE_RECORD_UNIONS = {}
 # the variables and parameters that only walk the program's data become const pointers (data_cursors.py, with
 # ROM_ACCESSORS), but in the files of DATA_CURSORS_KEPT and in ROM_ACCESSORS_KEPT
 DATA_CURSORS = False
+# (function, pattern, replacement): regular expressions on a function's text as it is written, the last thing done;
+# function None: every function
+LAST_REWRITES = ()
+# a word read, changed and written back by address whose mask stays inside one of its halfwords is done on that
+# halfword (on a big-endian host the word is not the two halfwords the original holds); NARROW_RMW_BITS:
+# {the names of the bit numbers the data keep below 16}. Done on the functions' text before LAST_REWRITES and
+# on the written .c files before FINAL_REWRITES (some word operations take their form only there)
+NARROW_RMW = False
+NARROW_RMW_BITS = frozenset()
+# (function, pattern, replacement) as LAST_REWRITES, on the written .c files after every pass over them; the
+# function is the file's path under src/
+FINAL_REWRITES = ()
 DATA_CURSORS_KEPT = frozenset()
+# data_cursors.py: a variable that stays a number but is given a place and handed at once gets a cursor of its own
+DATA_CURSOR_SITES = False
+# ... [(function or None, regular expression)] of expressions whose value is a place of the data (an entry of a table
+# of addresses)
+DATA_CURSOR_PLACES = ()
+# ... {(function, parameter)} that take a place as a number: what is handed to them goes through address_of
+DATA_CURSOR_NUMBERS = frozenset()
+# ... the functions whose numbers are handed to a pointer's parameter through a pointer made at the call (beside those
+# of the files of DATA_CURSORS_KEPT)
+DATA_CURSOR_BOUNDS = frozenset()
+# state_cursors.py: {name of an array or a value of the state: (its elements' type, the C of its first one's address)},
+# and {name: the C of its address} of those pointer_to() reaches
+STATE_CURSORS = {}
+
+# pointers to the state's structures, the records of its arrays and the blocks it copies (state_cursors.py)
+STATE_OBJECTS = {}
+STATE_RECORDS = {}
+STATE_COPIES = {}
+# (function, pattern, replacement) on the functions' last text ("game.h": the prototypes)
+TYPED_REWRITES = ()
+# the passes over the finished tree: a function of the tree's folder that yields (name, counts)
+TREE_PASSES = None
+# overlay entries whose expressions those leave nowhere in the C
+LAST_GONE = frozenset()
+# a place in the data handed to a record's pointer gets the cast
+RECORD_POINTER_CASTS = False
+# rom_pointer(a table's number + an offset) is the table's pointer plus the offset (field_accessors.py)
+ROM_POINTED = False
+STATE_PLACES = {}
+# ... those of them pointer_to() may reach with bytes added: their windows hold every byte reached (STATE_OVERLAYS)
+STATE_PLACES_MOVED = frozenset()
+# {name of the state: (the function that writes it, its member, the function's C)}: values whose write does something
+# else (the protection's), set through the function and never stored by their member
+STATE_WRITERS = {}
+# the tables of the data whose records are reached by a field's unsigned count of bytes: by their pointer
+ROM_RECORD_TABLES = frozenset()
+# {a number compared with a field of the data's addresses: (the label after it, bytes from the label)}
+ROM_PLACES = {}
+# (function, parameter) a uint32_t * that only takes a result: data_cursors.py makes no pointer of what comes in
+DATA_CURSOR_OUTPUTS = frozenset()
 # the memory with places turned into named state (named_state.py): arrays of records declared over a hole of STATE's
 # structure ((member, record, the structure it is the start of, offset, size, count)), the lists whose heads are an
 # array of its ((member, NAME_ADDRESS)), the links between objects through object_from_link/link_of_object, and
@@ -849,7 +920,30 @@ DATA_CURSORS_KEPT = frozenset()
 STATE_PIECE_ARRAYS = ()
 STATE_HEAD_ARRAYS = ()
 OBJECT_LINK_PAIR = False
+# link_tests.py: what the C asks of a link and puts in one, said of the objects or by name
+LINK_TESTS = False
 STATE_REWRITES = {}
+# the state's structures (STATE_HOST_ORDER's and the pieces) also laid out for a processor that faults on a
+# misaligned access, under the build's SONIC_NATURAL_LAYOUT (natural_layout.py)
+STATE_NATURAL_LAYOUT = False
+# links the natural layout keeps as struct object *, NULL for FFFF: {structure: (member, ...)}. The state's own are
+# list heads; a record's is a list's link, whose halfword other names of the record keep (natural_layout.py,
+# link_tests.py)
+STATE_LINK_POINTERS = {}
+# {a handler: the member a number stored in a pointer link's halfword of an object just given it is} (link_tests.py)
+STATE_LINK_NUMBERS = {}
+# {function: parameter} whose value the function never reads (dead_arguments.py)
+DEAD_ARGUMENTS = {}
+# the structures the C reads as one another (object_links.py's casts): one layout below the smallest's size
+STATE_SAME_LAYOUT = ()
+# ranges of a structure that stay in one piece under it, where a record of another kind is laid over them:
+# {structure: ((offset, length), ...)}
+STATE_NATURAL_HOLDS = {}
+# arrays of blocks of structures declared over a hole of the state: (member, record, ((part, structure, count), ...),
+# offset, stride, count)
+STATE_BLOCK_ARRAYS = ()
+# places a structure's pointer reaches with no structure declared there: {offset: (length, why)} (state_owners.py)
+STATE_ADDRESS_BLOCKS = {}
 # the generated functions whose body HOST_project and HOST_unproject bracket (they reach memory by its address)
 HOST_SYNCED = frozenset()
 # the walks over memory by its address that cross the places HOST's variables keep in STATE's structure, in a
@@ -1767,6 +1861,25 @@ EMPTY_LINKS = {}
 # converted from the pointer before it and back after it, so a way the callee writes nothing leaves the pointer as it
 # was. Empty: such a variable is a number, and the structure is reached by a cast of it
 CONVERTED_CALL_RESULTS = frozenset()
+# result parameters nothing reads taken out of the C once it is written (result_params.py): a value handed back only to
+# be handed back again is dead, a plain function under the function's name is written for the calls that read few or
+# none of its results, and NAME_results for the rest. False: every result a signature has stays a parameter
+RESULT_PARAMS = False
+# name -> (count parameter, object parameter): functions that write the object only where the count they hand
+# back is not 0 (result_params.py: after a test of it, the variable's old value is read by nobody where there is one)
+RESULT_ALLOCATORS = {}
+# the allocators' calls as C says them (allocations.py): the calls that do not test get "allocate_object_or()".
+# ALLOCATION_SPARE: (function, variable) whose first such call has no object to go on with
+ALLOCATION_FORMS = False
+ALLOCATION_LEAVE = None    # functions (a pattern of their names) whose unused locals stay
+ALLOCATION_SPARE = frozenset()
+ALLOCATION_BEFORE = ()    # (function, lines of the C before these rewrites, what is written instead)
+ALLOCATION_TEXTS = ()    # the same on the finished C
+ALLOCATION_DEFINES = ()    # lines game.h gets for the names ALLOCATION_TEXTS writes
+# (function, parameter): what the parameter comes in with reaches nothing the function does (the reason by each)
+RESULT_UNREAD = frozenset()
+# functions whose text does not change: what they call keeps its signature (the plain version is then NAME_only)
+RESULT_FROZEN = frozenset()
 # the sound program's 16-bit places (a variable's name, or STRUCT.FIELD) the Z80 reads and writes a byte at a time
 # through a register pair with nothing between, as one 16-bit access of the pair (z80/pair_accesses.py:
 # engine_sweep_position, a sequence player's position and playlist). Empty: two byte accesses
@@ -3286,3 +3399,26 @@ def accesses_of(functions):
                         if isinstance(node, ir.Load):
                             found.append((node.address, node.bits))
     return found
+
+# register -> (address, {function: register}): a register the program shares that every write gives the same address,
+# but in the functions named, which keep a value of their own in it, in the other register: no global of the C
+# (register_constants.py; leave the register out of signatures.CONTEXT). Empty: none
+REGISTER_ADDRESSES = {}
+# registers that start at 0 and whose writes keep the high half 0: a halfword write is a write of the whole register
+# (register_constants.py; leave them out of signatures.CONTEXT). Empty: none
+REGISTER_ZERO_HIGH = frozenset()
+
+# {register: name}: the base name of the variables a register's values become once it is no global any more
+REGISTER_NAMES = {}
+
+# CODE_ACCESSORS' members hold the function's number alone. The C's setters tell the runtime where (STRUCT_MEMBER_written:
+# game/support.h), which puts the original's address into the frame's image; table.c lists the data's 32-bit code
+# fields (game_code_fields) for the loader to turn into numbers, and has a table of functions for each list of
+# offsets from a function (NAME_handlers)
+CODE_STATE = False
+# CODE_STATE: in the state's natural layout the numbers have members of their own, and the bytes they had
+# (MEMBER_bytes) stay for what else is kept there; the setters clear them
+CODE_STATE_APART = False
+# CODE_STATE: the "struct.member" entries that also get a setter for a handler the data gives as an offset from a
+# function (STRUCT_set_MEMBER_from_offset), which tells the runtime of the offset the C keeps too
+CODE_STATE_OFFSET_SETTERS = frozenset()

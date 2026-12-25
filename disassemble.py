@@ -131,7 +131,7 @@ def parse_layout(attributes, where):
 
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
-              "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "exit", "member",
+              "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "exit", "member", "second",
               "variant", "handback", "alias", "top", "self")    # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
@@ -264,6 +264,8 @@ class Names(NamedTuple):
     scoped_members: dict = None  # (struct, family, offset) -> (name, structure, count): structures inside a family's
                                  # view ('scoped STRUCT FAMILY OFFSET NAME INNER[N]'), whose fields are the family's
                                  # (scoped) as NAME[i].FIELD
+    seconds: dict = None    # function name -> the name of the other of the two the C writes of it (second lines)
+
 
 
 def load_names(path, registers=None):
@@ -366,6 +368,7 @@ def load_names(path, registers=None):
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
                   set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {}, handbacks={}, variants={},
                   variant_fields={}, aliases={}, tops={}, selfs={}, closed_lists=set(), scoped_members={})
+    names = names._replace(seconds={})
     registers = registers or {}
 
     def register_number(text):
@@ -431,6 +434,11 @@ def load_names(path, registers=None):
             if len(parts) != 3 or not parts[1].isidentifier() or not re.fullmatch(r"[0-9A-Fa-f]+", parts[2]):
                 raise SystemExit(f"{where}: expected 'exit FUNCTION ADDRESS'")
             continue    # (decompile.load_program's: exit_lines)
+        if parts[0] == "second":
+            if len(parts) != 3 or not parts[1].isidentifier() or not parts[2].isidentifier():
+                raise SystemExit(f"{where}: expected 'second FUNCTION NAME'")
+            names.seconds[parts[1]] = parts[2]    # (result_params.py: a function written twice)
+            continue
         if parts[0] == "comment":
             words = line.split(None, 2)
             if len(words) != 3 or not words[1].isidentifier():
@@ -815,6 +823,7 @@ class Analysis:
         self.rejected = []       # (candidate, address of the store): stored values that do not decode cleanly
         self.data_words = {}     # address of a pointer table entry -> address it points to
         self.described = []      # (first, stop): bytes of the tables symbols.txt describes with a layout
+        self.code_places = []    # (table, address of the field, base of a 16-bit offset or None, address held)
         self.described_targets = set()  # code addresses those tables hold
         self.data_fields = {}    # address of a described table's data field (data=) -> the address it holds
         self.table_targets = {}  # name of such a table -> the code addresses it holds
@@ -956,6 +965,7 @@ class Analysis:
                     if target is None or not any(start <= target < end for start, end in CODE_CHIPS):
                         raise SystemExit(f"symbols.txt: {symbol.name} record at {record:06X} holds "
                                          f"{value:08X} at +{offset}, which is not in the code ROM")
+                    self.code_places.append((symbol.name, record + offset, base, value))
                     if base is None:
                         self.data_words[record + offset] = target
                     self.add_target(value, "func", record + offset)

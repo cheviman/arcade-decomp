@@ -234,7 +234,7 @@ def split(built, flow, found, function_names=None):
             continue
         signature = found[entry]
         taken = used_registers(function, flow) | registers_of(signature.params | signature.results) | set(
-            signatures.CONTEXT)
+            signatures.CONTEXT) | set(memory.REGISTER_ADDRESSES) | memory.REGISTER_ZERO_HIGH
         name = (function_names or {}).get(entry, getattr(function, "name", None))
         # (the functions whose register's kept values the profile says: theirs; SCRATCH_WALKS' walks are in their
         # own registers already, which the function then uses)
