@@ -3,7 +3,7 @@
  *    Description: the Y-Board's I/O and arithmetic chips on MAME's code: the 315-5296, the MSM6253, the MB3773, and\n *                 a 315-5248 multiplier and a 315-5249 divider for each 68000
  *    Version:     0.1.0
  *    Created:     22-12-2026
- *    Modified:    22-12-2026
+ *    Modified:    24-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -40,6 +40,6 @@ void yio_adc_select(uint32_t offset);
 void yio_watchdog_clock(int state);
 bool yio_watchdog_expired(uint64_t now);
 /* The arithmetic chips' registers and the ports' latches, for the state's hash */
-uint64_t yio_state_hash(uint64_t hash);
+uint64_t yio_state_hash(uint64_t hash, bool arithmetic);    // arithmetic: the multipliers and the dividers too
 
 #endif

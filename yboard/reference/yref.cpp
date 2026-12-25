@@ -4,7 +4,7 @@
  *                 cores, a hash of the state, the picture and the sound a frame, and what the programs did
  *    Version:     0.1.0
  *    Created:     22-12-2026
- *    Modified:    22-12-2026
+ *    Modified:    24-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -673,7 +673,7 @@ std::string state_hashes()
 	std::snprintf(line, sizeof(line), "%016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64,
 		hash_ram(MAIN, g_board.main_ram, std::size(g_board.main_ram)), hash_ram(SUBX, g_board.subx_ram, std::size(g_board.subx_ram)),
 		hash_ram(SUBY, g_board.suby_ram, std::size(g_board.suby_ram)), hash_words(g_board.shared, std::size(g_board.shared)),
-		video, yio_state_hash(kHashStart ^ uint64_t(yv_display_enabled())));
+		video, yio_state_hash(kHashStart ^ uint64_t(yv_display_enabled()), !g_frame_timing));   // (the C has * and /)
 	return line;
 }
 

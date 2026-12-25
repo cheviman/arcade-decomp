@@ -141,6 +141,12 @@ The order a game follows, what each step has to show and when it is finished: [R
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.
+- `native/`: a second stage over that C, for a game that asks for it (Galaxy Force 2's `tools/decompile.py` and
+  `tools/decompile_sound.py`): `stage.py` for the main CPUs' programs and `sound.py` for a Z80's. It reads the C into a tree, follows
+  its values bit by bit across the functions, and writes the same program with the board left out: pointers to records for
+  addresses, C's arithmetic for the board's multiplier and divider or for the Z80's routines, a variable for each value, results
+  given back, loops that count. Its settings (`NATIVE_...`, `SOUND_NATIVE_...`) are in the two files' headers, and a file of names
+  for the variables it makes goes with them.
 - `recompile.py`: the translation scaffold the decompiler grew from (the program an instruction at a time):
   the V60's and V70's, or the one the profile's `TRANSLATOR` names.
 - `check_structure.py`: the C's ifs, loops and switches run against the program's jumps, every function.

@@ -26,8 +26,8 @@ of a value changed in place, the rest of it kept, as a byte or halfword instruct
 A partial write that puts a part of one value into another ((y & ~0xFFu) | x) is a leftover in both
 measures (mixed_partial_writes). Memory reached through an address the code works out is faithful only in
 the routines the game's profile lists as working on memory by its address, whatever is there
-(game_profile.MEMORY_ROUTINES: a memory test, a checksum, a copy), each with why. The README explains
-each of those.
+(game_profile.MEMORY_ROUTINES: a memory test, a checksum, a copy), each with why; the kinds the profile adds
+(game_profile.FAITHFUL_KINDS) are faithful too. The README explains each of those.
 
 Usage: python tools/noise_report.py [--save] [--src DIR] [--files]
   --save   write the counts as the new baseline (after a round that took something away)
@@ -54,12 +54,12 @@ CODE_CASE = re.compile(r"\bcase 0x0[0-9A-F]{5}u:") if getattr(game_profile, "COD
 BASELINE = getattr(game_profile, "NOISE_BASELINE", ROOT / "tools" / "noise_baseline.txt")
 UNNAMED_ADDRESSES = getattr(game_profile, "DECOMPILE_REPORTS", ROOT / "build" / "decompile") / "unnamed_addresses.txt"
 
-FUNCTION = re.compile(r"^(?:static )?\w[\w ]*?\b(\w+)\((.*)\)$")
+FUNCTION = re.compile(r"^(?:static )?\w[\w *]*?\b(\w+)\((.*)\)$")
 # a result written back through its pointer from the function's variable for it, whole or the part the
 # function writes: *p_x = x; *p_x = (*p_x & 0xFFFF0000u) | x; *p_x = (*p_x & 0xFFFF0000u) | (x & 0xFFFFu);
 # the Z80's registers, which the sound program's C (src/sound/) names its values after until a line names them
 Z80_REGISTER = r"(?:a|b|c|d|e|h|l|af|bc|de|hl|ix|iy|ixh|ixl|iyh|iyl)(?:_\d+)?"
-COPY_BACK = re.compile(r"^\t+\*p_(\w+) = (?:\w+|\(\*p_\1 & 0x[0-9A-F]+u\) \| (?:\w+|\(\w+ & 0x[0-9A-F]+u\)));$")
+COPY_BACK = re.compile(r"^\t+\*p_(\w+) = (?:\w+|\(\*p_\1 & 0x[0-9A-F]+u?\) \| (?:\w+|\(\w+ & 0x[0-9A-F]+u?\)));$")
 # kind -> (what it is, pattern counted in the code lines; None: counted below)
 KINDS = {
     "goto": ("goto statements", re.compile(r"\bgoto\b")),
@@ -88,14 +88,16 @@ KINDS = {
                    re.compile(r"\bmem_(?:read|write)\d+\(")),
     "wide_access": ("several fields read or written at once (AS/AT), a table read at another width (TABLE16)",
                     re.compile(r"\b(?:A[ST]|TABLE)\d+\(")),
+    "address_numbers": ("addresses of objects as numbers: ADDRESS(), and the links the records keep, LINK() and LINKED()",
+                        re.compile(r"\b(?:ADDRESS|LINK|LINKED)\(")),
     "copy_backs": ("results written back again before an early return (*p_x = x; return;)", None),
     "invalid_jump": ("jumps through a table with an index it does not have", re.compile(r"\binvalid_jump\(")),
     "unknown_code": ("calls to code the analysis does not know", re.compile(r"\bunknown_code\(")),
     "raw_rom_addresses": ("ROM addresses printed as numbers (build/decompile/unnamed_addresses.txt)", None),
     "uncommented": ("functions without a comment above them", None),
-    "rom_reads": ("data read through an address (DATA8/16/32, data_at(), ROM8/16/32, rom(), SOUND_ROM8/16, "
+    "rom_reads": ("data read through an address (DATA8/16/32, data_at(), ROM8/16/32, rom(), SOUND_ROM8/16, SOUND_DATA8/16, "
                   "sound_rom_at)",
-                  re.compile(r"\b(?:DATA(?:8|16|32)S?|data_at|ROM(?:8|16|32)S?|SOUND_ROM(?:8|16)|rom|sound_rom_at)\(")),
+                  re.compile(r"\b(?:DATA(?:8|16|32)S?|data_at|ROM(?:8|16|32)S?|SOUND_(?:ROM|DATA)(?:8|16)|rom|sound_rom_at)\(")),
     "rom_table_reads": ("reads of a table the C names over an address (src/ram.h: rom(...); src/sound/sound.h: "
                         "sound_rom_at(...))", None),
     "board_replaced": ("functions the board puts its own in place of (BOARD_ORIGINAL, runtime/replaced.txt)", None),
@@ -121,7 +123,7 @@ INFORMATION = {
     "faithful_lines": "lines of code in those functions with nothing but those, per thousand",
 }
 # the kinds the original's own doing leaves in the C (see the module's notes), with the registers kept as globals
-FAITHFUL = ("wide_access",)
+FAITHFUL = ("wide_access",) + tuple(getattr(game_profile, "FAITHFUL_KINDS", ()))
 # whether the parameters and locals named after a register or a flag that only pass a value along (declared, copied
 # from or to their pointer, given to calls, set by calls, handed back, kept in part while the code sets the other
 # byte) are counted apart from the ones the code uses: the profile's NOISE_PASSED_VALUES (the Konami CPU's handlers,
@@ -149,7 +151,7 @@ def only_passed(name, body):
     argument = re.compile(rf"\w\((?:[^;]*?(?:\(|, ))?&?{re.escape(name)}(?:,|\))")
     operated = re.compile(rf"[-+*/&|^<>=!]\s*{re.escape(name)}\b|\b{re.escape(name)}\s*[-+*/|^<>!]"
                           rf"|\({re.escape(name)}\)->|\[{re.escape(name)}\]?")
-    kept = re.compile(rf"\(\(?(?:uint\d+_t\))?{re.escape(name)} & 0xFFu\) \| ")
+    kept = re.compile(rf"\(\(?(?:uint\d+_t\))?{re.escape(name)} & 0xFFu?\) \| ")
     for line in body:
         text = line.strip()
         if re.match(r"(?:const )?(?:uint\d+_t|int\d+_t|bool|struct \w+ \*?) ", text) or not word.search(text):
@@ -241,16 +243,16 @@ def count(paths):
                 if end < len(lines) and lines[end].strip().startswith("return"):
                     counts["copy_backs"] += end - index
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
-            counts["partial_writes"] += len(re.findall(r"& ~0xF+u\) \|", line))
+            counts["partial_writes"] += len(re.findall(r"& ~0x(?:FF|FFFF)u?\) \|", line))
             if PARTIAL_WRITE.search(line) and not in_place(line):
                 counts["mixed_partial_writes"] += 1
             counts["board_registers"] += len(re.findall(r"\bio_(?:read|write)\d+\(", line))
     return counts
 
 
-PARTIAL_WRITE = re.compile(r"& ~0xF+u\) \|")
+PARTIAL_WRITE = re.compile(r"& ~0x(?:FF|FFFF)u?\) \|")
 # one partial write: the value whose other parts it keeps, (VALUE & ~0xFFu) |
-PARTIAL_OCCURRENCE = re.compile(r"\(((?:[^()]|\([^()]*\))+?) & ~0xF+u\) \|")
+PARTIAL_OCCURRENCE = re.compile(r"\(((?:[^()]|\([^()]*\))+?) & ~0x(?:FF|FFFF)u?\) \|")
 
 
 def in_place(line):

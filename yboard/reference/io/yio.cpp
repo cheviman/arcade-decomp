@@ -3,7 +3,7 @@
  *    Description: the Y-Board's I/O and arithmetic chips on MAME's code (yio.h)
  *    Version:     0.1.0
  *    Created:     22-12-2026
- *    Modified:    22-12-2026
+ *    Modified:    24-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -137,10 +137,10 @@ void yio_watchdog_clock(int state)
 
 bool yio_watchdog_expired(uint64_t now) { return now >= g_watchdog_deadline; }
 
-uint64_t yio_state_hash(uint64_t hash)
+uint64_t yio_state_hash(uint64_t hash, bool arithmetic)
 {
 	auto add = [&hash](unsigned value) { hash = (hash ^ (value & 0xFF)) * 0x100000001b3ull; hash = (hash ^ (value >> 8)) * 0x100000001b3ull; };
-	for (int cpu = 0; cpu < 3; cpu++)
+	for (int cpu = 0; cpu < 3 && arithmetic; cpu++)
 	{
 		for (uint32_t offset = 0; offset < 4; offset++)
 			add(yio_multiplier_read(cpu, offset));

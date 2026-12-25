@@ -29,6 +29,8 @@ SHARED_RAM = (0xE000, 0x10000)
 PROGRAM_ROM = (0x0000, 0xA000)
 BLOCK_FETCHES = True    # a block's z80_block() says its opcode fetches too, which count R up (the game's runtime
                         # keeps R: game_profile.SOUND_BLOCK_FETCHES)
+CHIP_TIME = False       # the time passes only where the program looks at a chip that may keep it waiting: port_in counts it
+                        # (game_profile.SOUND_CHIP_TIME)
 NUMBER_ARGUMENTS = {}   # {function name: registers} whose constants are numbers (game_profile.SOUND_NUMBER_ARGUMENTS)
 SPLIT_STORES = False    # a store of a constant over several named fields as one assignment each, as the main CPU's C
                         # writes it (game_profile.SOUND_JOIN_CONSTANT_STORES, whose joined bytes may be two fields)
@@ -41,8 +43,9 @@ def use_memory_map(names, arrays):
     import game_profile
     from decompiler import memory
     from decompiler import pointers
-    global BLOCK_FETCHES, SHARED_RAM, PROGRAM_ROM, NUMBER_ARGUMENTS, SPLIT_STORES
+    global CHIP_TIME, BLOCK_FETCHES, SHARED_RAM, PROGRAM_ROM, NUMBER_ARGUMENTS, SPLIT_STORES
     BLOCK_FETCHES = getattr(game_profile, "SOUND_BLOCK_FETCHES", True)
+    CHIP_TIME = getattr(game_profile, "SOUND_CHIP_TIME", False)
     NUMBER_ARGUMENTS = dict(getattr(game_profile, "SOUND_NUMBER_ARGUMENTS", {}))
     SPLIT_STORES = getattr(game_profile, "SOUND_JOIN_CONSTANT_STORES", False)
     SHARED_RAM = getattr(game_profile, "SOUND_RAM_AREA", SHARED_RAM)
@@ -245,6 +248,8 @@ class SoundWriter(emit.FunctionWriter):
     def effect(self, statement):
         name = statement.name
         args = statement.args
+        if CHIP_TIME and name in ("z80_block", "z80_cycles", "interrupts_off"):
+            return []
         if name == "z80_block":
             if not BLOCK_FETCHES:
                 return [f"z80_block({args[0].value});"]

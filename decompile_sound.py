@@ -765,6 +765,7 @@ def write_timing(program, path):
     builder = functions.Builder(program)
     lines = ["# the sound program's timing model (tools/decompile_sound.py): see runtime/src/sound_cpu.c",
              f"loop {builder.loop:04X}", f"irq {INTERRUPT_HANDLER:04X}"]
+    chip_time = getattr(game_profile, "SOUND_CHIP_TIME", None)
     written = set()    # (a function nothing calls has its own copy of blocks another function has too)
     for entry in sorted(program.entries):
         function = builder.build(entry)
@@ -775,6 +776,12 @@ def write_timing(program, path):
             written.add(label)
             last = body[block.addresses[-1]]
             taken, short = functions.timing.cycles(last)
+            if chip_time:
+                # (game_profile.SOUND_CHIP_TIME: {port: cycles}, those of a look at the chip there; nothing else takes any)
+                looks = [program.mem.r8(address + 1) for address in block.addresses if program.mem.r8(address) == 0xDB]
+                cycles = max((chip_time.get(port, 0) for port in looks), default=0)
+                lines.append(f"block {label:04X} {cycles} {last.address:04X} {last.length} 0")
+                continue
             lines.append(f"block {label:04X} {builder.block_cycles(body, block)} {last.address:04X} {last.length} "
                          f"{taken - short}")
             for address in block.addresses:
