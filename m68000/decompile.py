@@ -5,7 +5,7 @@ Name:        decompile.py
 Description: decompiles a 68000 program into readable C, one C function per original function
 Version:     0.6.7
 Created:     29-10-2026
-Modified:    23-12-2026
+Modified:    26-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--stacks] [--checks] [--trace] [--out DIR]
@@ -40,6 +40,7 @@ console build's (console/replaced.txt, where a port has one) as CONSOLE_ORIGINAL
 import copy
 import dataclasses
 import re
+import textwrap
 import sys
 import time
 from collections import Counter
@@ -864,11 +865,16 @@ def names_file():
     return path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.name
 
 
+def folded(text):
+    """A long description in as many lines as it takes, under where it begins"""
+    return "\n *                 ".join(textwrap.wrap(text, 108))
+
+
 def file_header(name, description):
     """The header every file of the project starts with, for a file this program writes."""
     return ("/**\n"
             f" *    Name:        {name}\n"
-            f" *    Description: {description}\n"
+            f" *    Description: {folded(description)}\n"
             " *    Version:     0.1.0\n"
             f" *    Created:     {CREATED}\n"
             f" *    Modified:    {time.strftime('%d-%m-%Y')}\n"

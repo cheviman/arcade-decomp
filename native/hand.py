@@ -3,17 +3,20 @@ Name:        hand.py
 Description: the few functions a person wrote, where what the original does is of its memory and not of the game
 Version:     0.1.0
 Created:     25-12-2026
-Modified:    25-12-2026
+Modified:    26-12-2026
 Author:      Sebastian Toyos
 
 A file of the game's has them (NATIVE_HAND in its profile), in parts that begin with a line of their own:
     @function NAME          the function, whole, from its type to its last brace; its comment is the symbols'
     @before NAME            functions of its own file it needs, which go before it and its comment
-    @without NAME...        functions the program does without, as what they do is the runtime's
+    @file FOLDER/NAME  # DESCRIPTION        a file that is only by hand: what several of the program's have in common
+    @without NAME...        functions the program does without: what they do is the runtime's, or other functions have it
     @instead NAME           a stretch of a function the tool writes ...
     @by                     ... and what is there in its place
     @local NAME             a variable that stretch needs, as C declares it
-The variables that nothing uses any more are left out. A stretch that is not there exactly once is an error, and so is a function nobody calls that is still called.
+    @types                  what the functions by hand hand each other, declared as the header has it
+    @part TEXT              nothing: a title for what comes next
+What a @file or a @before has that is not static goes to the header too. The variables that nothing uses any more are left out. A stretch that is not there exactly once is an error, and so is a function nobody calls that is still called.
 """
 import re
 
@@ -24,13 +27,19 @@ class Hand:
     def __init__(self, text):
         self.problems = []
         self.whole, self.before, self.without, self.instead, self.locals = {}, {}, set(), {}, {}
+        self.types = []
+        self.files = {}         # its path -> (its description, its text)
         for part in re.split(r"^@", text, flags=re.M)[1:]:
             head, _, body = part.partition("\n")
             what, *names = head.split()
             if what == "function":
                 self.whole[names[0]] = body.strip("\n")
             elif what == "before":
-                self.before[names[0]] = body.strip("\n")
+                self.before[names[0]] = "\n\n".join(filter(None, [self.before.get(names[0]), body.strip("\n")]))
+            elif what == "file":
+                self.files[names[0] + ".c"] = head.partition("# ")[2].strip(), body.strip("\n")
+            elif what == "types":
+                self.types.append(body.strip("\n"))
             elif what == "without":
                 self.without.update(names)
             elif what == "instead":
@@ -40,7 +49,7 @@ class Hand:
                 last[1] = body.strip("\n")
             elif what == "local":
                 self.locals.setdefault(names[0], []).append("\t" + body.strip())
-            else:
+            elif what != "part":
                 raise SystemExit(f"the functions by hand: @{what}?")
 
     def text(self, function, said):
@@ -60,6 +69,8 @@ class Hand:
         """Its declarations, those of what it still uses"""
         head, _, body = said.partition("\n{\n")
         first, _, rest = body.partition("\n\n")
+        if not re.match(r"\t(?:const )?(?:struct )?\w+ [\w*]", first):     # (it has none)
+            return said
         out = []
         for line in first.split("\n"):
             stars = re.match(r"\t((?:const )?(?:struct )?\w+) ([^=]*);$", line)
@@ -77,3 +88,8 @@ class Hand:
         if function.name in self.whole:
             return self.whole[function.name].split("\n{", 1)[0]
         return tree.prototype(function)
+
+    @staticmethod
+    def given(text):
+        """The prototypes of the functions of a text that are not its file's own"""
+        return [f"{head};" for head in re.findall(r"^((?!static\b)[a-z][^\n;={]*\([^\n;{]*\))\n\{", text, re.M)]

@@ -3,7 +3,7 @@ Name:        places.py
 Description: every address of the program as what it is to C: a variable, a record's field, an element, a pointer
 Version:     0.1.0
 Created:     25-12-2026
-Modified:    25-12-2026
+Modified:    26-12-2026
 Author:      Sebastian Toyos
 
 The last part of the native stage. The values still have the numbers the original has for its addresses; memory.py's map says
@@ -110,7 +110,7 @@ class Kind:
 
 def c_type(kind):
     if kind[0] == "int":
-        return f"{'' if kind[2] else 'u'}int{kind[1]}_t"
+        return "bool" if kind[3:] else f"{'' if kind[2] else 'u'}int{kind[1]}_t"
     if kind[0] == "struct":
         return "struct " + WHOLE.get(kind[1], kind[1])
     if kind[0] == "code":
@@ -1012,7 +1012,7 @@ def type_of(kind):
         constant = "const " if kind[2] and not inner.stars and not inner.name.startswith("const ") else ""
         return tree.Type(constant + inner.name, inner.stars + 1)
     if kind[0] == "int":
-        return tree.Type(f"{'' if kind[2] else 'u'}int{kind[1]}_t", 0)
+        return tree.Type(c_type(kind), 0)
     if kind[0] == "ptr":
         return tree.Type(kind[1][1], 0)
     return tree.Type("struct " + WHOLE.get(kind[1], kind[1]) if kind[0] == "struct" else kind[1], 0)

@@ -3,7 +3,7 @@ Name:        stage.py
 Description: the native stage: a program's decompiled C read, taken through the passes and written as C for no board
 Version:     0.1.0
 Created:     24-12-2026
-Modified:    24-12-2026
+Modified:    26-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/core/native/stage.py DECOMPILED OUT [--own-names] [--addresses]   (with the game's tools folder in the path, as the decompiler's)
@@ -28,9 +28,12 @@ the maps of the memories. It says what each pass did and how long it took. The g
                      tables and pointers of its own, and not one address
   NATIVE_OTHERS      the maps of the game's other programs, for the names two of them have
   NATIVE_HAND        a file of functions written by hand (hand.py)
+  NATIVE_KEPT        a file for what the slow passes give, so that a change of names or of functions by hand takes seconds
   NATIVE_INTERRUPTS  {level: the function that handles it}
   NATIVE_STATE       the folder of what the tests know of the original's memory: where it has each variable
 """
+import hashlib
+import pickle
 import re
 import shutil
 import sys
@@ -72,9 +75,41 @@ class Stage:
         self.program = Program(self.source)
         self.layout, self.state = getattr(profile, "DATA_LAYOUT", None), self.profile("STATE", None)
         self.note("read", len(self.program.functions))
+        hand = self.profile("HAND", None)
+        self.hand = Hand(Path(hand).read_text(encoding="utf-8") if hand and Path(hand).exists() else "")
+        # (when a person has written them all there is nothing to work out)
+        self.all_by_hand = not set(self.program.functions) - set(self.hand.whole) - self.hand.without
 
     def note(self, what, count):
         self.say(f"{time.time() - self.started:7.1f} s  {what}: {count}", flush=True)
+
+    # ---- what the slow passes give, kept from one run to the next ----
+
+    def key(self):
+        """What the slow passes start from: the first stage's C, the tool and what the game says of itself"""
+        said = hashlib.sha256()
+        for path in [*sorted(self.source.rglob("*.[ch]")), *sorted(Path(__file__).parent.glob("*.py"))]:
+            said.update(path.as_posix().encode() + path.read_bytes())
+        for name in ("CHIPS", "CHIP_AREA", "CHIP_KEPT", "CHIP_NAMES", "CHIP_NEVER", "ARGUMENTS", "SETTLED", "AFTER"):
+            value = self.profile(name, None)
+            said.update(repr(sorted(value, key=repr) if isinstance(value, (set, frozenset)) else value).encode())
+        return said.hexdigest()
+
+    def work(self):
+        """The slow passes, or what they gave the last time if nothing they start from has changed"""
+        kept = self.profile("KEPT", None)
+        key = kept and self.key()
+        if kept and Path(kept).exists():
+            with open(kept, "rb") as file:
+                if pickle.load(file) == key:
+                    self.program = pickle.load(file)
+                    return self.note("as the last time", len(self.program.functions))
+        self.chips()
+        self.values()
+        if kept:
+            with open(kept, "wb") as file:
+                pickle.dump(key, file)
+                pickle.dump(self.program, file)
 
     # ---- the passes ----
 
@@ -184,9 +219,8 @@ class Stage:
 
         def read(names):
             return Memory([Path(name).read_text(encoding="utf-8") for name in names], over)
-        self.memory, hand = read(maps), self.profile("HAND", None)
+        self.memory = read(maps)
         self.others = [read([maps[0], name]) for name in self.profile("OTHERS", ())]
-        self.hand = Hand(Path(hand).read_text(encoding="utf-8") if hand and Path(hand).exists() else "")
         for name in self.hand.without:
             del program.functions[name]
         for name in self.hand.whole:
@@ -205,17 +239,23 @@ class Stage:
     def write_placed(self, out):
         """The files of a program whose C has no address"""
         out, program, hand = Path(out), self.program, self.hand
-        said, plainer = {}, 0
+        said, plainer, heads = {}, 0, {}
         for source in program.sources:
             texts = []
             for function in source.functions:
                 if function.name in program.functions:
                     one = said[function.name] = program.functions[function.name].write()
-                    plainer += Plain(one, self.memory).run()
+                    plainer += Plain(one, self.memory, self.profile("HELPERS", ())).run()
                     texts.append(self.helped(hand.text(one, tree.function_text(one))))
             path = out / source.path.relative_to(self.source)
             path.parent.mkdir(parents=True, exist_ok=True)
             write(path, source.head + "\n\n".join(texts) + "\n")
+            heads[source.path.relative_to(self.source).as_posix()] = source.head
+        for name, (what, text) in hand.files.items():
+            head = re.sub(r"Name:        \S+", f"Name:        {name}", next(iter(heads.values())))
+            head = re.sub(r"Description: .*?(?=\n \*    Version:)", lambda _: f"Description: {what}", head, flags=re.S)
+            (out / name).parent.mkdir(parents=True, exist_ok=True)
+            write(out / name, head + text + "\n")
         self.note("said more plainly", plainer)
         problems = [problem for problem in self.places.problems if problem[0].split()[0] not in hand.instead]
         for problem in problems:
@@ -245,7 +285,7 @@ class Stage:
         guard = re.sub(r"_[A-Z]+_RAM_H$", "_SHARED_H", head[1])
         write(common / "shared.h", re.sub(r" \*    tools.*\n", " *    tools/decompile.py, with the names of symbols/shared_memory.txt.\n",
               titled("shared.h", "the variables the three programs share, and the records they are", guard))
-              + "\n#include <stdint.h>\n\n" + images.shared_header() + "\n#endif\n")
+              + "\n#include <stdbool.h>\n#include <stdint.h>\n\n" + images.shared_header() + "\n#endif\n")
         write(common / "shared.c", "".join(f"{line}\n" for line in re.sub(
             r" \*    tools.*\n", " *    tools/decompile.py, with the names of symbols/shared_memory.txt.\n",
             titled("shared.c", "the variables the three programs share")).splitlines())
@@ -270,6 +310,14 @@ class Stage:
                 text, count = re.subn(line, new, text, flags=re.M)
                 if count != 1:
                     raise SystemExit(f"game.h declares {name} {count} times")
+        for source in program.sources:      # (what a file by hand gives the others, after what it had)
+            given = [line for function in source.functions for line in hand.given(hand.before.get(function.name, ""))]
+            if given:
+                name = source.path.relative_to(self.source).as_posix()
+                text = re.sub(rf"(^/\* {re.escape(name)}: (?:(?!\*/).)*\*/\n)", lambda found: found[0] + "\n".join(given) + "\n", text, count=1, flags=re.M | re.S)
+        files = "".join(f"/* {name}: {what} */\n" + "\n".join(hand.given(body)) + "\n\n" for name, (what, body) in hand.files.items())
+        files = "".join(f"{one}\n\n" for one in hand.types) + files
+        text = re.sub(r"(?=^/\* \w+/\w+\.c: )", lambda _: files, text, count=1, flags=re.M)
         write(out / "game.h", text)
         self.note("written", len(said))
 
@@ -340,9 +388,9 @@ def main():
     import game_profile
     sys.setrecursionlimit(10000)
     stage = Stage(game_profile, sys.argv[1])
-    stage.chips()
-    stage.values()
-    stage.shown()
+    if not stage.all_by_hand:
+        stage.work()
+        stage.shown()
     stage.placed()
     stage.write(sys.argv[2])
 

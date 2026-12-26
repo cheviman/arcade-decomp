@@ -3,7 +3,7 @@ Name:        plain.py
 Description: the last touches on the C as it is said: what the processor needed several steps for, in one
 Version:     0.1.0
 Created:     25-12-2026
-Modified:    25-12-2026
+Modified:    26-12-2026
 Author:      Sebastian Toyos
 
 It works on a function's C once its variables are the memory's (stage.write_placed), and only says again what is exactly the
@@ -15,7 +15,12 @@ same:
     ((x << 8) & 0x8000) != 0                                       (x & 0x80) != 0
     (int16_t)((int16_t)(a << 8) | b)                               (int16_t)((a << 8) | b)
     x = x;                                                         nothing
+    (uint16_t)(x + 0x10) < 0x21                                    x >= -0x10 && x <= 0x10
+    do { ... n--; } while (n != 0xFFFF)                            do { ... } while (n-- != 0)
+    table[(uint16_t)(n * 2) >> 1], n of 8 bits                     table[n]
 """
+import re
+
 from . import tree
 from .tree import Binary, Call, Cast, Choice, Declare, Do, DoWhile, For, Forever, If, Index, Member, Name, Num, Set, Step, Switch, Type, Unary, While
 
@@ -110,8 +115,8 @@ def said(statement, name):
 
 
 class Plain:
-    def __init__(self, function, memory):
-        self.function, self.memory, self.count = function, memory, 0
+    def __init__(self, function, memory, named=()):
+        self.function, self.memory, self.count, self.named = function, memory, 0, named
         self.types = {name: (kind.name.removeprefix("const "), kind.stars) for kind, name in function.params}
         self.params = set(self.types)
         for statement in function.body:
@@ -166,6 +171,84 @@ class Plain:
         found = self.cell(place)
         return found[0][1] if found and not found[1] and found[0][0] == "int" else None
 
+    def signed(self, place):
+        """Whether the number of a place or of a variable has a sign; None: not known"""
+        if isinstance(place, Name) and place.name in self.types:
+            name, stars = self.types[place.name]
+            return INTEGERS[name][1] if not stars and name in INTEGERS else None
+        found = self.cell(place)
+        return bool(found[0][2]) if found and not found[1] and found[0][0] == "int" else None
+
+    def span(self, value):
+        """The least and the most an expression can be, of those C works out as an int; None: not known, or not an int"""
+        if isinstance(value, Num):
+            return (value.value, value.value) if value.value < 1 << 31 else None
+        if isinstance(value, Cast) and value.type.stars == 0 and value.type.name in INTEGERS:
+            bits, signed = INTEGERS[value.type.name]
+            if bits == 32:
+                return None
+            low, high = (-(1 << bits - 1), (1 << bits - 1) - 1) if signed else (0, (1 << bits) - 1)
+            inner = self.span(value.value)
+            return inner if inner and low <= inner[0] and inner[1] <= high else (low, high)
+        if isinstance(value, Binary):
+            left, right = self.span(value.left), self.span(value.right)
+            if value.op == ">>" and left is None and right == (16, 16) and self.bits(value.left) == 32 and self.signed(value.left):
+                return -0x8000, 0x7FFF
+            if left is None or right is None:
+                return None
+            if value.op == "&" and right[0] == right[1] >= 0:
+                return (0, min(right[1], left[1])) if left[0] >= 0 else (0, right[1])
+            if value.op == ">>" and right[0] == right[1] and 0 <= right[0] < 31:
+                return left[0] >> right[0], left[1] >> right[0]
+            ends = {"+": (left[0] + right[0], left[1] + right[1]), "-": (left[0] - right[1], left[1] - right[0])}.get(value.op)
+            if value.op == "*":
+                every = [one * other for one in left for other in right]
+                ends = min(every), max(every)
+            return ends if ends and -(1 << 31) <= ends[0] and ends[1] < 1 << 31 else None
+        if not isinstance(value, (Name, Member, Index)):
+            return None
+        bits, signed = self.bits(value), self.signed(value)
+        if bits is None or signed is None or bits == 32:
+            return None
+        return (-(1 << bits - 1), (1 << bits - 1) - 1) if signed else (0, (1 << bits) - 1)
+
+    def between(self, value):
+        """(uint16_t)(x + a) < b, one comparison for two: x >= -a && x < b - a"""
+        cast = value.left
+        if not (value.op in ("<", ">=") and isinstance(value.right, Num) and isinstance(cast, Cast) and cast.type == Type("uint16_t", 0)
+                and isinstance(cast.value, Binary) and cast.value.op in ("+", "-") and isinstance(cast.value.right, Num) and pure(cast)):
+            return None
+        # (the screen's have a name: the profile's)
+        if any(re.fullmatch(pattern, tree.show(value)) for pattern, _ in self.named):
+            return None
+        place, size = cast.value.left, value.right.value
+        low = -cast.value.right.value if cast.value.op == "+" else cast.value.right.value
+        high, span = low + size, self.span(place)
+        if span is None or not 0 < size <= 0x8000 or not -0x8000 <= low <= 0x7FFF or high > 0x8000:
+            return None
+        if low < 0 and span[0] >= 0:
+            place, span = Cast(Type("int16_t", 0), place), (-0x8000, 0x7FFF)    # (kept as it is in memory: with no sign)
+        if span[0] < -0x8000 or span[1] > (0xFFFF if low >= 0 and span[0] >= 0 else 0x7FFF):
+            return None
+
+        def said_as(one):
+            return number(one) if one >= 0 else Unary("-", number(-one))
+        even, within = high - 1 == -low, value.op == "<"
+        first = Binary(">=" if within else "<", place, said_as(low))
+        second = Binary(("<=" if within else ">") if even else ("<" if within else ">="), place, said_as(high - 1 if even else high))
+        return Binary("&&" if within else "||", first, second)
+
+    def halved(self, value):
+        """(n * 2) >> 1, or / 2, where n * 2 is all there"""
+        if value.op not in (">>", "/") or value.right != (Num(1, "1") if value.op == ">>" else Num(2, "2")):
+            return None
+        twice = value.left
+        if isinstance(twice, Cast) and self.span(twice.value) is not None and self.span(twice.value) == self.span(twice):
+            twice = twice.value
+        if isinstance(twice, Binary) and twice.op == "*" and twice.right == Num(2, "2") and self.span(twice) is not None:
+            return twice.left
+        return None
+
     # ---- the statements ----
 
     def block(self, body):
@@ -175,10 +258,13 @@ class Plain:
             self.values(statement)
         index = 0
         while index < len(body):
-            if not (self.same(body, index) or self.joined(body, index) or self.counted(body, index) or self.either(body, index)):
+            if not (self.same(body, index) or self.blank(body, index) or self.joined(body, index) or self.counted(body, index) or self.either(body, index)):
                 index += 1
 
     def values(self, statement):
+        if isinstance(statement, DoWhile):
+            self.down_to_none(statement)
+
         def change(value):
             new = self.value(value)
             self.count += new != value
@@ -197,6 +283,17 @@ class Plain:
             del body[index]
             self.count += 1
             return True
+        return False
+
+    def blank(self, body, index):
+        """A 0 put in a byte that nothing has a name for: nothing reads it, and the C has no place for it"""
+        one = body[index]
+        if isinstance(one, Set) and one.op == "=" and isinstance(one.value, Num) and one.value.value == 0:
+            place = one.place.base if isinstance(one.place, Index) else one.place
+            if isinstance(place, Member) and re.fullmatch(r"unused_[0-9A-F]+", place.field):
+                del body[index]
+                self.count += 1
+                return True
         return False
 
     def either(self, body, index):
@@ -249,6 +346,22 @@ class Plain:
         """Whether a 'continue' of the loop it is in is there"""
         return isinstance(statement, tree.Continue) or not isinstance(statement, (While, DoWhile, Forever, For)) and any(
             self.goes_on(one) for body in blocks(statement) for one in body)
+
+    def down_to_none(self, loop):
+        """do { ... n--; } while (n != 0xFFFF): n is one less than the times"""
+        test = loop.test
+        if not (isinstance(test, Binary) and test.op == "!=" and isinstance(test.left, Name) and isinstance(test.right, Num)):
+            return
+        # (the last thing done with it, though something else can come after)
+        at = next((index for index in range(len(loop.body) - 1, -1, -1) if said(loop.body[index], test.left.name)), None)
+        if at is None or not (isinstance(loop.body[at], Do) and loop.body[at].value == Step("--", test.left)):
+            return
+        bits = self.bits(test.left)
+        if bits is None or self.signed(test.left) or test.right.value != (1 << bits) - 1 or any(self.goes_on(one) for one in loop.body):
+            return
+        del loop.body[at]
+        loop.test = Binary("!=", Step("--", test.left), Num(0, "0"))
+        self.count += 1
 
     def around(self, body):
         def find(outer):
@@ -436,6 +549,9 @@ class Plain:
 
     def value(self, value):
         if isinstance(value, Binary):
+            plainer = self.between(value) or self.halved(value)
+            if plainer is not None:
+                return plainer
             if value.op == "||":
                 return self.either_bit(value)
             if value.op in ("==", "!=") and value.right == Num(0, "0") and isinstance(value.left, Binary) and value.left.op == "&":

@@ -4,7 +4,7 @@ Description: counts what is left of the CPU and of the decompiler in the C (src/
              with the counts last saved
 Version:     0.1.0
 Created:     17-10-2026
-Modified:    27-10-2026
+Modified:    26-12-2026
 Author:      Sebastian Toyos
 
 Every kind of leftover the C can still have, counted in one pass over the generated C, so a round of work
@@ -171,11 +171,29 @@ def only_passed(name, body):
     return True
 
 
+def joined(lines):
+    """The lines of a file with a function's first line that goes on over several made one"""
+    out, index = [], 0
+    while index < len(lines):
+        line, end = lines[index], index + 1
+        if re.match(r"\w[^;{}=]*,$", line) and "(" in line:
+            while end < len(lines) and lines[end].startswith("\t") and not lines[end - 1].endswith(")"):
+                end += 1
+            if lines[end:end + 1] == ["{"]:
+                line = " ".join(one.strip() for one in lines[index:end])
+            else:
+                end = index + 1
+        out.append(line)
+        index = end
+    return out
+
+
 def count(paths):
     counts = {kind: 0 for kind in list(KINDS) + list(INFORMATION)}
     for path in paths:
         lines = path.read_text(encoding="ascii", errors="replace").splitlines()
         counts["lines"] += len(lines)
+        lines = joined(lines)
         in_function = False
         switch_counted = True
         z80 = "sound" in path.parts    # (the sound program's C: its registers have names of their own)
@@ -290,7 +308,7 @@ def clean_measure(paths, extra, registers=None, faithful=False):
     routine_patterns = [pattern for pattern in patterns if pattern is not by_address]
     clean_functions = functions = clean_lines = lines = 0
     for path in paths:
-        text = path.read_text(encoding="ascii", errors="replace").splitlines()
+        text = joined(path.read_text(encoding="ascii", errors="replace").splitlines())
         z80 = "sound" in path.parts
         inside, dirty, checked = False, False, patterns
         for index, line in enumerate(text):

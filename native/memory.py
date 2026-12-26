@@ -3,20 +3,21 @@ Name:        memory.py
 Description: what is in each memory of the program, cell by cell: the C's variables, records and tables in place of addresses
 Version:     0.1.0
 Created:     25-12-2026
-Modified:    25-12-2026
+Modified:    26-12-2026
 Author:      Sebastian Toyos
 
 A file of the game's says it (NATIVE_MEMORY in its profile), a line a cell, by its place in the original:
     memory NAME ADDRESS SIZE        a memory: its cells follow, each by its place in it
     data                            the program's data: its cells follow, each by its address; in a table [COUNT+MORE], the
                                     program reads that many more, which are the bytes of what follows it
+                                    (a cell named - is what nothing reads: the table before it ends there)
     struct NAME SIZE [as OTHER...] [of WHOLE] [begins FIRST] [partly] [upto] [cut]  a record: its cells follow
       PLACE NAME TYPE[COUNT]
         'as': the names the first stage's structs have for it; 'of': it is no more than the first bytes of a WHOLE, whose
         cells and C type it has; 'begins': in C its first fields are the ones FIRST has, whose cells it gets, so that a
         pointer to a FIRST may be to one of these; 'partly': the bytes it does not name are another's; 'upto': its last cell is
         an array of no more than that many, and in the data one ends where the next cell begins; 'cut': the last of an array of
-        them in the data has only its first cells, as far as the next cell
+        them in the data has only its first cells, as far as the next cell (of an 'upto' record's too)
 A type is u8 s8 u16 s16 u32 s32, a record's name, or what a pointer is to, after how the original keeps it:
     &TYPE    the low 16 bits of an address of the work RAM
     @TYPE    the low 16 bits of an address of the shared RAM
@@ -27,11 +28,15 @@ A type is u8 s8 u16 s16 u32 s32, a record's name, or what a pointer is to, after
     -TYPE    how far it is from the start of the cell's table, 16 bits; -PLACE:TYPE, from that address of the data
     >TYPE    what follows it in the original, which keeps nothing: 0 bytes
     ?TYPE    the low 16 bits of an address of the work RAM or of the shared one, whichever has a place with them
-with "code:NAME" for a function, whose type a line has: routine NAME PARAMETERS (as C has them). And three lines about the program's functions, for what nothing in the file or the C says:
+and an integer that the original keeps as so many times what it counts, or with that much more, is TYPE*TIMES or TYPE*TIMES+MORE
+(MORE in hexadecimal): the C has the count (what uses it is to be by hand: the first stages' C has the original's). A byte that is
+only a yes or a no is bool*255, or bool*128 if the original's yes is its top bit.
+With "code:NAME" for a function, whose type a line has: routine NAME PARAMETERS (as C has them). And three lines about the program's functions, for what nothing in the file or the C says:
     over PLACE NAME TYPE[COUNT] in FUNCTION...      in a memory: what is there while those run, instead (a memory of its own)
     over PLACE NAME TYPE[COUNT] before FUNCTION...  the same, of what is written there before the rest is, in a frame of both
     over PLACE NAME TYPE[COUNT] [as NAME...]        in a record: what some of them have there, instead (a field of its own),
                                                     where the first stage has a field, or a struct, of one of the names; 'before' as above
+    also PLACE NAME TYPE                            in a memory: the original keeps there, too, what the C's one variable NAME has
     tests PLACE NAME TYPE[COUNT]                    in a memory: what the tests alone write there, for a pointer of the program
     copied PLACE SIZE COUNT [ADDRESS]               in a memory: records that are all cleared, or that start as a copy of one of the
                                                     data, before the program writes over them in the same frame (for the tests to
@@ -45,6 +50,7 @@ import re
 from dataclasses import dataclass, field
 
 INTEGERS = {f"{sign}{bits}": ("int", bits, sign == "s") for sign in "us" for bits in (8, 16, 32)}
+INTEGERS["bool"] = ("int", 8, False, "bool")
 STORED = {"&": 2, "@": 2, "^": 2, "*": 4, "!": 4, "~": 2, "?": 2, "-": 2, ">": 0}
 
 
@@ -55,6 +61,9 @@ def is_code(kind):
     return kind[0] == "code"
 
 
+ASIDE, ASIDE_WHERE = 0x10000, 0x20000        # runtime/include/game/shape.h has the same
+
+
 @dataclass
 class Cell:
     name: str
@@ -63,7 +72,13 @@ class Cell:
     count: int = 0                  # 0: no array
     note: str = ""
     before: bool = False            # an 'over' that, in a frame of both, was written before the rest
+    aside: int = 0                  # an 'over' that never goes to the original's memory (ASIDE), or only where the others have
+                                    # this and no more (ASIDE_WHERE + it)
     past: int = 0                   # of a table, how many more the program reads, of the next one's bytes
+    times: int = 1                  # what the original has is so many times the C's, and so much more
+    more: int = 0
+    again: bool = False             # another place where the original has what another cell is
+    blank: bool = False             # bytes nothing has a name for: the C has no place for them
 
 
 @dataclass
@@ -98,6 +113,12 @@ class Lost(Exception):
     """An address the memory's map does not explain"""
 
 
+def read_times(text):
+    """A type without how many times the C's the original's is, and that: (TYPE, {what the cell gets})"""
+    match = re.fullmatch(r"([us]\d+|bool)\*(\d+)(?:\+([0-9A-F]+))?(\[.*\])?", text)
+    return (match[1] + (match[4] or ""), {"times": int(match[2]), "more": int(match[3] or "0", 16)}) if match else (text, {})
+
+
 def read_type(text):
     count = 0
     match = re.fullmatch(r"(.*)\[(\w+)\]", text)
@@ -121,6 +142,7 @@ def whole_type(text):
 class Memory:
     def __init__(self, texts, over):
         """'texts' are the files' own, 'over' gives how a value is divided exactly (places.over)"""
+        self.head = []                  # (the lines a map has for the header the programs share)
         self.records, self.memories, self.data = {}, {}, Record("data", 0, base=0, constant=True)
         self.over, self.function, self.told, self.routines, self.seen = over, None, {}, {}, {}
         self.ends = None                # (where each cell of the data ends: the next one's place)
@@ -146,6 +168,10 @@ class Memory:
     def read(self, text):
         now = None
         for number, line in enumerate(text.splitlines(), 1):
+            if line == "header" or now is self.head and line.startswith("\t"):
+                now = self.head
+                self.head += [line[1:]] if line.startswith("\t") else []
+                continue
             line, _, note = line.partition("#")
             words = line.split()
             if not words:
@@ -168,8 +194,16 @@ class Memory:
                                                       upto="upto" in said, cut="cut" in said)
                 self.seen.update({name: words[1] for name in said["as"]})
             elif words[0] == "over":
-                kind, count = read_type(words[3])
-                now.over.append((Cell(words[2], int(words[1], 16), kind, count, note.strip(), before=words[4:5] == ["before"]), {words[2], *words[5:]}))
+                said, times = read_times(words[3])
+                kind, count = read_type(said)
+                aside = 0
+                if words[4:5] == ["aside"]:
+                    aside = ASIDE_WHERE + int(words[5], 16) if words[5:] else ASIDE
+                now.over.append((Cell(words[2], int(words[1], 16), kind, count, note.strip(), before=words[4:5] == ["before"], aside=aside,
+                                      **times), {words[2], *words[5:]}))
+            elif words[0] == "also":
+                said, times = read_times(words[3])
+                now.cells.append(Cell(words[2], int(words[1], 16), read_type(said)[0], again=True, **times))
             elif words[0] == "tests":
                 kind, count = read_type(words[3])
                 now.tests.append(Cell(words[2], int(words[1], 16), kind, count, note.strip()))
@@ -185,8 +219,10 @@ class Memory:
                 now.copied.append((*(int(word, 16) for word in words[1:4]), int(words[4], 16) if len(words) > 4 else 0))
             elif now is not None and len(words) == 3:
                 past = re.search(r"(?<=\w)\+(\d+)(?=\]$)", words[2]) if now is self.data else None
-                kind, count = read_type(words[2].replace(past[0], "") if past else words[2])
-                now.cells.append(Cell(words[1], int(words[0], 16), kind, count, note.strip(), past=int(past[1]) if past else 0))
+                said, times = read_times(words[2].replace(past[0], "") if past else words[2])
+                kind, count = read_type(said)
+                now.cells.append(Cell(words[1], int(words[0], 16), kind, count, note.strip(), past=int(past[1]) if past else 0,
+                                      blank=words[1] == "-", **times))
             else:
                 raise SystemExit(f"the memory's map, line {number}: {line}")
 
@@ -213,7 +249,7 @@ class Memory:
         if record and record.cut and cell.count:
             return (cell.count - 1) * record.size + self.size(record.cells[0].type)
         record = None if cell.count else record
-        return record.cells[-1].place + self.size(record.cells[-1].type) if record and record.upto else self.size(cell.type) * max(cell.count, 1)
+        return record.cells[-1].place if record and record.upto else self.size(cell.type) * max(cell.count, 1)
 
     def length(self, cell):
         """How many the last array of an 'upto' record of the data has: what fits before the next cell; None for another"""
@@ -222,6 +258,14 @@ class Memory:
             return None
         last = record.cells[-1]
         return min(last.count, (self.end(cell) - cell.place - last.place) // self.size(last.type))
+
+    def rest(self, cell):
+        """The bytes of one more, after those, when the last array is of 'cut' records: only its first cells"""
+        length = self.length(cell)
+        last = self.records[cell.type[1]].cells[-1] if length is not None else None
+        if not last or last.type[0] != "struct" or not self.records[last.type[1]].cut or length >= last.count:
+            return 0
+        return self.end(cell) - cell.place - last.place - length * self.size(last.type)
 
     def end(self, cell):
         if self.ends is None:
@@ -257,7 +301,7 @@ class Memory:
     @staticmethod
     def unused(start, end):
         """The bytes nothing has a name for"""
-        return [Cell(f"unused_{start:X}", start, INTEGERS["u8"], end - start)]
+        return [Cell(f"unused_{start:X}", start, INTEGERS["u8"], end - start, blank=True)]
 
     def size(self, kind):
         if kind[0] == "int":
@@ -316,6 +360,8 @@ class Memory:
         """The path to what is 'place' bytes into a record, plus the values 'terms'; 'stop' says of a (type, inner, rest)
         whether it is what is looked for: the first one from the outside is given"""
         cell = self.cell_at(record, place, bool(terms))
+        if cell.times != 1 or cell.more:
+            raise Lost(f"{cell.name}, which the C counts in another way: what uses it is to be by hand")
         steps, inner = [cell.name], place - cell.place
         if cell.count:
             return self.index(steps, cell.type, inner, terms, stop)

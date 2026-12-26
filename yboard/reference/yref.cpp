@@ -4,7 +4,7 @@
  *                 cores, a hash of the state, the picture and the sound a frame, and what the programs did
  *    Version:     0.1.0
  *    Created:     22-12-2026
- *    Modified:    24-12-2026
+ *    Modified:    26-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -38,7 +38,8 @@
  *    compare with MAME: a frame's work then ends where MAME's does.
  *    --timing frames runs the programs as the decompiled game does (game/timing.h, the game's): instructions take no
  *    time, and the board moves on only where the three programs wait; the hashes leave their stacks out. --stacks
- *    says how far down each stack went.
+ *    says how far down each stack went. --unread FILE leaves out of the hashes the bytes it lists, which the programs write and
+ *    never read ("CPU FIRST COUNT EVERY TIMES" a line, hexadecimal).
  */
 #include "emu.h"
 #include "m68000.h"
@@ -63,6 +64,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -656,10 +658,45 @@ uint64_t hash_words(const uint16_t *words, size_t count, uint64_t hash = kHashSt
 	return hash;
 }
 
-// a program's work RAM: with frame timing, without its stack, which is at its end
+std::vector<uint32_t> g_unread[CPUS];       // the bytes of each work RAM that no instruction reads (--unread)
+
+// a program's work RAM: with frame timing, without its stack, which is at its end; and without those bytes
 uint64_t hash_ram(int cpu, const uint16_t *words, size_t count)
 {
-	return hash_words(words, g_frame_timing ? count - (0x1000000u - game_stack_start(cpu)) / 2 : count);
+	count = g_frame_timing ? count - (0x1000000u - game_stack_start(cpu)) / 2 : count;
+	if (g_unread[cpu].empty())
+		return hash_words(words, count);
+	std::vector<uint16_t> kept(words, words + count);
+	for (const uint32_t place : g_unread[cpu])
+		if (place / 2 < count)
+			kept[place / 2] &= place & 1 ? 0xFF00 : 0x00FF;
+	return hash_words(kept.data(), count);
+}
+
+// the bytes of the work RAM that --unread leaves out: "CPU FIRST COUNT EVERY TIMES" a line, hexadecimal
+bool read_unread(const std::string &path)
+{
+	std::ifstream file(path);
+	std::string line;
+	if (!file)
+		return false;
+	while (std::getline(file, line))
+	{
+		std::istringstream words(line);
+		std::string name;
+		uint32_t first, count, every, times;
+		if (line.empty() || line[0] == '#')
+			continue;
+		if (!(words >> name >> std::hex >> first >> count >> every >> times))
+			return false;
+		const auto cpu = std::find(std::begin(kCpuNames), std::end(kCpuNames), name);
+		if (cpu == std::end(kCpuNames))
+			return false;
+		for (uint32_t time = 0; time < times; time++)
+			for (uint32_t index = 0; index < count; index++)
+				g_unread[cpu - std::begin(kCpuNames)].push_back(first + time * every + index);
+	}
+	return true;
 }
 
 std::string state_hashes()
@@ -872,9 +909,9 @@ static int run(int argc, char **argv)
 	const char *usage = "Usage: yref [--frames N] [--script FILE] [--rom SOURCE] [--quantum CYCLES] [--hashes FILE]"
 		" [--video-hashes FILE] [--sound-hashes FILE] [--dump FRAME ... --dump-dir DIR] [--video-dump FRAME ... --video-dir DIR]"
 		" [--sound-wav FILE] [--sound-commands FILE] [--trace DIR] [--rom-reads DIR] [--shared FILE] [--watch CPU FIRST-LAST]\n"
-		" [--sound-writes FILE] [--instructions CPU FIRST-LAST] [--mame-cycles] [--timing frames|cycles] [--stacks]\n"
+		" [--sound-writes FILE] [--instructions CPU FIRST-LAST] [--mame-cycles] [--timing frames|cycles] [--stacks] [--unread FILE]\n"
 		" [--sound-timing FILE]\n";
-	std::string rom = "rom", script_path, hashes_path, video_hashes_path, sound_hashes_path, dump_folder = ".", video_folder = ".";
+	std::string rom = "rom", script_path, hashes_path, video_hashes_path, sound_hashes_path, dump_folder = ".", video_folder = ".", unread_path;
 	std::string wav_path, commands_path, chip_writes_path, trace_folder, rom_reads_folder, shared_path, sound_timing_path;
 	std::set<uint64_t> dump_frames, video_dump_frames;
 	uint64_t frames = 600;
@@ -884,7 +921,7 @@ static int run(int argc, char **argv)
 		{ "--sound-hashes", &sound_hashes_path }, { "--dump-dir", &dump_folder }, { "--video-dir", &video_folder },
 		{ "--sound-wav", &wav_path }, { "--sound-commands", &commands_path }, { "--sound-writes", &chip_writes_path }, { "--trace", &trace_folder },
 		{ "--rom-reads", &rom_reads_folder }, { "--shared", &shared_path },
-		{ "--sound-timing", &sound_timing_path } };
+		{ "--sound-timing", &sound_timing_path }, { "--unread", &unread_path } };
 
 	for (int index = 1; index < argc; index++)
 	{
@@ -989,6 +1026,11 @@ static int run(int argc, char **argv)
 
 	yv_start({ g_board.rotate, g_board.bsprites, g_board.ysprites, g_board.palette });
 	ys_start(kClock);
+	if (!unread_path.empty() && !read_unread(unread_path))
+	{
+		std::cerr << unread_path << " is not a list of bytes that nothing reads\n";
+		return 1;
+	}
 	if (!sound_timing_path.empty() && !ys_use_timing(sound_timing_path.c_str()))
 	{
 		std::fprintf(stderr, "%s has no timing of the sound program\n", sound_timing_path.c_str());

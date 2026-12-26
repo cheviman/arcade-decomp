@@ -3,7 +3,7 @@ Name:        sound_memory.py
 Description: the sound program's C without the original's addresses: its variables, its records and its tables as C's own
 Version:     0.1.0
 Created:     25-12-2026
-Modified:    25-12-2026
+Modified:    26-12-2026
 Author:      Sebastian Toyos
 
 The last thing sound.py does to its texts, if the game's profile has SOUND_NATIVE_MEMORY: a file that says what the program
@@ -58,7 +58,7 @@ class Memory:
                 under = self.structs[rest][1]
             elif what == "field":
                 record, field, new = rest.split(" ", 2)
-                self.fields[record, field] = new, note
+                self.fields[record, field] = new.replace("\\n", "\n\t"), note      # (a union, in lines of its own)
             elif what == "header":
                 under = self.lines
             elif what == "local":
@@ -95,7 +95,7 @@ class Memory:
                 body = re.sub(rf"\b{old}\b", new, body)
             made = SimpleNamespace(name=name, comment=(match[1] or "").rstrip("\n"))
             text = self.hand.text(made, f"{match[1] or ''}{head}\n{body}".rstrip("\n")) + "\n"
-            whole = FUNCTION.search(text)
+            whole = next(one for one in FUNCTION.finditer(text) if one[3] == name)      # (there may be others by hand before it)
             self.prototypes[name] = whole[2] + ";"
             return text
         texts = [re.sub(r"\n{3,}", "\n\n", FUNCTION.sub(function, text)).rstrip("\n") + "\n" for text in texts]
