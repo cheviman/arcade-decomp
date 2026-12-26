@@ -61,8 +61,8 @@ class Images:
 
     # ---- the records ----
 
-    def reached(self, records):
-        """The records of some memories, each after the ones it has in it"""
+    def reached(self, records, names=()):
+        """The records of some memories, and then those of the names, each after the ones it has in it"""
         found = []
 
         def visit(name):
@@ -90,6 +90,8 @@ class Images:
                         raise SystemExit(f"the memory's map has no struct {name}")
                     visit(name)
                     work.append(self.memory.records[name])
+        for name in names:
+            visit(name)
         return found
 
     def typedefs(self, records):
@@ -100,21 +102,39 @@ class Images:
         structs = sorted({name for one in names for name in re.findall(r"struct \w+", self.memory.routines[one])})
         return [f"{one};" for one in structs] + [f"typedef void (*{name})({self.memory.routines[name]});" for name in names] + ([""] if names else [])
 
+    def together(self, record):
+        """{the first of the numbers a record has in one place and of one size, one or another by what it is: all of them}: what one
+        leaves there the next one finds under its own name, as in the original"""
+        if not record.reused:
+            return {}
+        groups = {}
+        for cell in self.named(record) + [one for one, _ in record.over]:
+            if cell.type[0] == "int" and not cell.count and not cell.again and not cell.aside:
+                groups.setdefault((cell.place, self.memory.size(cell.type), cell.times, cell.more), []).append(cell)
+        return {cells[0].name: cells for cells in groups.values() if len(cells) > 1}
+
     def struct(self, record, head):
-        out = [head, "{"]
+        out, together = [head, "{"], self.together(record)
+        later = {cell.name for cells in together.values() for cell in cells[1:]}
+
+        def line_of(cell, tabs="\t"):
+            line = f"{tabs}{declared(cell)};"
+            return f"{line:<{47 - 3 * len(tabs)}}/* {cell.note} */" if cell.note else line
 
         def say(cell):
-            line = f"\t{declared(cell)};"
-            if cell.note:
-                line = f"{line:<44}/* {cell.note} */"
-            out.append(line)
+            if cell.name in together:
+                out.extend(["\tunion", "\t{", *(line_of(one, "\t\t") for one in together[cell.name]), "\t};"])
+            elif cell.name not in later:
+                out.append(line_of(cell))
         first = [cell.name for cell in self.named(self.memory.records[record.first])] if record.first else []
+        said = 0
         for cell in sorted(self.named(record), key=lambda cell: cell.name not in first):
             if cell.again:
                 continue
-            if first and cell.name not in first and out[-1] != "" and self.said_first(out, first):
+            if first and cell.name not in first and out[-1] != "" and said == len(first):
                 out.append("")
             say(cell)
+            said += 1
         if record.over and record.base is None:
             out += ["", "\t/* what only some have */"]
             for cell, _ in record.over:
@@ -125,11 +145,6 @@ class Images:
     def named(record):
         """A record's cells, but for the bytes nothing has a name for: the C has no place for those"""
         return [cell for cell in record.cells if not cell.blank]
-
-    @staticmethod
-    def said_first(out, first):
-        """Whether the fields said so far are the ones another record begins with"""
-        return len(out) - 2 == len(first)
 
     def shared_header(self):
         """The records and the variables of the memories the programs share"""
@@ -148,7 +163,7 @@ class Images:
         memory = self.memory
         out = self.typedefs([memory.data, *(record for name, record in memory.memories.items() if name not in self.shared)])
         own = [record for name, record in memory.memories.items() if name not in self.shared]
-        for name in self.reached(own + [memory.data, *(memory.memories[name] for name in self.shared)]) + sorted(memory.records):
+        for name in self.reached(own + [memory.data, *(memory.memories[name] for name in self.shared)], sorted(memory.records)):
             if name not in others and name not in WHOLE:
                 others = others | {name}
                 out += self.struct(memory.records[name], f"struct {name}")

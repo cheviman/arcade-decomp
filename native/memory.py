@@ -11,13 +11,14 @@ A file of the game's says it (NATIVE_MEMORY in its profile), a line a cell, by i
     data                            the program's data: its cells follow, each by its address; in a table [COUNT+MORE], the
                                     program reads that many more, which are the bytes of what follows it
                                     (a cell named - is what nothing reads: the table before it ends there)
-    struct NAME SIZE [as OTHER...] [of WHOLE] [begins FIRST] [partly] [upto] [cut]  a record: its cells follow
+    struct NAME SIZE [as OTHER...] [of WHOLE] [begins FIRST] [partly] [upto] [cut] [reused]  a record: its cells follow
       PLACE NAME TYPE[COUNT]
         'as': the names the first stage's structs have for it; 'of': it is no more than the first bytes of a WHOLE, whose
         cells and C type it has; 'begins': in C its first fields are the ones FIRST has, whose cells it gets, so that a
         pointer to a FIRST may be to one of these; 'partly': the bytes it does not name are another's; 'upto': its last cell is
         an array of no more than that many, and in the data one ends where the next cell begins; 'cut': the last of an array of
-        them in the data has only its first cells, as far as the next cell (of an 'upto' record's too)
+        them in the data has only its first cells, as far as the next cell (of an 'upto' record's too); 'reused': one is taken
+        again without being cleared, so in C the numbers that are in one place and of one size are a union
 A type is u8 s8 u16 s16 u32 s32, a record's name, or what a pointer is to, after how the original keeps it:
     &TYPE    the low 16 bits of an address of the work RAM
     @TYPE    the low 16 bits of an address of the shared RAM
@@ -93,6 +94,7 @@ class Record:
     partly: bool = False
     upto: bool = False
     cut: bool = False
+    reused: bool = False
     constant: bool = False
     over: list = field(default_factory=list)        # [(cell, the functions, the fields or the structs that see it)]
     copied: list = field(default_factory=list)      # its records that start as a copy: where, how long, how many, of what
@@ -184,14 +186,14 @@ class Memory:
                 said = {"as": []}
                 part = None
                 for word in words[3:]:
-                    if word in ("as", "of", "begins", "partly", "upto", "cut"):
+                    if word in ("as", "of", "begins", "partly", "upto", "cut", "reused"):
                         part = word
                         said.setdefault(part, [])
                     else:
                         said[part].append(word)
                 now = self.records[words[1]] = Record(words[1], int(words[2], 16), whole=said.get("of", [None])[0],
                                                       first=said.get("begins", [None])[0], partly="partly" in said,
-                                                      upto="upto" in said, cut="cut" in said)
+                                                      upto="upto" in said, cut="cut" in said, reused="reused" in said)
                 self.seen.update({name: words[1] for name in said["as"]})
             elif words[0] == "over":
                 said, times = read_times(words[3])
