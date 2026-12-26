@@ -73,7 +73,7 @@ def guard(writer, key, address, bits):
     if (plan and (plan.inside or key in plan.pairs)) or cell_words.printing:
         return    # (CELL_RECORDS' two cells of a record: text_cells' store finds their places, cell_records.lines)
     found = writer.memory_plain(address, bits, key)
-    refuse(writer, f"a cell's word the C reads or writes as a halfword, {found[0] if found else "at a place with no name"}")
+    refuse(writer, f"a cell's word the C reads or writes as a halfword, {found[0] if found else 'at a place with no name'}")
 
 
 def fill(writer, kind):
