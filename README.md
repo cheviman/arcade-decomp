@@ -146,7 +146,9 @@ The order a game follows, what each step has to show and when it is finished: [R
   its values bit by bit across the functions, and writes the same program with the board left out: pointers to records for
   addresses, C's arithmetic for the board's multiplier and divider or for the Z80's routines, a variable for each value, results
   given back, loops that count. Its settings (`NATIVE_...`, `SOUND_NATIVE_...`) are in the two files' headers, and a file of names
-  for the variables it makes goes with them.
+  for the variables it makes goes with them. With a map of the program's memory (`memory.py`, `places.py`, `sound_memory.py`),
+  that memory becomes named, typed variables and real pointers, and the original's is made from them only for the tests
+  (`images.py`); `hand.py` puts in the functions a game writes by hand.
 - `recompile.py`: the translation scaffold the decompiler grew from (the program an instruction at a time):
   the V60's and V70's, or the one the profile's `TRANSLATOR` names.
 - `check_structure.py`: the C's ifs, loops and switches run against the program's jumps, every function.

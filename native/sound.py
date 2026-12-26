@@ -19,6 +19,9 @@ byte of its data. The game's profile says, all of it optional:
   SOUND_NATIVE_HEADER      ((pattern, what it becomes)...), in the header; what no file says goes away from it afterwards
   SOUND_NATIVE_FILL, _COPY the runtime's functions a block move is said with
   SOUND_NATIVE_HELPERS     ((pattern, what it becomes)...)
+  SOUND_NATIVE_MEMORY      a file with the program's variables and tables: the C has none of the original's addresses then
+                           (sound_memory.py), and data.c in place of tables.c
+  SOUND_NATIVE_HAND        a file with the functions a person wrote (hand.py); it goes with SOUND_NATIVE_MEMORY
   SOUND_NATIVE_NAMES       a file of better names for the variables: FUNCTION OLD NEW, a line each
 """
 import re
@@ -31,6 +34,7 @@ if __name__ == "__main__":
 from native import tree, value as v
 from native.program import change_values, inner_blocks, statements, values
 from native import tidy
+from native.sound_memory import Memory
 from native.stage import Stage, own as stage_own, write
 from native.webs import coalesce, forward, own_names
 
@@ -882,11 +886,25 @@ class SoundStage(Stage):
             text = self.said(path.read_text(encoding="utf-8"))
             for pattern, new in self.profile("HELPERS", ()):
                 text = re.sub(pattern, new, text, flags=re.M)
-            write(path, text)
             self.texts.append(text)
-        write(out / "tables.c", self.tables)
-        write(out / "sound.h", self.write_header())
+        header, memory = self.write_header(), self.memory()
+        if memory:
+            self.texts = memory.texts(self.texts)
+            header = memory.header(header)
+            write(out / "data.c", memory.data(self.tables))
+        else:
+            write(out / "tables.c", self.tables)
+        for source, text in zip(program.sources, self.texts):
+            write(out / source.path.name, text)
+        write(out / "sound.h", header)
         self.note("written", len(program.functions))
+
+    def memory(self):
+        """What sound_memory.py does, if the game asks for it"""
+        files = [self.profile(name, None) for name in ("MEMORY", "HAND")]
+        if not files[0]:
+            return None
+        return Memory(*(Path(name).read_text(encoding="utf-8") if name else "" for name in files))
 
     def said(self, text):
         """The records by the arrays they are in, and the pointers as C moves them"""

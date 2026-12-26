@@ -8,8 +8,8 @@ Author:      Sebastian Toyos
 
 A routine of the original can read a register that no caller sets for it on some way that the program's data never takes,
 or that every caller leaves with the same thing. The profile says which ({(function, parameter): the C of what is there, or
-None for what is never read}), and each one is to be proved with the data. It says as well what no data asks for
-({(function, called)}): nothing is read after a call that no data makes.
+None for what is never read}), and each one is to be proved with the data. It says as well what a call leaves in the
+caller's variables where the original has the called one's leftovers there ({(function, called): {parameter: what}}).
 """
 from . import tree, value as v
 from .program import inner_blocks
@@ -35,21 +35,39 @@ def settle(program, known):
     program.sign()
 
 
-def ends_with(program, last):
-    """Comes back from each function in 'last' after its call to the other one"""
-    for name, called in last:
-        found = end(program.functions[name].body, called)
+def comes_back(program, known):
+    """Says what the functions in 'known' have in their variables after a call: {(function, called): {parameter: a variable
+    of the program, or None for what it had before}}"""
+    for (name, called), after in known.items():
+        function = program.functions[name]
+        found = after_call(function, function.body, called, after, program)
         if found != 1:
             raise SyntaxError(f"{name}: {found} calls to {called}")
     program._reads_first.clear()
 
 
-def end(body, called):
+def after_call(function, body, called, after, program):
     found = 0
-    for index, statement in enumerate(body):
+    for index, statement in reversed(list(enumerate(body))):
         if type(statement) is tree.Do and statement.value[3][:2] == ("call", called):
-            body[index + 1:] = [tree.Return(None)]
-            return found + 1
+            before, then, value = [], [], statement.value
+            for param, place in after.items():
+                bits, signed = function.locals["*" + param]
+                held = v.leaf(bits, signed, ("deref", param))
+                if place:
+                    then.append(tree.Set("=", held, v.leaf(bits, False, ("global", place))))
+                    continue
+                own = f"own_{param}"
+                function.locals[own] = (bits, signed)
+                before.append(tree.Set("=", v.leaf(bits, signed, ("local", own)), held))
+                kids = tuple(v.leaf(32, False, ("ref", own)) if kid[3:4] == (("local", param),) else kid for kid in value[4])
+                if kids == value[4]:
+                    raise SyntaxError(f"{called} is not given {param}")
+                value = value[:4] + (kids,)
+            statement.value = value
+            body[index:index + 1] = [*before, statement, *then]
+            found += 1
+            continue
         for block in inner_blocks(statement):
-            found += end(block, called)
+            found += after_call(function, block, called, after, program)
     return found

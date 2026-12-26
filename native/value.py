@@ -802,6 +802,10 @@ class Writer:
         low, high = self.range(form, bits)
         return Said(tree.Cast(tree.Type(name, 0), said.c), form, name == "uint32_t", low, high)
 
+    def done(self, value):
+        """A call that is a statement"""
+        return self.write(value, "m").c
+
     def write(self, value, want="m"):
         """'want': "z" or "s" for the exact number, "x" for either, "m" for any that has the value's low bits"""
         bits = value[1]

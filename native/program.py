@@ -178,7 +178,8 @@ class Function:
                     groups.setdefault(("" if signed else "u") + f"int{bits}_t", []).append(name)
         return [tree.Declare(kind, [(0, name, tree.Num(0, "0") if name in unset else None) for name in sorted(names)])
                 for kind, names in sorted(groups.items(), key=lambda pair: pair[0].lstrip("u"))] + \
-               [tree.Declare(kind, [(1, name, tree.Num(0, "NULL") if name in unset else None) for name in sorted(names)])
+               [tree.Declare(kind.rstrip(" *"), [(self.program.typed.stars(kind), name, tree.Num(0, "NULL") if name in unset else None)
+                                    for name in sorted(names)])
                 for kind, names in sorted(pointers.items())]
 
     def unset(self):
@@ -198,7 +199,7 @@ class Function:
         if self.program.typed:
             record = self.writer.kind_of(leaf)
             if record:
-                return tree.Set("=", place, self.writer.pointer(value, record))
+                return self.writer.set_pointer(place, value, record)
         bits, signed = leaf[1], leaf[2]
         if value[0] in ("add", "sub", "mul", "and", "or", "xor", "shl", "shr", "sar") and value[2] == leaf:
             kind = value[0]
@@ -222,7 +223,7 @@ class Function:
         if kind is tree.Set:
             return self.set_text(statement)
         if kind is tree.Do:
-            said = self.writer.write(statement.value, "m").c
+            said = self.writer.done(statement.value)
             while type(said) is tree.Call and said.name in ("ADDRESS", "LINK") and type(said.args[0]) is tree.Call:
                 said = said.args[0]
             return tree.Do(said)

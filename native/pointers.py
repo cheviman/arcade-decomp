@@ -314,6 +314,9 @@ class PointerWriter(v.Writer):
                 return tree.Call("AFTER", [self.place_text(others[0]), v.hexadecimal(count // size)])
         return tree.Call(self.pointers.macros[kind], [self.write(value).c])
 
+    def set_pointer(self, place, value, kind):
+        return tree.Set("=", place, self.pointer(value, kind))
+
     def leaf_text(self, key, kids):
         if key[0] == "field":
             symbol = self.symbols.names[key[1]]
@@ -363,3 +366,7 @@ class Typed:
 
     def local(self, function, name):
         return self.types.get((function.name, name))
+
+    @staticmethod
+    def stars(_):
+        return 1
