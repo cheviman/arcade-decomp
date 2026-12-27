@@ -766,6 +766,9 @@ def write_timing(program, path):
     lines = ["# the sound program's timing model (tools/decompile_sound.py): see runtime/src/sound_cpu.c",
              f"loop {builder.loop:04X}", f"irq {INTERRUPT_HANDLER:04X}"]
     chip_time = getattr(game_profile, "SOUND_CHIP_TIME", None)
+    wait = getattr(game_profile, "SOUND_WAIT", None)
+    if wait is not None:    # (game_profile.SOUND_WAIT: the block that waits for the timer; the program takes no time at all)
+        lines.append(f"wait {wait:04X}")
     written = set()    # (a function nothing calls has its own copy of blocks another function has too)
     for entry in sorted(program.entries):
         function = builder.build(entry)

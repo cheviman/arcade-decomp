@@ -40,6 +40,8 @@ void yio_adc_select(uint32_t offset);
 void yio_watchdog_clock(int state);
 bool yio_watchdog_expired(uint64_t now);
 /* The arithmetic chips' registers and the ports' latches, for the state's hash */
-uint64_t yio_state_hash(uint64_t hash, bool arithmetic);    // arithmetic: the multipliers and the dividers too
+uint64_t yio_state_hash(uint64_t hash);
+/* What the game says to the cabinet, for a game without chips: the seat's command and the lamps */
+uint64_t yio_outputs_hash(uint64_t hash);
 
 #endif

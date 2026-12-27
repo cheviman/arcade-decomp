@@ -110,7 +110,7 @@ class Kind:
 
 def c_type(kind):
     if kind[0] == "int":
-        return "bool" if kind[3:] else f"{'' if kind[2] else 'u'}int{kind[1]}_t"
+        return {"bool": "bool", "letter": "char", "colour": "struct colour", "traits": "struct sprite_traits", "step": "uint16_t", "decimal": "uint32_t", "clock": "uint32_t"}[kind[3]] if kind[3:] else f"{'' if kind[2] else 'u'}int{kind[1]}_t"
     if kind[0] == "struct":
         return "struct " + WHOLE.get(kind[1], kind[1])
     if kind[0] == "code":

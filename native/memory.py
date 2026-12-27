@@ -11,14 +11,21 @@ A file of the game's says it (NATIVE_MEMORY in its profile), a line a cell, by i
     data                            the program's data: its cells follow, each by its address; in a table [COUNT+MORE], the
                                     program reads that many more, which are the bytes of what follows it
                                     (a cell named - is what nothing reads: the table before it ends there)
-    struct NAME SIZE [as OTHER...] [of WHOLE] [begins FIRST] [partly] [upto] [cut] [reused]  a record: its cells follow
+    enum NAME                       numbers with names, from 0 on: a line each follows
+      ENUMERATOR WORD               the C's name for it, and the assets'
+    struct NAME made                a record that the original has in another way, of a length that what is in it says: its cells
+                                    follow, with a - for a place. The game's own tools read a table of them (tables.py's 'made'), and
+                                    its tests say where the original has each of its records
+    struct NAME SIZE [as OTHER...] [of WHOLE] [begins FIRST] [partly] [upto] [cut] [reused] [extern]  a record: its cells follow
       PLACE NAME TYPE[COUNT]
         'as': the names the first stage's structs have for it; 'of': it is no more than the first bytes of a WHOLE, whose
         cells and C type it has; 'begins': in C its first fields are the ones FIRST has, whose cells it gets, so that a
         pointer to a FIRST may be to one of these; 'partly': the bytes it does not name are another's; 'upto': its last cell is
         an array of no more than that many, and in the data one ends where the next cell begins; 'cut': the last of an array of
         them in the data has only its first cells, as far as the next cell (of an 'upto' record's too); 'reused': one is taken
-        again without being cleared, so in C the numbers that are in one place and of one size are a union
+        again without being cleared, so in C the numbers that are in one place and of one size are a union; 'extern': the C has it
+        in a header of its own, with other things in it: it has no cells, only its size, for the pointers to one, and a table of
+        them in the data is the runtime's
 A type is u8 s8 u16 s16 u32 s32, a record's name, or what a pointer is to, after how the original keeps it:
     &TYPE    the low 16 bits of an address of the work RAM
     @TYPE    the low 16 bits of an address of the shared RAM
@@ -29,9 +36,19 @@ A type is u8 s8 u16 s16 u32 s32, a record's name, or what a pointer is to, after
     -TYPE    how far it is from the start of the cell's table, 16 bits; -PLACE:TYPE, from that address of the data
     >TYPE    what follows it in the original, which keeps nothing: 0 bytes
     ?TYPE    the low 16 bits of an address of the work RAM or of the shared one, whichever has a place with them
+    %PLACE:TYPE  one of an 'extern' table, by the low 16 bits of what the original has in it for it, in the bank PLACE
+    =TYPE    the same, whole, as the chip that draws it takes it: 8 bits of its width, those 16 and 8 of its bank (which one each
+             of these two is, the game's own tools say: tables.py)
+    +TYPE    one of an 'extern' table of another program, by the low 16 bits of where that one's data has it
 and an integer that the original keeps as so many times what it counts, or with that much more, is TYPE*TIMES or TYPE*TIMES+MORE
 (MORE in hexadecimal): the C has the count (what uses it is to be by hand: the first stages' C has the original's). A byte that is
-only a yes or a no is bool*255, or bool*128 if the original's yes is its top bit.
+only a yes or a no is bool*255, or bool*128 if the original's yes is its top bit. TYPE:ENUM is a number that one of those enums names. A letter is a
+char of the C's, which the original keeps as its place in a font (FONTS, below); letter+PLACE, in the font that begins there. A step is a
+number that a count is waited to get to, or that no count does (never), with all its bits in the original. A colour is the
+struct colour of the game's, its red, green and blue, which the original has in one number of 16 bits (colour_of). Traits are the struct sprite_traits of the game's, which
+the original has in 16 bits too: ten of its colours, and TRAITS over them. A decimal and a clock are uint32_t in the C, and
+the original has their digits apart (number_of_digits). In a record of the data, TYPE&MASK (in
+hexadecimal) is what those bits of the place have, down to the lowest of them: what the original packs in one number is several.
 With "code:NAME" for a function, whose type a line has: routine NAME PARAMETERS (as C has them). And three lines about the program's functions, for what nothing in the file or the C says:
     over PLACE NAME TYPE[COUNT] in FUNCTION...      in a memory: what is there while those run, instead (a memory of its own)
     over PLACE NAME TYPE[COUNT] before FUNCTION...  the same, of what is written there before the rest is, in a frame of both
@@ -52,7 +69,18 @@ from dataclasses import dataclass, field
 
 INTEGERS = {f"{sign}{bits}": ("int", bits, sign == "s") for sign in "us" for bits in (8, 16, 32)}
 INTEGERS["bool"] = ("int", 8, False, "bool")
-STORED = {"&": 2, "@": 2, "^": 2, "*": 4, "!": 4, "~": 2, "?": 2, "-": 2, ">": 0}
+INTEGERS["letter"] = ("int", 8, False, "letter")
+INTEGERS["colour"] = ("int", 16, False, "colour")
+INTEGERS["traits"] = ("int", 16, False, "traits")
+INTEGERS["step"] = ("int", 16, False, "step")         # when all its bits are, never
+INTEGERS["decimal"] = ("int", 32, False, "decimal")
+INTEGERS["clock"] = ("int", 32, False, "clock")
+TRAITS = ("mirrored", "upside_down", "ship_passes", "shots_pass", "gives_energy", "in_use")      # from bit 10 on, over the colours
+DIGITS_AND_CAPITALS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+# where each font begins among the pictures of letters, and which they are, in the original's order: a small ! is two of them and a small
+# @ the whole line of the copyright; a ~ is a place as wide as the font's own with nothing in it
+FONTS = {0: DIGITS_AND_CAPITALS + " abcdefghijklmnopqrstuvwxyz!/_.,@", 0x45: DIGITS_AND_CAPITALS + "~", 0xB8: DIGITS_AND_CAPITALS + "~.>|_"}
+STORED = {"&": 2, "@": 2, "^": 2, "*": 4, "!": 4, "~": 2, "?": 2, "-": 2, ">": 0, "%": 2, "=": 4, "+": 2}
 
 
 WHOLE = {}                          # a record's name -> the one it is the first bytes of, which is its type in C
@@ -60,6 +88,50 @@ WHOLE = {}                          # a record's name -> the one it is the first
 
 def is_code(kind):
     return kind[0] == "code"
+
+
+def is_letter(kind):
+    return kind[3:] == ("letter",)
+
+
+def letter_of(number, first=0):
+    """The C's letter for one of the original's, of the font that begins at 'first'"""
+    return FONTS[first][number - first]
+
+
+def is_colour(kind):
+    return kind[3:] == ("colour",)
+
+
+def is_traits(kind):
+    return kind[3:] == ("traits",)
+
+
+def is_digits(kind):
+    return kind[3:] in (("decimal",), ("clock",))
+
+
+def number_of_digits(kind, number):
+    """What a number that the original has with four bits for each decimal digit is: a decimal, or a clock, that has sixties of
+    sixties. One that has something else than digits is no such number, and is itself"""
+    digits = f"{number:08X}"
+    if not digits.isdecimal():
+        return number
+    if kind[3] == "decimal":
+        return int(digits)
+    return sum(int(digits[at:at + 2]) * 60 ** (3 - at // 2) for at in range(0, 8, 2))
+
+
+def traits_of(number):
+    """A sprite's colours, and those of TRAITS that it has, with commas between them"""
+    return ",".join([str(number & 0x3FF), *(name for bit, name in enumerate(TRAITS, 10) if number >> bit & 1)])
+
+
+def colour_of(number):
+    """The red, green and blue of one of the original's colours, 0 to 31: it has four bits of each, and the lowest of each over them"""
+    if number & 0x8000:
+        raise SystemExit(f"{number:04X} is a colour that lights up, which the assets cannot say")
+    return tuple((number >> 4 * part & 0xF) << 1 | number >> 12 + part & 1 for part in range(3))
 
 
 ASIDE, ASIDE_WHERE = 0x10000, 0x20000        # runtime/include/game/shape.h has the same
@@ -78,6 +150,8 @@ class Cell:
     past: int = 0                   # of a table, how many more the program reads, of the next one's bytes
     times: int = 1                  # what the original has is so many times the C's, and so much more
     more: int = 0
+    mask: int = 0                   # the bits of its place that are its own; 0: all
+    names: str = ""                 # the enum that names its numbers
     again: bool = False             # another place where the original has what another cell is
     blank: bool = False             # bytes nothing has a name for: the C has no place for them
 
@@ -95,6 +169,8 @@ class Record:
     upto: bool = False
     cut: bool = False
     reused: bool = False
+    extern: bool = False
+    made: bool = False
     constant: bool = False
     over: list = field(default_factory=list)        # [(cell, the functions, the fields or the structs that see it)]
     copied: list = field(default_factory=list)      # its records that start as a copy: where, how long, how many, of what
@@ -117,6 +193,12 @@ class Lost(Exception):
 
 def read_times(text):
     """A type without how many times the C's the original's is, and that: (TYPE, {what the cell gets})"""
+    if match := re.fullmatch(r"(.+)&([0-9A-F]+)", text):
+        return match[1], {"mask": int(match[2], 16)}
+    if match := re.fullmatch(r"([us]\d+):(\w+)", text):
+        return match[1], {"names": match[2]}
+    if match := re.fullmatch(r"(letter)\+([0-9A-F]+)(\[.*\])?", text):
+        return match[1] + (match[3] or ""), {"more": int(match[2], 16)}
     match = re.fullmatch(r"([us]\d+|bool)\*(\d+)(?:\+([0-9A-F]+))?(\[.*\])?", text)
     return (match[1] + (match[4] or ""), {"times": int(match[2]), "more": int(match[3] or "0", 16)}) if match else (text, {})
 
@@ -132,7 +214,7 @@ def read_type(text):
 def whole_type(text):
     if text[0] in STORED:
         inner, base = text[1:], ""
-        if text[0] == "-" and (match := re.match(r"([0-9A-F]+):", inner)):
+        if text[0] in "-%" and (match := re.match(r"([0-9A-F]+):", inner)):
             inner, base = inner[match.end():], match[1]
         constant = inner.startswith("const:")
         return "ptr", whole_type(inner.removeprefix("const:")), constant, text[0] + base
@@ -145,6 +227,7 @@ class Memory:
     def __init__(self, texts, over):
         """'texts' are the files' own, 'over' gives how a value is divided exactly (places.over)"""
         self.head = []                  # (the lines a map has for the header the programs share)
+        self.enums = {}                 # {its name: [(the C's name, the assets', what is said of it)]}
         self.records, self.memories, self.data = {}, {}, Record("data", 0, base=0, constant=True)
         self.over, self.function, self.told, self.routines, self.seen = over, None, {}, {}, {}
         self.ends = None                # (where each cell of the data ends: the next one's place)
@@ -182,18 +265,30 @@ class Memory:
                 now = self.memories[words[1]] = Record(words[1], int(words[3], 16), base=int(words[2], 16))
             elif words[0] == "data":
                 now = self.data
+            elif words[0] == "enum":
+                now = self.enums[words[1]] = []
+            elif type(now) is list and now is not self.head and len(words) == 2 and words[0].isupper():
+                now.append((*words, note.strip()))
+            elif words[0] == "struct" and words[2:] == ["made"]:
+                now = self.records[words[1]] = Record(words[1], 1, made=True, constant=True)
+                self.seen[words[1]] = words[1]
+            elif isinstance(now, Record) and now.made and words[0] == "-" and len(words) == 3:
+                said, times = read_times(words[2])
+                kind, count = read_type(said)
+                now.cells.append(Cell(words[1], len(now.cells), kind, count, note.strip(), **times))
             elif words[0] == "struct":
                 said = {"as": []}
                 part = None
                 for word in words[3:]:
-                    if word in ("as", "of", "begins", "partly", "upto", "cut", "reused"):
+                    if word in ("as", "of", "begins", "partly", "upto", "cut", "reused", "extern"):
                         part = word
                         said.setdefault(part, [])
                     else:
                         said[part].append(word)
                 now = self.records[words[1]] = Record(words[1], int(words[2], 16), whole=said.get("of", [None])[0],
                                                       first=said.get("begins", [None])[0], partly="partly" in said,
-                                                      upto="upto" in said, cut="cut" in said, reused="reused" in said)
+                                                      upto="upto" in said, cut="cut" in said, reused="reused" in said,
+                                                      extern="extern" in said)
                 self.seen.update({name: words[1] for name in said["as"]})
             elif words[0] == "over":
                 said, times = read_times(words[3])
@@ -231,7 +326,12 @@ class Memory:
     def fill(self, record):
         """Names what no cell has, and checks that no byte is of two"""
         at, filled = 0, []
+        if record.made:
+            return
         for cell in record.cells:
+            if cell.mask and filled and filled[-1].mask and not self.bits(cell) & self.bits(filled[-1]):
+                filled.append(cell)
+                continue
             if cell.place < at:
                 raise SystemExit(f"{record.name}: {cell.name} begins at {cell.place:X}, inside {filled[-1].name}")
             if cell.place > at and not record.constant and not record.partly:
@@ -245,9 +345,15 @@ class Memory:
                 filled += self.unused(at, record.size)
         record.cells = filled
 
+    def bits(self, cell):
+        """Which ones of its record a cell with a mask has"""
+        return cell.mask << 8 * (0x1000 - cell.place - self.size(cell.type))
+
     def least(self, cell):
         """The bytes a cell of the data has whatever follows it"""
         record = self.records.get(cell.type[1]) if cell.type[0] == "struct" else None
+        if record and record.made:
+            return 1
         if record and record.cut and cell.count:
             return (cell.count - 1) * record.size + self.size(record.cells[0].type)
         record = None if cell.count else record

@@ -16,7 +16,7 @@ TOKEN = re.compile(r"""\s*(?:
   | (?P<name>[A-Za-z_]\w*)
   | (?P<op><<=|>>=|\.\.\.|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^]=|[-+*/%&|^~!<>=?:;,.(){}\[\]])
   )""", re.X)
-TYPE_NAMES = {"uint8_t", "uint16_t", "uint32_t", "int8_t", "int16_t", "int32_t", "uint64_t", "int64_t", "void", "bool", "int",
+TYPE_NAMES = {"uint8_t", "uint16_t", "uint32_t", "int8_t", "int16_t", "int32_t", "uint64_t", "int64_t", "void", "bool", "char", "int",
               "unsigned", "size_t"}
 LEVELS = [("||",), ("&&",), ("|",), ("^",), ("&",), ("==", "!="), ("<", ">", "<=", ">="), ("<<", ">>"), ("+", "-"), ("*", "/", "%")]
 PRECEDENCE = {op: level + 4 for level, ops in enumerate(LEVELS) for op in ops}

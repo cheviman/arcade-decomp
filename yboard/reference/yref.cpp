@@ -39,7 +39,21 @@
  *    --timing frames runs the programs as the decompiled game does (game/timing.h, the game's): instructions take no
  *    time, and the board moves on only where the three programs wait; the hashes leave their stacks out. --stacks
  *    says how far down each stack went. --unread FILE leaves out of the hashes the bytes it lists, which the programs write and
- *    never read ("CPU FIRST COUNT EVERY TIMES" a line, hexadecimal).
+ *    never read ("CPU FIRST COUNT EVERY TIMES" a line, hexadecimal). --copied CPU FIRST-LAST says which bytes of the work RAM
+ *    that the instructions there wrote are read before anything else is written over them: "copied CPU FIRST: ADDRESS by PC
+ *    in frame N".
+ *    --templates FILE says which records are made from templates shorter than they are, and which tables are read past their
+ *    ends: what comes after those in the ROM is 0. What follows a template in the ROM is not copied, but for the bytes that
+ *    are given ("CPU FIRST-LAST PLACE SIZE TIMES FROM-TO ..." a line, hexadecimal: the instructions that copy, the first
+ *    record in the work RAM, its size, how many there are, and its bytes that are given). And which instructions write a byte
+ *    of a word whose other one nothing looks at: "CPU writes VALUE PC ...", the whole word is VALUE; "CPU skips FIRST-LAST
+ *    PC ...", nothing is written at those addresses. --whole-writes FILE says how many times each of them was run.
+ *    --own-pictures PC SECOND leaves each sprite of the layer its own picture, and says how many had another's. The words
+ *    of a sprite's place have its picture's bank in their high bits, and a program that adds places there without cutting
+ *    them, as Galaxy Force 2's, changes the bank when a place goes round: what shows is whatever the other bank has there.
+ *    One whose size comes out below 0 is drawn for thousands of lines past its picture's last: it gets none.
+ *    At the instruction PC of sub X, A0 is the picture's address, its bank on top, and A4 is 14 past an entry that it has
+ *    just written; the other one is SECOND on (both hexadecimal).
  */
 #include "emu.h"
 #include "m68000.h"
@@ -191,6 +205,7 @@ public:
 	}
 	int mask() const { return m_sr >> 8 & 7; }
 	uint32_t stack_pointer() const { return m_da[m_sp] & 0xFFFFFF; }
+	uint32_t address_register(int number) const { return m_da[8 + number]; }
 
 	// --mame-cycles: this instruction's cycles as MAME's driver counts them, with Musashi's core. Of what these
 	// programs run, it gives less to addq.w on an address register and to the shifts of a data register
@@ -288,10 +303,17 @@ void hold_reset(int cpu, bool held)
 
 void cabinet_output(uint8_t) {}
 
+bool g_next_shown = false;                  // with frame timing
+
 void misc_output(uint8_t data)
 {
 	const uint64_t line = present() * kLines * kFrameRate / kClock;
-	yv_display_enable(data & 0x80, int(line % kLines));
+	// (with frame timing the main CPU's handler comes before the others' at a vertical blank, and a picture is whole: it
+	// goes on, or off, from the next one)
+	if (g_frame_timing)
+		g_next_shown = (data & 0x80) != 0;
+	else
+		yv_display_enable(data & 0x80, int(line % kLines));
 	yio_watchdog_clock((data >> 5) & 1);
 	const uint64_t when = present();
 	synchronize([data, when]() {
@@ -312,6 +334,11 @@ std::unordered_set<uint64_t> g_shared_uses;     // --shared: cpu << 40 | write <
 bool g_record_shared = false;
 bool g_record_rom_reads = false;
 int g_watch_cpu = -1;
+// --copied: what the instructions of these stretches write is read by which others before it is written again
+struct copier { int cpu; uint32_t first, last; };
+std::vector<copier> g_copiers;
+std::vector<uint8_t> g_copied[CPUS];                                    // by byte of the work RAM: which stretch wrote it, or 0
+std::map<std::array<uint32_t, 4>, uint64_t> g_copied_reads;             // {CPU, stretch, address, PC of the read}: the frame
 uint32_t g_watch_first = 0, g_watch_last = 0;
 
 void note_shared(int cpu, bool write, uint32_t address)
@@ -353,6 +380,147 @@ uint16_t *own_ram(uint32_t address)
 	}
 }
 
+// --templates: records that the program makes from a template shorter than they are, with what the ROM has after it: of what the
+// instructions first to last write in the 'times' records of 'size' bytes from 'place' on, what is not given is 0
+struct record_template { int cpu; uint32_t first, last, place, size, times; std::vector<bool> given; };
+std::vector<record_template> g_templates;
+
+template <int Cpu>
+u16 of_template(uint32_t address, u16 data)
+{
+	const uint32_t pc = g_cpus[Cpu].cpu.pc();
+
+	for (const record_template &one : g_templates)
+	{
+		const uint32_t at = (address & (Cpu == SUBX ? 0x7FFE : 0xFFFE)) - one.place;       // (sub X has half as much)
+
+		if (one.cpu != Cpu || address < 0x1F0000 || pc < one.first || pc > one.last || at >= one.size * one.times)
+			continue;
+		if (!one.given[at % one.size])
+			data &= 0x00FF;
+		if (!one.given[at % one.size + 1])
+			data &= 0xFF00;
+	}
+	return data;
+}
+
+// The same file's: what the program reads by going past the end of a table, or from before it: the instructions first to last get 0
+// from the bytes 'from' to 'to' of its ROM
+struct past_end { int cpu; uint32_t first, last, from, to; };
+std::vector<past_end> g_past_ends;
+
+bool is_past_end(int cpu, uint32_t address)
+{
+	const uint32_t pc = g_cpus[cpu].cpu.pc();
+
+	for (const past_end &one : g_past_ends)
+		if (one.cpu == cpu && pc >= one.first && pc <= one.last && address >= one.from && address <= one.to)
+			return true;
+	return false;
+}
+
+// The same file's: what the instructions 'at' write of a word is all of it, 'value', or is not written at the addresses from
+// 'first' to 'last'
+struct whole_write { int cpu; std::vector<uint32_t> at; bool skipped; uint32_t first, last; uint16_t value; std::vector<uint64_t> times; };
+std::vector<whole_write> g_whole_writes;
+
+const whole_write *whole_write_of(int cpu, uint32_t address)
+{
+	const uint32_t pc = g_cpus[cpu].cpu.pc();
+
+	for (whole_write &one : g_whole_writes)
+	{
+		const auto at = std::lower_bound(one.at.begin(), one.at.end(), pc);
+
+		if (one.cpu != cpu || address < one.first || address > one.last || at == one.at.end() || *at != pc)
+			continue;
+		one.times[at - one.at.begin()]++;
+		return &one;
+	}
+	return nullptr;
+}
+
+// "CPU FIRST-LAST PLACE SIZE TIMES FROM-TO ..." a line, hexadecimal: the bytes of the record from FROM to TO are given;
+// or "CPU FIRST-LAST reads FROM-TO"
+bool read_templates(const std::string &path)
+{
+	std::ifstream file(path);
+	std::string line, cpu, code, range;
+
+	while (std::getline(file, line))
+	{
+		std::istringstream words(line);
+		record_template one = {};
+
+		if (line.empty() || line[0] == '#')
+			continue;
+		if (line.find(" writes ") != std::string::npos || line.find(" skips ") != std::string::npos)
+		{
+			whole_write written = { 0, {}, line.find(" skips ") != std::string::npos, 0, kAddressMask, 0, {} };
+			unsigned value, at;
+			std::string what;
+			if (!(words >> cpu >> what >> range) || (written.skipped ? std::sscanf(range.c_str(), "%x-%x", &written.first, &written.last) != 2
+				: std::sscanf(range.c_str(), "%x", &value) != 1))
+				return false;
+			written.value = written.skipped ? 0 : uint16_t(value);
+			while (words >> std::hex >> at)
+				written.at.push_back(at);
+			std::sort(written.at.begin(), written.at.end());
+			written.times.resize(written.at.size());
+			written.cpu = int(std::find(std::begin(kCpuNames), std::end(kCpuNames), cpu) - std::begin(kCpuNames));
+			g_whole_writes.push_back(written);
+			continue;
+		}
+		if (past_end end = {}; line.find(" reads ") != std::string::npos)
+		{
+			std::string reads;
+			if (!(words >> cpu >> code >> reads >> range) || std::sscanf(code.c_str(), "%x-%x", &end.first, &end.last) != 2
+				|| std::sscanf(range.c_str(), "%x-%x", &end.from, &end.to) != 2)
+				return false;
+			end.cpu = int(std::find(std::begin(kCpuNames), std::end(kCpuNames), cpu) - std::begin(kCpuNames));
+			g_past_ends.push_back(end);
+			continue;
+		}
+		if (!(words >> cpu >> code >> std::hex >> one.place >> one.size >> one.times) || !one.size
+			|| std::sscanf(code.c_str(), "%x-%x", &one.first, &one.last) != 2)
+			return false;
+		one.cpu = int(std::find(std::begin(kCpuNames), std::end(kCpuNames), cpu) - std::begin(kCpuNames));
+		one.given.resize(one.size + 1);
+		while (words >> range)
+		{
+			unsigned from, to;
+			if (std::sscanf(range.c_str(), "%x-%x", &from, &to) != 2 || from > to || to >= one.size)
+				return false;
+			std::fill(one.given.begin() + from, one.given.begin() + to + 1, true);
+		}
+		g_templates.push_back(one);
+	}
+	return !g_templates.empty();
+}
+
+template <int Cpu>
+void note_copied(uint32_t address, u16 mem_mask, bool write)
+{
+	const uint32_t pc = g_cpus[Cpu].cpu.pc();
+	uint8_t by = 0;
+
+	if (address < 0x1F0000)
+		return;
+	for (size_t index = 0; write && index < g_copiers.size(); index++)
+		if (g_copiers[index].cpu == Cpu && pc >= g_copiers[index].first && pc <= g_copiers[index].last)
+			by = uint8_t(index + 1);
+	for (uint32_t half = 0; half < 2; half++)
+	{
+		uint8_t &copied = g_copied[Cpu][(address & 0xFFFE) + half];
+		if (!(mem_mask & (half ? 0x00FF : 0xFF00)))
+			continue;
+		if (write)
+			copied = by;
+		else if (copied)
+			g_copied_reads.emplace(std::array<uint32_t, 4>{ uint32_t(Cpu), copied, (address & 0xFFFE) + half, pc }, g_frame);
+	}
+}
+
 template <int Cpu>
 u16 bus_read(offs_t address, u16 mem_mask)
 {
@@ -367,8 +535,12 @@ u16 bus_read(offs_t address, u16 mem_mask)
 			if (mem_mask & 0x00FF)
 				g_cpus[Cpu].rom_reads.insert(pc | (address + 1));
 		}
+		if (!g_past_ends.empty() && !g_reading_instructions && is_past_end(Cpu, address))
+			return 0;
 		return address < 0x40000 ? g_board.rom[Cpu][address >> 1] : 0;
 	}
+	if (!g_copiers.empty())
+		note_copied<Cpu>(address, mem_mask, false);
 	if (const uint16_t *ram = own_ram<Cpu>(address))
 		return *ram;
 	if (address >= 0xC0000 && address < 0xD0000)
@@ -404,6 +576,18 @@ void bus_write(offs_t address, u16 data, u16 mem_mask)
 	if (Cpu == g_watch_cpu && address >= (g_watch_first & ~1u) && address <= g_watch_last)
 		std::printf("frame %" PRIu64 " cycle %" PRIu64 " %s %06X: %06X = %04X mask %04X\n", g_frame,
 			g_cpus[Cpu].cpu.present(), kCpuNames[Cpu], g_cpus[Cpu].cpu.pc(), address, data, mem_mask);
+	if (!g_copiers.empty())
+		note_copied<Cpu>(address, mem_mask, true);
+	if (!g_templates.empty())
+		data = of_template<Cpu>(address, data);
+	if (!g_whole_writes.empty())
+		if (const whole_write *const one = whole_write_of(Cpu, address))
+		{
+			if (one->skipped)
+				return;
+			data = one->value;
+			mem_mask = 0xFFFF;
+		}
 	if (uint16_t *ram = own_ram<Cpu>(address))
 	{
 		*ram = u16((*ram & ~mem_mask) | (data & mem_mask));
@@ -512,10 +696,32 @@ void stop_at_waits(int cpu, uint32_t pc)
 	}
 }
 
+// --own-pictures: the bank of the two entries that sub X has just written is their picture's
+uint32_t g_own_pictures_pc = 0xFFFFFFFF, g_own_pictures_second = 0;
+uint64_t g_own_pictures = 0;
+
+void give_own_picture(const board_cpu &cpu)
+{
+	const uint32_t bank = cpu.address_register(0) >> 28 & 0xF;
+	const uint32_t entry = (cpu.address_register(4) - 14) & 0xFFFF;
+	for (uint32_t at : { entry, entry + g_own_pictures_second })
+	{
+		uint16_t &x = g_board.ysprites[(at + 2 & 0xFFFF) >> 1], &y = g_board.ysprites[(at + 4 & 0xFFFF) >> 1];
+		uint16_t &height = g_board.ysprites[(at + 8 & 0xFFFF) >> 1];
+		g_own_pictures += (x & 0x1000) != 0 || y >> 12 != bank || height >= 0x8000;
+		if (height >= 0x8000)
+			height = 0;
+		x &= 0x0FFF;
+		y = uint16_t((y & 0x0FFF) | bank << 12);
+	}
+}
+
 template <int Cpu>
 void on_instruction(offs_t pc)
 {
 	cpu_state &state = g_cpus[Cpu];
+	if (Cpu == SUBX && (pc & kAddressMask) == g_own_pictures_pc)
+		give_own_picture(state.cpu);
 	if (g_frame_timing)
 		stop_at_waits(Cpu, pc & kAddressMask);
 	else
@@ -658,22 +864,28 @@ uint64_t hash_words(const uint16_t *words, size_t count, uint64_t hash = kHashSt
 	return hash;
 }
 
-std::vector<uint32_t> g_unread[CPUS];       // the bytes of each work RAM that no instruction reads (--unread)
+std::vector<uint32_t> g_unread[CPUS + 1];   // the bytes of each work RAM, and of the shared memory, that --unread leaves out
 
-// a program's work RAM: with frame timing, without its stack, which is at its end; and without those bytes
-uint64_t hash_ram(int cpu, const uint16_t *words, size_t count)
+// the words of a memory without the bytes left out
+uint64_t hash_kept(int memory, const uint16_t *words, size_t count)
 {
-	count = g_frame_timing ? count - (0x1000000u - game_stack_start(cpu)) / 2 : count;
-	if (g_unread[cpu].empty())
+	if (g_unread[memory].empty())
 		return hash_words(words, count);
 	std::vector<uint16_t> kept(words, words + count);
-	for (const uint32_t place : g_unread[cpu])
+	for (const uint32_t place : g_unread[memory])
 		if (place / 2 < count)
 			kept[place / 2] &= place & 1 ? 0xFF00 : 0x00FF;
 	return hash_words(kept.data(), count);
 }
 
-// the bytes of the work RAM that --unread leaves out: "CPU FIRST COUNT EVERY TIMES" a line, hexadecimal
+// a program's work RAM: with frame timing, without its stack, which is at its end; and without those bytes
+uint64_t hash_ram(int cpu, const uint16_t *words, size_t count)
+{
+	count = g_frame_timing ? count - (0x1000000u - game_stack_start(cpu)) / 2 : count;
+	return hash_kept(cpu, words, count);
+}
+
+// the bytes of the work RAM that --unread leaves out: "CPU FIRST COUNT EVERY TIMES" a line, hexadecimal; "sound", the Z80's
 bool read_unread(const std::string &path)
 {
 	std::ifstream file(path);
@@ -689,8 +901,14 @@ bool read_unread(const std::string &path)
 			continue;
 		if (!(words >> name >> std::hex >> first >> count >> every >> times))
 			return false;
+		if (name == "sound")
+		{
+			for (uint32_t time = 0; time < times; time++)
+				ys_leave_out(first + time * every, count);
+			continue;
+		}
 		const auto cpu = std::find(std::begin(kCpuNames), std::end(kCpuNames), name);
-		if (cpu == std::end(kCpuNames))
+		if (cpu == std::end(kCpuNames) && name != "shared")
 			return false;
 		for (uint32_t time = 0; time < times; time++)
 			for (uint32_t index = 0; index < count; index++)
@@ -701,16 +919,22 @@ bool read_unread(const std::string &path)
 
 std::string state_hashes()
 {
-	uint64_t video = hash_words(g_board.ysprites, std::size(g_board.ysprites));
-	video = hash_words(g_board.rotate, std::size(g_board.rotate), video);
-	video = hash_words(yv_rotate_copy(), 0x400, video);
-	video = hash_words(g_board.bsprites, std::size(g_board.bsprites), video);
+	// (with frame timing, for the C that has no video chips, only the palette: the picture tells the rest)
+	uint64_t video = kHashStart;
+	if (!g_frame_timing)
+	{
+		video = hash_words(g_board.ysprites, std::size(g_board.ysprites), video);
+		video = hash_words(g_board.rotate, std::size(g_board.rotate), video);
+		video = hash_words(yv_rotate_copy(), 0x400, video);
+		video = hash_words(g_board.bsprites, std::size(g_board.bsprites), video);
+	}
 	video = hash_words(g_board.palette, std::size(g_board.palette), video);
 	char line[160];
 	std::snprintf(line, sizeof(line), "%016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64,
 		hash_ram(MAIN, g_board.main_ram, std::size(g_board.main_ram)), hash_ram(SUBX, g_board.subx_ram, std::size(g_board.subx_ram)),
-		hash_ram(SUBY, g_board.suby_ram, std::size(g_board.suby_ram)), hash_words(g_board.shared, std::size(g_board.shared)),
-		video, yio_state_hash(kHashStart ^ uint64_t(yv_display_enabled()), !g_frame_timing));   // (the C has * and /)
+		hash_ram(SUBY, g_board.suby_ram, std::size(g_board.suby_ram)), hash_kept(CPUS, g_board.shared, std::size(g_board.shared)),
+		video, g_frame_timing ? yio_outputs_hash(kHashStart ^ uint64_t(yv_display_enabled()))
+			: yio_state_hash(kHashStart ^ uint64_t(yv_display_enabled())));
 	return line;
 }
 
@@ -910,8 +1134,8 @@ static int run(int argc, char **argv)
 		" [--video-hashes FILE] [--sound-hashes FILE] [--dump FRAME ... --dump-dir DIR] [--video-dump FRAME ... --video-dir DIR]"
 		" [--sound-wav FILE] [--sound-commands FILE] [--trace DIR] [--rom-reads DIR] [--shared FILE] [--watch CPU FIRST-LAST]\n"
 		" [--sound-writes FILE] [--instructions CPU FIRST-LAST] [--mame-cycles] [--timing frames|cycles] [--stacks] [--unread FILE]\n"
-		" [--sound-timing FILE]\n";
-	std::string rom = "rom", script_path, hashes_path, video_hashes_path, sound_hashes_path, dump_folder = ".", video_folder = ".", unread_path;
+		" [--sound-timing FILE] [--copied CPU FIRST-LAST ...] [--templates FILE] [--whole-writes FILE] [--own-pictures PC SECOND]\n";
+	std::string rom = "rom", script_path, hashes_path, video_hashes_path, sound_hashes_path, dump_folder = ".", video_folder = ".", unread_path, templates_path, whole_writes_path;
 	std::string wav_path, commands_path, chip_writes_path, trace_folder, rom_reads_folder, shared_path, sound_timing_path;
 	std::set<uint64_t> dump_frames, video_dump_frames;
 	uint64_t frames = 600;
@@ -921,7 +1145,7 @@ static int run(int argc, char **argv)
 		{ "--sound-hashes", &sound_hashes_path }, { "--dump-dir", &dump_folder }, { "--video-dir", &video_folder },
 		{ "--sound-wav", &wav_path }, { "--sound-commands", &commands_path }, { "--sound-writes", &chip_writes_path }, { "--trace", &trace_folder },
 		{ "--rom-reads", &rom_reads_folder }, { "--shared", &shared_path },
-		{ "--sound-timing", &sound_timing_path }, { "--unread", &unread_path } };
+		{ "--sound-timing", &sound_timing_path }, { "--unread", &unread_path }, { "--templates", &templates_path }, { "--whole-writes", &whole_writes_path } };
 
 	for (int index = 1; index < argc; index++)
 	{
@@ -952,10 +1176,31 @@ static int run(int argc, char **argv)
 			}
 			index += 2;
 		}
+		else if (argument == "--copied" && index + 2 < argc)
+		{
+			copier one = { -1, 0, 0 };
+			for (int cpu = 0; cpu < CPUS; cpu++)
+				if (std::string(argv[index + 1]) == kCpuNames[cpu])
+					one.cpu = cpu;
+			if (one.cpu < 0 || std::sscanf(argv[index + 2], "%x-%x", &one.first, &one.last) != 2)
+			{
+				std::cerr << usage;
+				return 1;
+			}
+			g_copiers.push_back(one);
+			for (std::vector<uint8_t> &bytes : g_copied)
+				bytes.resize(0x10000);
+			index += 2;
+		}
 		else if (argument == "--mame-cycles")
 			g_mame_cycles = true;
 		else if (argument == "--timing" && has_value)
 			g_frame_timing = std::string(argv[++index]) == "frames";
+		else if (argument == "--own-pictures" && index + 2 < argc)
+		{
+			g_own_pictures_pc = uint32_t(std::strtoul(argv[++index], nullptr, 16));
+			g_own_pictures_second = uint32_t(std::strtoul(argv[++index], nullptr, 16));
+		}
 		else if (argument == "--stacks")
 			say_stacks = true;
 		else if (argument == "--instructions" && index + 2 < argc)
@@ -1029,6 +1274,11 @@ static int run(int argc, char **argv)
 	if (!unread_path.empty() && !read_unread(unread_path))
 	{
 		std::cerr << unread_path << " is not a list of bytes that nothing reads\n";
+		return 1;
+	}
+	if (!templates_path.empty() && !read_templates(templates_path))
+	{
+		std::cerr << templates_path << " is not a list of templates\n";
 		return 1;
 	}
 	if (!sound_timing_path.empty() && !ys_use_timing(sound_timing_path.c_str()))
@@ -1108,6 +1358,8 @@ static int run(int argc, char **argv)
 		}
 		// (every frame is drawn: the screen sprites' generator writes its scratch words in their RAM)
 		yv_finish_picture();
+		if (g_frame_timing)
+			yv_display_enable(g_next_shown, -1);
 		if (video_hashes.is_open())
 		{
 			uint64_t hash = kHashStart;
@@ -1208,6 +1460,23 @@ static int run(int argc, char **argv)
 	if (g_record_shared)
 		write_shared(shared_path);
 	std::printf("%" PRIu64 " frames, %zu sound commands, %" PRIu64 " watchdog resets\n", frames, g_sound_commands.size(), watchdog_resets);
+	if (!whole_writes_path.empty())
+	{
+		std::ofstream out(whole_writes_path);
+
+		out << "# how many times each instruction that --templates has writing a whole word, or skipped, was run: CPU PC TIMES\n";
+		for (const whole_write &one : g_whole_writes)
+			for (size_t at = 0; at < one.at.size(); at++)
+			{
+				char line[64];
+				std::snprintf(line, sizeof(line), "%s %06X %" PRIu64 "\n", kCpuNames[one.cpu], one.at[at], one.times[at]);
+				out << line;
+			}
+	}
+	if (g_own_pictures_pc != 0xFFFFFFFF)
+		std::printf("%" PRIu64 " sprites had another's picture\n", g_own_pictures);
+	for (const auto &[read, frame] : g_copied_reads)
+		std::printf("copied %s %06X: %04X by %06X in frame %" PRIu64 "\n", kCpuNames[read[0]], g_copiers[read[1] - 1].first, read[2], read[3], frame);
 	yboard_script_free(script);
 	return 0;
 }

@@ -578,7 +578,7 @@ def simple(value):
 # ======== from C ========
 
 WIDTHS = {"uint8_t": (8, False), "uint16_t": (16, False), "uint32_t": (32, False), "int8_t": (8, True), "int16_t": (16, True),
-          "int32_t": (32, True), "int": (32, True), "bool": (8, False)}
+          "int32_t": (32, True), "int": (32, True), "bool": (8, False), "char": (8, False)}
 C_BINARY = {"+": "add", "-": "sub", "*": "mul", "&": "and", "|": "or", "^": "xor"}
 PARTS = {"AS8": 8, "AS16": 16, "AS32": 32, "AT8": 8, "AT16": 16, "AT32": 32}
 

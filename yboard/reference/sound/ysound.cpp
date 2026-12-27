@@ -14,7 +14,10 @@
  *
  *    With ys_use_timing the Z80 runs on the decompiled sound program's time instead (ksound.cpp's timing model, the
  *    table tools/decompile_sound.py writes): what a basic block reads and writes happens as it starts, its cycles pass
- *    after it, and what the main CPU does and the YM2151's timers are looked at only there.
+ *    after it, and what the main CPU does and the YM2151's timers are looked at only there. If the table says where the
+ *    program waits ('wait'), nothing it does takes any time: the YM2151 is never busy, and at the wait it is at once when
+ *    the timer runs out. A note that begins on a channel at the moment its last one is let go, which the chip would take
+ *    for the same one, begins a sample later.
  */
 #include "ysound.h"
 
@@ -106,6 +109,7 @@ struct
 	int stopped_at = -1;                    // and the block, which has not started
 	bool command = false;                   // the NMI, until the Z80 takes it
 	int previous = -1;                      // the instruction before this one
+	int wait = -1;                          // the block that waits for the timer, if nothing takes time
 	const block_timing *current = nullptr;
 } g_model;
 
@@ -157,6 +161,7 @@ ys::machine_config g_config;
 std::unique_ptr<sound_cpu> g_z80;
 bool g_held = false;                // the Z80's reset line
 uint8_t g_ram[kRamSize];
+std::vector<uint32_t> g_left_out;            // the bytes of it that the hash takes as 0 (ys_leave_out)
 uint8_t g_latch = 0;
 bool g_latch_pending = false;
 uint8_t g_executed[0x10000 / 8];
@@ -224,10 +229,20 @@ public:
 		{
 			m_chip.generate(&output);
 			g_fm_samples.push(float(output.data[0]) * (1.0f / 32768.0f), float(output.data[1]) * (1.0f / 32768.0f));
+			begin_notes();
 		}
 	}
 	uint8_t read(int offset) { catch_up(now()); return m_chip.read(uint32_t(offset)); }
-	void write(int offset, uint8_t data) { catch_up(now()); m_chip.write(uint32_t(offset), data); }
+	void write(int offset, uint8_t data)
+	{
+		catch_up(now());
+		if (offset == 0)
+			m_register = data;
+		else if (m_register == kKeyOn && g_model.wait >= 0 && put_off(data))
+			return;
+		m_chip.write(uint32_t(offset), data);
+	}
+	bool timer_done() { return (m_chip.read_status() & 1) != 0; }
 	uint64_t next_timer() const { return std::min(m_deadline[0], m_deadline[1]); }
 	void fire(uint64_t cycle)
 	{
@@ -260,7 +275,7 @@ public:
 		}
 	}
 	void ymfm_set_busy_end(uint32_t clocks) override { m_busy_until = now() + clocks; }
-	bool ymfm_is_busy() override { return now() < m_busy_until; }
+	bool ymfm_is_busy() override { return g_model.wait < 0 && now() < m_busy_until; }
 	void ymfm_update_irq(bool asserted) override
 	{
 		if (!g_model.on)    // (the program never lets it in)
@@ -268,6 +283,33 @@ public:
 	}
 
 private:
+	static constexpr uint8_t kKeyOn = 8;
+	// a note that begins in the sample its channel's last one was let go in: kept for the next one
+	bool put_off(uint8_t data)
+	{
+		const size_t channel = data & 7;
+		m_begins[channel] = 0;
+		if ((data & 0x78) == 0)
+			m_let_go[channel] = g_fm_samples.made;
+		else if (m_let_go[channel] == g_fm_samples.made)
+			m_begins[channel] = data;
+		return m_begins[channel] != 0;
+	}
+	void begin_notes()
+	{
+		for (uint8_t &data : m_begins)
+			if (data != 0)
+			{
+				m_chip.write(0, kKeyOn);
+				m_chip.write(1, data);
+				m_chip.write(0, m_register);
+				data = 0;
+			}
+	}
+
+	uint8_t m_register = 0;
+	uint8_t m_begins[8] = {};
+	uint64_t m_let_go[8] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };
 	ymfm::ym2151 m_chip;
 	uint64_t m_deadline[2] = { UINT64_MAX, UINT64_MAX };
 	uint64_t m_busy_until = 0;
@@ -405,13 +447,18 @@ void start_block(uint16_t pc)
 		}
 		g_fm->fire(g_model.clock);
 		if (!g_model.command)
-			break;
+		{
+			if (pc != g_model.wait || g_fm->timer_done())
+				break;
+			g_model.clock = std::min(g_fm->next_timer(), g_model.until);
+			continue;
+		}
 		g_model.command = false;
 		pc = 0x0066;
 		g_z80->command_to(pc);
 		note_executed(pc);
 		g_model.previous = pc;
-		g_model.clock += kCommandCycles;
+		g_model.clock += g_model.wait < 0 ? kCommandCycles : 0;
 	}
 	const auto found = g_model.blocks.find(pc);
 	if (found == g_model.blocks.end())
@@ -566,6 +613,8 @@ bool ys_use_timing(const char *path)
 		words >> kind >> std::hex >> address;
 		if (kind == "repeat")
 			g_model.repeats.insert(uint16_t(address));
+		else if (kind == "wait")
+			g_model.wait = int(address);
 		else if (kind == "block")
 		{
 			block_timing block{};
@@ -636,7 +685,20 @@ const std::vector<ys_chip_write> &ys_chip_writes() { return g_chip_writes; }
 
 uint64_t ys_pcm_hash() { return g_pcm_hash; }
 // (on the decompiled program's time, without the Z80's stack, which its C does not have)
-uint64_t ys_ram_hash() { return hash_bytes(g_ram, g_model.on ? kStackStart : kRamSize); }
+uint64_t ys_ram_hash()
+{
+	static uint8_t ram[kRamSize];
+	std::copy(std::begin(g_ram), std::end(g_ram), ram);
+	for (const uint32_t place : g_left_out)
+		ram[place] = 0;
+	return hash_bytes(ram, g_model.on ? kStackStart : kRamSize);
+}
+
+void ys_leave_out(uint32_t first, uint32_t count)
+{
+	for (uint32_t index = 0; index < count; index++)
+		g_left_out.push_back((first + index) % kRamSize);
+}
 const uint8_t *ys_ram() { return g_ram; }
 
 const int16_t *ys_frame_mix(size_t *count)

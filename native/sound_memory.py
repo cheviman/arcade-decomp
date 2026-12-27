@@ -189,6 +189,8 @@ class Memory:
         records = re.findall(r"^struct (\w+)\n\{\n(.*?)\n\};", text, re.M | re.S)
         out = [text[:first], "/* the program's structures */\n"]
         for name, members in records:
+            if name in self.structs:            # (said whole)
+                continue
             lines = []
             for line in members.split("\n"):
                 field = re.match(r"\t[\w ]+?\*?(\w+)(?:\[\w+\])?;", line)[1]

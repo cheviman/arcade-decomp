@@ -4,10 +4,11 @@ Description: the C of the memory's map: the structures and the variables, the da
              alone, where the original has each thing
 Version:     0.1.0
 Created:     25-12-2026
-Modified:    26-12-2026
+Modified:    27-12-2026
 Author:      Sebastian Toyos
 
-header() is memory.h; data() is data.c, the program's tables, each by the name of the piece of the assets it comes from;
+header() is memory.h; data() is data.c, the program's tables, each by the name of the piece of the assets it comes from, or
+tables_by_name(), when they come by their own names;
 state() is the tests' own: the place of every variable in the original's memory, with which they make that memory again from
 the C's variables and compare it.
 """
@@ -15,11 +16,12 @@ import re
 from dataclasses import replace
 
 from . import tree
-from .memory import WHOLE, is_code
+from .memory import WHOLE, is_code, is_colour, is_digits, is_letter, is_traits
 from .places import type_of
 
 ROUTINES = {"~": "GAME_ROUTINE_DISTANCE"}
-KINDS = {"&": "GAME_LINK", "@": "GAME_SHARED_LINK", "^": "GAME_DATA_LINK", "?": "GAME_EITHER_LINK", "*": "GAME_POINTER", "!": "GAME_BUS_POINTER", "~": "GAME_DISTANCE", "-": "GAME_OFFSET", ">": "GAME_NEXT"}
+KINDS = {"&": "GAME_LINK", "@": "GAME_SHARED_LINK", "^": "GAME_DATA_LINK", "?": "GAME_EITHER_LINK", "*": "GAME_POINTER", "!": "GAME_BUS_POINTER", "~": "GAME_DISTANCE", "-": "GAME_OFFSET", ">": "GAME_NEXT",
+         "+": "GAME_LAYER_PICTURE"}
 
 
 def declared(cell, name=None):
@@ -32,6 +34,11 @@ def count(number):
     return str(number)
 
 
+def compared(cells):
+    """The cells the tests compare: not those that have something of an 'extern' table as the original's chip took it"""
+    return [cell for cell in cells if cell.type[0] != "ptr" or cell.type[3][0] not in "%="]
+
+
 def inner(kind):
     """The record a type has in it (not one it points to), or None"""
     return kind[1] if kind[0] == "struct" else None
@@ -39,6 +46,8 @@ def inner(kind):
 
 def of_times(cell):
     """How a cell's shape says that the original has so many times the C's number, and so much more; "" when it has the same"""
+    if is_letter(cell.type):
+        return f"0x{cell.more:X}" if cell.more else ""
     return f"0x{cell.more:X}{cell.times | (0x8000 if cell.type[2] else 0):04X}" if (cell.times, cell.more) != (1, 0) else ""
 
 
@@ -53,16 +62,25 @@ class Images:
         self.routines = sorted({**pointed, **program.typed.places.pointed}.items())     # [(address, name)] of those functions
         self.shared = {name for name, one in memory.memories.items() if name == "shared"}
         for record in memory.memories.values():
-            # (what only another program's functions see is that one's)
-            record.over = [one for one in record.over if any(name in program.functions for name in one[1])]
+            # (what only another program's functions see is that one's; what the C alone has is everybody's)
+            record.over = [one for one in record.over if one[0].aside or any(name in program.functions for name in one[1])]
         theirs = [cell.name for other in others for cell in other.data.cells + [one for record in other.memories.values() for one, _ in record.over]]
         self.tables = sorted(self.named(memory.data) + [cell for cell, _ in memory.data.over], key=lambda cell: cell.place)
+        self.outside = [cell for cell in self.tables if self.is_outside(cell)]      # (the runtime's own)
+        self.tables = [cell for cell in self.tables if not self.is_outside(cell)]
         self.clash = {cell.name for cell in self.tables if cell.name in theirs}
+
+    def is_outside(self, cell):
+        return cell.type[0] == "struct" and self.memory.records[cell.type[1]].extern
+
+    def is_made(self, kind):
+        return kind[0] == "struct" and self.memory.records[kind[1]].made
 
     # ---- the records ----
 
-    def reached(self, records, names=()):
-        """The records of some memories, and then those of the names, each after the ones it has in it"""
+    def reached(self, records, names=(), overs=True):
+        """The records of some memories, and then those of the names, each after the ones it has in it; without 'overs', not those
+        that only a program's own variables, in the place of others, are of or lead to"""
         found = []
 
         def visit(name):
@@ -81,7 +99,7 @@ class Images:
         work, seen = list(records), set()
         while work:
             record = work.pop(0)
-            for cell in record.cells + [one for one, _ in record.over]:
+            for cell in record.cells + [one for one, _ in record.over if overs or record.base is None]:
                 name = pointed(cell.type)
                 name = WHOLE.get(name, name)
                 if name and name not in seen:
@@ -112,6 +130,16 @@ class Images:
             if cell.type[0] == "int" and not cell.count and not cell.again and not cell.aside:
                 groups.setdefault((cell.place, self.memory.size(cell.type), cell.times, cell.more), []).append(cell)
         return {cells[0].name: cells for cells in groups.values() if len(cells) > 1}
+
+    def enums(self):
+        out = []
+        for name, numbers in self.memory.enums.items():
+            out += [f"enum {name}", "{"]
+            for index, (one, _, note) in enumerate(numbers):
+                line = f"\t{one}{',' if index + 1 < len(numbers) else ''}"
+                out.append(f"{line:<33}/* {note} */" if note else line)
+            out += ["};", ""]
+        return out
 
     def struct(self, record, head):
         out, together = [head, "{"], self.together(record)
@@ -151,8 +179,9 @@ class Images:
         records = [self.memory.memories[name] for name in sorted(self.shared)]
         out = [*self.memory.head, ""] if self.memory.head else []
         out += self.typedefs(records)
-        for name in self.reached(records):
-            out += self.struct(self.memory.records[name], f"struct {name}")
+        for name in self.reached(records, overs=False):
+            if not self.memory.records[name].extern:
+                out += self.struct(self.memory.records[name], f"struct {name}")
         for record in records:
             out += self.struct(record, f"struct {record.name}")
             out += [f"extern struct {record.name} {record.name};", ""]
@@ -161,12 +190,13 @@ class Images:
     def header(self, others):
         """The program's own; 'others' are the records the shared header has"""
         memory = self.memory
-        out = self.typedefs([memory.data, *(record for name, record in memory.memories.items() if name not in self.shared)])
+        out = self.enums() + self.typedefs([memory.data, *(record for name, record in memory.memories.items() if name not in self.shared)])
         own = [record for name, record in memory.memories.items() if name not in self.shared]
         for name in self.reached(own + [memory.data, *(memory.memories[name] for name in self.shared)], sorted(memory.records)):
             if name not in others and name not in WHOLE:
                 others = others | {name}
-                out += self.struct(memory.records[name], f"struct {name}")
+                if not memory.records[name].extern:
+                    out += self.struct(memory.records[name], f"struct {name}")
         for record in own:
             out.append(f"#define {record.name} GAME_NAME(GAME_PROGRAM, {record.name})")
             out += self.struct(record, f"struct {record.name}")
@@ -195,19 +225,21 @@ class Images:
     def cell_line(self, cell, owner, at=None):
         kind, record = cell.type, "NULL"
         if kind[0] == "int":
-            said = "GAME_NUMBER"
+            said = "GAME_LETTER" if is_letter(kind) else "GAME_COLOUR" if is_colour(kind) else "GAME_TRAITS" if is_traits(kind) else f"GAME_{kind[3].upper()}" if is_digits(kind) else "GAME_NUMBER"
             if times := of_times(cell):
                 record = f"NULL, {times}"
         elif kind[0] == "struct":
             said, record = "GAME_RECORD", f"&{self.shape(kind[1])}"
         else:
-            said = ROUTINES.get(kind[3][0], "GAME_ROUTINE") if is_code(kind[1]) else KINDS[kind[3][0]]
+            said = ROUTINES.get(kind[3][0], "GAME_ROUTINE") if is_code(kind[1]) else "GAME_SCRIPT_POINTER" if self.is_made(kind[1]) else KINDS[kind[3][0]]
             if kind[3][1:]:
                 record = f"NULL, 0x{kind[3][1:]}"
         size = self.memory.size(kind)
         base = f"((struct {owner} *)0)->{cell.name}" if owner else cell.name
         one = f"sizeof({base}{'[0]' if cell.count else ''})"
         place = at or f"offsetof(struct {owner}, {cell.name})"
+        if cell.mask:
+            record = f"NULL, 0, NULL, 0, 0, 0x{cell.mask:X}"
         return f"\t{{ 0x{cell.place:X}, {max(cell.count, 1)}, {place}, {one}, {said}, {size}, {record} }},"
 
     def users(self, folder):
@@ -267,6 +299,11 @@ class Images:
         for name in names:
             record, said = self.memory.records[name], WHOLE.get(name, name)
             others = "NULL, 0"
+            if record.extern:
+                out += [f"static const game_cell {name}_cells[] = {{ {{ 0x0, 1, 0, 0, GAME_PLACE, 1, NULL }} }};",
+                        f"static const game_shape {self.shape(name)} = {{ 0x{record.size:X}, sizeof(struct {said}), {name}_cells, 1, NULL, 0 }};", ""]
+                continue
+            cells = compared(self.named(record))
             if record.over:
                 handler = next((cell for cell in record.cells if cell.name == "handler"), None)
                 lines = []
@@ -277,7 +314,7 @@ class Images:
                         runs, starts = users(cell.name, None, aside=True)
                     # (a record that has something else where the routine is, whole, is run by none)
                     if users and handler and not told and not cell.place <= handler.place < cell.place + self.memory.size(cell.type) * max(cell.count, 1):
-                        runs, starts = users(cell.name, named if cell.count > 1 and cell.type[0] == "int" or cell.type[0] == "ptr" and len(cell.type[3]) > 1 else None)
+                        runs, starts = users(cell.name, named if cell.count > 1 and cell.type[0] in ("int", "struct") or cell.type[0] == "ptr" and len(cell.type[3]) > 1 else None)
                     if runs or told:
                         out += [f"static void (*const {name}_{cell.name}_runs[])(void) =", "{",
                                 *(f"\t(void (*)(void)){routine}," for routine in runs), "\tNULL,",
@@ -290,9 +327,9 @@ class Images:
                 out += lines + ["};"]
                 others = f"{name}_others, {len(record.over)}"
             out += [f"static const game_cell {name}_cells[] =", "{"]
-            out += [self.cell_line(cell, said) for cell in self.named(record)]
+            out += [self.cell_line(cell, said) for cell in cells]
             out += ["};", f"static const game_shape {self.shape(name)} = {{ 0x{record.size:X}, sizeof(struct {said}), {name}_cells, "
-                    f"{len(self.named(record))}, {others} }};", ""]
+                    f"{len(cells)}, {others} }};", ""]
         return out
 
     def by_value(self, cells):
@@ -309,11 +346,62 @@ class Images:
                 visit(inner(cell.type))
         return found
 
+    def definitions(self):
+        return [f"{declared(cell)};" for cell in self.tables]
+
+    def tables_by_name(self, variables, either=()):
+        """data.c when the assets have the tables by their names (tables.py): the tables and what each is made of. 'variables' are
+        those that a table points to, and 'either' the records whose fields that share a place with others are given too"""
+        kinds = {"int": "TABLE_NUMBERS", "struct": "TABLE_RECORDS"}
+        cells = [cell for cell in self.tables if not cell.blank and cell.name != "-"]
+        pointed = [(name, next(cell for cell in self.memory.memories[name.partition(".")[0]].cells if cell.name == name.partition(".")[2]))
+                   for name in variables]
+
+        def of(cell):
+            return "TABLE_LETTERS" if is_letter(cell.type) else "TABLE_COLOURS" if is_colour(cell.type) else "TABLE_TRAITS" if is_traits(cell.type) else kinds.get(cell.type[0]) or (
+                "TABLE_ROUTINES" if is_code(cell.type[1]) else "TABLE_LINKS")
+
+        def fields(kind):
+            return f"{kind[1]}_fields" if kind[0] == "struct" else "NULL"
+
+        def line(name, cell, made_of=None):
+            return f"\tTABLE_OF{'_MANY' if cell.count else ''}({of(cell)}, {name}, {made_of or fields(cell.type)}),"
+        out = self.definitions() + [""]
+        for name in sorted({cell.names for record in self.by_value(cells) for cell in self.memory.records[record].cells if cell.names}):
+            out += [f"static const char *const {name}_names[] =", "{", *(f'\t"{word}",' for _, word, _ in self.memory.enums[name]), "\tNULL", "};", ""]
+        for name in self.by_value(cells):
+            said, many = WHOLE.get(name, name), {True: "S", False: ""}
+            out += [f"static const struct table_field {name}_fields[] =", "{"]
+            others = [cell for cell, _ in self.memory.records[name].over] if name in either else []
+            for cell in self.memory.records[name].cells + others:
+                if cell.blank or cell.again:
+                    continue
+                what = "RECORD" if cell.type[0] == "struct" else "LETTER" if is_letter(cell.type) else "COLOUR" if is_colour(cell.type) else "TRAIT" if is_traits(cell.type) else "NUMBER" if cell.type[0] == "int" else "ROUTINE" if is_code(cell.type[1]) else "LINK"
+                own = f", {fields(cell.type)}" if what == "RECORD" else ""
+                if cell.names:
+                    what, own = "NAMED", f", {cell.names}_names"
+                out.append(f"\t{what}{many[bool(cell.count)]}({said}, {cell.name}{own}),")
+            out += ["\tEND_OF_FIELDS", "};", ""]
+        out += ["static const struct table tables[] =", "{", *(line(cell.name, cell) for cell in cells), "};", ""]
+        if pointed:
+            out += ["/* the variables that some of them point to (to one of their elements, whole) */", "static const struct table variables[] =", "{",
+                    *(line(name, cell, "NULL") for name, cell in pointed), "};", ""]
+        used = {cell.type[1] for record in self.by_value(cells) for cell in self.memory.records[record].cells if cell.type[0] == "ptr"}
+        used |= {cell.type[1] for cell in cells if cell.type[0] == "ptr"}
+        routines = [name for _, name in sorted(self.routines)] if any(is_code(kind) for kind in used) else []
+        if routines:
+            out += ["static const struct table_routine routines[] =", "{", *(f"\tTABLE_ROUTINE({name})," for name in routines), "};", ""]
+        out += ["const struct program_tables game_tables =", "{", "\ttables, sizeof(tables) / sizeof(tables[0]),",
+                "\tvariables, sizeof(variables) / sizeof(variables[0])," if pointed else "\tNULL, 0,",
+                "\troutines, sizeof(routines) / sizeof(routines[0])" if routines else "\tNULL, 0", "};", ""]
+        return "\n".join(out)
+
     def data(self, pieces):
-        """'pieces' are the assets' [(place, length, name)]"""
-        cells, out = self.tables, []
-        for cell in cells:
-            out.append(f"{declared(cell)};")
+        """'pieces' are the assets' [(place, length, name)]; None: the tests' own, with where the original has each table"""
+        # (the ones of 'made' records are the game's own tests' to pack)
+        cells, out = [cell for cell in compared(self.tables) if not self.is_made(cell.type)] + self.outside, []
+        if pieces is not None:
+            out += self.definitions()
         lengths = {(cell.type[1], length, self.memory.rest(cell)) for cell in cells if (length := self.memory.length(cell)) is not None}
         out += [""] + self.shapes(self.by_value(cells))
         cuts = {(cell.type[1], left) for cell in cells if (left := self.memory.cut(cell)) is not None}
@@ -327,41 +415,51 @@ class Images:
         for name, length, left in sorted(lengths):
             # (one that ends before all it can have)
             record = self.memory.records[name]
-            last = record.cells[-1]
+            fields = self.named(record)
+            last = fields[-1]
             told, size = name, last.place + length * self.memory.size(last.type)
             name = f"{name}_{length}{'_cut' if left else ''}"
             out += [f"static const game_cell {name}_cells[] =", "{"]
-            out += [self.cell_line(cell, WHOLE.get(told, told)) for cell in record.cells[:-1]]
+            out += [self.cell_line(cell, WHOLE.get(told, told)) for cell in fields[:-1]]
             out += [self.cell_line(last, WHOLE.get(told, told)).replace(f"0x{last.place:X}, {last.count}, ", f"0x{last.place:X}, {length}, ", 1)]
             if left:
                 one = f"{last.name}[{length}]"
                 out += [f"\t{{ 0x{size:X}, 1, offsetof(struct {told}, {one}), sizeof(((struct {told} *)0)->{one}), GAME_RECORD, {left}, "
                         f"&{last.type[1]}_last_{left}_shape }},"]
             out += ["};", f"static const game_shape {name}_shape = {{ 0x{size + left:X}, "
-                    f"sizeof(struct {WHOLE.get(told, told)}), {name}_cells, {len(record.cells) + bool(left)}, NULL, 0 }};", ""]
-        out += ["/* each table: the piece of the assets it begins in, and how far into it */", "const game_piece game_pieces[] =", "{"]
+                    f"sizeof(struct {WHOLE.get(told, told)}), {name}_cells, {len(fields) + bool(left)}, NULL, 0 }};", ""]
+        out += ["/* each table: " + ("the piece of the assets it begins in, and how far into it" if pieces is not None else "where the original has it") + " */",
+                "const game_piece game_pieces[] =", "{"]
         for cell in cells:
-            place, name = max(((start, name) for start, length, name in pieces if start <= cell.place < start + length), default=(None, None))
+            place, name = (0, "") if pieces is None else max(
+                ((start, name) for start, length, name in pieces if start <= cell.place < start + length), default=(None, None))
+            said_piece = "NULL" if pieces is None else f'"{name}"'
             if name is None:
                 raise SystemExit(f"{cell.name}: no piece of the assets has {cell.place:06X}")
             kind = cell.type
             length = self.memory.length(cell)
             rest = self.memory.rest(cell)
             record = f"&{self.shape(kind[1] if length is None else f'{kind[1]}_{length}' + ('_cut' if rest else ''))}" if kind[0] == "struct" else "NULL"
-            said = "GAME_NUMBER" if kind[0] == "int" else "GAME_RECORD" if record != "NULL" else ROUTINES.get(kind[3][0], "GAME_ROUTINE") if is_code(kind[1]) else KINDS[kind[3][0]]
+            said = "GAME_LETTER" if is_letter(kind) else "GAME_COLOUR" if is_colour(kind) else "GAME_TRAITS" if is_traits(kind) else f"GAME_{kind[3].upper()}" if is_digits(kind) else "GAME_NUMBER" if kind[0] == "int" else "GAME_RECORD" if record != "NULL" else ROUTINES.get(kind[3][0], "GAME_ROUTINE") if is_code(kind[1]) else "GAME_SCRIPT_POINTER" if self.is_made(kind[1]) else KINDS[kind[3][0]]
             left = self.memory.cut(cell)
             if left is not None:
                 last = cell.count - 1
-                out.append(f"\t{{ (void *)&{cell.name}[{last}], \"{name}\", 0x{cell.place - place + last * self.memory.size(kind):X}, 1, "
+                out.append(f"\t{{ (void *)&{cell.name}[{last}], {said_piece}, 0x{cell.place - place + last * self.memory.size(kind):X}, 1, "
                            f"sizeof({cell.name}[0]), GAME_RECORD, {left}, &{self.shape(f'{kind[1]}_last_{left}')} }},")
                 if not last:
                     continue
                 cell = replace(cell, count=last)
+            if said == "GAME_SCRIPT_POINTER" and kind[3] in ("~", "-"):
+                # (from itself, or from its table's first)
+                for index in range(max(cell.count, 1)):
+                    out.append(f"\t{{ (void *)&{cell.name}[{index}], {said_piece}, 0x{cell.place - place + 2 * index:X}, 1, sizeof({cell.name}[0]), "
+                               f"{said}, 2, NULL, 0x{cell.place + (2 * index if kind[3] == '~' else 0):X} }},")
+                continue
             # (where what it counts from is not itself)
             base = f", 0x{kind[3][1:]}" if kind[0] == "ptr" and not is_code(kind[1]) and kind[3][1:] else ""
             base = f", {of_times(cell)}" if of_times(cell) else base
             base += f"{'' if base else ', 0'}, {cell.past}" if cell.past else ""
-            out.append(f"\t{{ (void *){'' if cell.count else '&'}{cell.name}, \"{name}\", 0x{cell.place - place:X}, {max(cell.count, 1) + cell.past}, "
+            out.append(f"\t{{ (void *){'' if cell.count else '&'}{cell.name}, {said_piece}, 0x{cell.place - place:X}, {max(cell.count, 1) + cell.past}, "
                        f"sizeof({cell.name}{'[0]' if cell.count else ''}), {said}, "
                        f"{self.memory.size(kind) if length is None else self.records_size(kind, length) + rest}, {record}{base} }},")
         return "\n".join(out + ["};", f"const size_t game_piece_count = {sum(line.startswith(chr(9) + '{ (void *)') for line in out)};", ""])
@@ -380,7 +478,7 @@ class Images:
             out += [f"static const game_cell {record.name}_cells[] =", "{"]
             out += [self.cell_line(cell, record.name) for cell in self.named(record)]
             out += ["};", f"static const game_shape {record.name}_shape = {{ 0x{record.size:X}, sizeof(struct {record.name}), "
-                    f"{record.name}_cells, {len(self.named(record))}, NULL, 0 }};", ""]
+                    f"{record.name}_cells, {len(compared(self.named(record)))}, NULL, 0 }};", ""]
             if record.copied:
                 out += [f"static const game_copied {record.name}_copied[] =", "{"]
                 out += [f"\t{{ 0x{place:X}, 0x{size:X}, 0x{count:X}, 0x{start:X} }}," for place, size, count, start in record.copied] + ["};", ""]
@@ -388,7 +486,7 @@ class Images:
         for record in memories:
             for cell in record.tests:
                 out[:0] = [f"static {declared(cell)};", ""]
-            for cell, _ in record.over + [(one, None) for one in record.tests]:
+            for cell, _ in [one for one in record.over if not one[0].aside] + [(one, None) for one in record.tests]:
                 name = f"{cell.name}_alone"
                 size = self.memory.size(cell.type) * max(cell.count, 1)
                 line = self.cell_line(cell, None, "0").replace(f"0x{cell.place:X}, ", "0x0, ", 1)

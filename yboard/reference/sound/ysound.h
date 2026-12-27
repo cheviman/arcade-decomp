@@ -35,6 +35,8 @@ void ys_end_frame(uint64_t time);
 uint64_t ys_fm_hash();
 uint64_t ys_pcm_hash();
 uint64_t ys_ram_hash();
+// bytes of the RAM that its hash takes as 0
+void ys_leave_out(uint32_t first, uint32_t count);
 const uint8_t *ys_ram();
 /* The frame mixed, left and right interleaved, at ys_mix_rate() */
 const int16_t *ys_frame_mix(size_t *count);

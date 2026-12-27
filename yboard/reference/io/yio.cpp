@@ -137,10 +137,10 @@ void yio_watchdog_clock(int state)
 
 bool yio_watchdog_expired(uint64_t now) { return now >= g_watchdog_deadline; }
 
-uint64_t yio_state_hash(uint64_t hash, bool arithmetic)
+uint64_t yio_state_hash(uint64_t hash)
 {
 	auto add = [&hash](unsigned value) { hash = (hash ^ (value & 0xFF)) * 0x100000001b3ull; hash = (hash ^ (value >> 8)) * 0x100000001b3ull; };
-	for (int cpu = 0; cpu < 3 && arithmetic; cpu++)
+	for (int cpu = 0; cpu < 3; cpu++)
 	{
 		for (uint32_t offset = 0; offset < 4; offset++)
 			add(yio_multiplier_read(cpu, offset));
@@ -150,4 +150,10 @@ uint64_t yio_state_hash(uint64_t hash, bool arithmetic)
 	for (uint32_t port = 0; port < 8; port++)
 		add(g_chips->ports.debug_peek_output(port));
 	return hash;
+}
+
+uint64_t yio_outputs_hash(uint64_t hash)
+{
+	hash = (hash ^ uint8_t(g_chips->ports.debug_peek_output(3))) * 0x100000001b3ull;
+	return (hash ^ uint8_t(g_chips->ports.debug_peek_output(7))) * 0x100000001b3ull;
 }

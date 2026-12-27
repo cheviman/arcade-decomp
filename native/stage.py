@@ -265,7 +265,7 @@ class Stage:
         if hand.problems:
             raise SystemExit("\n\n".join(hand.problems))
         images = Images(self.memory, program, self.source, self.others)
-        shared = set(images.reached([images.memory.memories[name] for name in images.shared]))
+        shared = set(images.reached([images.memory.memories[name] for name in images.shared], overs=False))
         header = self.source / "ram.h"
         head = re.match(r"/\*\*.*?\*/\n#ifndef (\w+)\n#define \w+\n", header.read_text(encoding="utf-8"), re.S)
 
@@ -277,9 +277,11 @@ class Stage:
         write(out / "ram.h", titled("ram.h", "the program's variables, the records they are and its tables", head[1])
               + '\n#include "shared.h"\n\n' + self.numbers(out) + images.header(shared) + "\n#endif\n")
         write(out / "ram.c", titled("ram.c", "the program's variables") + '#include "game.h"\n\n' + images.variables() + "\n")
-        write(out / "data.c", titled("data.c", "the program's tables, and the piece of the assets each is read from")
-              + "/* (the loader writes them, and nothing else) */\n#define GAME_DATA\n"
-              + '#include "game.h"\n#include "game/shape.h"\n\n' + images.data(pieces_of(self.layout)))
+        by_name = self.profile("TABLES_BY_NAME", False)
+        what = "the program's tables, and " + ("what each is made of" if by_name else "the piece of the assets each is read from")
+        write(out / "data.c", titled("data.c", what) + "/* (the loader writes them, and nothing else) */\n#define GAME_DATA\n"
+              + ('#include "game.h"\n#include "game/tables.h"\n\n' + images.tables_by_name(self.profile("TABLE_VARIABLES", {}).get(out.name, ()), self.profile("TABLE_EITHER", ()))
+                 if by_name else '#include "game.h"\n#include "game/shape.h"\n\n' + images.data(pieces_of(self.layout))))
         common = out.parent / "shared"
         common.mkdir(exist_ok=True)
         guard = re.sub(r"_[A-Z]+_RAM_H$", "_SHARED_H", head[1])
@@ -294,7 +296,13 @@ class Stage:
         state.mkdir(parents=True, exist_ok=True)
         write(state / f"{out.name}.c", titled(f"{out.name}.c", "where the original has each of the program's variables, for the tests to compare them")
               + '#include "game.h"\n#include "game/state.h"\n\n' + images.state(out))
-        self.write_table(out / "table.c", titled)
+        if by_name:
+            write(state / f"{out.name}_tables.c", titled(f"{out.name}_tables.c", "where the original has each of the program's tables, for the tests")
+                  + '#include "game.h"\n#include "game/shape.h"\n\n' + images.data(None))
+        if self.profile("STARTS_ITSELF", False):          # (who runs the game calls its functions by their names)
+            (out / "table.c").unlink(missing_ok=True)
+        else:
+            self.write_table(out / "table.c", titled)
         text = (self.source / "game.h").read_text(encoding="utf-8")
         text = re.sub(r"/\* what the code leaves in its registers.*?\*/\n(extern [^\n]*\n)+\n", "", text, flags=re.S)
         text = re.sub(r"/\* where the code the program holds.*?\*/\n(#define [^\n]*\n)*\n+", "", text, flags=re.S)
@@ -330,8 +338,14 @@ class Stage:
 
     def write_table(self, path, titled):
         handlers = self.profile("INTERRUPTS", {})
+        events = self.profile("SCREEN_EVENTS", {})
         text = (self.source / "table.c").read_text(encoding="utf-8")
         entry = re.search(r"/\* the code at the reset vector \*/\nvoid game_entry\(void\)\n\{\n.*?\n\}\n", text, re.S)[0]
+        if events:
+            return write(path, titled("table.c", "where the program starts, and what it does as the screen is drawn") + '#include "game.h"\n\n'
+                         "const struct screen_events game_screen_events =\n{\n"
+                         + ",\n".join(f"\t.{when} = {name}" for when, name in events.items()) + "\n};\n\n"
+                         + entry.replace("the code at the reset vector", "where it starts"))
         write(path, titled("table.c", "where the program starts, and what handles its interrupts") + '#include "game.h"\n\n'
               "/* the interrupts' handlers, by their level */\nvoid (*const game_interrupts[8])(void) =\n{\n"
               + "".join(f"\t[{level}] = {name},\n" for level, name in sorted(handlers.items())) + "};\n\n"
