@@ -864,7 +864,16 @@ uint64_t hash_words(const uint16_t *words, size_t count, uint64_t hash = kHashSt
 	return hash;
 }
 
-std::vector<uint32_t> g_unread[CPUS + 1];   // the bytes of each work RAM, and of the shared memory, that --unread leaves out
+// a byte of a work RAM, or of the shared memory, that --unread leaves out: some of its bits, and only while the long word 'back' bytes
+// before it is one of those (what a record has there depends on who runs it)
+struct unread_byte
+{
+	uint32_t place;
+	uint8_t bits;
+	uint32_t back;
+	std::vector<uint32_t> when;
+};
+std::vector<unread_byte> g_unread[CPUS + 1];
 
 // the words of a memory without the bytes left out
 uint64_t hash_kept(int memory, const uint16_t *words, size_t count)
@@ -872,9 +881,19 @@ uint64_t hash_kept(int memory, const uint16_t *words, size_t count)
 	if (g_unread[memory].empty())
 		return hash_words(words, count);
 	std::vector<uint16_t> kept(words, words + count);
-	for (const uint32_t place : g_unread[memory])
-		if (place / 2 < count)
-			kept[place / 2] &= place & 1 ? 0xFF00 : 0x00FF;
+	for (const unread_byte &one : g_unread[memory])
+	{
+		if (one.place / 2 >= count)
+			continue;
+		if (!one.when.empty())
+		{
+			const uint32_t from = (one.place - one.back) / 2;
+			const uint32_t has = (uint32_t(words[from]) << 16 | words[from + 1]) & 0xFFFFFF;
+			if (std::find(one.when.begin(), one.when.end(), has) == one.when.end())
+				continue;
+		}
+		kept[one.place / 2] &= ~(one.place & 1 ? one.bits : one.bits << 8);
+	}
 	return hash_words(kept.data(), count);
 }
 
@@ -885,7 +904,8 @@ uint64_t hash_ram(int cpu, const uint16_t *words, size_t count)
 	return hash_kept(cpu, words, count);
 }
 
-// the bytes of the work RAM that --unread leaves out: "CPU FIRST COUNT EVERY TIMES" a line, hexadecimal; "sound", the Z80's
+// the bytes of the work RAM that --unread leaves out: "CPU FIRST COUNT EVERY TIMES [bits BITS] [when BACK VALUE...]" a line,
+// hexadecimal; "sound", the Z80's
 bool read_unread(const std::string &path)
 {
 	std::ifstream file(path);
@@ -910,9 +930,20 @@ bool read_unread(const std::string &path)
 		const auto cpu = std::find(std::begin(kCpuNames), std::end(kCpuNames), name);
 		if (cpu == std::end(kCpuNames) && name != "shared")
 			return false;
+		std::string more;
+		uint32_t bits = 0xFF, back = 0, value;
+		std::vector<uint32_t> when;
+		while (words >> more)
+			if (more == "bits" && words >> bits)
+				continue;
+			else if (more == "when" && words >> back)
+				while (words >> value)
+					when.push_back(value);
+			else
+				return false;
 		for (uint32_t time = 0; time < times; time++)
 			for (uint32_t index = 0; index < count; index++)
-				g_unread[cpu - std::begin(kCpuNames)].push_back(first + time * every + index);
+				g_unread[cpu - std::begin(kCpuNames)].push_back({ first + time * every + index, uint8_t(bits), back + index, when });
 	}
 	return true;
 }

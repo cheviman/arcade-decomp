@@ -71,7 +71,9 @@ class Tables:
             return int(value != 0)
         if (cell.times, cell.more) == (1, 0):
             return value
-        value -= cell.more
+        value = value - cell.more & (1 << 8 * size) - 1          # (so much more may be so much less: it goes round)
+        if cell.type[2] and value >> 8 * size - 1:
+            value -= 1 << 8 * size
         if value % cell.times:
             raise SystemExit(f"{cell.name}: {value:X} at {at:06X} is not {cell.times} times a number")
         return value // cell.times
