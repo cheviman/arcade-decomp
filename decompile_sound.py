@@ -3,7 +3,7 @@ Name:        decompile_sound.py
 Description: decompiles the Z80 sound program into readable C, one C function per original function
 Version:     0.1.0
 Created:     13-10-2026
-Modified:    30-10-2026
+Modified:    28-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile_sound.py [--check] [--checks] [--out DIR] [--timing FILE]
@@ -58,6 +58,7 @@ from decompiler import memory  # noqa: E402
 from decompiler import pointers  # noqa: E402
 from decompiler import conditions  # noqa: E402
 from decompiler import cpu  # noqa: E402
+from decompiler import data_comments  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import knownbits  # noqa: E402
@@ -711,6 +712,9 @@ def write_c(program, out_dir, variables_path=None):
         code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
         loaded = [(address, name) for address, name in loaded if re.search(rf"\b{name}\b", code)]
         header = without_unused(header, code, [name for _, name in loaded])
+    if getattr(game_profile, "DATA_COMMENTS", False):
+        header, = data_comments.apply([header], known.descriptions, {}, SYMBOLS.name)
+        print(f"no comment: {len(data_comments.uncommented(header))} data of sound.h")
     (out_dir / "sound.h").write_text(header, encoding="ascii")
     write_sources(out_dir, files, texts, "sound.h", header=file_header)
     if host:

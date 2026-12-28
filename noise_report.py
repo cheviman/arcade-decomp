@@ -4,7 +4,7 @@ Description: counts what is left of the CPU and of the decompiler in the C (src/
              with the counts last saved
 Version:     0.1.0
 Created:     17-10-2026
-Modified:    16-12-2026
+Modified:    28-12-2026
 Author:      Sebastian Toyos
 
 Every kind of leftover the C can still have, counted in one pass over the generated C, so a round of work
@@ -12,7 +12,8 @@ shows what it took away and nothing comes back unseen: gotos, functions and loca
 or a register, values the decompiler works out once named by a number, the registers the C keeps as globals,
 fields, memory and tables of the ROM named after their place, memory reached through computed addresses, results written back
 again before an early return (a function writes them once, at its end, where its ways out can meet), jumps
-out of a table, ROM addresses printed as numbers, functions without a comment, data read through its ROM
+out of a table, ROM addresses printed as numbers, functions without a comment (and, where the game's profile says so,
+DATA_COMMENTS, the headers' data without one), data read through its ROM
 address instead of a table or structure with a name, tables the C names over the ROM (src/ram.h), functions
 the board puts its own in place of. The counts are compared with tools/noise_baseline.txt; a count that went up makes the run fail.
 
@@ -56,6 +57,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import game_profile  # noqa: E402  (the game's: its root)
+from decompiler import data_comments  # noqa: E402
 from decompiler import memory  # noqa: E402  (the game's work RAM, which its profile sets)
 ROOT = game_profile.ROOT
 # function -> why it works on memory by its address (the faithful measure takes its mem_access as the original's)
@@ -75,6 +77,8 @@ UNUSED_MODEL_ROUTINES = getattr(game_profile, "UNUSED_MODEL_ROUTINES", {})
 # where a store puts the value there, changes the field in place or gives it anything else, or where its body has
 # nothing of the model
 UNREACHED_CASE_ROUTINES = getattr(game_profile, "UNREACHED_CASE_ROUTINES", {})
+# the headers' data without a comment (uncommented_data): off, the report is the one before
+DATA_COMMENTS = getattr(game_profile, "DATA_COMMENTS", False)
 # partial_writes' definition: off, the partial writes of a variable ((x & ~0xFFFFu) | ...); on, a register's two
 # halves kept as one value too (HALVES)
 PARTIAL_WRITE_HALVES = getattr(game_profile, "PARTIAL_WRITE_HALVES", False)
@@ -196,6 +200,9 @@ if getattr(game_profile, "SOUND_EVENT_DEVICES", ()):    # (the chips are a sound
     SOUND_KINDS["sound_chips"] = "the sound chips' registers and the ports the sound program writes itself " \
                                  "(sound_device_write8, port_out; the ROM's window, SOUND_PROGRAM_PORTS, is none)"
     SOUND_KINDS["sound_time"] = "calls that keep the Z80's time in the sound program's C (z80_block, z80_cycles)"
+if DATA_COMMENTS:
+    KINDS["uncommented_data"] = ("structures, members, variables and tables of the headers without a comment (a "
+                                 "structure's bytes without a name, without one explanation in the structure's)", None)
 if SOUND_MODEL:
     KINDS.update({kind: (what, None) for kind, what in SOUND_KINDS.items()})
 INFORMATION = {
@@ -845,6 +852,10 @@ def main():
         if header.exists():
             counts["made_up_names"] += sum(name not in code_words for name in re.findall(
                 r"^\s+\w+ (unk_[0-9A-F]{2,4})(?:\[[^]]*\])?;", header.read_text(encoding="ascii"), re.M))
+    if DATA_COMMENTS:
+        counts["uncommented_data"] = sum(len(data_comments.uncommented(header.read_text(encoding="ascii"))) for header in
+                                         (source / "ram.h", source / "game.h", source / "sound" / "sound.h")
+                                         if header.exists())
     model, model_patterns = memory_model(source)
     counts.update(model)
     if SOUND_MODEL:

@@ -4,7 +4,7 @@ Description: which scenarios a change has to run again: the working tree against
              what each scenario executes and reads
 Version:     0.1.0
 Created:     11-11-2026
-Modified:    11-11-2026
+Modified:    28-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/select_scenarios.py [--big-endian] [--base REV] [--cover] [--run] [--save] [--jobs N]
@@ -220,7 +220,7 @@ class Renames:
             found = set()
             for line in text.splitlines():
                 tokens = tuple(line.split("#", 1)[0].split())
-                if tokens and tokens[0] != "comment":
+                if tokens and tokens[0] not in ("comment", "describe"):
                     found.add(tokens)
             return found
 

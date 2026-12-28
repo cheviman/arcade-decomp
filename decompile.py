@@ -3,7 +3,7 @@ Name:        decompile.py
 Description: decompiles the game's V70 program into readable C, one C function per original function
 Version:     0.1.1
 Created:     11-10-2026
-Modified:    10-12-2026
+Modified:    28-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--trace] [--checks] [--out DIR] [--symbols FILE]
@@ -78,6 +78,7 @@ from decompiler import cell_reads, cell_words, cell_fills, cell_storage  # noqa:
 from decompiler import text_sprites  # noqa: E402
 from decompiler import board_jumps  # noqa: E402
 from decompiler import counted_places  # noqa: E402
+from decompiler import data_comments  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import device_places  # noqa: E402
 from decompiler import emit  # noqa: E402
@@ -4838,6 +4839,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
         "# ROM addresses the C uses as values that symbols.txt does not name (table or data lines), and the\n"
         "# functions that use them\n" + "\n".join(raw) + "\n", encoding="ascii")
     print(f"unnamed:    {len(raw)} ROM addresses used as values")
+    if getattr(game_profile, "DATA_COMMENTS", False):
+        # (last of all, over the headers as they stand: nothing but comments changes)
+        headers = [out_dir / "ram.h", out_dir / "game.h"]
+        commented = data_comments.apply([path.read_text(encoding="ascii") for path in headers], known.descriptions,
+                                        {memory.HOST: memory.STATE} if memory.HOST else {}, SYMBOLS.name)
+        for path, text in zip(headers, commented):
+            path.write_text(text, encoding="ascii")
+        print(f"no comment: {sum(len(data_comments.uncommented(text)) for text in commented)} data of the headers")
     print(f"functions:  {len(entries)} in {out_dir}")
     print(f"statements: {left} ({removed} dead ones removed)")
     print(f"branches:   {branches}, {flow.conditions_recovered} of them now compare values instead of flags")

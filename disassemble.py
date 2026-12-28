@@ -3,7 +3,7 @@ Name:        disassemble.py
 Description: recursive-descent disassembly of the V70 program into a listing and a coverage report
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    13-11-2026
+Modified:    28-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/disassemble.py [rom folder or .zip] [--trace executed.txt ...]   (default ROM: rom/)
@@ -132,7 +132,8 @@ def parse_layout(attributes, where):
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
               "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "exit", "member",
-              "variant", "handback", "alias", "top", "self")    # names for the decompiled C (load_names; file lines:
+              "variant", "handback", "alias", "top", "self",
+              "describe")                     # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
 
@@ -264,6 +265,7 @@ class Names(NamedTuple):
     scoped_members: dict = None  # (struct, family, offset) -> (name, structure, count): structures inside a family's
                                  # view ('scoped STRUCT FAMILY OFFSET NAME INNER[N]'), whose fields are the family's
                                  # (scoped) as NAME[i].FIELD
+    descriptions: dict = None    # a header's datum, by its path in the C -> what the C says beside it (describe lines)
 
 
 def load_names(path, registers=None):
@@ -345,6 +347,9 @@ def load_names(path, registers=None):
                                          VARIABLE (the list's head) as its field at OFFSET (the link the walk
                                          follows), so the C writes it as VARIABLE's address less OFFSET
         comment  FUNCTION TEXT           what the C says about the function, in a /* */ block above it
+        describe PATH TEXT               what a header's datum holds, in a /* */ beside it (decompiler/data_comments.py):
+                                         struct.NAME a structure, NAME.FIELD, NAME.FAMILY, NAME.FAMILY.FIELD, NAME.pad_
+                                         the bytes of it without a name, or a table's or variable's NAME
         constant FUNCTION VALUE NAME     a number the function uses (VALUE in hexadecimal), by name: a
                                          divisor, a count, a code the program compares with; NAME(ARGS)
                                          is a macro of the runtime's (its value VALUE in the original, a
@@ -365,7 +370,8 @@ def load_names(path, registers=None):
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
                   set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {}, handbacks={}, variants={},
-                  variant_fields={}, aliases={}, tops={}, selfs={}, closed_lists=set(), scoped_members={})
+                  variant_fields={}, aliases={}, tops={}, selfs={}, closed_lists=set(), scoped_members={},
+                  descriptions={})
     registers = registers or {}
 
     def register_number(text):
@@ -438,6 +444,14 @@ def load_names(path, registers=None):
             if words[1] in names.comments:
                 raise SystemExit(f"{where}: {words[1]} has a comment already")
             names.comments[words[1]] = words[2]
+            continue
+        if parts[0] == "describe":
+            words = line.split(None, 2)
+            if len(words) != 3 or not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*", words[1]) or "*/" in words[2]:
+                raise SystemExit(f"{where}: expected 'describe PATH TEXT'")
+            if words[1] in names.descriptions:
+                raise SystemExit(f"{where}: {words[1]} is described already")
+            names.descriptions[words[1]] = words[2]
             continue
         if parts[0] == "struct":
             if len(parts) not in (3, 4) or (len(parts) == 4 and parts[3] not in ("rom", "board")):
