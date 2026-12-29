@@ -41,6 +41,7 @@ The functions the board puts its own in place of (runtime/replaced.txt, a name a
 which reads the program's code) are written as BOARD_ORIGINAL(name), and declared both ways in game.h; those a port's
 console build puts its own in place of (console/replaced.txt, where the port has one), as CONSOLE_ORIGINAL(name).
 """
+import copy
 import dataclasses
 import re
 import sys
@@ -48,6 +49,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import check_handed_values  # noqa: E402
 import game_profile  # noqa: E402  (the game's: its root, its ROM set, its settings)
 from decompile import call_results, fewer_controls, fewer_write_backs, grouped_prototypes  # noqa: E402
 from decompile import name_params_by_use  # noqa: E402
@@ -59,6 +61,7 @@ from decompiler import cpu  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
+from decompiler import high_params  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import open_ram  # noqa: E402
@@ -68,6 +71,7 @@ from decompiler import signatures  # noqa: E402
 from decompiler import stack  # noqa: E402
 from decompiler import structure  # noqa: E402
 from decompiler import variables  # noqa: E402
+from decompiler import wide_sums  # noqa: E402
 from decompiler.function import Block, Function  # noqa: E402
 from decompiler.gotos import GotoError  # noqa: E402
 from v60 import ir  # noqa: E402
@@ -107,15 +111,20 @@ SETTLE_ROUNDS = 30
 def configure():
     """The Konami CPU's profile, and the program's own: no registers it keeps for the whole program, no handler
     slots; a read of the board's devices (0000-3FFF) stays even where its value goes unused (the watchdog, the
-    Z80's interrupt, the ports polled), D's bytes in A and B, big endian"""
+    Z80's interrupt, the ports polled), but for its RAM where reading only reads (the profile's PLAIN_BOARD_RAM) and for
+    a field of what a pointer points at; D's bytes in A and B, big endian"""
     cpu.use(functions.KONAMI)
-    cleanup.EFFECT_READS = lambda address: (address & 0xFFFF) < 0x4000
+    plain = tuple(getattr(game_profile, "PLAIN_BOARD_RAM", ()))
+    cleanup.EFFECT_READS = lambda address: (address & 0xFFFF) < 0x4000 \
+        and not any(start <= address & 0xFFFF < end for start, end in plain + emit.SPARE_RAM)
+    cleanup.FIELD_OFFSETS = 0x100
     signatures.CONTEXT = ()
     signatures.SCRATCH_CONTEXT = {}
     signatures.CONSTANT = {}
     signatures.INITIAL = {}
     dataflow.HANDLER_SLOTS = ()
     dataflow.WORKLIST = True
+    expressions.SHIFTED_OUT_PARTS = True
     # (the profile's data flow settings, as the 68000's (m68000/decompile.py), off by default: what a function reads
     # to hand back a register, part by part; a register written with an operation that leaves some of its parts writes
     # only the others; what a function hands back is what its callers read once everything is known; a web
@@ -306,6 +315,35 @@ def finish_split(program, built, unfollowed):
     program.names = {entry: name for entry, name in program.names.items() if entry in program.entries}
 
 
+def sum_folds(known):
+    """What makes one sum of the ones a function does by parts (decompiler/wide_sums.py), for a function and its name:
+    'known' says where the game keeps words, and what the parameters point at"""
+    arrays = getattr(game_profile, "STRUCT_ARRAYS", {})
+    start, end = emit.WORK_RAM_AREA
+    families = [family for struct, family in known.scoped if struct == "global"]
+
+    def folds(function, name):
+        family = max((one for one in families if name == one or name.startswith(one + "_")), key=len, default=None)
+        own = known.scoped.get(("global", family), {})
+
+        def word_at(address):
+            if address[0] != "c":
+                return True    # (a record's field: its two bytes and the fraction after them)
+            declared = own.get(address[1]) or known.variables.get(address[1])
+            return declared is not None and declared[1].endswith("16")
+
+        records = {}
+        for (function_name, register), struct in known.param_structs.items():
+            struct = struct.split(".")[0]
+            if function_name != name or struct in known.rom_structs or struct not in known.structs:
+                continue
+            size = known.structs[struct]
+            first, count = arrays.get(struct, (start, None))
+            records[register] = first, (first + count * size if count else end - size) - 1
+        return wide_sums.fold(function, word_at, functions.lift.S, records)
+    return folds
+
+
 def interrupt_handlers(program):
     """The FIRQ's and the IRQ's handlers"""
     fixed = program.analysis.view(None)
@@ -404,6 +442,34 @@ def statements_with(function, name):
     return "".join("\n      " + line for line in found[:4])
 
 
+def bytes_handed_over(program, built, flow, found):
+    """A function that takes a number in A has A for its parameter, not D (decompiler/high_params.py), and the data flow
+    and the signatures are solved again: (flow, signatures, the functions, the statements that take A out of D)"""
+    moved = high_params.taking_high_byte(flow, built, found, functions.D)
+    before = {entry: copy.deepcopy(built[entry].blocks) for entry in high_params.changing(flow, built, moved)}
+    put = high_params.apply(flow, built, moved, functions.D, functions.A)
+    if not moved:
+        return flow, found, moved, put
+    same_as_before(program.names, flow, built, before, set(moved), (functions.D, functions.A))
+    recovered = flow.conditions_recovered
+    flow = dataflow.Program(built, program.analysis, interrupt_handlers(program), signatures.CONTEXT)
+    flow.declared = declared_results(program, signatures.OPEN)
+    flow.solve()
+    flow.shrink_outputs()
+    flow.conditions_recovered = recovered
+    return flow, signatures.compute(flow), moved, put
+
+
+def same_as_before(names, flow, built, before, taking=frozenset(), pair=None):
+    """Stops if one of the functions of 'before' ({entry: its blocks before a change}) does not do what it did
+    (check_handed_values.py)"""
+    differing = {names[entry]: found for entry, blocks in before.items()
+                 for found in [check_handed_values.compare(flow, built[entry], blocks, taking, pair)] if found}
+    print(f"            {len(before)} functions run before and after from random states: {len(differing)} differ")
+    if differing:
+        raise SystemExit("\n".join(f"  {name}: {found}" for name, found in sorted(differing.items())))
+
+
 def carry(program, built, flow, found):
     """What the registers carry from one function to a later one in the virtual registers, global variables in C
     (decompiler/carried.py), and the data flow and signatures solved again with them: (flow, signatures, {register:
@@ -458,6 +524,114 @@ def carry(program, built, flow, found):
     flow.conditions_recovered = recovered
     return flow, signatures.compute(flow), {number: (key[0], None if key[1] is None else program.names[key[1]])
                                             for number, key in sorted(used.items())}
+
+
+def names_of_bytes(known, names, moved, put):
+    """What symbols.txt says of D where A is handed over instead (bytes_handed_over), said of A too, but for what it says
+    of A itself"""
+    whole, byte = f"r{functions.D}", f"r{functions.A}"
+    for entry in moved:
+        function_name = names[entry]
+        if (function_name, functions.D) in known.params:
+            known.params.setdefault((function_name, functions.A), known.params[(function_name, functions.D)])
+    spots = {getattr(statement, "origin", None) for statement in put} | {"entry"}
+    for (function_name, spot, value), name in list(known.locals.items()):
+        if value == whole and spot in spots:
+            known.locals.setdefault((function_name, spot, byte), name)
+
+
+# added to an instruction's address: a place of its own for what the decompiler puts before it (follow_carried)
+OWN_PLACE = 0x1000000
+
+
+def carried_by_name(built, flow, found, known, names, carrying):
+    """A function symbols.txt has a param line with a type for, of a register whose value is carried to it (a global in
+    C, carry): that value is a variable of the function's, by the line's name and type, taken from the global where the
+    function starts ("cells = leftover_y;"), and read in place of the global wherever the two surely hold the
+    same. In place; returns the functions"""
+    done, before = [], {}
+    entries_by_name = {name: entry for entry, name in names.items()}
+    for virtual, (register, seed) in carrying.items():
+        if seed is not None:
+            continue
+        for (function_name, index), struct in sorted(known.param_structs.items()):
+            entry = entries_by_name.get(function_name)
+            if index != register or entry not in built:
+                continue
+            function, signature = built[entry], found[entry]
+            # (one that reads the register before it sets it has it for a parameter, or starts it at 0; in the others
+            # nothing the register holds is read where the function starts, nor where it goes back there)
+            if ("r", register) in signature.params | signature.results | signature.zeroed \
+                    or not any(isinstance(node, ir.Reg) and node.index == virtual
+                               for block in function.blocks.values() for statement in block.statements + [block.end]
+                               for expression in ir.statement_expressions(statement) for node in ir.walk(expression)):
+                continue
+            before[entry] = copy.deepcopy(function.blocks)
+            place = follow_carried(function, flow, register, virtual)
+            name = known.params[(function_name, index)]
+            known.locals.setdefault((function_name, place, f"r{register}"), name)
+            known.local_structs.setdefault((function_name, place, f"r{register}"), struct)
+            done.append(entry)
+    same_as_before(names, flow, built, before)
+    return done
+
+
+def follow_carried(function, flow, register, virtual):
+    """The function with 'register' taken from the global 'virtual' where it starts, and read in its place wherever the
+    two surely hold the same"""
+    bits = cpu.current.register_bits[register]
+
+    def is_register(node, index):
+        return isinstance(node, ir.Reg) and node.index == index
+
+    def same_after(statement, same):
+        if isinstance(statement, ir.SetReg) and statement.index in (register, virtual):
+            other = virtual if statement.index == register else register
+            return is_register(statement.value, other) or same and is_register(statement.value, statement.index)
+        written = flow.call_effect(statement)[1] if isinstance(statement, ir.Call) else \
+            flow.effect(statement)[1] if isinstance(statement, ir.Effect) else ()
+        return same and not any(variable[0] == "r" and variable[1] in (register, virtual) for variable in written)
+
+    start = {function.entry: True}    # (block -> whether they hold the same as it starts, on every way to it)
+    waiting = [function.entry]
+    while waiting:
+        label = waiting.pop()
+        block, same = function.blocks[label], start[label]
+        for statement in block.statements:
+            same = same_after(statement, same)
+        for successor in block.successors():
+            new = successor == function.entry or same and start.get(successor, True)
+            if start.get(successor) is not new:
+                start[successor] = new
+                waiting.append(successor)
+
+    def change(node):
+        return ir.Reg(register, node.bits) if is_register(node, virtual) else None
+
+    for label, block in function.blocks.items():
+        same = start.get(label, False)
+        statements = []
+        for statement in block.statements:
+            after = same_after(statement, same)
+            if same:
+                ir.map_statement(statement, change)
+            if not (same and isinstance(statement, ir.SetReg) and statement.index == register
+                    and is_register(statement.value, register)):    # ("y = leftover_y;" where it is already)
+                statements.append(statement)
+            same = after
+        block.statements = statements
+        if same:
+            ir.map_statement(block.end, change)
+    taken = ir.SetReg(register, ir.Reg(virtual, bits))
+    # (its own place where the function's first instruction sets the register too: "LDY #$2B,Y", whose name is another)
+    taken.origin = function.entry
+    if any(isinstance(statement, ir.SetReg) and statement.index == register
+           and getattr(statement, "origin", None) == function.entry
+           for block in function.blocks.values() for statement in block.statements):
+        taken.origin += OWN_PLACE
+    first = function.blocks[function.entry]
+    first.statements = [taken] + first.statements
+    return taken.origin
 
 
 def by_value(found):
@@ -673,8 +847,14 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
     finish_split(program, built, unfollowed)
     program.handlers = [handler for handler in program.handlers if handler in built]
+    folds = sum_folds(disassemble.load_names(SYMBOLS, REGISTERS))
+    sums = [folds(function, program.names[entry]) for entry, function in built.items()]
+    print(f"sums:       {len({origin for done, _ in sums for origin in done})} by parts made one, "
+          f"{len({origin for _, left in sums for origin, _ in left})} left as they are")
     flow = analyse(program, built)
     found = signatures.compute(flow)
+    flow, found, moved, put = bytes_handed_over(program, built, flow, found)
+    print(f"bytes:      {len(moved)} functions take A where the data flow had D, from {len(put)} places")
     carrying = {}
     if CARRIED:
         flow, found, carrying = carry(program, built, flow, found)
@@ -691,6 +871,9 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
 
     before = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     known = keyed_names(disassemble.load_names(SYMBOLS, REGISTERS))
+    names_of_bytes(known, names, moved, put)
+    done = carried_by_name(built, flow, found, known, names, carrying)
+    print(f"by name:    {len(done)} functions read what a register carries through a variable of their own")
     # the variables, tables and registers are macros: a field by the same name would be taken for one of them (as the
     # V60's driver says, decompile.py)
     macros = {name for name, _ in list(known.variables.values()) + list(known.tables.values())
@@ -765,8 +948,8 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
             hints.setdefault(entries_by_name[function_name], {})[register] = pointers.link_kind(struct)
     for (function_name, spot, value), struct in known.local_structs.items():
         if not value.startswith("r"):
-            continue
-        if spot == "entry" and function_name in entries_by_name:
+            site_hints[(spot, value)] = pointers.link_kind(struct)
+        elif spot == "entry" and function_name in entries_by_name:
             hints.setdefault(entries_by_name[function_name], {})[int(value[1:])] = pointers.link_kind(struct)
         elif spot != "entry":
             site_hints[(spot, int(value[1:]))] = pointers.link_kind(struct)
@@ -974,7 +1157,7 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     opened = None
     if level is not None:
         texts, prototypes, opened = open_ram.open_texts(texts, prototypes, named, emitter.layouts, known,
-                                                        emit.WORK_RAM_AREA, level)
+                                                        (emit.WORK_RAM_AREA,) + emit.SPARE_RAM, level)
     write_program(out_dir, texts, prototypes, opened)
 
     reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir

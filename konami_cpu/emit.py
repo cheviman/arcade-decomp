@@ -50,6 +50,9 @@ from . import analysis
 from . import function as functions
 
 WORK_RAM_AREA = getattr(game_profile, "WORK_RAM_AREA", (0x4000, 0x6000))
+# the stretches of the board's devices' RAM where the game keeps variables too (the profile's SPARE_RAM: [(first
+# address, end)]): variables as the work RAM's, which the runtime keeps after it (ram.h's struct work_ram)
+SPARE_RAM = tuple(getattr(game_profile, "SPARE_RAM", ()))
 PLACES = 0x100000           # the key the decompiler names the program's data by: PLACES + its place
 OUTSIDE = 0x200000          # the key of a window address whose bank is not known (no name)
 PROGRAM_SIZE = analysis.CODE_END
@@ -106,6 +109,7 @@ def use_memory_map(names):
     """Makes the 053248's memory the one decompiler/memory.py and decompiler/pointers.py work on: 'names'
     (disassemble.Names, its program's addresses already keyed by canonical()) gives the structures"""
     memory.WORK_RAM = WORK_RAM_AREA
+    memory.SPARE_RAM = pointers.SPARE_RAM = SPARE_RAM
     # (the places first: the area memory.Memory bounds a table's reach by, the keys the tables are named by)
     memory.ROM_AREAS = ((PLACES, PLACES + PROGRAM_SIZE), (analysis.WINDOW, 0x10000))
     memory.ADDRESS_MASK = 0xFFFFFF
@@ -115,6 +119,7 @@ def use_memory_map(names):
     memory.LOADED_TABLES = True
     memory.COUNTED_FROM_ONE = False
     memory.NAMES_BEFORE_TABLES = 0
+    memory.NESTED_FAMILIES = True
     memory.UNBOUNDED_READS = False
     memory.PAGED = False
     memory.PLAYER_FIELDS = None
@@ -138,6 +143,8 @@ def use_memory_map(names):
         "hardware": ["/* the board's registers (read and written through the bus) */"],
     }))
     emit.REGIONS = []
+    # (A and B where D goes: after the object and the other pointers, X, Y and U)
+    emit.PARAMETER_PLACES = {functions.A: functions.D + 0.25, functions.B: functions.D + 0.5}
     # the register the game's handlers find their object in (the profile's OBJECT_REGISTER, The Simpsons' X: the
     # object lists' dispatchers hand it, 07CB62 "LDX #$4F80"): a function of a family reads that object's fields by
     # the family's names (symbols.txt scoped lines); none by default
@@ -452,7 +459,7 @@ class Printer(emit.Printer):
         if isinstance(node, ir.Const) and family and id(node) not in self.writer.numbers():
             # the address of work RAM the function's family names its own way (a scoped global: the scratch bytes
             # insert_high_score hands on as the new entry's place), by that name
-            item = self.writer.emitter.memory.scoped.get(family, {}).get(node.value)
+            item = self.writer.emitter.memory.family_items(family).get(node.value)
             if item is not None:
                 return cprint.Value(f"{item.name}_ADDRESS", cprint.PRIMARY, True, "u32")
         return super().emit(node)
@@ -467,6 +474,12 @@ class Printer(emit.Printer):
             function = {"daa": "konami_daa", "daa_cy": "konami_daa_carry", "divx": "konami_divx",
                         "divx_rem": "konami_divx_remainder"}[name]
             return cprint.Value(f"{function}({', '.join(values)})", cprint.PRIMARY, True, "u32")
+        if name.startswith("bcd_add"):    # (decompiler/wide_sums.py: runtime/include/game/support.h)
+            if len(args) == 3:
+                if args[2] != ir.Const(0, 1):
+                    raise ValueError(f"{name}: a decimal sum of a byte with a carry has no function")
+                values.pop()
+            return cprint.Value(f"{name}({', '.join(values)})", cprint.PRIMARY, True, "u32")
         if name == "interrupt_mask":
             return cprint.Value("interrupt_mask()", cprint.PRIMARY, True, "u32")
         return super().helper(name, args, bits)

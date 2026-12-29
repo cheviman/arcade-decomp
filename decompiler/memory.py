@@ -38,6 +38,9 @@ from . import cprint
 from . import pointers
 
 WORK_RAM = (0, 0)
+# other stretches where the program keeps variables of its own, as it does in the work RAM (the spare part of a video
+# chip's RAM): [(first address, end)]
+SPARE_RAM = ()
 ROM_AREAS = ((0x000000, 0x200000), (0xF00000, 0x1000000))    # the program ROM, the first area holding it whole
 ADDRESS_MASK = 0xFFFFFF
 ADDRESS_DIGITS = 6
@@ -83,7 +86,7 @@ HARDWARE = [(0x300000, 0x320000, "VIDEO"), (0x400000, 0x420000, "SPRITE_RAM"), (
 
 
 def work_ram(address):
-    return WORK_RAM[0] <= address < WORK_RAM[1]
+    return WORK_RAM[0] <= address < WORK_RAM[1] or any(start <= address < end for start, end in SPARE_RAM)
 
 
 def program_rom(address):
@@ -254,6 +257,7 @@ class Memory:
         self.overlays = {}    # (address, bits) -> Item: a narrower name for a variable's first bytes
         self.scoped = {}      # family -> {address: Item}: work RAM a family of functions uses its own way
         self.scoped_overlays = {}    # family -> {(address, bits): Item}: a narrower name for its first bytes
+        self.nested = {}    # what family_items works out
         for (struct, family), found in names.scoped.items():
             if struct == "global":
                 self.scoped[family] = {address: Item(address, name, *SIGNED[kind])
@@ -338,6 +342,26 @@ class Memory:
                 parts = based(address_expression)
                 if parts is not None and parts[0] in items and table_index(parts[1], bits):
                     items[parts[0]].indexed = True
+
+    def family_items(self, family, overlays=False):
+        """{address: Item} of the work RAM a family names its own way ({(address, bits): Item} with 'overlays'). With
+        NESTED_FAMILIES, those of the families its name starts with too, where it has none of its own there
+        (stage_7_scene_lift is of stage_7_scene)"""
+        table = self.scoped_overlays if overlays else self.scoped
+        if not NESTED_FAMILIES or not family:
+            return table.get(family, {})
+        found = self.nested.get((family, overlays))
+        if found is None:
+            found = dict(table.get(family, {}))
+            own = [(item.address, item.address + item.bits // 8) for item in self.scoped.get(family, {}).values()]
+            for other in sorted((name for name in self.scoped if family.startswith(name + "_")), key=len, reverse=True):
+                items = self.scoped[other].values()
+                for key, item in table.get(other, {}).items():
+                    if all(item.address >= end or item.address + item.bits // 8 <= start for start, end in own):
+                        found.setdefault(key, item)
+                own += [(item.address, item.address + item.bits // 8) for item in items]
+            self.nested[(family, overlays)] = found
+        return found
 
     def add_unnamed(self, items, widths, name_of):
         for address, counts in sorted(widths.items()):
@@ -673,6 +697,9 @@ COUNTED_FROM_ONE = False
 # NAME_ADDRESS - k: the base of a table the code indexes from 1 or more ("ld hl,$0C8A" for pcm_note_pitches at
 # 0C96, whose index is at least 12); 0, never (TMNT's sound program: the profile's SOUND_NAMES_BEFORE_TABLES)
 NAMES_BEFORE_TABLES = 0
+# whether a family of functions within another (stage_7_scene_lift, in stage_7_scene) also names the work RAM as that
+# one does, where it has no names of its own; off, the longest family alone names it
+NESTED_FAMILIES = False
 
 # whether a read of a loaded table that names no element of it (an index the analysis cannot bound, a few bytes into
 # the table, or from before its start) is still read by the table's name, TABLE16(fm_note_pitches, i - 0x2u), not

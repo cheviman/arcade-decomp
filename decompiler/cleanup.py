@@ -43,6 +43,9 @@ PLAIN_MEMORY = {0x0, 0x1, 0x2, 0x3, 0x4, 0x6, 0x7, 0xF}
 # registers): a read there stays even where nothing uses its value (decompile_sound.py sets it from the
 # profile's SOUND_KEEP_HARDWARE_READS: reading TMNT's K007232 at B005 starts its channel A)
 EFFECT_READS = None
+# a pointer plus less than this is a field of a record, not EFFECT_READS' address (0: every sum with one of its addresses
+# is taken for it). A board whose registers start at 0 needs it (konami_cpu/decompile.py)
+FIELD_OFFSETS = 0
 
 
 def variables_of(values):
@@ -66,7 +69,7 @@ def has_effect(value):
                 base = address.args[0] if isinstance(address, ir.Op) and address.name == "add" else None
                 base = base if isinstance(base, ir.Const) else \
                     address.args[1] if isinstance(address, ir.Op) and address.name == "add" else None
-                if isinstance(base, ir.Const) and EFFECT_READS(base.value):
+                if isinstance(base, ir.Const) and base.value >= FIELD_OFFSETS and EFFECT_READS(base.value):
                     return True
                 continue
             if not isinstance(address, ir.Const):

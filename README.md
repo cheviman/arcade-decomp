@@ -65,13 +65,19 @@ Nothing here is a game's: no ROM, no names, no data.
   structuring of loops and branches (no goto), variables, the types of pointers (structures, families of
   objects, records of the program ROM, fixed instances), the program's memory by name, and the C writer. A last
   step a profile turns on (`OPEN_RAM`, for the 053248 so far; `open_ram.py`) writes the work RAM as one C structure
-  laid out as the board's, in both byte orders, and the records' addresses as pointers.
+  laid out as the board's, in both byte orders, and the records' addresses as pointers. For the 053248,
+  `wide_sums.py` makes one sum of what the CPU adds in two steps with a carry: a 24-bit place and its speed
+  (ADDD, then ADCA), and the decimal sums (ADDA or ADCA, then DAA); and `high_params.py` hands a routine that takes a
+  number in A that byte, not D.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.
 - `recompile.py`: the translation scaffold the decompiler grew from (the program an instruction at a time):
   the V60's and V70's, or the one the profile's `TRANSLATOR` names.
 - `check_structure.py`: the C's ifs, loops and switches run against the program's jumps, every function.
+- `check_wide_sums.py`: the blocks `wide_sums.py` changes, before and after, from random registers and memory.
+- `check_handed_values.py`: the same for the functions whose way of taking a value the 053248's generator changes; the
+  generator runs it itself, and writes nothing if one does something else.
 - `noise_report.py`: what the C still has of the CPU and of the ROM's places, against the game's
   `tools/noise_baseline.txt`.
 - `coverage.py`: every byte of the program ROM classified as code, data or fill, with the profile's

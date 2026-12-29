@@ -36,6 +36,7 @@ zero). A summary also keeps what a function always writes on its exits where the
 halfword or the whole of R0 ends up zero, and where it does not, so the caller's side of such a test
 takes only the matching results as written.
 """
+import functools
 from collections import deque
 
 from v60 import ir
@@ -427,6 +428,13 @@ class Summary:
 class Program:
     """Data flow over the decompiler's functions."""
 
+    # while it solves (remembering), when no statement changes: what each expression needs for the bits wanted of it,
+    # what is live at the start of each block that runs no other code for what is live at its end, and which blocks
+    # those are
+    demands = block_starts = plain_blocks = None
+    # the functions whose summaries what changed since they were solved may change (solve, WORKLIST); None: all of them
+    stale = None
+
     def __init__(self, functions, analysis, interrupt_handlers, context=()):
         self.functions = functions
         self.analysis = analysis
@@ -443,6 +451,41 @@ class Program:
         # id(SetReg) -> (it, the parts of its register it leaves as they were) (UNCHANGED_PARTS; the statement is
         # kept so that no new one takes its id)
         self.unchanged = unchanged_parts(functions) if UNCHANGED_PARTS else {}
+
+    def remembering(solving):
+        """For the methods that solve: what they work out once is remembered until the outermost one ends"""
+        @functools.wraps(solving)
+        def run(self, *args, **named):
+            if self.demands is not None:
+                return solving(self, *args, **named)
+            self.demands, self.block_starts, self.plain_blocks = {}, {}, {}
+            try:
+                return solving(self, *args, **named)
+            finally:
+                self.demands = self.block_starts = self.plain_blocks = None
+        return run
+
+    def demanded(self, node, mask, live, temps):
+        """demanded, remembered while the program is solved"""
+        if self.demands is None:
+            return demanded(node, mask, live, temps)
+        key = (id(node), mask)
+        found = self.demands.get(key)
+        if found is None:
+            variables, wanted = set(), {}
+            demanded(node, mask, variables, wanted)
+            found = self.demands[key] = (variables, tuple(wanted.items()))
+        live |= found[0]
+        for name, bits in found[1]:
+            temps[name] = temps.get(name, 0) | bits
+
+    def runs_nothing_else(self, block):
+        """True for a block whose liveness no function's summary has a say in: no call, tail call or interrupt"""
+        found = self.plain_blocks.get(id(block))
+        if found is None:
+            found = self.plain_blocks[id(block)] = not isinstance(block.end, ir.TailCall) and not any(
+                isinstance(statement, (ir.Call, ir.Effect)) for statement in block.statements)
+        return found
 
     def left_parts(self, statement):
         """The parts of its register a SetReg leaves as they were (UNCHANGED_PARTS)"""
@@ -562,12 +605,12 @@ class Program:
             return self.transfer_end(statement, live, temps)
         if isinstance(statement, ir.SetTemp):
             wanted = temps.pop(statement.temp.name, 0)
-            demanded(statement.value, wanted, live, temps)
+            self.demanded(statement.value, wanted, live, temps)
             return set(), set()
         if isinstance(statement, ir.SetReg):
             index = statement.index
             if not cpu.kept(index):
-                demanded(statement.value, FULL, live, temps)
+                self.demanded(statement.value, FULL, live, temps)
                 return set(), set()
             parts, value, _ = partial_write(statement)
             if self.unchanged:
@@ -575,13 +618,13 @@ class Program:
             written = {("r", index, part) for part in parts}
             needed = parts_mask(live & written, index)
             live -= written
-            demanded(value, needed, live, temps)
+            self.demanded(value, needed, live, temps)
             return written, written
         if isinstance(statement, ir.SetFlag):
             variable = ("f", statement.name)
             if variable in live:
                 live.discard(variable)
-                demanded(statement.value, 1, live, temps)
+                self.demanded(statement.value, 1, live, temps)
             return {variable}, {variable}
         if isinstance(statement, ir.SetStack):
             written = stack_parts(statement.offset, width(statement.bits))
@@ -591,11 +634,11 @@ class Program:
                     needed |= bits
             live -= written
             if needed:
-                demanded(statement.value, needed & width(statement.bits), live, temps)
+                self.demanded(statement.value, needed & width(statement.bits), live, temps)
             return written, written
         if isinstance(statement, ir.Store):
-            demanded(statement.address, FULL, live, temps)
-            demanded(statement.value, width(statement.bits), live, temps)
+            self.demanded(statement.address, FULL, live, temps)
+            self.demanded(statement.value, width(statement.bits), live, temps)
             return set(), set()
         if isinstance(statement, ir.Call):
             reads = self.call_reads(statement, live)
@@ -603,14 +646,14 @@ class Program:
             live -= always
             live |= reads
             if statement.address is not None:
-                demanded(statement.address, FULL, live, temps)
+                self.demanded(statement.address, FULL, live, temps)
             return writes, always
         if isinstance(statement, ir.Effect):
             reads, writes, always = self.effect(statement)
             live -= always
             live |= reads
             for arg in statement.args:
-                demanded(arg, width(arg.bits), live, temps)
+                self.demanded(arg, width(arg.bits), live, temps)
             return writes, always
         raise TypeError(f"not a statement: {statement!r}")
 
@@ -622,7 +665,7 @@ class Program:
             live |= reads
             return writes, always
         for expression in ir.statement_expressions(end):
-            demanded(expression, FULL, live, temps)
+            self.demanded(expression, FULL, live, temps)
         return set(), set()
 
     def effect(self, statement):
@@ -703,6 +746,15 @@ class Program:
                 live |= live_in[successor]
             if isinstance(block.end, (ir.Return, ir.TailCall, ir.InterruptReturn)):
                 live |= exit_live
+            if self.demands is not None and self.runs_nothing_else(block):
+                key = (id(block), frozenset(live))
+                found = self.block_starts.get(key)
+                if found is None:
+                    self.transfer(block.end, live, temps, end=True)
+                    for statement in reversed(block.statements):
+                        self.transfer(statement, live, temps)
+                    found = self.block_starts[key] = frozenset(live)
+                return set(found)
             self.transfer(block.end, live, temps, end=True)
             statements = block.statements
         else:
@@ -878,6 +930,7 @@ class Program:
                         summary.part_passes[variable] = entry_reads(frozenset((variable,)))
         return summary
 
+    @remembering
     def solve_summaries(self):
         """Summaries of every function, repeated until none changes."""
         if WORKLIST:
@@ -924,14 +977,19 @@ class Program:
             self._users = self.summary_users()
         pending = deque(self.functions)
         queued = set(pending)
+        stale, self.stale = set(self.functions) if self.stale is None else set(self.stale), None
         solved = 0
         while pending:
             entry = pending.popleft()
             queued.discard(entry)
+            if entry not in stale:
+                continue    # (nothing its summary comes from has changed since it was solved)
+            stale.discard(entry)
             solved += 1
             new = self.solve_function(entry)
             if new.key() != self.summaries[entry].key():
                 self.summaries[entry] = new
+                stale.update(self._users.get(entry, ()))
                 for user in self._users.get(entry, ()):
                     if user not in queued and user in self.functions:
                         queued.add(user)
@@ -944,6 +1002,7 @@ class Program:
         self.exit_live = {}
         self._users = None
 
+    @remembering
     def solve(self):
         """Summaries and outputs together. What a function hands back is live where it returns, so a
         function reads what it may hand back unchanged ("and.b #FF, R0" leaves R0 as it was: the caller's
@@ -960,9 +1019,15 @@ class Program:
                         continue    # (a narrower round that needed more: they grow again from there, and stay)
                 self.context_passes()
                 return
+            stale = set()
             for entry in self.functions:
-                self.exit_live[entry] = frozenset(self.exit_live.get(entry, frozenset()) | outputs[entry])
+                before = self.exit_live.get(entry, frozenset())
+                self.exit_live[entry] = frozenset(before | outputs[entry])
+                if self.exit_live[entry] != before:
+                    stale.add(entry)
+            self.stale = stale
 
+    @remembering
     def shrink_outputs(self):
         """With LEAST_OUTPUTS, after solve: the settled outputs taken down to the least ones (least_outputs) and
         everything solved again from them, any that grow from there staying (a driver calls it; solve is as it was).
@@ -977,6 +1042,7 @@ class Program:
         self.solve()
         return True
 
+    @remembering
     def least_outputs(self):
         """{entry: the outputs some caller reads, or hands back to a caller that reads them}: the least of them, out
         of the settled ones (exit_live). Outputs only grow while they are worked out, and functions that hand a value
@@ -1034,6 +1100,7 @@ class Program:
         return {entry: frozenset(variables & self.exit_live.get(entry, frozenset()))
                 for entry, variables in needed.items()}
 
+    @remembering
     def narrow(self, outputs, rounds=30):
         """While the outputs grow, a call whose callee does not hand back a value yet reads everything the callee
         may read (target_reads), and what that makes live after other calls stays among their outputs once they
@@ -1054,6 +1121,7 @@ class Program:
                 return True
         return False
 
+    @remembering
     def context_passes(self):
         """What each function reads for the context registers it writes, kept as for a value it hands back.
         The C keeps them where every function ends (global variables), and the outputs are only what callers
@@ -1084,6 +1152,7 @@ class Program:
     def live_after_calls(self, entry):
         return self.liveness(entry, record_calls=True)[1]
 
+    @remembering
     def outputs(self):
         """For each function: the variables some caller reads after calling it, out of what it writes. A call
         through a memory slot takes nothing back (signatures.py)."""

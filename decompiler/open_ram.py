@@ -60,9 +60,11 @@ class Field:
 class Variables:
     """The work RAM's variables by name ('memory': memory.Memory), as fields of one structure"""
 
-    def __init__(self, memory, area, used):
-        """'used': the names the C uses (a place named after its address, unk_XXXX, that nothing uses is no field)"""
-        self.area = area
+    def __init__(self, memory, areas, used):
+        """'areas': the work RAM's (first address, end), then those of the stretches elsewhere on the board where the game
+        keeps variables too: the structure has them one after another. 'used': the names the C uses (a place named after its address, unk_XXXX, that nothing uses is no field)"""
+        self.areas = areas
+        self.size = sum(end - start for start, end in areas)
         self.fields = {}
         for (address, item, family) in self.items(memory):
             if item.name.startswith("unk_") and item.name not in used:
@@ -100,8 +102,13 @@ class Variables:
 
     def place(self, field, forward):
         """Where a field starts in the host's structure"""
-        offset = field.address - self.area[0]
-        return offset if forward else self.area[1] - self.area[0] - offset - field.size
+        offset = 0
+        for start, end in self.areas:
+            if start <= field.address and field.address + field.size <= end:
+                offset += field.address - start
+                return offset if forward else self.size - offset - field.size
+            offset += end - start
+        raise OpenRamError(f"{field.name}: {field.address:04X} is in none of the game's RAMs")
 
     def lines(self, forward):
         """The members of the structure in the board's order (forward), or the other way round"""
@@ -146,9 +153,8 @@ class Variables:
                     lines.append(f"\t\t/* {title} */")
                 lines += view(fields, start, "\t\t")
             lines.append("\t};")
-        size = self.area[1] - self.area[0]
-        if position < size:
-            lines.append(pad(size - position, "\t"))
+        if position < self.size:
+            lines.append(pad(self.size - position, "\t"))
         return lines
 
     def uses(self, group, forward):
@@ -172,10 +178,12 @@ class Variables:
         return found
 
     def declarations(self):
-        size = self.area[1] - self.area[0]
-        area = f"{self.area[0]:04X}-{self.area[1] - 1:04X}"
-        lines = [f"/* the work RAM ({area}), as the board has it: the game's variables and its objects. A host that is "
-                 "little",
+        size = self.size
+        names = [f"{start:04X}-{end - 1:04X}" for start, end in self.areas]
+        spare = f" and, after it, the spare RAM the game keeps variables in too ({', '.join(names[1:])})" \
+            if names[1:] else ""
+        lines = [f"/* the work RAM ({names[0]}){spare}, as",
+                 "   the board has it: the game's variables and its objects. A host that is little",
                  "   endian keeps it the other way round (simpsons/machine.h). Where the game gives some bytes several "
                  "uses, each use",
                  "   is a member of a union, under the routines it is of */" if self.shared() else "   */",
@@ -683,13 +691,13 @@ def links_of(names, layouts):
     return {key: struct for key, struct in found.items() if key[1] is not None and struct is not None}
 
 
-def open_texts(texts, prototypes, memory, layouts, names, area, level):
+def open_texts(texts, prototypes, memory, layouts, names, areas, level):
     """The C of the program ({key: C}, the lines of its prototypes) with the work RAM's variables as one structure and,
     where 'level' is "pointers", the records' addresses as pointers: (texts, prototypes, the Pointers)"""
     if level not in ("variables", "pointers"):
         raise OpenRamError(f"OPEN_RAM is \"variables\" or \"pointers\", not {level!r}")
     used = set(re.findall(r"\w+", "\n".join(texts.values())))
-    program = Pointers(texts, Variables(memory, area, used), layouts, links_of(names, layouts))
+    program = Pointers(texts, Variables(memory, areas, used), layouts, links_of(names, layouts))
     if level == "pointers":
         program.choose()
     return program.write(), [program.prototype(line) for line in prototypes], program

@@ -68,7 +68,13 @@ This only decides how accesses are written, never what they do: the C reads and 
 The structures, places and rules above are the V60 program's. Another program sets its own in the module's
 names below (tools/decompile_sound.py: the Z80's sound channels in its shared RAM, 16-bit pointers).
 """
+import re
+
 from v60 import ir
+
+# a temporary of one instruction's (tADDR_N_hint), or of a Z80 pair's value it writes (pADDR_N_pair, z80/pairs.py):
+# "local" lines name them tN and pN
+TEMP_SPOT = re.compile(r"([tp])([0-9A-F]{4,6})_(\d+)_\w+")
 
 STRUCTS = {}
 VARIABLES = None          # the base of the game's variables (R24, which the code adds offsets to: the race
@@ -99,6 +105,7 @@ CONFLICT = ("conflict", 0)    # callers that know different things: nothing is k
 UNKNOWN = ("unknown", 0)      # a caller that does not know
 ROUNDS = 40
 WORK_RAM = (0, 0)
+SPARE_RAM = ()    # (memory.SPARE_RAM)
 ADDRESS_MASK = 0xFFFFFF
 POINTER_BITS = 32              # a value read at this width holds a whole address
 PAGE_LINKS = True              # structures linked by the low halves of their addresses, in the work RAM page
@@ -314,7 +321,7 @@ def player_constant(value):
 
 
 def in_work_ram(value):
-    return WORK_RAM[0] <= value < WORK_RAM[1]
+    return WORK_RAM[0] <= value < WORK_RAM[1] or any(start <= value < end for start, end in SPARE_RAM)
 
 
 def record_table(value):
@@ -1237,7 +1244,8 @@ class Program:
         self.global_families = global_families or {}    # entry -> the family of its own names of the work RAM
         self.hints = hints or {}             # entry -> {register: kind}: what symbols.txt says a parameter is
         self.site_hints = site_hints or {}   # (instruction address, register) -> kind: what symbols.txt says a
-                                             # local variable written there is
+                                             # local variable written there is; "tN", "pN" or "sN" in the register's
+                                             # place, one of a temporary or a stack slot
         self.functions = functions
         self.flow = flow
         self.signatures = signatures
@@ -1400,9 +1408,14 @@ class Program:
             else:
                 state[index] = kind
 
+    def hinted_temp(self, temp):
+        """What symbols.txt says a temporary points at, or None"""
+        spot = TEMP_SPOT.fullmatch(temp.name)
+        return self.site_hints.get((int(spot.group(2), 16), f"{spot.group(1)}{spot.group(3)}")) if spot else None
+
     def step(self, statement, state, zeros, record):
         if isinstance(statement, ir.SetTemp):
-            kind = kind_of(statement.value, state, zeros)
+            kind = self.hinted_temp(statement.temp) or kind_of(statement.value, state, zeros)
             if kind is None:
                 state.pop(("temp", statement.temp.name), None)
             else:
@@ -1431,7 +1444,8 @@ class Program:
                 state[statement.index] = kind
         elif isinstance(statement, ir.SetStack):
             # a pointer kept on the function's own stack keeps its kind there (car_select_run's setup_bits)
-            kind = kind_of(statement.value, state, zeros) if statement.bits == POINTER_BITS else None
+            kind = self.site_hints.get((getattr(statement, "origin", None), f"s{-statement.offset:X}")) \
+                or kind_of(statement.value, state, zeros) if statement.bits == POINTER_BITS else None
             if kind is None:
                 state.pop(("stack", statement.offset), None)
             else:

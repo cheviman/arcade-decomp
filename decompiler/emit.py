@@ -180,8 +180,13 @@ def value_name(value):
     return register_name(value[1]) if value[0] == "r" else flag_name(value[1])
 
 
+# where a register goes among a function's parameters, when it is not by its number: {register: place}
+PARAMETER_PLACES = {}
+
+
 def ordered(values):
-    return sorted(values, key=lambda value: (0, value[1]) if value[0] == "r" else (1, cpu.current.flags.index(value[1])))
+    return sorted(values, key=lambda value: (0, PARAMETER_PLACES.get(value[1], value[1])) if value[0] == "r"
+                  else (1, cpu.current.flags.index(value[1])))
 
 
 def label_name(label):
@@ -536,9 +541,6 @@ class Printer(cprint.Printer):
 
 
 SELF_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*) = \1;")
-# a temporary of one instruction's (tADDR_N_hint), or of a Z80 pair's value it writes (pADDR_N_pair,
-# tools/z80/pairs.py): "local" lines name them tN and pN
-TEMP_SPOT = re.compile(r"([tp])([0-9A-F]{4,6})_(\d+)_\w+")
 REPEAT_MINIMUM = 8    # a group of statements written this many times in a row or more becomes a loop (rerolled)
 
 
@@ -1200,7 +1202,7 @@ class FunctionWriter:
     def chosen_temp(self, temp):
         """symbols.txt's name for a temporary (a "local" line with tN, or pN for a Z80 pair's value), when no
         other variable has it."""
-        found = TEMP_SPOT.fullmatch(temp.name)
+        found = pointers.TEMP_SPOT.fullmatch(temp.name)
         if found is None:
             return None
         named = self.chosen.get((int(found.group(2), 16), f"{found.group(1)}{found.group(3)}"))
@@ -1212,7 +1214,7 @@ class FunctionWriter:
         """{C name of a local: where its values come from, as "local" lines name them}."""
         found = self.vars.variable_sites()
         for temp, name in self.temps.items():
-            spot = TEMP_SPOT.fullmatch(temp)
+            spot = pointers.TEMP_SPOT.fullmatch(temp)
             if spot is not None:
                 found.setdefault(name, []).append((int(spot.group(2), 16), f"{spot.group(1)}{spot.group(3)}", "temp"))
         # the stack slots: by the instructions that store to them ("s" and the slot's distance below the
@@ -1388,7 +1390,7 @@ class FunctionWriter:
     def own_element(self, address, bits):
         """(C, signed, True) for an element of a table in work RAM the function's family names its own way
         ("scoped global" of the elements' type), read or written by index; None for any other access."""
-        items = self.emitter.memory.scoped.get(self.global_family) if self.global_family else None
+        items = self.emitter.memory.family_items(self.global_family) if self.global_family else None
         parts = memory.based(address) if items else None
         if parts is None:
             return None
@@ -1402,13 +1404,13 @@ class FunctionWriter:
         """(C, signed, True) for work RAM the function's family names its own way ("scoped global"): the
         variable, or the part of it a narrower access reads (AS8(tornado_kind) for its low byte); None
         when no such variable holds the whole access."""
-        items = self.emitter.memory.scoped.get(self.global_family) if self.global_family else None
+        items = self.emitter.memory.family_items(self.global_family) if self.global_family else None
         if not items:
             return None
         item = items.get(address)
         if item is not None and item.bits == bits:
             return (f"{item.name}[0]" if item.indexed else item.name), item.signed, True
-        overlay = self.emitter.memory.scoped_overlays.get(self.global_family, {}).get((address, bits))
+        overlay = self.emitter.memory.family_items(self.global_family, True).get((address, bits))
         if overlay is not None:
             return overlay.name, overlay.signed, True
         for start, item in items.items():
@@ -1633,7 +1635,7 @@ class FunctionWriter:
         """(C, bits, signed) of the variable that starts at a work RAM address, or of the element of an
         array that does; None if none does."""
         variables = self.emitter.memory.variables
-        scoped = self.emitter.memory.scoped.get(self.global_family) if self.global_family else None
+        scoped = self.emitter.memory.family_items(self.global_family) if self.global_family else None
         if scoped and address in scoped:
             item = scoped[address]
             return (f"{item.name}[0]" if item.indexed else item.name), item.bits, item.signed
@@ -2390,7 +2392,8 @@ class FunctionWriter:
             # are one variable (they never hold a value at the same time)
             names = sorted(set(sources) | ({entry} if entry is not None else set()), key=sources.count, reverse=True)
             name = entry if entry is not None else names[0]
-            if any(self.widths.get(each, 32) != 32 or each in self.params for each in names):
+            wide = register_bits(value[1])    # (the pointer's: what the variable has to be)
+            if any(self.widths.get(each, 32) != wide or each in self.params for each in names):
                 continue
             rest = [line for line in body if line not in copies]
             for other in names:
@@ -2698,7 +2701,7 @@ class FunctionWriter:
             return None
         named = self.emitter.memory
         candidates = []
-        scoped = named.scoped.get(self.global_family) if self.global_family else {}
+        scoped = named.family_items(self.global_family) if self.global_family else {}
         for start in range(value + low, value + low - 4, -1):
             if start in scoped:
                 candidates.append((scoped[start].bits, start, scoped[start].name))

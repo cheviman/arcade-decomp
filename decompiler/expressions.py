@@ -75,6 +75,22 @@ def simplify_node(node):
         result = node = new
 
 
+def without_above(node, bits):
+    """The expression without the parts or'd in above its low 'bits', where what is above them does not count: what an
+    addition, a subtraction or a logical operation has in its low bits comes from the operands' low bits alone"""
+    if not isinstance(node, ir.Op) or node.name not in ("or", "add", "sub", "and", "xor"):
+        return node
+    if node.name == "or":
+        for kept, dropped in (node.args, node.args[::-1]):
+            if isinstance(dropped, ir.Op) and dropped.name == "shl" and isinstance(dropped.args[1], ir.Const) \
+                    and dropped.args[1].value >= bits and kept.bits == node.bits:
+                return without_above(kept, bits)
+    args = tuple(without_above(arg, bits) for arg in node.args)
+    if all(new is old for new, old in zip(args, node.args)):
+        return node
+    return ir.op(node.name, args, node.bits)
+
+
 def narrowed_operand(node, bits):
     """'node' at 'bits' when it is a value of that width sign- or zero-extended (or a constant), else None."""
     if isinstance(node, ir.Const):
@@ -148,6 +164,11 @@ def simplify_one(node):
             return ir.trunc(inner.args[0], bits)
         if isinstance(inner, ir.Op) and inner.name == "zext" and inner.args[0].bits < bits:
             return ir.zext(inner.args[0], bits)
+        if SHIFTED_OUT_PARTS:
+            # a part or'd in above the bits that stay: (uint8_t)(((a << 8) | b) + c) is (uint8_t)(b + c)
+            shorter = without_above(inner, bits)
+            if shorter is not inner:
+                return ir.trunc(shorter, bits)
     if name == "zext":
         inner = args[0]
         if isinstance(inner, ir.Op) and inner.name == "zext":
@@ -165,6 +186,17 @@ def simplify_one(node):
         elif isinstance(inner.args[1], ir.Const) and inner.args[1].value | below == mask_of(bits) \
                 and inner.args[0].bits == bits:
             return ir.op("shr", (inner.args[0], args[1]), bits)
+    if SHIFTED_OUT_PARTS and name == "shr" and constants[1] is not None and isinstance(args[0], ir.Op) \
+            and args[0].name == "shl" and args[0].bits == bits and args[0].args[1] == args[1] \
+            and args[0].args[0].bits == bits and not highest_bits(args[0].args[0]) & ~(mask_of(bits) >> constants[1]):
+        return args[0].args[0]    # (a byte moved up and back down: (a << 8) >> 8)
+    if SHIFTED_OUT_PARTS and name == "shl" and constants[1] is not None and constants[1] < bits \
+            and isinstance(args[0], ir.Op) and args[0].name == "or" and args[0].bits == bits:
+        # the bits a left shift drops: ((a << 8) | b) << 8 is b << 8 in 16 bits
+        for kept, dropped in (args[0].args, args[0].args[::-1]):
+            if isinstance(dropped, ir.Op) and dropped.name == "shl" and isinstance(dropped.args[1], ir.Const) \
+                    and dropped.args[1].value >= bits - constants[1] and kept.bits == bits:
+                return ir.op("shl", (kept, args[1]), bits)
     if name in ("helper:shl", "helper:sha") and constants[1] is not None and args[0].bits == bits:
         # SHL / SHA by a constant: the count is a signed byte, negative to the right
         count = signed_count(constants[1])
