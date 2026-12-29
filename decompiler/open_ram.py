@@ -867,9 +867,11 @@ class Rewriter:
         if self.unit.kinds[name] != ("uint16_t", 0) or wanted is None:
             return f"&{name}"
         # (nothing reads it: a variable of the type the call wants, apart from the one other calls write numbers in)
-        own = IGNORED.sub(f"ignored_{wanted}", name) if IGNORED.match(name) else f"{name}_{wanted}"
-        if own in self.unit.kinds or self.extra.get(own, wanted) != wanted:
-            raise OpenRamError(f"{self.unit.function.name}: '{own}' is a variable already")
+        names = (IGNORED.sub(f"ignored_{wanted}", name),) if IGNORED.match(name) \
+            else (f"{name}_{wanted}", f"unread_{name}", f"unread_{name}_{wanted}")
+        own = next((own for own in names if own not in self.unit.kinds and self.extra.get(own, wanted) == wanted), None)
+        if own is None:
+            raise OpenRamError(f"{self.unit.function.name}: no name is free for '{name}', which nothing reads")
         self.extra[own] = wanted
         return f"&{own}"
 

@@ -606,12 +606,14 @@ def signed_range(scale, wide_index):
 
 class Cases:
     """Where a jump or call through memory or a register goes: 'subject', the IR of the value that picks the case,
-    'signed' whether its cases are written as signed numbers, and {case value: target place}"""
+    'signed' whether its cases are written as signed numbers, and {case value: target place}; 'tables', the ones it
+    reads whose length symbols.txt gives, {CPU address: the offsets of its entries}"""
 
-    def __init__(self, subject, signed, targets):
+    def __init__(self, subject, signed, targets, tables=None):
         self.subject = subject
         self.signed = signed
         self.targets = targets
+        self.tables = tables or {}
 
 
 def case_key(subject, signed):
@@ -620,10 +622,11 @@ def case_key(subject, signed):
     return ir.op("case_key", (subject, ir.const(1 if signed else 0, 1)), 16)
 
 
-def narrowed_key(key, cases):
+def narrowed_key(key, cases, tables=None):
     """For a switch on the address an entry is read at, now that the decompiler knows the table's: (the switch on
     the offset the accumulator adds, its cases), or None. A case the offset cannot reach is another table's (code
-    that a dispatcher shares with others, each with its own table's address)"""
+    that a dispatcher shares with others, each with its own table's address), and so is one out of the entries the
+    table has ('tables': {its address: their offsets})"""
     subject = key.args[0]
     if key.args[1].value or not (isinstance(subject, ir.Op) and subject.name == "add" and subject.bits == 16):
         return None
@@ -631,6 +634,10 @@ def narrowed_key(key, cases):
     base, rest = (left, right) if isinstance(left, ir.Const) else (right, left)
     if not isinstance(base, ir.Const) or isinstance(rest, ir.Const):
         return None
+    entries = (tables or {}).get(base.value)
+    if entries is not None:
+        cases = {value: target for value, target in cases.items()
+                 if ((value - base.value + 0x8000) & 0xFFFF) - 0x8000 in entries}
     if isinstance(rest, ir.Op) and rest.name == "sext" and rest.args[0].bits == 8:
         byte = rest.args[0]
         found = {}
@@ -650,14 +657,15 @@ def narrow_cases(function):
     for block in function.blocks.values():
         end = block.end
         if isinstance(end, ir.Switch) and isinstance(end.address, ir.Op) and end.address.name == "case_key":
-            found = narrowed_key(end.address, end.cases)
+            found = narrowed_key(end.address, end.cases, getattr(end, "tables", None))
             if found is not None:
                 end.address, end.cases = found
                 changed = True
         for statement in block.statements:
             if isinstance(statement, ir.Call) and isinstance(statement.address, ir.Op) \
                     and statement.address.name == "case_key":
-                found = narrowed_key(statement.address, getattr(statement, "cases", {}))
+                found = narrowed_key(statement.address, getattr(statement, "cases", {}),
+                                     getattr(statement, "tables", None))
                 if found is not None:
                     statement.address, statement.cases = found
                     statement.choices = tuple(sorted(set(found[1].values())))
@@ -736,9 +744,19 @@ def computed_cases(program, placed, lifter):
         return window.pop() if len(window) == 1 else None
 
     targets = {}
+    tables = {}     # {CPU address of a table whose length symbols.txt gives: the offsets of its entries}
 
-    def add(address, number):
+    def add(address, number, table=None):
+        """The case of entry 'number' at 'address', where the table at CPU address 'table' has it: a routine many
+        tables hold would make cases of the ones next to it"""
         address &= 0xFFFF
+        if table is not None:
+            numbers = found.numbers_of(analysis.place_of(table_bank(table), table))
+            if numbers is not None:
+                length = found.layout_of(analysis.place_of(table_bank(table), table))[1]
+                tables[table] = range(length * numbers.start, length * numbers.stop)
+                if ((address - table + 0x8000) & 0xFFFF) - 0x8000 not in tables[table]:
+                    return
         word = found.word_at(address, table_bank(address))
         if word is None:
             return
@@ -757,24 +775,24 @@ def computed_cases(program, placed, lifter):
         for kind, value in held:
             if operand.kind == "accumulator" and kind == analysis.CONSTANT:
                 if operand.accumulator == "D":
-                    for number in range(-0x40, 0x40):
-                        add(value + 2 * number, number)
+                    for number in found.numbers_of(analysis.place_of(table_bank(value), value)) or range(-0x40, 0x40):
+                        add(value + 2 * number, number, value)
                     continue
                 for option, amount in found.index_options(operand.accumulator, state):
                     if option == "offset":
                         add(value + amount, 0)
                     else:
                         for number in signed_range(amount, False):
-                            add(value + amount * number, number)
+                            add(value + amount * number, number, value)
             elif operand.kind in ("offset", "register") and kind == analysis.CONSTANT:
                 add(value + (operand.disp if operand.kind == "offset" else 0), 0)
             elif operand.kind in ("offset", "register") and kind == analysis.CURSOR:
                 table, length, offset, _ = value
                 disp = operand.disp if operand.kind == "offset" else 0
                 for number in range(-0x80, 0x80):
-                    add(table + length * number + offset + disp, number)
+                    add(table + length * number + offset + disp, number, table)
     cases = Cases(lifter_address(lifter) if operand.kind != "extended" else ir.const(operand.value, 16), False,
-                  targets)
+                  targets, tables)
     if set(cases.targets.values()) != reached:
         missing = sorted(reached - set(cases.targets.values()))
         raise Unsupported(f"{where}: no case for {', '.join(f'{place:06X}' for place in missing)}")
@@ -986,6 +1004,7 @@ class Builder:
                                choices=tuple(sorted(set(cases.targets.values()))), return_address=following)
                 call.cases = dict(cases.targets)
                 call.signed_cases = cases.signed
+                call.tables = cases.tables
                 statements.append(call)
             block.end = ir.Goto(following)
             return
@@ -1016,6 +1035,7 @@ class Builder:
             else:
                 block.end = ir.Switch(case_key(rewritten(cases.subject), cases.signed), dict(cases.targets))
                 block.end.signed_cases = cases.signed
+                block.end.tables = cases.tables
         elif interrupts:
             statements.append(ir.Effect("take_interrupts", ()))
 

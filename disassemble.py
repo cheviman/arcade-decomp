@@ -52,6 +52,7 @@ class Layout:
     code: tuple                 # (offset inside each record, base): a 32-bit code address when base is None,
                                 # else a 16-bit offset from base
     count: int | None = None    # records per array ...
+    first: int = 0              # (the first record's number: negative where a signed index also reads before the table)
     prefixed: bool = False      # ... or: a record count comes before the records ...
     prefix_bytes: int = 2       # how long that count is: 2 (count=prefix) or 4 (count=prefix32, bytes32)
     prefix_in_bytes: bool = False  # the count is the records' length in bytes (count=bytes32)
@@ -99,7 +100,7 @@ def parse_layout(attributes, where):
     values = {}
     for attribute in attributes:
         name, _, value = attribute.partition("=")
-        if name not in ("record", "count", "end", "code", "data", "lists", "pointers", "kinds") or not value:
+        if name not in ("record", "count", "end", "code", "data", "lists", "pointers", "kinds", "first") or not value:
             raise SystemExit(f"{where}: unknown layout attribute '{attribute}'")
         values[name] = value
     ends = ("count" in values) + ("end" in values) + ("kinds" in values)
@@ -116,9 +117,13 @@ def parse_layout(attributes, where):
     if "lists" in values and "pointers" in values:
         raise SystemExit(f"{where}: lists= and pointers= do not go together")
     prefixed = values.get("count") in ("prefix", "prefix32", "bytes32")
+    first = int(values.get("first", "0"))
+    if first > 0 or first and ("count" not in values or prefixed):
+        raise SystemExit(f"{where}: first= is 0 or negative, with a count=")
     return Layout(record=int(values["record"]),
                   code=parse_code_fields(values["code"], where) if "code" in values else (),
                   count=int(values["count"]) if "count" in values and not prefixed else None,
+                  first=first,
                   prefixed=prefixed,
                   prefix_bytes=4 if values.get("count") in ("prefix32", "bytes32") else 2,
                   prefix_in_bytes=values.get("count") == "bytes32",

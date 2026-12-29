@@ -44,7 +44,8 @@ table of code addresses there (its entries the scale apart); [,X] or [#n,X] with
 [$xxxx], one address; JMP ,X goes where X can point, to a constant or to the entries of a table it was read from. A
 table's addresses are CPU addresses, read in the bank the CPU has where it jumps (or each in the bank its table of
 banks gives): an address in the window is the bank's. A table's length is what symbols.txt says (a data line with
-record= code= count=) or, if it says nothing, its entries up to the first that is not a program address a trial
+record= code= count=, and first= for the entries a negative index reads before
+it) or, if it says nothing, its entries up to the first that is not a program address a trial
 decode accepts, or whose entry starts where the code is or names data (an immediate it loads into X, Y, U or S or
 compares them with, an absolute operand, a PC-relative one: what a table read on into holds can decode, so the
 walk starts again with
@@ -334,10 +335,16 @@ class Analysis:
             raise SystemExit(f"{symbol.name}: only record=, count= and one code= field are read for the Konami CPU")
         return layout.count, layout.record, layout.code[0][0]
 
+    def numbers_of(self, table):
+        """The numbers of the entries symbols.txt gives a table (first= to count=, the negative ones before its
+        address), or None"""
+        described = self.layout_of(table)
+        return None if described is None else range(self.symbols[table].layout.first, described[0])
+
     def ends_table(self, place, table):
         """Where a table without a described length stops: code, or a place the code names as data (another table's
-        start is none: tables overlap, and a routine's steps run on into the next table's on purpose: the enemy walking
-        to its target, F1FE, goes on with the steps of lining up with it, F202, at its step 2)"""
+        start is none: tables overlap, and a routine's steps can run on into the next table's, which only a length of
+        its own in symbols.txt tells)"""
         return place != table and (place in self.instructions or place in self.code_starts
                                    or (place in self.data_starts and place not in self.table_starts))
 
@@ -362,7 +369,7 @@ class Analysis:
         described = self.layout_of(table)
         if described is not None:
             count, length, offset = described
-            runs = [range(count)]
+            runs = [range(count), range(-1, self.numbers_of(table).start - 1, -1)]
         else:
             runs = [range(0, max(1, 0x80 // length)), range(-1, -max(1, 0x80 // length) - 1, -1)]
         for run in runs:
@@ -877,7 +884,7 @@ class Analysis:
             if symbol.kind != "data" or layout is None or layout.count is None:
                 continue
             bank = bank_of(address)
-            for index in range(layout.count):
+            for index in range(layout.first, layout.count):
                 record = address + layout.record * index
                 for offset, _ in layout.code:
                     target = place_of(bank, self.mem.r16(record + offset))
@@ -887,7 +894,7 @@ class Analysis:
                     target = place_of(bank, self.mem.r16(record + offset))
                     if target is not None:
                         self.data_fields[record + offset] = target
-            self.described.append((address, address + layout.record * layout.count))
+            self.described.append((address + layout.record * layout.first, address + layout.record * layout.count))
 
 
 # What the coverage (the core's coverage.py) needs of the Konami CPU: its pointers are 16-bit CPU addresses, big
