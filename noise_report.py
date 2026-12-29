@@ -62,7 +62,8 @@ CONVERTED = re.compile(r"^(\*?\w+ = |return )[A-Z][A-Z_]*\(([a-z_]\w*\(.*\))\);$
 # function writes: *p_x = x; *p_x = (*p_x & 0xFFFF0000u) | x; *p_x = (*p_x & 0xFFFF0000u) | (x & 0xFFFFu);
 # the Z80's registers, which the sound program's C (src/sound/) names its values after until a line names them
 Z80_REGISTER = r"(?:a|b|c|d|e|h|l|af|bc|de|hl|ix|iy|ixh|ixl|iyh|iyl)(?:_\d+)?"
-COPY_BACK = re.compile(r"^\t+\*p_(\w+) = (?:\w+|\(\*p_\1 & 0x[0-9A-F]+u\) \| (?:\w+|\(\w+ & 0x[0-9A-F]+u\)));$")
+# (the value as it is, or converted to a record's address or pointer: ADDRESS(object), OBJECT(place))
+COPY_BACK = re.compile(r"^\t+\*p_(\w+) = (?:\w+|[A-Z][A-Z_]*\(\w+\)|\(\*p_\1 & 0x[0-9A-F]+u\) \| (?:\w+|\(\w+ & 0x[0-9A-F]+u\)));$")
 # kind -> (what it is, pattern counted in the code lines; None: counted below)
 KINDS = {
     "goto": ("goto statements", re.compile(r"\bgoto\b")),
