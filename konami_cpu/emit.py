@@ -5,7 +5,7 @@ Name:        emit.py
 Description: writes a Konami CPU program's functions as C, through the decompiler's writer
 Version:     0.1.0
 Created:     06-11-2026
-Modified:    07-11-2026
+Modified:    29-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the 053248's memory, its effects
@@ -413,8 +413,8 @@ class Memory(memory.Memory):
                 return name
         super().add_unnamed(items, widths, name_of)
 
-    def declarations(self):
-        lines = super().declarations()
+    def declarations(self, work_ram_too=True):
+        lines = super().declarations(work_ram_too)
         # (the program's data: its NAME_ADDRESS the CPU's address, not the key the decompiler names it by)
         fixed = []
         for line in lines:

@@ -63,7 +63,9 @@ Nothing here is a game's: no ROM, no names, no data.
   followed a register (a loop's pointer would walk its code again for each).
 - `decompiler/`: the decompiler, from the IR to C with no CPU left in it: data flow, signatures, the
   structuring of loops and branches (no goto), variables, the types of pointers (structures, families of
-  objects, records of the program ROM, fixed instances), the program's memory by name, and the C writer.
+  objects, records of the program ROM, fixed instances), the program's memory by name, and the C writer. A last
+  step a profile turns on (`OPEN_RAM`, for the 053248 so far; `open_ram.py`) writes the work RAM as one C structure
+  laid out as the board's, in both byte orders, and the records' addresses as pointers.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.

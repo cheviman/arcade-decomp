@@ -4,7 +4,7 @@ Description: counts what is left of the CPU and of the decompiler in the C (src/
              with the counts last saved
 Version:     0.1.0
 Created:     17-10-2026
-Modified:    27-10-2026
+Modified:    29-12-2026
 Author:      Sebastian Toyos
 
 Every kind of leftover the C can still have, counted in one pass over the generated C, so a round of work
@@ -53,7 +53,11 @@ CODE_CASE = re.compile(r"\bcase 0x0[0-9A-F]{5}u:") if getattr(game_profile, "COD
 BASELINE = ROOT / "tools" / "noise_baseline.txt"
 UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
 
-FUNCTION = re.compile(r"^(?:static )?\w[\w ]*?\b(\w+)\((.*)\)$")
+FUNCTION = re.compile(r"^(?:static )?\w[\w ]*?(?: \*|\b)(\w+)\((.*)\)$")
+# the C with the records as pointers (decompiler/open_ram.py): an address put into a pointer or taken from one,
+# OBJECT(x) and ADDRESS(x), passes the value along as x does
+CONVERSION = re.compile(r"\b(?:ADDRESS|[A-Z][A-Z_]*)\((\*?[a-z_]\w*)\)(?!->)")
+CONVERTED = re.compile(r"^(\*?\w+ = |return )[A-Z][A-Z_]*\(([a-z_]\w*\(.*\))\);$")    # (and one of what a call gives)
 # a result written back through its pointer from the function's variable for it, whole or the part the
 # function writes: *p_x = x; *p_x = (*p_x & 0xFFFF0000u) | x; *p_x = (*p_x & 0xFFFF0000u) | (x & 0xFFFFu);
 # the Z80's registers, which the sound program's C (src/sound/) names its values after until a line names them
@@ -85,8 +89,8 @@ KINDS = {
     "var_fields": ("object fields without a name (var_XX)", re.compile(r"\bvar_[0-9A-F]{2}\b")),
     "mem_access": ("memory reached through a computed address (mem_read/mem_write)",
                    re.compile(r"\bmem_(?:read|write)\d+\(")),
-    "wide_access": ("several fields read or written at once (AS/AT), a table read at another width (TABLE16)",
-                    re.compile(r"\b(?:A[ST]|TABLE)\d+\(")),
+    "wide_access": ("several fields read or written at once (AS/AT, ACROSS16), a table read at another width (TABLE16)",
+                    re.compile(r"\b(?:A[ST]|ACROSS|TABLE)\d+\(")),
     "copy_backs": ("results written back again before an early return (*p_x = x; return;)", None),
     "invalid_jump": ("jumps through a table with an index it does not have", re.compile(r"\binvalid_jump\(")),
     "unknown_code": ("calls to code the analysis does not know", re.compile(r"\bunknown_code\(")),
@@ -147,11 +151,11 @@ def only_passed(name, body):
     word = re.compile(rf"(?<![\w.>])\*?&?{re.escape(name)}\b(?!\()")
     argument = re.compile(rf"\w\((?:[^;]*?(?:\(|, ))?&?{re.escape(name)}(?:,|\))")
     operated = re.compile(rf"[-+*/&|^<>=!]\s*{re.escape(name)}\b|\b{re.escape(name)}\s*[-+*/|^<>!]"
-                          rf"|\({re.escape(name)}\)->|\[{re.escape(name)}\]?")
+                          rf"|\({re.escape(name)}\)->|\b{re.escape(name)}->|\[{re.escape(name)}\]?")
     kept = re.compile(rf"\(\(?(?:uint\d+_t\))?{re.escape(name)} & 0xFFu\) \| ")
     for line in body:
-        text = line.strip()
-        if re.match(r"(?:const )?(?:uint\d+_t|int\d+_t|bool|struct \w+ \*?) ", text) or not word.search(text):
+        text = CONVERTED.sub(r"\1\2;", CONVERSION.sub(r"\1", line.strip()))
+        if re.match(r"(?:const )?(?:uint\d+_t|int\d+_t|bool|struct \w+) \*?\w", text) or not word.search(text):
             continue
         if re.fullmatch(rf"{plain} = (?:\(uint\d+_t\))?\*p_{plain};|\*?\w+ = {re.escape(name)};|return {re.escape(name)};"
                         rf"|{re.escape(name)} = (?:\(uint\d+_t\))?\*?[a-z_]\w*(?:\(.*\))?;", text):
@@ -218,7 +222,7 @@ def count(paths):
                 elif CODE_CASE.search(line) and not switch_counted:
                     counts["code_switches"] += 1    # (a switch, by its first case)
                     switch_counted = True
-            if re.match(r"^\t(?:uint\d+_t|int\d+_t) ", line):
+            if re.match(r"^\t(?:uint\d+_t|int\d+_t|struct \w+) \*?\w+ = ", line):
                 declared = re.findall(rf"\b({CPU_REGISTER}(?:_\d+)?) = ", line)
                 counts["register_names"] += len(declared)
                 flags = re.findall(rf"\b({FLAG_NAME}) = ", line)

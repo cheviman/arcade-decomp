@@ -5,7 +5,7 @@ Description: the game's variables, tables and hardware registers by name: work R
              named addresses
 Version:     0.1.0
 Created:     12-10-2026
-Modified:    01-11-2026
+Modified:    29-12-2026
 Author:      Sebastian Toyos
 
 Work RAM (0x200000-0x20FFFF) stays the board's byte array, so the state compares byte for byte with the
@@ -545,18 +545,19 @@ class Memory:
 
     # ---- the header ----
 
-    def declarations(self):
-        lines = list(NOTES["variables"])
+    def declarations(self, work_ram_too=True):
+        """The declarations; without the work RAM's variables where the C has them as a structure (open_ram.py)"""
+        lines = list(NOTES["variables"]) if work_ram_too else []
         if VARIABLES is not None:
             lines.append(f"#define GAME_VARIABLES 0x{VARIABLES:06X}u")
         for address, name in sorted(NAMED_BASES.items()):
             lines.append(f"#define {name} 0x{address:0{ADDRESS_DIGITS}X}u")
-        for address, item in sorted(self.variables.items()):
+        for address, item in sorted(self.variables.items()) if work_ram_too else ():
             lines += self.declare(item, RAM_MACRO, RAM_FUNCTION)
             for (start, bits), overlay in sorted(self.overlays.items()):
                 if start == address:
                     lines += self.declare(overlay, RAM_MACRO, RAM_FUNCTION)
-        if self.scoped:
+        if self.scoped and work_ram_too:
             lines += [""] + NOTES["scoped"]
             for family, items in sorted(self.scoped.items()):
                 for address, item in sorted(items.items()):

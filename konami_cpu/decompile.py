@@ -6,7 +6,7 @@ Description: decompiles a Konami CPU program (the 053248's, banked) into readabl
              function
 Version:     0.1.0
 Created:     06-11-2026
-Modified:    11-11-2026
+Modified:    29-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--checks] [--trace] [--out DIR] [--symbols FILE]
@@ -61,6 +61,7 @@ from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
+from decompiler import open_ram  # noqa: E402
 from decompiler import pointers  # noqa: E402
 from decompiler import preserved  # noqa: E402
 from decompiler import signatures  # noqa: E402
@@ -666,7 +667,7 @@ def keep_alive(alive, function):
                 alive.extend(ir.walk(expression))
 
 
-def write_c(program, out_dir, variables_path=None, trace=False):
+def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None):
     built, failures, unfollowed = settle(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
@@ -871,7 +872,6 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     texts = {entry: named.indexed_uses(text) if hasattr(named, "indexed_uses") else text
              for entry, text in texts.items()}
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     entries = sorted(built)
     files = game_files(entries)
     if any(Path(path).parts[0] == "sound" for path, _, _ in files):
@@ -892,22 +892,6 @@ def write_c(program, out_dir, variables_path=None, trace=False):
                 carried_text += "\n".join(decompiler_emit.comment_lines(said)) + "\n"
             carried_text += f"extern uint16_t {name};\n"
         carried_text += "\n"
-    (out_dir / "game.h").write_text(
-        file_header("game.h", "prototypes of the game's functions")
-        + f"#ifndef {guard}_GAME_H\n#define {guard}_GAME_H\n\n"
-        + "#include \"game/support.h\"\n#include \"ram.h\"\n\n" + carried_text
-        + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
-    layouts = cpu_addresses(emitter.layouts.declarations())
-    # (a place of the work RAM named after its address that no function's C uses any more, now read as a routine's
-    # variable or an object's field, is no declaration of ram.h)
-    used = set(re.findall(r"\bunk_[0-9A-F]+\b", "\n".join(texts.values())))
-    declarations = [line for line in named.declarations()
-                    if not (re.match(r"#define (unk_[0-9A-F]+)(?:_ADDRESS)? ", line)
-                            and re.match(r"#define (unk_[0-9A-F]+)", line).group(1) not in used)]
-    declared = set(re.findall(r"^#define (\w+)_ADDRESS ", "\n".join(declarations + layouts), re.M))
-    labels = [f"#define {name}_ADDRESS 0x{emit.cpu_of_key(key):04X}u    /* {key - emit.PLACES:06X} */"
-              for key, name in sorted(emitter.data_labels.items())
-              if emit.PLACES <= key < emit.PLACES + emit.PROGRAM_SIZE and name not in declared]
     unused = sorted([f"constant {function} {value:X} {name}" for (function, value), name in emitter.constants.items()
                      if (function, value) not in emitter.constants_used]
                     + [f"window {function} {low:X} {high:X}" for function, low, high in emitter.windows
@@ -918,39 +902,80 @@ def write_c(program, out_dir, variables_path=None, trace=False):
     numbers = [f"#define {name} 0x{value:X}u" for value, name in sorted({(value, name) for (_, value), name
                                                                           in emitter.constants.items()})
                if "(" not in name]
-    (out_dir / "ram.h").write_text(
-        file_header("ram.h", "the game's variables, tables, board registers and structures")
-        + f"#ifndef {guard}_RAM_H\n#define {guard}_RAM_H\n\n"
-        + "\n".join(declarations) + "\n\n/* data of the program symbols.txt and the assets label (their CPU "
-        "addresses) */\n" + "\n".join(labels) + "\n\n/* numbers the code uses, by name (symbols.txt constant lines) */\n"
-        + "\n".join(numbers) + "\n\n/* the game's structures */\n"
-        + "\n".join(layouts) + "\n\n#endif\n", encoding="ascii")
-    write_sources(out_dir, files, texts, "game.h", header=file_header, keep=("sound",))
-
-    # the globals of what the registers carry, and the list the runtime keeps a copy of while an interrupt's handler
-    # runs (the IRQ's saves every register and its RTI puts them back; the FIRQ's handler pushes and pulls what it uses)
-    context_text = ((f"/* what the code carries in its registers (game.h) */\nuint16_t "
-                     + ", ".join(f"{name} = 0u" for name in globals_names) + ";\n\n" if globals_names else "")
-                    + "/* the same, for the runtime to put back what an interrupt's handler found there when it "
-                    "returns, as the\n   CPU does */\n"
-                    + (f"uint16_t *const game_context[] = {{ {', '.join('&' + name for name in globals_names)} }};\n"
-                       if globals_names else "uint16_t *const game_context[1] = { 0 };\n")
-                    + f"const size_t game_context_count = {len(globals_names)};\n\n")
     reset, irq, firq = program.handlers_of_vectors()
     for handler in (reset, irq, firq):
         if emitter.wrapper(handler) is not None:
             raise SystemExit(f"the handler at {handler:06X} takes parameters")
-    (out_dir / "table.c").write_text(
-        file_header("table.c", "the code the board runs by itself (the reset's, the interrupts' handlers) and the "
-                    "tables the game loads by name")
-        + '#include "game.h"\n\n' + context_text +
-        "/* the code at the reset vector */\n"
-        f"void game_entry(void)\n{{\n\t{names[reset]}();\n}}\n\n"
-        "/* the IRQ's handler (the K052109's, at VBLANK) */\n"
-        f"void game_irq(void)\n{{\n\t{names[irq]}();\n}}\n\n"
-        "/* the FIRQ's handler (the sprite DMA's) */\n"
-        f"void game_firq(void)\n{{\n\t{names[firq]}();\n}}\n\n"
-        + "\n".join(table_registry(named, texts)) + "\n", encoding="ascii")
+
+    def write_program(out_dir, texts, prototypes, opened):
+        """The program's files in 'out_dir'; 'opened': open_ram.Pointers where the C has the work RAM as a structure"""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "game.h").write_text(
+            file_header("game.h", "prototypes of the game's functions")
+            + f"#ifndef {guard}_GAME_H\n#define {guard}_GAME_H\n\n"
+            + "#include \"game/support.h\"\n#include \"ram.h\"\n\n" + carried_text
+            + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
+        # (the work RAM's structures and variables: as macros over their addresses, or opened, as one structure)
+        pointers.STRUCT_FUNCTION = "ram_at" if opened is not None else "ram"
+        pointers.BOTH_ORDERS = open_ram.BIG_ENDIAN if opened is not None else None
+        layouts = cpu_addresses(emitter.layouts.declarations())
+        # (a place of the work RAM named after its address that no function's C uses any more, now read as a routine's
+        # variable or an object's field, is no declaration of ram.h)
+        used = set(re.findall(r"\bunk_[0-9A-F]+\b", "\n".join(texts.values())))
+        declarations = [line for line in named.declarations(work_ram_too=opened is None)
+                        if not (re.match(r"#define (unk_[0-9A-F]+)(?:_ADDRESS)? ", line)
+                                and re.match(r"#define (unk_[0-9A-F]+)", line).group(1) not in used)]
+        declared = set(re.findall(r"^#define (\w+)_ADDRESS ", "\n".join(declarations + layouts), re.M))
+        labels = [f"#define {name}_ADDRESS 0x{emit.cpu_of_key(key):04X}u    /* {key - emit.PLACES:06X} */"
+                  for key, name in sorted(emitter.data_labels.items())
+                  if emit.PLACES <= key < emit.PLACES + emit.PROGRAM_SIZE and name not in declared]
+        (out_dir / "ram.h").write_text(
+            file_header("ram.h", "the game's variables, tables, board registers and structures")
+            + f"#ifndef {guard}_RAM_H\n#define {guard}_RAM_H\n\n"
+            + "\n".join(declarations) + "\n\n/* data of the program symbols.txt and the assets label (their CPU "
+            "addresses) */\n" + "\n".join(labels)
+            + "\n\n/* numbers the code uses, by name (symbols.txt constant lines) */\n" + "\n".join(numbers) + "\n\n/* the game's structures */\n"
+            + "\n".join(layouts) + ("\n\n" + "\n".join(opened.structure.declarations()) if opened is not None else "")
+            + "\n\n#endif\n", encoding="ascii")
+        write_sources(out_dir, files, texts, "game.h", header=file_header, keep=("sound",))
+        if opened is not None:
+            (out_dir / "ram_places.c").write_text(
+                file_header("ram_places.c", "no code: every variable of the work RAM is at its place in struct "
+                            "work_ram, or this does not compile")
+                + '#include "game.h"\n\n' + "\n".join(opened.structure.checks()) + "\n", encoding="ascii")
+
+        # the globals of what the registers carry, and the list the runtime keeps a copy of while an interrupt's
+        # handler runs (the IRQ's saves every register and its RTI puts them back; the FIRQ's handler pushes and pulls
+        # what it uses)
+        context_text = ((f"/* what the code carries in its registers (game.h) */\nuint16_t "
+                         + ", ".join(f"{name} = 0u" for name in globals_names) + ";\n\n" if globals_names else "")
+                        + "/* the same, for the runtime to put back what an interrupt's handler found there when it "
+                        "returns, as the\n   CPU does */\n"
+                        + (f"uint16_t *const game_context[] = {{ {', '.join('&' + name for name in globals_names)} }};\n"
+                           if globals_names else "uint16_t *const game_context[1] = { 0 };\n")
+                        + f"const size_t game_context_count = {len(globals_names)};\n\n")
+        (out_dir / "table.c").write_text(
+            file_header("table.c", "the code the board runs by itself (the reset's, the interrupts' handlers) and the "
+                        "tables the game loads by name")
+            + '#include "game.h"\n\n' + context_text +
+            "/* the code at the reset vector */\n"
+            f"void game_entry(void)\n{{\n\t{names[reset]}();\n}}\n\n"
+            "/* the IRQ's handler (the K052109's, at VBLANK) */\n"
+            f"void game_irq(void)\n{{\n\t{names[irq]}();\n}}\n\n"
+            "/* the FIRQ's handler (the sprite DMA's) */\n"
+            f"void game_firq(void)\n{{\n\t{names[firq]}();\n}}\n\n"
+            + "\n".join(table_registry(named, texts)) + "\n", encoding="ascii")
+
+    # the last step (the profile's OPEN_RAM: "variables", or "pointers" for the records' addresses too; off by default):
+    # the C with the work RAM as a structure and the records as pointers; 'closed_dir' has it as it was before
+    level = getattr(game_profile, "OPEN_RAM", None)
+    if closed_dir is not None:
+        write_program(closed_dir, texts, prototypes, None)
+    opened = None
+    if level is not None:
+        texts, prototypes, opened = open_ram.open_texts(texts, prototypes, named, emitter.layouts, known,
+                                                        emit.WORK_RAM_AREA, level)
+    write_program(out_dir, texts, prototypes, opened)
 
     reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir
     reports.mkdir(parents=True, exist_ok=True)
@@ -983,7 +1008,8 @@ def main(arguments):
     decompiler_emit.CHECKED_JUMPS = "--checks" in arguments
     out_dir = ROOT / "src"
     variables_path = None
-    for option in ("--out", "--symbols", "--variables"):
+    closed_dir = None
+    for option in ("--out", "--symbols", "--variables", "--closed"):
         if option in arguments:
             position = arguments.index(option)
             value = Path(arguments[position + 1])
@@ -992,6 +1018,8 @@ def main(arguments):
                 out_dir = value
             elif option == "--symbols":
                 SYMBOLS = value
+            elif option == "--closed":
+                closed_dir = value
             else:
                 variables_path = value
     checking = "--check" in arguments
@@ -1005,7 +1033,7 @@ def main(arguments):
     print(f"analysis:   {len(program.entries)} functions, {time.time() - started:.0f} s")
     if checking:
         return check(program)
-    return write_c(program, out_dir, variables_path, tracing)
+    return write_c(program, out_dir, variables_path, tracing, closed_dir)
 
 
 if __name__ == "__main__":

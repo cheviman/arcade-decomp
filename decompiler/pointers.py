@@ -4,7 +4,7 @@ Description: works out which registers point at which of the game's structures, 
              through them reads as a field: OBJECT(r20)->unk_30 instead of mem_read32(r20 + 0x30u)
 Version:     0.1.0
 Created:     12-10-2026
-Modified:    07-11-2026
+Modified:    29-12-2026
 Author:      Sebastian Toyos
 
 The structures (STRUCTS) are OutRunners': the game objects (0x100 bytes, 124 of them below each screen's
@@ -156,6 +156,9 @@ BASES = {}                     # name -> address of the program's data, for "STR
 # (STRUCT(p + 0xAu)->field, emit.py), never by an index, which would run the other way. Arrays of values
 # (ELEMENTS), fields that are arrays and tables of records are not laid out that way (Layouts says so)
 REVERSED = False
+# with REVERSED, the macro of the C that is 1 on a big-endian host (GAME_BIG_ENDIAN), where the board keeps its work RAM
+# as the program has it: the structures of the work RAM are declared in both orders. None: in the reversed one only
+BOTH_ORDERS = None
 # ... and whose loader turns a table of records to the host's order a whole record at a time (its registry gives the
 # record's size), so that each record runs backwards as a structure does and the table reads name[i].field: the
 # 68000's (m68000/decompile.py). Off, a program with REVERSED has no tables of records.
@@ -1880,6 +1883,38 @@ class Layouts:
         lines += self.member_lines(struct, self.members(struct, common), boundary, size, "\t", *host[1:], {})
         return lines
 
+    def forward_lines(self, struct, size):
+        """The C members of 'struct' in the program's order; with families (scoped fields), their views last, as a
+        union, after the fields every one of them has."""
+        members = self.members(struct)
+        region = self.region(struct)
+        if region is None:
+            return self.member_lines(struct, members, 0, size, "\t")
+        if any(offset < region < offset + bits // 8 for offset, bits, _ in members):
+            raise ValueError(f"{struct}: a field runs into the families' views at {region:X}")
+        lines = self.member_lines(struct, [m for m in members if m[0] < region], 0, region, "\t")
+        # the object types' own variables: what every object keeps there, and each family's view
+        lines += ["\tunion", "\t{", "\t\tstruct", "\t\t{"]
+        lines += self.member_lines(struct, [m for m in members if m[0] >= region], region, size, "\t\t\t")
+        lines.append("\t\t};")
+        for family in self.families(struct):
+            fields = self.scoped[struct][family]
+            widths = {offset: bits for offset, (_, bits, _) in fields.items()}
+            arrays = {offset: self.scoped_array_count(struct, family, offset) for offset in fields
+                      if self.scoped_array_count(struct, family, offset) is not None}
+            rooms = {offset: widths[offset] // 8 * count for offset, count in arrays.items()}
+            view = self.members(struct, widths, rooms)
+            if max(o + rooms.get(o, b // 8) for o, b in widths.items()) > size:
+                raise ValueError(f"{struct} {family}: fields run past the end")
+            lines += ["\t\tstruct", "\t\t{"]
+            lines += self.member_lines(struct, view, region, region, "\t\t\t",
+                                       {offset: found[0] for offset, found in fields.items()},
+                                       {offset: found[2] for offset, found in fields.items()},
+                                       self.scoped_overlays.get(struct, {}).get(family, {}), arrays)
+            lines.append(f"\t\t}} {self.views[struct][family]};")
+        lines.append("\t};")
+        return lines
+
     def declarations(self):
         lines = ["#pragma pack(push, 1)"]
         for struct, size in STRUCTS.items():
@@ -1887,41 +1922,17 @@ class Layouts:
                 if REVERSED and not ELEMENT_READS:
                     raise ValueError(f"{struct}: an array of values, in a program whose structures run backwards")
                 continue    # (an array of plain values: no structure)
-            fields = self.fields.get(struct, {})
             if struct not in self.names:
                 self.names[struct], self.signed[struct] = {}, {}
             lines.append(f"struct {struct}")
             lines.append("{")
-            members = self.members(struct)
-            region = self.region(struct)
-            if REVERSED:
+            if REVERSED and BOTH_ORDERS and struct not in ROM_STRUCTS and struct not in BOARD_STRUCTS:
+                lines += [f"#if {BOTH_ORDERS}"] + self.forward_lines(struct, size) + ["#else"]
+                lines += self.reversed_lines(struct, size) + ["#endif"]
+            elif REVERSED:
                 lines += self.reversed_lines(struct, size)
-            elif region is None:
-                lines += self.member_lines(struct, members, 0, size, "\t")
             else:
-                if any(offset < region < offset + bits // 8 for offset, bits, _ in members):
-                    raise ValueError(f"{struct}: a field runs into the families' views at {region:X}")
-                lines += self.member_lines(struct, [m for m in members if m[0] < region], 0, region, "\t")
-                # the object types' own variables: what every object keeps there, and each family's view
-                lines += ["\tunion", "\t{", "\t\tstruct", "\t\t{"]
-                lines += self.member_lines(struct, [m for m in members if m[0] >= region], region, size, "\t\t\t")
-                lines.append("\t\t};")
-                for family in self.families(struct):
-                    fields = self.scoped[struct][family]
-                    widths = {offset: bits for offset, (_, bits, _) in fields.items()}
-                    arrays = {offset: self.scoped_array_count(struct, family, offset) for offset in fields
-                              if self.scoped_array_count(struct, family, offset) is not None}
-                    rooms = {offset: widths[offset] // 8 * count for offset, count in arrays.items()}
-                    view = self.members(struct, widths, rooms)
-                    if max(o + rooms.get(o, b // 8) for o, b in widths.items()) > size:
-                        raise ValueError(f"{struct} {family}: fields run past the end")
-                    lines += ["\t\tstruct", "\t\t{"]
-                    lines += self.member_lines(struct, view, region, region, "\t\t\t",
-                                               {offset: found[0] for offset, found in fields.items()},
-                                               {offset: found[2] for offset, found in fields.items()},
-                                               self.scoped_overlays.get(struct, {}).get(family, {}), arrays)
-                    lines.append(f"\t\t}} {self.views[struct][family]};")
-                lines.append("\t};")
+                lines += self.forward_lines(struct, size)
             lines.append("};")
             lines.append("")
         lines.append("#pragma pack(pop)")
