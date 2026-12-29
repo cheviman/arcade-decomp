@@ -393,6 +393,7 @@ def split_loop_entries(function, notes, limit=None, rounds_limit=8):
                 twin.label = ("entry", small)
                 twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
                 twin.end = copy.deepcopy(block.end, made)
+                COPIES.append(made)
                 for note in notes:
                     for key in [key for key in note if isinstance(key, int) and key in made]:
                         note[id(made[key])] = copied_note(note[key], made)
@@ -435,6 +436,7 @@ def split_entry_region(function, component, entries, graph, notes, limit=None):
             twin.label = ("entry", start, label)
             twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
             twin.end = copy.deepcopy(block.end, made)
+            COPIES.append(made)
             twins[label] = twin
             for note in notes:
                 if ("end", id(block)) in note:
@@ -511,6 +513,13 @@ def strongly_connected(blocks, order):
     return found
 
 
+# Every copy made of a piece of a function (deepcopy's memo, which holds the copy's nodes), kept until the C is written:
+# the notes are keyed by the id() of statements and nodes, and those of a copy the writer drops (one of several ways of
+# writing a function) stay in them; CPython gives a new node the id of a freed one, which would then take its note (a
+# direct page variable read as a field of an object: player_run's OBJECT(u)->x for entry_tries_left)
+COPIES = []
+
+
 def copied_note(value, made):
     """A note about a node, for its copy: the nodes it names (a field's base register) are the copy's, also
     inside an expression the note puts together itself (a base the code adds up: screen + 2000 + R1)."""
@@ -559,6 +568,7 @@ def split_small_exits(function, notes):
             twin.label = ("exit", label, number)
             twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
             twin.end = copy.deepcopy(block.end, made)
+            COPIES.append(made)
             for note in notes:
                 for key in [key for key in note if isinstance(key, int) and key in made]:
                     note[id(made[key])] = copied_note(note[key], made)
@@ -610,6 +620,7 @@ def split_shared_blocks(function, notes, heads_only=False):
                 twin.label = ("shared", label, number)
                 twin.statements = [copy.deepcopy(statement, made) for statement in block.statements]
                 twin.end = copy.deepcopy(block.end, made)
+                COPIES.append(made)
                 for note in notes:
                     for key in [key for key in note if isinstance(key, int) and key in made]:
                         note[id(made[key])] = copied_note(note[key], made)

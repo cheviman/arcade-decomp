@@ -678,6 +678,7 @@ def twin(function, notes):
     know as they know the original: its nodes are its own, the notes about them the original's."""
     made = {}
     copied = copy.deepcopy(function, made)
+    structure.COPIES.append(made)
     for note in notes:
         for key in list(note):
             if isinstance(key, int) and key in made:
