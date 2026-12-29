@@ -83,8 +83,9 @@ def step(flow, machine, statement, taking, pair, maker, log):
         raise TypeError(f"not a statement: {statement!r}")
 
 
-def run(flow, function, blocks, machine, taking, pair, leaves, seed):
-    """What can be seen of a run of the function's 'blocks'"""
+def run(flow, function, blocks, machine, taking, pair, leaves, seed, any_way=False):
+    """What can be seen of a run of the function's 'blocks'; 'any_way': each branch goes either way at random, whatever its
+    condition says (which is seen all the same), so that what few values lead to runs too"""
     maker, log, label = random.Random(seed), [], function.entry
     for _ in range(STEPS):
         block = blocks[label]
@@ -103,17 +104,18 @@ def run(flow, function, blocks, machine, taking, pair, leaves, seed):
             log.append(("end", handed(machine, leaves, None)))
             break
         if isinstance(end, ir.Branch):
-            label = end.target if log[-1][0] else end.otherwise
+            label = end.target if (maker.getrandbits(1) if any_way else log[-1][0]) else end.otherwise
         else:
             label = following[maker.randrange(len(following))]
     return log
 
 
-def compare(flow, function, before, taking=frozenset(), pair=None, runs=20):
-    """None, or what differs between the function's blocks as they were ('before') and as they are, in a random run"""
+def compare(flow, function, before, taking=frozenset(), pair=None, runs=20, any_way=0):
+    """None, or what differs between the function's blocks as they were ('before') and as they are, in a random run;
+    'any_way': how many more runs whose branches go either way (run)"""
     if isinstance(function.entry, tuple):
         return None
-    for number in range(runs):
+    for number in range(runs + any_way):
         maker = random.Random(function.entry * 1000 + number)
         registers = {index: maker.getrandbits(16) for index in range(64)}
         flags = {name: maker.getrandbits(1) for name in ("z", "s", "ov", "cy", "h")}
@@ -122,7 +124,7 @@ def compare(flow, function, before, taking=frozenset(), pair=None, runs=20):
             other.registers[pair[1]] = registers[pair[0]] >> 8
             other.registers[pair[0]] = maker.getrandbits(16)
         leaves = set(flow.exit_live.get(function.entry, ())) | set(flow.context)
-        seen = [run(flow, function, blocks, machine, taken, pair, leaves, number)
+        seen = [run(flow, function, blocks, machine, taken, pair, leaves, number, number >= runs)
                 for blocks, machine, taken in ((before, one, ()), (function.blocks, other, taking))]
         # (what a call reads is the same whichever way it is handed over)
         if seen[0] != seen[1]:

@@ -916,6 +916,8 @@ def access(address, state, zeros=None):
         kind = state.get(base.index)
     elif isinstance(base, ir.Temp):
         kind = state.get(("temp", base.name))
+    elif isinstance(base, ir.Stack):
+        kind = state.get(("stack", base.offset))
     elif isinstance(base, ir.Op) and (base.name == "or" or base.name == "add" and isinstance(base.args[0], ir.Const)):
         kind = kind_of(base, state, {})
     elif isinstance(base, ir.Load):

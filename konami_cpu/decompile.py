@@ -62,6 +62,7 @@ from decompiler import dataflow  # noqa: E402
 from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import high_params  # noqa: E402
+from decompiler import joined_halves  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import open_ram  # noqa: E402
@@ -526,6 +527,25 @@ def carry(program, built, flow, found):
                                             for number, key in sorted(used.items())}
 
 
+def halves_joined(function, flow, results, function_name, known, halved):
+    """decompiler/joined_halves.py over a function: the values it keeps in two bytes only because D is split in it, or the
+    stack kept a byte at a time, are one variable, called what symbols.txt calls the two halves of (speed_high, speed_low:
+    speed). Run before and after from random states; stops if it does something else. 'halved' gets {entry: what join
+    returns}"""
+    given = {(spot, value): name for (owner, spot, value), name in known.locals.items() if owner == function_name}
+    before = copy.deepcopy(function.blocks)
+    done = joined_halves.join(flow, function, results, {functions.D: (functions.A, functions.B)}, given)
+    if done:
+        differs = check_handed_values.compare(flow, function, before, any_way=60)
+        if differs:
+            raise SystemExit(f"  {function_name}, its halves joined: {differs}")
+        halved[function.entry] = done
+        for spot, value, name, handed in done:
+            if name is not None and not (handed and (function_name, spot, value) in known.locals):
+                known.locals[(function_name, spot, value)] = name
+    return done
+
+
 def names_of_bytes(known, names, moved, put):
     """What symbols.txt says of D where A is handed over instead (bytes_handed_over), said of A too, but for what it says
     of A itself"""
@@ -892,6 +912,7 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     whole = set()
     live_after = {}
     live_at_start = {}
+    halved = {}
     alive = []    # (keep_alive: every statement and node the notes are keyed by, until the C is written)
     for entry, function in built.items():
         keep_alive(alive, function)
@@ -916,8 +937,17 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
             keep_alive(alive, function)
             expressions.simplify_function(function)
         keep_alive(alive, function)
+        notes = halves_joined(function, flow, found[entry].results, names[entry], known, halved)
+        if notes:
+            keep_alive(alive, function)
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+            keep_alive(alive, function)
+            expressions.tidy(function, flow, after, whole)
+            keep_alive(alive, function)
         live_after[entry] = after
         live_at_start[entry] = start
+    print(f"halves:     {sum(len(notes) for notes in halved.values())} writes of a value's two bytes made one, "
+          f"in {len(halved)} functions")
     results_of_calls = {entry: call_results(function, found, flow) for entry, function in built.items()}
     closed = set(signatures.OPEN) | set(program.handlers)
     parts = dict(dataflow.PARTS)
