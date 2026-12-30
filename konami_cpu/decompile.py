@@ -79,6 +79,7 @@ from decompiler import copies  # noqa: E402
 from decompiler import cpu  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import demand  # noqa: E402
+from decompiler import direct  # noqa: E402
 from decompiler import records  # noqa: E402
 from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
@@ -1058,6 +1059,8 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     carried_text = parts.carried_text if globals_names else ""
     reset, irq, firq = parts.handlers
     files = parts.files
+    if apart is not None and getattr(parts, "direct", None) is not None:      # (direct.py: what is apart has no jumps either)
+        apart = direct.without_jumps(*apart, *parts.direct)
     if apart is not None:
         files = [(path, description, [entry for entry in entries if entry in texts]) for path, description, entries in files]
         files = [(path, description, entries) for path, description, entries in files if entries]

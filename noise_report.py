@@ -131,6 +131,7 @@ INFORMATION = {
     "board_registers": "reads and writes of a device of the board, through the bus (io_read8...)",
     "address_uses": "places of the program's data as numbers (NAME_ADDRESS), where the C could have a pointer",
     "addresses_taken": "places of the work RAM as numbers (ADDRESS(...)), for the state that keeps them or a check",
+    "only_calls": "functions that only call another with their own arguments, as they come: a second name of the other",
     "clean_functions": "functions with nothing of the above in them (the partial writes too), per thousand",
     "clean_lines": "lines of code in the functions with nothing of the above, per thousand",
     "faithful_functions": "functions with nothing of the above but the faithful leftovers (the globals' registers, "
@@ -138,6 +139,7 @@ INFORMATION = {
     "faithful_lines": "lines of code in those functions with nothing but those, per thousand",
 }
 OFFSET_SWITCH = re.compile(r"\bswitch \(\(int(?:8|16)_t\).*<< \d+u?\)*$")
+ONLY_CALL = re.compile(r"\t(?:return )?\w+\((.*)\);")
 SHIFT_CHAIN = re.compile(r"<< \d+u?\) << \d|>> \d+u?\) >> \d")
 # the kinds the original's own doing leaves in the C (see the module's notes), with the registers kept as globals
 FAITHFUL = ("wide_access",)
@@ -214,6 +216,7 @@ def count(paths):
                 counts["register_names"] += len(named)
                 # (the function's names after a register or a flag and its lines, for PASSED_VALUES at its end)
                 current = {"register_names": list(named), "flag_variables": [], "body": [],
+                           "arguments": [name for name in re.findall(r"(\w+)\)?(?=,|$)", found.group(2)) if name != "void"],
                            "variables": set(re.findall(r"(\w+)(?=,|\)*$)", found.group(2)))}
                 if z80:
                     counts["register_names"] += len(re.findall(rf"(?<!\w)(?:p_)?{Z80_REGISTER}(?=[,)]|$)",
@@ -222,6 +225,8 @@ def count(paths):
             if not in_function:
                 continue
             if line == "}":
+                called = ONLY_CALL.fullmatch(current["body"][1]) if len(current["body"]) == 2 else None
+                counts["only_calls"] += called is not None and called[1] == ", ".join(current["arguments"])
                 in_function = False    # (what follows a function's end, a table of data, is no code of it)
                 if PASSED_VALUES and not z80:
                     for kind, passed in (("register_names", "passed_registers"), ("flag_variables", "passed_flags")):

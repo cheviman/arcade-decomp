@@ -869,7 +869,9 @@ class Declarer(loops.Tidier):
 
 def tidy(texts, prototypes, parts, opened, said, report=print):
     """The program's C and prototypes ({entry: text}), changed; see plainer.py"""
-    return tidied(texts, loops.Facts(prototypes, parts, opened), said, report), prototypes
+    # (a file's own functions are in no header)
+    own = [found[1] + ";" for found in (re.search(r"^static ([a-z][^\n;]*\))$", text, re.M) for text in texts.values()) if found]
+    return tidied(texts, loops.Facts([*prototypes, *own], parts, opened), said, report), prototypes
 
 
 def tidied(texts, facts, said, report=print):
