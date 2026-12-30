@@ -163,6 +163,9 @@ class Reader:
         if value == "(":
             inner = self.expression()
             node = Expression("paren", None, [inner], start, self.take(")")[3])
+        elif value == "struct" and self.tokens[self.at][0] == "name":    # (a type, given to a macro)
+            _, tag, _, end = self.take()
+            node = Expression("name", f"struct {tag}", [], start, end)
         elif kind in ("name", "number", "text"):
             node = Expression(kind, value, [], start, end)
         else:

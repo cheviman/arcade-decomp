@@ -52,9 +52,11 @@ the results written back as they were, and the like, gone where the function sho
 Where it has HANDED, decompiler/handed.py follows it: the globals of what the registers carry (decompiler/carried.py) are
 parameters of the routines that read them, and the game has none.
 
-Where it has DEMAND, the last step is decompiler/demand.py (with decompiler/steady.py): the results, the parameters and
-the pointers to a caller's variable that no one reads, or that hand back what they were given, are gone.
+Where it has DEMAND, the next step is decompiler/demand.py (with decompiler/steady.py): the results, the parameters and
+the pointers to a caller's variable that no one reads, or that hand back what they were given, are gone. And where it has
+RECORDS, decompiler/records.py follows it: the addresses of the data's records are pointers to them.
 """
+import collections
 import copy
 import dataclasses
 import re
@@ -77,6 +79,7 @@ from decompiler import copies  # noqa: E402
 from decompiler import cpu  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import demand  # noqa: E402
+from decompiler import records  # noqa: E402
 from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import handed  # noqa: E402
@@ -863,23 +866,79 @@ def cpu_addresses(lines):
     return found
 
 
-def table_registry(named, texts):
+def by_record(texts, prototypes, parts, opened):
+    """records.py's step: the program's C and prototypes; 'parts' takes what the game loads by name for it"""
+    macros, words, sizes = {}, set(), {"uint8_t": 1, "int8_t": 1, "uint16_t": 2, "int16_t": 2, "uint32_t": 4, "int32_t": 4}
+    for struct in pointers.ROM_STRUCTS:
+        if struct in pointers.ELEMENTS:
+            bits, signed = pointers.Layouts.TYPES[pointers.ELEMENTS[struct]]
+            macros[struct.upper()] = f"{'' if signed else 'u'}int{bits}_t"
+            if bits == 8 and not signed:
+                macros[f"{struct.upper()}_16"] = "uint8_t"
+                words.add(f"{struct.upper()}_16")
+        else:
+            macros[struct.upper()] = f"struct {struct}"
+            sizes[f"struct {struct}"] = pointers.STRUCTS[struct]
+    places = {name: None for key, name in parts.data_labels.items() if emit.PLACES <= key < emit.PLACES + emit.PROGRAM_SIZE}
+    places.update({name: f"struct {struct}" for name, struct in pointers.RECORD_TABLES.values()})
+    for item in parts.named.tables.values():
+        places.pop(item.name, None)
+        if item.indexed:
+            places[item.name] = f"{'' if item.signed else 'u'}int{item.bits}_t"
+    fields = collections.defaultdict(set)
+    for kind, name in re.findall(r"^\t+(\w+) (\w+)(?:\[\w+\])?;", "\n".join([*parts.layouts(), *opened.structure.declarations()]), re.M):
+        fields[name].add(kind)
+    texts, prototypes, parts.records = records.record_texts(texts, prototypes, macros, words, sizes, places, parts.handlers,
+                                                            fields)
+    return texts, prototypes
+
+
+def without_unused_places(header, texts):
+    """ram.h without the addresses of the program's data no C names by them"""
+    outside = "\n".join(path.read_text(encoding="utf-8") for folder in ("include", "src")
+                        for path in sorted((ROOT / "runtime" / folder).rglob("*.[ch]")))
+    text = "\n".join([header, outside, *texts])
+    count = collections.Counter(re.findall(r"\b\w+_ADDRESS\b", text))
+    by_width = set(re.findall(r"\bTABLE(?:8|16)\((\w+)", text))
+    lines = []
+    for line in header.split("\n"):
+        found = re.match(r"#define (\w+)_ADDRESS (0x[0-9A-F]+)u\b", line)
+        if found is None or int(found[2], 16) < analysis.WINDOW or count[f"{found[1]}_ADDRESS"] > 1 or found[1] in by_width:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def bytes_of(kind):
+    """The bytes of a type of the C's: "struct hit_box", "uint16_t\""""
+    return pointers.STRUCTS[kind[7:]] if kind.startswith("struct ") else int(re.search(r"\d+", kind)[0]) // 8
+
+
+def table_registry(named, texts, records=()):
     """The C of the registry of the tables the game loads (those the functions read): each table's pointer, name,
-    place (where the assets have it) and the bytes of its elements (the loader turns each to the host's byte order)"""
+    place (where the assets have it), the bytes of its elements (the loader turns each to the host's byte order) and how
+    many the game reads (0: up to where the data ends). 'records': the program's data records.py gave a type, {name: (its key,
+    type, whether it is read past its first record)}"""
     used = set(re.findall(r"[A-Za-z_]\w*", "\n".join(texts.values())))
     loaded = [(key, name) for key, name in named.loaded_tables() if name in used]
+    loaded += [(key, name) for name, (key, _, _) in dict(records).items()]
+    loaded.sort()
     lines = [f"const void *{name}_data;" for _, name in loaded]
     lines += ["", "/* the tables the game loads from its assets: their names, places, pointers and the bytes of their",
-              "   elements (the loader puts each element in the host's byte order) */",
+              "   elements (the loader puts each element in the host's byte order), and how many the game reads (0: up to where",
+              "   the data ends) */",
               "const game_table game_tables[] =", "{"]
     for key, name in loaded:
+        length = 0
         item = named.tables.get(key)
         size = item.bits // 8 if item is not None else 1
         if item is None and key in pointers.RECORD_TABLES:
             size = pointers.STRUCTS[pointers.RECORD_TABLES[key][1]]    # (a record at a time)
-        lines.append(f"\t{{ \"{name}\", 0x{key - emit.PLACES:06X}u, &{name}_data, {size} }},")
+        if name in records:
+            size = bytes_of(records[name][1])
+            length = 0 if records[name][2] else size
+        lines.append(f"\t{{ \"{name}\", 0x{key - emit.PLACES:06X}u, &{name}_data, {size}, {length} }},")
     if not loaded:
-        lines.append("\t{ 0, 0, 0, 0 },")
+        lines.append("\t{ 0, 0, 0, 0, 0 },")
     lines += ["};", "", f"const size_t game_table_count = {len(loaded)};"]
     return lines
 
@@ -979,18 +1038,27 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
             declarations += ["/* a place of the game's memory that is no variable of its own */"] + kept
         write_board(out_dir, parts.files, *apart, {name: line for name, line in devices.items() if name not in read}, without,
                     "" if globals_names else parts.carried_text)
+    # (the data's records by name: records.py)
+    keys = {name: key for key, name in sorted(parts.data_labels.items(), reverse=True)}
+    loaded_records = {name: (keys[name], *how) for name, how in getattr(parts, "records", {}).items()}
+    layouts += ["", "/* the program's data the game loads by name: records, one or from it on */"] if loaded_records else []
+    for name, (key, struct, _) in sorted(loaded_records.items(), key=lambda one: one[1]):
+        layouts += [f"extern const void *{name}_data;", f"#define {name} ((const {struct} *){name}_data)"]
     declared = set(re.findall(r"^#define (\w+)_ADDRESS ", "\n".join(declarations + layouts), re.M))
     labels = [f"#define {name}_ADDRESS 0x{emit.cpu_of_key(key):04X}u    /* {key - emit.PLACES:06X} */"
               for key, name in sorted(parts.data_labels.items())
               if emit.PLACES <= key < emit.PLACES + emit.PROGRAM_SIZE and name not in declared]
-    (out_dir / "ram.h").write_text(
+    header = (
         file_header("ram.h", described)
         + f"#ifndef {guard}_RAM_H\n#define {guard}_RAM_H\n\n"
         + "\n".join(declarations) + "\n\n/* data of the program symbols.txt and the assets label (their CPU "
         "addresses) */\n" + "\n".join(labels)
         + "\n\n/* numbers the code uses, by name (symbols.txt constant lines) */\n" + "\n".join(parts.numbers) + "\n\n/* the game's structures */\n"
         + "\n".join(layouts) + ("\n\n" + "\n".join(opened.structure.declarations()) if opened is not None else "")
-        + "\n\n#endif\n", encoding="ascii")
+        + "\n\n#endif\n")
+    if getattr(parts, "records", None):
+        header = without_unused_places(header, [*texts.values(), *(apart[0].values() if apart is not None else ())])
+    (out_dir / "ram.h").write_text(header, encoding="ascii")
     write_sources(out_dir, files, texts, "game.h", header=file_header, keep=("sound", "board"))
     if opened is not None:
         (out_dir / "ram_places.c").write_text(
@@ -1024,7 +1092,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     (out_dir / "table.c").write_text(
         file_header("table.c", said[1]) + '#include "game.h"\n\n' + context_text
         + "".join(f"/* {what} */\nvoid {name}(void)\n{{\n\t{handler}();\n}}\n\n" for name, what, handler in said[2])
-        + "\n".join(table_registry(named, texts if apart is None else {**texts, **without_tests(apart[0])})) + "\n", encoding="ascii")
+        + "\n".join(table_registry(named, texts if apart is None else {**texts, **without_tests(apart[0])}, loaded_records)) + "\n", encoding="ascii")
 
 
 def without_tests(apart):
@@ -1190,10 +1258,10 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
         for variable in summary.writes:
             if variable[0] == "r":
                 written[entry][variable[1]] = written[entry].get(variable[1], 0) | parts[variable[2]]
-    passed, handed = knownbits.across(built, found, signatures.CONTEXT, results_of_calls, closed, written=written)
+    passed, given_over = knownbits.across(built, found, signatures.CONTEXT, results_of_calls, closed, written=written)
     for entry, function in built.items():
         knownbits.simplify(function, found[entry], signatures.CONTEXT, results_of_calls[entry], passed.get(entry),
-                           handed)
+                           given_over)
         expressions.simplify_function(function)
         pairs.tidy_bytes(function, live_after[entry])
         opposite_comparisons(function)
@@ -1406,6 +1474,9 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     # ... and what no one reads of what the routines give one another gone (the profile's DEMAND; off by default)
     if getattr(game_profile, "DEMAND", False) and opened is not None:
         texts, prototypes = demand.demanded_texts(texts, prototypes, program_parts.handlers)
+    # ... and the addresses of the data's records as pointers to them (the profile's RECORDS; off by default)
+    if getattr(game_profile, "RECORDS", False) and opened is not None:
+        texts, prototypes = by_record(texts, prototypes, program_parts, opened)
     write_program(out_dir, program_parts, texts, prototypes, opened, apart)
 
     reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir

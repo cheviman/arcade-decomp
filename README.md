@@ -89,10 +89,15 @@ Nothing here is a game's: no ROM, no names, no data.
 - `handed.py` (the profile's `HANDED`, for the 053248 so far): after it, the globals `carried.py` made of what a routine
   leaves in a register for another, as parameters of the routines that read them, followed through the whole program.
   It stops at a routine that would read what an earlier one, not its caller, left there.
-- `demand.py` and `steady.py` (the profile's `DEMAND`, for the 053248 so far): the last ones. What no routine reads of
+- `demand.py` and `steady.py` (the profile's `DEMAND`, for the 053248 so far): after them. What no routine reads of
   what the others give it, gone: results, parameters, pointers to a caller's variable, and what is put in a variable for
   no one, worked out for the whole program from what is really used, knowing which value a flag says not to read. And
-  what a routine hands back as it was given it: a pointer whose value is on every way out the one it had is that value.
+  what a routine hands back as it was given it: a pointer whose value is on every way out the one it had is that value,
+  and one left with what another parameter was is not there.
+- `records.py` (the profile's `RECORDS`, for the 053248 so far): the last one. The variables that only hold the address
+  of a record of the program's data, or of a list of plain values, as pointers to it, and the data they are given by
+  name; it works out for the whole program what type each is, and leaves an address where a sum could go round at 16
+  bits, where a step is no whole record, and in the functions that choose the bank they read through.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.

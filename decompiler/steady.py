@@ -13,12 +13,13 @@ does every one that calls it: "void story_actor_wait(struct object **p_object)" 
 was there. Same follows, in each function, which variables hold the same value; from it, for the whole program at once:
 
   a pointer to a caller's variable whose value is, whenever the function ends, the one it began with, is that value;
-  a result that is always one of the parameters is none: the caller has it;
+  a result that is always one of the parameters is none: the caller has it; nor is a pointer to what one of them was;
   "x = y;" where x holds that already goes, and so does a comparison of two numbers with what it never does;
   an if that asks for a flag (a uint32_t) which is 0 there, or is not, by whatever way the program comes, goes one way only.
 
 Where a call is given one variable twice, the two pointers are left as they are, there and in what it calls.
 """
+import copy
 import re
 
 from . import copies
@@ -372,6 +373,16 @@ class Whole:
                     and isinstance(run.results[0], tuple) and run.results[0][0] == "in" and len(set(run.results)) == 1
                     and not self.functions[name].params[run.results[0][1]][1]}
             if back == self.back:
+                # (the pointers whose variable ends with what a parameter was: {(function, place): that parameter's place})
+                self.echo = {}
+                for name, run in self.found.items():
+                    params = self.functions[name].params
+                    for place, (one, out) in enumerate(params):
+                        ends = {state.get("*" + one) for state in run.ends}
+                        source = ends.pop() if len(ends) == 1 else None
+                        if out and name not in given and "*" + one not in self.loose[name] and isinstance(source, tuple) \
+                                and source[0] == "in" and source[1] != place and not params[source[1]][1]:
+                            self.echo[name, place] = source[1]
                 return
             self.back = back
 
@@ -530,6 +541,16 @@ def steady_step(program, given, prototypes, new_line, count):
                 function.unit.function.type, function.unit.function.stars = "void", 0
                 count["back"] += 1
 
+    # a pointer whose variable is left with what another parameter was: the caller has it
+    for (called, place), source in whole.echo.items():
+        if called not in changed and same_as(functions, called, place, source, changed):
+            prototypes = new_line(functions[called].unit, prototypes, {place}, False)
+            del functions[called].unit.function.params[place]
+            count["back"] += 1
+            for name in changed:
+                functions[name].unit.changed = True
+            return changed, prototypes
+
     # the pointers whose value is not changed
     if whole.steady:
         for name, function in functions.items():
@@ -554,6 +575,77 @@ def steady_step(program, given, prototypes, new_line, count):
     for name in changed:
         functions[name].unit.changed = True
     return changed, prototypes
+
+
+def same_as(functions, called, place, source, changed):
+    """The function without the pointer in 'place', which leaves in its variable the parameter in 'source': its callers give
+    the variable that value. False, and nothing done, where some caller or the function itself cannot be written so"""
+    unit = functions[called].unit
+    pointer = unit.function.params[place][2]
+
+    def writes(statement):
+        node = bare(statement.expressions[0]) if statement.kind == "expression" else None
+        if node is None or node.kind != "assign" or node.value != "=":
+            return False
+        target = bare(node.parts[0])
+        return target.kind == "unary" and target.value == "*" and bare(target.parts[0]).kind == "name" \
+            and bare(target.parts[0]).value == pointer and plain(node.parts[1], pointer)
+
+    def plain(node, *names):
+        return all(part.kind in ("name", "number", "paren", "cast", "binary", "member", "unary") and part.value not in ("++", "--", "&")
+                   and not (part.kind == "name" and part.value in names) for part in node.walk())
+    for statement in unit.statements():
+        if not writes(statement) and any(part.kind == "name" and part.value == pointer
+                                         for node in statement.expressions for part in node.walk()):
+            return False
+    sites = []
+    for name, function in functions.items():
+        for statement in function.unit.statements():
+            for node in statement.expressions:
+                for part in node.walk():
+                    if part.kind != "call" or part.parts[0].kind != "name" or part.parts[0].value != called:
+                        continue
+                    one, value = bare(part.parts[1 + place]), bare(part.parts[1 + source])
+                    if one.kind != "unary" or one.value != "&" or bare(one.parts[0]).kind != "name":
+                        return False
+                    variable = bare(one.parts[0]).value
+                    needed = not variable.startswith("ignored") and not (value.kind == "name" and value.value == variable)
+                    others = [other for at, other in enumerate(part.parts[1:]) if at != place]
+                    if needed and (statement.kind != "expression" or bare(node) is not part or not plain(value, variable) or any(
+                            inner.kind == "name" and inner.value == variable for other in others for inner in other.walk())):
+                        return False
+                    sites.append((name, statement, part, variable if needed else None))
+    before = {id(statement): (variable, bare(part.parts[1 + source])) for _, statement, part, variable in sites if variable}
+
+    def with_value(statements):
+        done = []
+        for statement in statements:
+            statement.body, statement.other = with_value(statement.body), with_value(statement.other)
+            if statement.kind in ("if", "while", "do", "for"):
+                if len(statement.body) > 1:
+                    statement.body = [block_of(statement.body)]
+                if len(statement.other) > 1 and statement.kind == "if":
+                    statement.other = [block_of(statement.other)]
+            if id(statement) in before:
+                variable, value = before[id(statement)]
+                first = Statement("expression", 0)
+                first.expressions = [Expression("assign", "=", [name_of(variable), copy.deepcopy(value)], 0, 0)]
+                done.append(first)
+            done.append(statement)
+        return done
+    for name in {name for name, _, _, variable in sites if variable}:
+        functions[name].unit.function.body = with_value(functions[name].unit.function.body)
+    for name, _, part, _ in sites:
+        del part.parts[1 + place]
+        changed.add(name)
+
+    def without(statements):
+        for statement in statements:
+            statement.body, statement.other = without(statement.body), without(statement.other)
+        return [statement for statement in statements if not writes(statement)]
+    unit.function.body = without(unit.function.body)
+    changed.add(called)
+    return True
 
 
 def by_value(function, places, prototypes):
