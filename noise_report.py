@@ -119,7 +119,7 @@ INFORMATION = {
                        "the number",
     "shift_chains": "shifts by a constant of what one the same way shifted ((x << 1) << 1)",
     "copies": "a variable of a function set to another of its variables, or to the address of a table, as it is (x = y;)",
-    "partial_writes": "partial writes of a variable ((x & ~0xFFFFu) | ...)",
+    "partial_writes": "partial writes of a variable or a field ((x & ~0xFFFFu) | ..., (x & 0xFF00u) | ...)",
     "mixed_partial_writes": "of those, the ones that put a part of one value into another ((y & ~0xFFu) | x)",
     "board_places": "reads and writes of the board's memory at a place the code works out, by what is there (the profile's "
                     "BOARD_PLACES: put_tile...)",
@@ -267,7 +267,7 @@ def count(paths):
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
             counts["offset_switches"] += bool(OFFSET_SWITCH.search(line))
             counts["shift_chains"] += bool(SHIFT_CHAIN.search(line))
-            counts["partial_writes"] += len(re.findall(r"& ~0xF+u\) \|", line))
+            counts["partial_writes"] += len(PARTIAL_WRITE.findall(line))
             if PARTIAL_WRITE.search(line) and not in_place(line):
                 counts["mixed_partial_writes"] += 1
             counts["board_places"] += len(BOARD_PLACE.findall(line))
@@ -281,9 +281,10 @@ def count(paths):
 BOARD_PLACE = re.compile(r"\b(?:" + "|".join(sorted(name for names in getattr(game_profile, "BOARD_PLACES", {}).values()
                                                      for name in names.values()) or ["(?!)"]) + r")\(")
 BLOCK_OPERATION = re.compile(r"\b(?:copy_bytes|fill_bytes|fill_words)\(")
-PARTIAL_WRITE = re.compile(r"& ~0xF+u\) \|")
+# (a byte of 16 bits kept: the low one or the high one)
+PARTIAL_WRITE = re.compile(r"& (?:~0xF+u?|0xFF00u?|0xFFu?)\) \|(?!\|)")
 # one partial write: the value whose other parts it keeps, (VALUE & ~0xFFu) |
-PARTIAL_OCCURRENCE = re.compile(r"\(((?:[^()]|\([^()]*\))+?) & ~0xF+u\) \|")
+PARTIAL_OCCURRENCE = re.compile(r"\(((?:[^()]|\([^()]*\))+?) & (?:~0xF+u?|0xFF00u?|0xFFu?)\) \|(?!\|)")
 
 
 def in_place(line):

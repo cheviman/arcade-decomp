@@ -102,6 +102,12 @@ Nothing here is a game's: no ROM, no names, no data.
   pointer. The profile may name the structures that are plain lists (`RECORDS = {"bytes": (...), "words": (...)}`) and
   give a function rules of its own (`"functions"`, as `leftovers.py`'s). Where the state keeps a place in the data, the
   C gives it the pointer's (`data_place(script)`), which the game's runtime works out.
+- `plainer.py` (the profile's `PLAINER`, the names of the passes in their order; for the 053248 so far): after it, the C as
+  a person would write it, one kind of leftover a pass, each over the whole program: `places.py` (places the C has as
+  numbers), `fields.py` (two fields moved as one word), `halves.py` (a variable that carries two values), `indexes.py`
+  (a table by its entry's number), `loops.py`, `banks.py` (which data a place is of, not the bank that was chosen),
+  `numbers.py` (the numbers that have a name) and `casts.py` (signs, and the casts that change nothing). What only a game
+  can tell them is in its `plain_rules/`, a file for each; a rule that matches nothing stops the run.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.

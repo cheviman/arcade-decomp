@@ -89,6 +89,7 @@ from decompiler import knownbits  # noqa: E402
 from decompiler import leftovers  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import open_ram  # noqa: E402
+from decompiler import plainer  # noqa: E402
 from decompiler import pointers  # noqa: E402
 from decompiler import preserved  # noqa: E402
 from decompiler import sign_tests  # noqa: E402
@@ -130,8 +131,9 @@ SEEDED_BASE = 56
 # names the runtime the decompiled code includes already uses (game/support.h)
 TAKEN = {"frame_wait", "take_interrupts", "firq_point", "set_lines", "enable_irq", "disable_irq", "enable_firq",
          "disable_firq", "and_mask", "or_mask", "restore_mask", "interrupt_mask", "lost_stack", "illegal_opcode",
-         "game_entry", "game_irq", "game_firq", "game_tables", "game_table_count", "game_data_bank", "invalid_jump", "main",
-         "mem_read8", "mem_read16", "mem_write8", "mem_write16", "ram", "data_at", "data_record",
+         "game_entry", "game_irq", "game_firq", "game_tables", "game_table_count", "game_pointer_tables", "game_pointer_table_count",
+         "invalid_jump", "main", "mem_read8", "mem_read16", "mem_write8", "mem_write16", "ram", "data_at", "data_record",
+         "data_list", "data_place", "data_record_of", "data_list_of", "data_record_beside", "data_record_at",
          *blocks.NAMES} | {name for names in getattr(game_profile, "BOARD_PLACES", {}).values() for name in names.values()}
 SETTLE_ROUNDS = 30
 
@@ -900,7 +902,9 @@ def by_record(texts, prototypes, parts, opened):
         texts, prototypes, macros, words, sizes, places, parts.handlers, fields,
         lambda key: (key - emit.PLACES if key >= emit.PLACES else key) < analysis.FIXED_START, fixed, layouts,
         said.get("functions", {}) if isinstance(said, dict) else {}, said.get("bank") if isinstance(said, dict) else None)
-    return texts, prototypes
+    # ... and the passes that write it as a person would (the profile's PLAINER; none by default)
+    return plainer.plainer_texts(texts, prototypes, parts, opened, getattr(game_profile, "PLAINER", ()),
+                                 Path(game_profile.__file__).parent / "plain_rules")
 
 
 def fields_of(struct, declarations):
@@ -938,16 +942,34 @@ def bytes_of(kind):
     return pointers.STRUCTS[kind[7:]] if kind.startswith("struct ") else int(re.search(r"\d+", kind)[0]) // 8
 
 
-def table_registry(named, texts, records=()):
+def as_pointers(lines, tables):
+    """ram.h's lines with the tables whose entries are places as tables of pointers to what they are the places of (banks.py):
+    {name: (key, which data, type, whether others follow)}"""
+    left, found = set(tables), []
+    for line in lines:
+        match = re.match(r"#define (\w+) \(\(const \w+ \*\)(\w+)_data\)$", line)
+        if match and match[1] == match[2] and match[1] in left:
+            left.discard(match[1])
+            line = f"#define {match[1]} ((const {tables[match[1]][2]} **){match[1]}_data)"
+        found.append(line)
+    if left:
+        raise SystemExit(f"tables of pointers ram.h does not declare: {', '.join(sorted(left))}")
+    return found
+
+
+def table_registry(named, texts, records=(), places=()):
     """The C of the registry of the tables the game loads (those the functions read): each table's pointer, name,
     place (where the assets have it), the bytes of its elements (the loader turns each to the host's byte order) and how
     many the game reads (0: up to where the data ends). 'records': the program's data records.py gave a type, {name: (its key,
-    type, whether it is read past its first record)}"""
+    type, whether it is read past its first record)}; 'places': those the C has as pointers (as_pointers), in a registry of
+    their own"""
+    places = dict(places)
     used = set(re.findall(r"[A-Za-z_]\w*", "\n".join(texts.values())))
     loaded = [(key, name) for key, name in named.loaded_tables() if name in used]
     loaded += [(key, name) for name, (key, _, _) in dict(records).items()]
     loaded.sort()
     lines = [f"const void *{name}_data;" for _, name in loaded]
+    loaded = [(key, name) for key, name in loaded if name not in places]
     lines += ["", "/* the tables the game loads from its assets: their names, places, pointers and the bytes of their",
               "   elements (the loader puts each element in the host's byte order), and how many the game reads (0: up to where",
               "   the data ends) */",
@@ -965,10 +987,13 @@ def table_registry(named, texts, records=()):
     if not loaded:
         lines.append("\t{ 0, 0, 0, 0, 0 },")
     lines += ["};", "", f"const size_t game_table_count = {len(loaded)};"]
-    said = getattr(game_profile, "RECORDS", None)
-    if isinstance(said, dict) and "bank" in said:
-        lines += ["", "/* The bank whose data the program sees at 6000-7FFF */", "uint32_t game_data_bank(void)", "{",
-                  f"\treturn {said['bank']};", "}"]
+    pointed = sorted((key, name, *how) for name, (key, *how) in places.items() if name in used)
+    lines += ["", "/* the tables whose entries are places of the data, which the loader makes pointers of: their names, places and",
+              "   pointers, which data what is at 6000-7FFF is of, the bytes of each thing they lead to and whether others follow it */",
+              "const game_pointer_table game_pointer_tables[] =", "{"]
+    lines += [f"\t{{ \"{name}\", 0x{key - emit.PLACES:06X}u, &{name}_data, {of}, {bytes_of(kind)}, {str(many).lower()} }},"
+              for key, name, of, kind, many in pointed] or ["\t{ 0, 0, 0, 0, 0, false },"]
+    lines += ["};", "", f"const size_t game_pointer_table_count = {len(pointed)};"]
     return lines
 
 
@@ -1047,7 +1072,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     # (the work RAM's structures and variables: as macros over their addresses, or opened, as one structure)
     pointers.STRUCT_FUNCTION = "ram_at" if opened is not None else "ram"
     pointers.BOTH_ORDERS = open_ram.BIG_ENDIAN if opened is not None else None
-    layouts = cpu_addresses(parts.layouts())
+    layouts = [line for text in cpu_addresses(parts.layouts()) for line in text.split("\n")]
     # (a place of the work RAM named after its address that no function's C uses any more, now read as a routine's
     # variable or an object's field, is no declaration of ram.h)
     used = set(re.findall(r"\bunk_[0-9A-F]+\b", "\n".join(texts.values())))
@@ -1073,6 +1098,9 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     layouts += ["", "/* the program's data the game loads by name: records, one or from it on */"] if loaded_records else []
     for name, (key, struct, _) in sorted(loaded_records.items(), key=lambda one: one[1]):
         layouts += [f"extern const void *{name}_data;", f"#define {name} ((const {struct} *){name}_data)"]
+    if getattr(parts, "pointers", None):
+        lines = as_pointers([line for text in [*declarations, "", *layouts] for line in text.split("\n")], parts.pointers)
+        declarations, layouts = lines[:-len(layouts) - 1], lines[-len(layouts):]
     declared = set(re.findall(r"^#define (\w+)_ADDRESS ", "\n".join(declarations + layouts), re.M))
     labels = [f"#define {name}_ADDRESS 0x{emit.cpu_of_key(key):04X}u    /* {key - emit.PLACES:06X} */"
               for key, name in sorted(parts.data_labels.items())
@@ -1121,7 +1149,8 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     (out_dir / "table.c").write_text(
         file_header("table.c", said[1]) + '#include "game.h"\n\n' + context_text
         + "".join(f"/* {what} */\nvoid {name}(void)\n{{\n\t{handler}();\n}}\n\n" for name, what, handler in said[2])
-        + "\n".join(table_registry(named, texts if apart is None else {**texts, **without_tests(apart[0])}, loaded_records)) + "\n", encoding="ascii")
+        + "\n".join(table_registry(named, texts if apart is None else {**texts, **without_tests(apart[0])}, loaded_records,
+                                   getattr(parts, "pointers", {}))) + "\n", encoding="ascii")
 
 
 def without_tests(apart):
