@@ -604,7 +604,7 @@ def split_shared_blocks(function, notes, heads_only=False):
         def shared(label):
             block = function.blocks[label]
             return isinstance(block.end, ir.Goto) and len(block.statements) <= SMALL_EXIT \
-                and len(set(predecessors.get(label, []))) >= 2 and label != function.entry \
+                and len(set(predecessors.get(label, []))) >= (1 if label == function.entry else 2) \
                 and block.end.target != label \
                 and (not heads_only or label in loops and block.end.target in loops)
         found = [label for label in function.blocks if shared(label)]
@@ -614,7 +614,8 @@ def split_shared_blocks(function, notes, heads_only=False):
             return
         for label in found:
             block = function.blocks[label]
-            for number, source in enumerate(list(dict.fromkeys(predecessors[label]))[1:], 2):
+            # (the function's own start is one more way in: every jump back to it gets a copy)
+            for number, source in enumerate(list(dict.fromkeys(predecessors[label]))[label != function.entry:], 2):
                 made = {}
                 twin = copy.copy(block)
                 twin.label = ("shared", label, number)

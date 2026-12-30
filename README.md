@@ -76,11 +76,16 @@ Nothing here is a game's: no ROM, no names, no data.
   variable is read where its copy was, and the answers one flag's variable keeps are a variable each, by the name of what
   each says): one shift for several, no cast an `int` does not need, `-x` for `0u - x`; and a jump through a table of words
   is a `switch` on the number, not on the number doubled.
-- `board_calls.py` (the profile's `BOARD_CALLS`, for the 053248 so far): the very last step, for a game with a runtime of
+- `board_calls.py` (the profile's `BOARD_CALLS`, for the 053248 so far): a last step, for a game with a runtime of
   its own in place of its board. What the program does to the chips is written as what the game wants of them, by the
   rules the profile gives (pieces of C, compared as trees), and the functions that only served the board go apart, to
   `board/`. It stops at a rule that finds nothing, at a variable whose value a rule took away and at a name of the board
   that is left.
+- `leftovers.py` (the profile's `LEFTOVERS`, for the 053248 so far): after it, what the CPU's registers still left in
+  the C, gone where the function itself shows it says nothing: the two halves of a value put together again, a result
+  written back as it was, the one result of a routine that wrote it back before several returns (it returns it now), and
+  the high byte of a word handed back of which every caller, looked at one by one, reads the low byte alone. What only
+  the game's data can tell is a rule of the profile, with how many times it is there.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.

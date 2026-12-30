@@ -394,7 +394,7 @@ class Reached:
                     self.definitions.append((atom, place))
                     masks[event[1]] |= 1 << number
         self.masks = masks
-        states = [0] * len(way.atoms)
+        self.states = states = [0] * len(way.atoms)    # (at each atom's start: a bit a definition)
         pending = [way.entry]
         seen = set()
         while pending:

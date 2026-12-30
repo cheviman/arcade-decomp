@@ -823,6 +823,20 @@ def table_read_index(statements, position, switch, flow):
     return True
 
 
+def switch_table_address(function):
+    """"hl = TABLE + index * 2; jump to [hl]", the write the last thing in the block before the jump: the jump goes to
+    [TABLE + index * 2], so that the switch reads the index (emit.word_table_index). Returns how many."""
+    changed = 0
+    for block in function.blocks.values():
+        switch, last = block.end, block.statements[-1] if block.statements else None
+        if isinstance(switch, ir.Switch) and isinstance(switch.address, ir.Load) and isinstance(last, ir.SetReg) \
+                and isinstance(switch.address.address, ir.Reg) and switch.address.address.index == last.index \
+                and isinstance(last.value, ir.Op) and last.value.name == "add":
+            switch.address = ir.Load(last.value, switch.address.bits)
+            changed += 1
+    return changed
+
+
 def reads_register(expression, register):
     return any(isinstance(node, ir.Reg) and node.index == register for node in ir.walk(expression))
 

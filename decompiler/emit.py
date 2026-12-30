@@ -236,6 +236,34 @@ def stride_of(offset):
     return None
 
 
+# {address of a table of 16-bit code addresses: {index of an entry: the code it sends to}}: a jump through one, "ld
+# h,0; add hl,hl; ld de,TABLE; add hl,de; ... jp (hl)", is a switch on the index (word_table_index), its cases the entries'
+# numbers by the names of that code. None by default; the sound program's (decompile_sound.py, SOUND_SWITCH_ON_INDEX)
+WORD_CODE_TABLES = {}
+# whether a switch that goes by the code's address itself is on the value as it is read ("switch (channel->handler)")
+# and not on a copy of it, where nothing else reads the copy (the default of a build for the checks does,
+# CHECKED_JUMPS). Off by default; the sound program's (decompile_sound.py, SOUND_SWITCH_ON_VALUE)
+SWITCH_ON_VALUE = False
+
+
+def word_table_index(value, keys):
+    """For a jump to an entry of one of WORD_CODE_TABLES, read at index * 2 + the table's address: (the index, {case
+    address: [the numbers of the entries that hold it]}); or None."""
+    if not (isinstance(value, ir.Load) and value.bits == 16):
+        value = value.args[0] if isinstance(value, ir.Op) and value.name == "zext" else value
+    if not (isinstance(value, ir.Load) and value.bits == 16 and isinstance(value.address, ir.Op)
+            and value.address.name == "add"):
+        return None
+    left, right = value.address.args
+    base, offset = (left, right) if isinstance(left, ir.Const) else (right, left)
+    table = WORD_CODE_TABLES.get(base.value) if isinstance(base, ir.Const) else None
+    found = stride_of(offset) if table is not None else None
+    if found is None or found[1] != 2:
+        return None
+    numbers = {key: [number for number, target in table.items() if target == key] for key in keys}
+    return (found[0], numbers) if all(numbers.values()) else None
+
+
 def widened_stride(offset):
     """(index, stride) for an offset worked out at a narrower width and widened (the 68000's "(A0,D0.w)" of a
     byte shifted left by 2 in a word: zext(shl(zext(byte), 2))), when the narrow product cannot overflow: the
@@ -3250,9 +3278,19 @@ class FunctionWriter:
                     lines += self.nodes(body, depth + 1)
                 lines += checked_default(pad, self.expr(node.value)) + [pad + "}"]
                 return lines
+            entries = word_table_index(node.value, [value for values, _ in node.cases for value in values]) \
+                if WORD_CODE_TABLES else None
+            if entries is not None:
+                index, numbers = entries
+                lines = [pad + f"switch ({self.exact(index)})", pad + "{"]
+                for values, body in node.cases:
+                    lines += [pad + f"case {self.emitter.case_number(value, number)}:"
+                              for value in values for number in numbers[value]]
+                    lines += self.nodes(body, depth + 1)
+                return lines + checked_default(pad, self.expr(node.value)) + [pad + "}"]
             target = self.expr(node.value)
             lines = []
-            if not re.fullmatch(r"\w+", target):
+            if not re.fullmatch(r"\w+", target) and (CHECKED_JUMPS or not SWITCH_ON_VALUE):
                 # (the address once, for the switch and the default)
                 value = target
                 target = self.fresh("jump_target")
@@ -3417,6 +3455,7 @@ class Emitter:
         self.result_bits = {}       # entry -> bits of the register it returns, where narrower (cleanup.RESULT_BITS)
         self.second_entries = {}    # entry -> its other ways in (decompile.py), taken by entry_point
         self.code_addresses = {}    # address of code calls through memory slots reach -> NAME_ADDRESS
+        self.case_numbers = {}      # NAME of the code an entry of WORD_CODE_TABLES sends to -> the entry's number
         self.case_addresses = {}    # address of code a switch on a handler's address runs -> NAME_ADDRESS
         self.replaced = {}          # function name -> the macro its definition is written with (BOARD_ORIGINAL):
                                     # something else puts its own in its place (decompile.py, replaced_functions)
@@ -3579,6 +3618,14 @@ class Emitter:
         # program holds that code as a value, whatever switches on it)
         self.case_addresses[address] = name + "_ADDRESS"
         return self.case_addresses[address]
+
+    def case_number(self, address, number):
+        """A switch's case for entry 'number' of a table of code addresses (WORD_CODE_TABLES), which sends to the code
+        at 'address': that code's name in capitals, which the header then defines, or the number"""
+        name = (self.names.get(address) or getattr(self, "code_labels", {}).get(address)) if NAMED_CODE_CASES else None
+        if name is None or self.case_numbers.setdefault(name.upper(), number) != number:
+            return f"0x{number:X}u"
+        return name.upper()
 
     def address_text(self, value):
         """(C, precedence) for a constant that is an address with a name: a variable or table (its

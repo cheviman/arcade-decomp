@@ -29,6 +29,7 @@ import copy
 import re
 
 from decompiler import dataflow
+from decompiler import structure
 from v60 import ir
 
 PAIRS = {0: (11, 12), 1: (13, 14), 2: (15, 16)}    # BC, DE, HL -> (high byte, low byte) registers
@@ -508,6 +509,60 @@ def split_slots(function):
         block.statements = statements
 
 
+def separate_slots(function):
+    """A place of the stack that holds a pair pushed whole at one time and AF, a byte at a time, at another (The
+    Simpsons' music_play_note, "push bc ... pop bc" and then "push af") is two variables: the pair is saved as its two
+    bytes in the slots of those (BYTE_SLOTS), of which the C keeps the ones read back. Only where each pop reads what a
+    push of its own size left there."""
+    blocks = function.blocks
+    widths = {}
+    for block in blocks.values():
+        for statement in block.statements + [block.end]:
+            if isinstance(statement, ir.SetStack):
+                widths.setdefault(statement.offset, set()).add(statement.bits)
+    mixed = {offset for offset, bits in widths.items() if bits == {8, 16}}
+    if not mixed:
+        return
+    start = {function.entry: {offset: frozenset(["entry"]) for offset in mixed}}
+    pending = [function.entry]
+    while pending:    # (the sizes of the writes that reach each block, forwards)
+        label = pending.pop()
+        state = dict(start[label])
+        for statement in blocks[label].statements + [blocks[label].end]:
+            for offset, bits in stack_reads(ir.statement_expressions(statement)).items():
+                if offset in mixed and state[offset] != {bits}:
+                    mixed.discard(offset)
+            if isinstance(statement, ir.SetStack):
+                for offset in (statement.offset, statement.offset - 1):    # (a byte over the pair's high one too)
+                    if offset in state and (offset == statement.offset or statement.bits == 8):
+                        state[offset] = frozenset([statement.bits])
+        for successor in blocks[label].successors():
+            old = start.get(successor)
+            new = state if old is None else {offset: old[offset] | state[offset] for offset in state}
+            if new != old:
+                start[successor] = new
+                pending.append(successor)
+
+    def moved(node):
+        if isinstance(node, ir.Stack) and node.bits == 16 and node.offset in mixed:
+            high, low = (ir.zext(ir.Stack(BYTE_SLOTS + node.offset + part, 8), 16) for part in (1, 0))
+            return ir.op("or", (ir.op("shl", (high, SHIFT), 16), low), 16)
+        return None
+    for block in blocks.values():
+        statements = []
+        for statement in block.statements:
+            ir.map_statement(statement, moved)
+            if isinstance(statement, ir.SetStack) and statement.bits == 16 and statement.offset in mixed:
+                for part in (1, 0):
+                    byte = ir.SetStack(BYTE_SLOTS + statement.offset + part, part_of(statement.value, part), 8)
+                    byte.origin = getattr(statement, "origin", None)
+                    statements.append(byte)
+            else:
+                statements.append(statement)
+        ir.map_statement(block.end, moved)
+        block.statements = statements
+
+
 # ---- reading the bytes of pairs put together as the bytes ----
 
 def byte_of(node):
@@ -846,6 +901,128 @@ def tidy_block(block, kept):
             if any(isinstance(node, ir.Temp) and node.name == name
                    for statement in statements[start:] + [block.end]
                    for expression in ir.statement_expressions(statement) for node in ir.walk(expression))}
+
+
+def name_kept_bytes(function, flow, wanted):
+    """A word stored at an address 'wanted' says yes to (the board's registers) that is a pair with one byte changed,
+    "ld c,a; ld ($FC02),bc", is written from two bytes: the byte the pair keeps, in a register of its own (BYTES), and
+    the new one. That byte is taken out of the pair once, where every way to those stores goes through and none writes
+    the pair after it; a pair with no such place, or whose byte is a variable of its own already, stays. Returns how
+    many stores it wrote so."""
+    blocks = function.blocks
+    stores = {}
+    for label, block in blocks.items():
+        for position, statement in enumerate(block.statements):
+            if not (isinstance(statement, ir.Store) and statement.bits == 16 and isinstance(statement.address, ir.Const)
+                    and wanted(statement.address.value)):
+                continue
+            found = kept_byte(statement.value)
+            if found is None:
+                continue
+            pair, part, byte = found
+            if isinstance(pair, ir.Temp):    # (the pair set aside before its register is used for something else)
+                position = next((index for index in range(position) if isinstance(block.statements[index], ir.SetTemp)
+                                 and block.statements[index].temp == pair), None)
+                pair = block.statements[position].value if position is not None else None
+            if isinstance(pair, ir.Reg) and pair.index in PAIRS:
+                stores.setdefault((pair.index, part), []).append((label, position, statement, byte))
+
+    def writes(statement, pair):
+        if isinstance(statement, ir.SetReg):
+            return statement.index == pair
+        return any(variable[0] == "r" and variable[1] == pair for variable in flow.statement_writes(statement))
+    count = 0
+    for (pair, part), found in stores.items():
+        own = byte_reg(pair, part)
+        if any(isinstance(statement, ir.SetReg) and statement.index == own.index
+               for block in blocks.values() for statement in block.statements):
+            continue
+        place = common_block(function, [label for label, _, _, _ in found])
+        if place is None or any(label == place for label, _, _, _ in found):
+            continue
+        between = blocks_between(blocks, place, {label for label, _, _, _ in found})
+        first = {label: position for label, position, _, _ in found}
+        if any(writes(statement, pair) for label in between
+               for statement in blocks[label].statements[:first.get(label)]):
+            continue
+        taken = ir.SetReg(own.index, part_of(ir.Reg(pair, 16), part))
+        taken.origin = getattr(blocks[place].end, "origin", None)
+        blocks[place].statements.append(taken)
+        for _, _, statement, byte in found:
+            high, low = (own, byte) if part == 1 else (byte, own)
+            statement.value = ir.op("or", (ir.op("shl", (ir.zext(high, 16), SHIFT), 16), ir.zext(low, 16)), 16)
+            count += 1
+    return count
+
+
+def common_block(function, labels):
+    """The nearest block every way to the 'labels' goes through, or None where one is not reached"""
+    predecessors = {label: [] for label in function.blocks}
+    order = structure.reverse_postorder(function.blocks, function.entry)
+    for label in order:
+        for successor in function.blocks[label].successors():
+            predecessors[successor].append(label)
+    if not set(labels) <= set(order):
+        return None
+    above = structure.dominators(order, predecessors, function.entry)
+
+    def chain(label):
+        found = [label]
+        while label != function.entry:
+            label = above[label]
+            found.append(label)
+        return found
+    shared = set.intersection(*(set(chain(label)) for label in labels))
+    return next(label for label in chain(labels[0]) if label in shared)
+
+
+def blocks_between(blocks, place, labels):
+    """The blocks on some way from the end of 'place' to one of the 'labels' (those with them) that does not go through
+    'place' again"""
+    after, work = set(), list(blocks[place].successors())
+    while work:
+        label = work.pop()
+        if label != place and label not in after:
+            after.add(label)
+            work += blocks[label].successors()
+    reach = set(labels)
+    while True:
+        more = {label for label in after - reach if reach & set(blocks[label].successors())}
+        if not more:
+            return reach
+        reach |= more
+
+
+def kept_byte(value):
+    """(the pair, or the temporary it was set aside in; the part it keeps; the byte put in its other part) for a word
+    that is a register pair with one byte changed, or None"""
+    if not (isinstance(value, ir.Op) and value.name == "or" and value.bits == 16):
+        return None
+    for keep, put in (value.args, value.args[::-1]):
+        if not (isinstance(keep, ir.Op) and keep.name == "and" and isinstance(keep.args[0], (ir.Reg, ir.Temp))
+                and isinstance(keep.args[1], ir.Const) and keep.args[1].value in MASKS.values()):
+            continue
+        part = 0 if keep.args[1].value == MASKS[0] else 1
+        byte = put_byte(put, 1 - part)
+        if byte is not None:
+            return keep.args[0], part, byte
+    return None
+
+
+def put_byte(value, part):
+    """The byte (8 bits) 'value' puts in that part of a word and nothing else, or None"""
+    if isinstance(value, ir.Const):
+        return ir.const(value.value >> (8 * part) & 0xFF, 8) if not value.value & ~(0xFF << (8 * part)) else None
+    if part == 1:
+        if not (isinstance(value, ir.Op) and value.name == "shl" and is_const(value.args[1], 8)):
+            return None
+        value = value.args[0]
+    if isinstance(value, ir.Op) and value.name == "zext" and value.args[0].bits == 8:
+        return value.args[0]
+    if part == 0 and isinstance(value, ir.Op) and value.name == "shr" and value.bits == 16 and is_const(value.args[1], 8):
+        return ir.op("trunc", (value,), 8)    # (a word's high byte)
+    return ir.op("trunc", (value,), 8) if part == 0 and isinstance(value, ir.Op) and value.name == "and" \
+        and is_const(value.args[1], 0xFF) else None
 
 
 def split(function, flow, signature):

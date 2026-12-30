@@ -53,6 +53,7 @@ from decompile import source_files  # noqa: E402
 from decompile import write_sources  # noqa: E402
 from decompile import write_variables  # noqa: E402
 from decompile import replaced_functions  # noqa: E402
+from decompile import result_widths  # noqa: E402
 from decompile import name_params_by_use  # noqa: E402
 from decompiler import cleanup  # noqa: E402
 from decompiler.gotos import GotoError  # noqa: E402
@@ -306,6 +307,8 @@ def write_c(program, out_dir, variables_path=None):
     pairs.WORDS_IN_MEMORY = getattr(game_profile, "SOUND_WORDS_IN_MEMORY", False)
     for entry, function in built.items():
         pairs.split(function, flow, found[entry])
+        if program.names.get(entry) in getattr(game_profile, "SOUND_SEPARATE_SLOTS", ()):
+            pairs.separate_slots(function)    # (the functions that save a pair and AF at one place of the stack)
 
     before = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     arguments = {}
@@ -316,6 +319,10 @@ def write_c(program, out_dir, variables_path=None):
             registers.add(returned[1])
         arguments[entry] = registers
     whole = set()
+    # (the profile's SOUND_RESULT_WIDTHS, off by default: a function returns as much of a register as its callers read
+    # of it after the call, a byte of a pair that hands back a byte, as the main program's: decompile.py)
+    if getattr(game_profile, "SOUND_RESULT_WIDTHS", False):
+        cleanup.RESULT_BITS, cleanup.RESULT_PARTS = result_widths(built, found, flow, set(signatures.OPEN))
     live_after = {}
     live_at_start = {}
     # (the profile's SOUND_TABLE_REGISTERS, off by default: a load through a register the same block set to a table's
@@ -340,6 +347,9 @@ def write_c(program, out_dir, variables_path=None):
     expressions.SHIFTED_OUT_PARTS = expressions.CARRY_COMPARISONS
     expressions.JOINED_SHIFTS = getattr(game_profile, "JOINED_SHIFTS", False)
     variables.JOIN_KEPT_PARTS = getattr(game_profile, "SOUND_JOIN_KEPT_PARTS", False)
+
+    def hardware_word(value):
+        return any(start <= value < end for start, end, _ in game_profile.SOUND_HARDWARE)
 
     def is_variable(value):
         return ram[0] <= value < ram[1]
@@ -367,6 +377,13 @@ def write_c(program, out_dir, variables_path=None):
         knownbits.simplify(function, found[entry], signatures.CONTEXT, results_of_calls)
         expressions.simplify_function(function)
         pairs.tidy_bytes(function, after)
+        if getattr(game_profile, "SOUND_NAMED_KEPT_BYTES", False):
+            # (off by default: a word written to the board's registers with one byte of a pair changed is written from
+            # its two bytes, the one kept as a variable of its own: z80/pairs.py)
+            if pairs.name_kept_bytes(function, flow, hardware_word):
+                after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
+        if getattr(game_profile, "SOUND_SWITCH_ON_INDEX", False) and expressions.switch_table_address(function):
+            after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
         live_after[entry] = after
         live_at_start[entry] = start
 
@@ -424,6 +441,7 @@ def write_c(program, out_dir, variables_path=None):
     emitter.writes = {entry: set(summary.writes) for entry, summary in flow.summaries.items()}
     emitter.param_pointers = {entry: set(kinds) for entry, kinds in hints.items()}
     emitter.flow = flow
+    emitter.result_bits = dict(cleanup.RESULT_BITS)
     emitter.data_labels = {address: name for address, name in data_names.items() if address not in named.tables}
     emitter.code_labels = {address: symbol.name for address, symbol in program.symbols.items() if symbol.kind == "code"}
     # (the profile's SOUND_CODE_VALUES, off by default: the handlers the program stores in its channels' records, a
@@ -432,6 +450,17 @@ def write_c(program, out_dir, variables_path=None):
         from decompiler import emit as decompiler_emit
         emitter.code_addresses = {value: names[value] + "_ADDRESS" for value in code_values(program)}
         decompiler_emit.NAMED_CODE_CASES = True
+    # (the profile's SOUND_SWITCH_ON_INDEX, off by default: a jump through a table of code addresses is a switch on the
+    # index the table is read with, its cases the entries' numbers, by the names of the code they send to; and
+    # SOUND_SWITCH_ON_VALUE: any other switch is on the value itself, not on a copy of it: decompiler/emit.py)
+    if getattr(game_profile, "SOUND_SWITCH_ON_INDEX", False):
+        from decompiler import emit as decompiler_emit
+        decompiler_emit.WORD_CODE_TABLES = {
+            address: {index: program.mem.r16(address + 2 * index) for index in range(symbol.first, symbol.count)}
+            for address, symbol in program.symbols.items() if symbol.kind == "jumps"}
+    if getattr(game_profile, "SOUND_SWITCH_ON_VALUE", False):
+        from decompiler import emit as decompiler_emit
+        decompiler_emit.SWITCH_ON_VALUE = True
     emitter.comments = dict(known.comments)
     emitter.constants = dict(known.constants)    # (sound_symbols.txt's constant lines: a number a function uses, by name)
     emitter.replaced = replaced_functions([(ROOT / "runtime" / "sound_replaced.txt", "BOARD_ORIGINAL")])
@@ -563,6 +592,9 @@ def write_c(program, out_dir, variables_path=None):
            + "\n".join(f"#define {name} 0x{address:04X}u" for address, name
                        in sorted({**emitter.case_addresses, **emitter.code_addresses}.items()))
            if emitter.code_addresses or emitter.case_addresses else "")
+        + ("\n\n/* the numbers of the tables' entries the code switches on, by the code each sends to */\n"
+           + "\n".join(f"#define {name} 0x{number:X}u" for number, name in sorted(
+               (number, name) for name, number in emitter.case_numbers.items())) if emitter.case_numbers else "")
         + ("\n\n/* numbers the code uses, by name (sound_symbols.txt's constant lines) */\n"
            + "\n".join(f"#define {name} 0x{value:X}u" for value, name in sorted({(value, name) for (_, value), name
                                                                                 in emitter.constants.items()}))

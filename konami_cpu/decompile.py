@@ -45,6 +45,9 @@ Where the profile has BOARD_CALLS, the C calls no board (decompiler/board_calls.
 table.c gives the game's start, its frame's routine and the one that follows the sprites' taking (game_entry,
 game_frame_routine, game_sprites_taken), and the functions that only serve the board are apart, in src/board/, for
 reading.
+
+Where it has LEFTOVERS, the last step over the C is decompiler/leftovers.py: the halves of a value put together again,
+the results written back as they were, and the like, gone where the function shows they say nothing.
 """
 import copy
 import dataclasses
@@ -72,6 +75,7 @@ from decompiler import expressions  # noqa: E402
 from decompiler import high_params  # noqa: E402
 from decompiler import joined_halves  # noqa: E402
 from decompiler import knownbits  # noqa: E402
+from decompiler import leftovers  # noqa: E402
 from decompiler import memory  # noqa: E402
 from decompiler import open_ram  # noqa: E402
 from decompiler import pointers  # noqa: E402
@@ -1277,7 +1281,7 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     split = fewer_controls(
         texts, writers,
         lambda entry, way: emit.Writer(emitter, way, live_after[entry], fields[entry], live_at_start[entry]),
-        lambda entry: (live_after[entry], fields[entry]))
+        lambda entry: (live_after[entry], fields[entry]), bases_of=lambda entry: joined.get(entry, ()))
     emitter.shared_results = decompiler_emit.shared_results(texts.values())
     for entry in set(joined) | split:
         if entry in texts and emitter.shared_results.get(emitter.names.get(entry)):
@@ -1349,6 +1353,10 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     calls = getattr(game_profile, "BOARD_CALLS", None)
     if calls is not None and opened is not None:
         texts, prototypes, *apart = board_calls.board_texts(texts, prototypes, calls)
+    # ... and what the registers' halves and pointers left in it (the profile's LEFTOVERS; off by default)
+    table = getattr(game_profile, "LEFTOVERS", None)
+    if table is not None and opened is not None:
+        texts, prototypes = leftovers.tidy_texts(texts, prototypes, table)
     write_program(out_dir, program_parts, texts, prototypes, opened, apart)
 
     reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir

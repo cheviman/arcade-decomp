@@ -791,7 +791,7 @@ def name_params_by_use(emitter, writers, make_writer, rounds=8):
     return inferred
 
 
-def fewer_controls(texts, writers, write_way, notes_of, read=None):
+def fewer_controls(texts, writers, write_way, notes_of, read=None, bases_of=None):
     """A function the structure leaves control variables in, written again with more code copied: a loop
     entered at two places from a larger piece of it (split_loop_entries with SPLIT_COPY), small blocks
     several jump to, one each (split_shared_blocks: the heads of loops whose body starts with another loop,
@@ -799,6 +799,8 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
     made the switch run again (redispatch_states). The way with the fewest control variables, then the
     fewest lines, is kept, when it has fewer than the usual one and is no more than SPLIT_GROWTH lines
     longer. 'write_way' (entry, function) is the writer of a way, 'notes_of' (entry) the function's notes.
+    'bases_of' (entry), when given, are the function's other ways (its ways back joined into one: join_exits), each
+    tried as the usual one is; the results written back before an early return then count before the lines.
     Returns the entries kept another way."""
     changed = set()
     ways = [(limit, shared, again) for again in (False, True) for shared in (None, "heads", "all")
@@ -810,8 +812,10 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
         notes = notes_of(entry)
         base, usual = writers[entry].function, texts[entry]
         registers = set(re.findall(r"\br\d+\b", usual))
-        best = (controls, lines)
-        for limit, shared, again in ways:
+        early = write_backs(usual)[0] if bases_of is not None else 0
+        best = (controls, early, lines)
+        bases = [base] + (list(bases_of(entry)) if bases_of is not None else [])
+        for base, (limit, shared, again) in [(base, way) for base in bases for way in ways]:
             if again and read is None:
                 continue
             way = twin(base, notes)
@@ -825,11 +829,13 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
                 text = other.write()
             except (emit.EmitError, GotoError):
                 continue    # (a way of writing it the structure cannot take)
-            _, other_controls, other_lines = write_backs(text)
+            other_early, other_controls, other_lines = write_backs(text)
+            other_early = other_early if bases_of is not None else 0
             if set(re.findall(r"\br\d+\b", text)) - registers:
                 continue    # (a register the copy's notes do not find a variable for: not the same C)
-            if other_controls < controls and other_lines <= lines + SPLIT_GROWTH and (other_controls, other_lines) < best:
-                best = (other_controls, other_lines)
+            if other_controls < controls and other_lines <= lines + SPLIT_GROWTH \
+                    and (other_controls, other_early, other_lines) < best:
+                best = (other_controls, other_early, other_lines)
                 writers[entry], texts[entry] = other, text
                 changed.add(entry)
     return changed
