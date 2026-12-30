@@ -51,6 +51,9 @@ the results written back as they were, and the like, gone where the function sho
 
 Where it has HANDED, decompiler/handed.py follows it: the globals of what the registers carry (decompiler/carried.py) are
 parameters of the routines that read them, and the game has none.
+
+Where it has DEMAND, the last step is decompiler/demand.py (with decompiler/steady.py): the results, the parameters and
+the pointers to a caller's variable that no one reads, or that hand back what they were given, are gone.
 """
 import copy
 import dataclasses
@@ -73,6 +76,7 @@ from decompiler import conditions  # noqa: E402
 from decompiler import copies  # noqa: E402
 from decompiler import cpu  # noqa: E402
 from decompiler import dataflow  # noqa: E402
+from decompiler import demand  # noqa: E402
 from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import handed  # noqa: E402
@@ -1399,6 +1403,9 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     if table is not None and opened is not None:
         texts, prototypes = handed.handed_texts(texts, prototypes, table, program_parts.handlers)
         program_parts.handed = set(table)
+    # ... and what no one reads of what the routines give one another gone (the profile's DEMAND; off by default)
+    if getattr(game_profile, "DEMAND", False) and opened is not None:
+        texts, prototypes = demand.demanded_texts(texts, prototypes, program_parts.handlers)
     write_program(out_dir, program_parts, texts, prototypes, opened, apart)
 
     reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir
