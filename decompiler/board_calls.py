@@ -18,6 +18,9 @@ The game's profile gives the table (BOARD_CALLS), a dictionary of
                them. Each is there once (or as many times as a fourth value says)
   signatures   {function: (old, new)}: the parameters a function takes
   apart        the functions that only serve the board: they leave the program as they are
+  tests        the functions that only try the board out (its memories, its ROMs, its switches), a game's own choice: they
+               are apart too, their calls go, with what a call of one was put in, and so does a switch's case that did
+               nothing else
   left         a regular expression of the names that must not be left
   gone         {variable: its address}: the work RAM's variables only the functions apart read (the program's writer
                takes them out of its structure and gives them to the functions apart)
@@ -130,7 +133,7 @@ def filled_statement(pattern, holes):
 
 class Rule:
     def __init__(self, old, new, why, times=None):
-        self.old, self.why, self.times = old, why, times
+        self.old, self.text, self.why, self.times = old, new, why, times
         self.used = 0
         self.names = set(re.findall(r"(?<![$\w])[A-Za-z_]\w*", old))    # (a text without them all has no such place)
         self.patterns = statements_of(old) if old.rstrip().endswith((";", "}")) else None
@@ -254,6 +257,80 @@ class Rewriting:
         else:
             first.names = first.names + names
             first.expressions = [value for _, _, value in first.names if value is not None]
+
+    # -- the tests --
+
+    def without_tests(self, tests):
+        """Takes out the calls of the tests, and the cases of a switch left with nothing"""
+        def called(statement):
+            if statement.kind != "expression":
+                return False
+            node = bare(statement.expressions[0])
+            if node.kind == "assign" and node.value == "=" and node.parts[0].kind == "name":
+                node = bare(node.parts[1])
+            return node.kind == "call" and node.parts[0].kind == "name" and node.parts[0].value in tests
+
+        def clean(statements, last):
+            kept = []
+            for statement in statements:
+                if called(statement):
+                    # (a variable it was put in, or was given to it to fill, keeps what it had)
+                    self.replaced[id(statement)] = {part.parts[0].value for part in statement.expressions[0].walk()
+                                                    if part.kind in ("assign", "unary") and part.value in ("=", "&")
+                                                    and part.parts[0].kind == "name"}
+                    self.kept.append(statement)
+                    self.count["tests"] += 1
+                    continue
+                ends = last and statement is statements[-1]
+                if statement.kind == "switch":
+                    self.empty_cases(statement, clean, ends)
+                else:
+                    statement.body = clean(statement.body, ends and statement.kind == "block")
+                    statement.other = clean(statement.other, False)
+                kept.append(statement)
+            return kept
+        self.function.body = clean(self.function.body, True)
+        for statement in self.function.body:
+            for inner in statement.walk():
+                if any(calls(node) & tests for node in inner.expressions):
+                    raise BoardCallError(f"{self.name}: a test's answer is used")
+                if inner.kind in ("if", "while", "do", "for") and not inner.body:
+                    inner.body = [block_of([])]
+
+    def empty_cases(self, switch, clean, last):
+        """A switch without the tests' calls: a case they leave with its break alone (or its return, where nothing
+        follows the switch) is not one any more, unless there is a default to go to"""
+        block = switch.body[0] if len(switch.body) == 1 and switch.body[0].kind == "block" else None
+        if block is None:
+            raise BoardCallError(f"{self.name}: a switch of one statement")
+        before = [id(statement) for statement in block.body]
+        had = list(block.body)
+        block.body = clean(block.body, False)
+        if len(block.body) == len(before) or any(one.kind == "case" and not one.expressions for one in had):
+            return
+        gone = {id(statement) for statement in had} - {id(statement) for statement in block.body}
+        kept, group = [], []
+
+        def close():
+            labels = [one for one in group if one.kind == "case"]
+            rest = [one for one in group if one.kind != "case"]
+            idle = len(rest) == 1 and (rest[0].kind == "jump" and rest[0].value == "break"
+                                       or last and rest[0].kind == "return" and not rest[0].expressions)
+            if labels and idle and touched[0]:
+                self.count["cases"] += len(labels)
+            else:
+                kept.extend(group)
+        touched = [False]
+        for statement in had:
+            if statement.kind == "case" and group and group[-1].kind != "case":
+                close()
+                group, touched[0] = [], False
+            if id(statement) in gone:
+                touched[0] = True
+            else:
+                group.append(statement)
+        close()
+        block.body = kept
 
     # -- what the rules leave --
 
@@ -382,7 +459,8 @@ class Table:
         self.expressions = [Rule(*rule) for rule in table.get("expressions", ())]
         self.functions = {name: [Rule(*rule) for rule in rules] for name, rules in table.get("functions", {}).items()}
         self.signatures = dict(table.get("signatures", {}))
-        self.apart = set(table.get("apart", ()))
+        self.tests = set(table.get("tests", ()))
+        self.apart = set(table.get("apart", ())) | self.tests
         self.left = re.compile(table["left"]) if table.get("left") else None
         self.count = Counter()
 
@@ -397,7 +475,9 @@ class Table:
         own = self.functions.get(name, ())
         words = set(re.findall(r"[A-Za-z_]\w*", text))
         shared = [rule for rule in self.statements + self.expressions if rule.names <= words]
-        if not own and not shared:
+        written = set().union(*(re.findall(r"[A-Za-z_]\w*", rule.text) for rule in own))
+        tested = self.tests & (words | written)     # (a rule may say that a call is a test's)
+        if not own and not shared and not tested:
             return text
         found = copies.BODY.search(text)
         base = text.rfind("\n", 0, found.start() - 1) + 1
@@ -419,6 +499,9 @@ class Table:
             done += times
         for rule in shared:
             done += rewriting.apply(rule)
+        if tested:
+            rewriting.without_tests(tested)
+            done += rewriting.count["tests"]
         if not done:
             return text
         if function.body and written != found.group():
@@ -477,7 +560,8 @@ def board_texts(texts, prototypes, table, report=print):
            f"{sum(rule.used for rule in rules.statements + rules.expressions)} places by the rules of all and "
            f"{sum(rule.used for some in rules.functions.values() for rule in some)} by a function's own, "
            f"{rules.count['unread']} values nothing reads and {rules.count['idle']} waits gone, {len(apart)} "
-           "functions apart")
+           "functions apart" + (f", {len(rules.tests)} of them tests ({rules.count['tests']} calls and "
+                                f"{rules.count['cases']} cases of a switch gone)" if rules.tests else ""))
     return done, kept, apart, own
 
 

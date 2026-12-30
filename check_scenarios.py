@@ -14,6 +14,8 @@ Usage: python tools/check_scenarios.py [NAME ...] [--reference-only] [--native-o
                   each, whether it ran to its end, the addresses it executed and how many of them no
                   script before it in the list did; then all of them together, and whether the static
                   analysis finds them all
+                  (the scripts of what the profile says the game does not have, SCENARIOS_WITHOUT, only run on the
+                  reference and on the translated program, and the state is compared from SCENARIOS_FROM on)
   --native-only   reuse the reference results already in build/scenarios/ (a script without them
                   still runs on the reference)
   --translated    run the translation scaffold (tools/recompile.py) instead of the decompiled game
@@ -110,8 +112,8 @@ def run_native(script, out, game, video, sound=False):
     return problems[0] if problems else None
 
 
-def compare(reference_file, native_file):
-    """(frames compared, first frame whose hash differs or None)"""
+def compare(reference_file, native_file, start=0):
+    """(frames compared, first frame whose hash differs or None); the lines before 'start' are not looked at"""
     if not native_file.exists():
         return 0, 0
     reference = reference_file.read_text(encoding="ascii").split("\n")
@@ -119,7 +121,7 @@ def compare(reference_file, native_file):
     reference = [line for line in reference if line]
     native = [line for line in native if line]
     for index, (expected, actual) in enumerate(zip(reference, native)):
-        if expected != actual:
+        if expected != actual and index >= start:
             return len(reference), index
     return len(reference), None if len(native) == len(reference) else min(len(native), len(reference))
 
@@ -217,6 +219,15 @@ def main():
             raise SystemExit(f"{CONTROLS / (name + '.txt')}: no such script")
     if only_reference:
         return reference_only(names, jobs, video, sound)
+    # what the decompiled game left out of the original on purpose (the profile's): scripts of what it does not have, and
+    # how many of the first frames keep what that left
+    start = 0
+    if game == "decompiled":
+        without = set(getattr(game_profile, "SCENARIOS_WITHOUT", ()))
+        start = max(0, getattr(game_profile, "SCENARIOS_FROM", 1) - 1)
+        if without & set(names):
+            print("not the game's: " + ", ".join(name for name in names if name in without))
+        names = [name for name in names if name not in without]
 
     def check(name):
         script = CONTROLS / f"{name}.txt"
@@ -225,7 +236,7 @@ def main():
             and (not sound or (out / "sound_hashes.txt").exists())
         stopped = None if reused else run_reference(script, out, video, sound, options=REFERENCE_OPTIONS)
         problem = run_native(script, out, game, video, sound)
-        frames, differs = compare(out / "hashes.txt", out / GAMES[game][1])
+        frames, differs = compare(out / "hashes.txt", out / GAMES[game][1], start)
         video_differs = compare(out / "video_hashes.txt", out / "game_video_hashes.txt")[1] if video else None
         sound_differs = compare(out / "sound_hashes.txt", out / "game_sound_hashes.txt")[1] if sound else None
         if stopped:

@@ -934,8 +934,8 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     if apart is not None:
         files = [(path, description, [entry for entry in entries if entry in texts]) for path, description, entries in files]
         files = [(path, description, entries) for path, description, entries in files if entries]
-        for name in game_profile.BOARD_CALLS["gone"]:
-            opened.structure.fields.pop(name)
+        without = {name: opened.structure.fields.pop(name)
+                   for name in [*game_profile.BOARD_CALLS["gone"], *tests_variables(texts, apart[0], opened.structure.fields)]}
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "game.h").write_text(
         file_header("game.h", "prototypes of the game's functions")
@@ -963,7 +963,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
         declarations = [line for line in declarations if line not in gone]
         if kept:
             declarations += ["/* a place of the game's memory that is no variable of its own */"] + kept
-        write_board(out_dir, parts.files, *apart, {name: line for name, line in devices.items() if name not in read})
+        write_board(out_dir, parts.files, *apart, {name: line for name, line in devices.items() if name not in read}, without)
     declared = set(re.findall(r"^#define (\w+)_ADDRESS ", "\n".join(declarations + layouts), re.M))
     labels = [f"#define {name}_ADDRESS 0x{emit.cpu_of_key(key):04X}u    /* {key - emit.PLACES:06X} */"
               for key, name in sorted(parts.data_labels.items())
@@ -1009,10 +1009,36 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     (out_dir / "table.c").write_text(
         file_header("table.c", said[1]) + '#include "game.h"\n\n' + context_text
         + "".join(f"/* {what} */\nvoid {name}(void)\n{{\n\t{handler}();\n}}\n\n" for name, what, handler in said[2])
-        + "\n".join(table_registry(named, texts if apart is None else {**texts, **apart[0]})) + "\n", encoding="ascii")
+        + "\n".join(table_registry(named, texts if apart is None else {**texts, **without_tests(apart[0])})) + "\n", encoding="ascii")
 
 
-def write_board(out_dir, files, texts, prototypes, devices):
+def without_tests(apart):
+    """The functions apart but the board's tests (the profile's BOARD_CALLS, tests), whose tables the game does not load"""
+    tests = set(game_profile.BOARD_CALLS.get("tests", ()))
+    return {entry: text for entry, text in apart.items() if board_calls.name_of(text) not in tests}
+
+
+def tests_variables(texts, apart, fields):
+    """The work RAM's variables only the board's tests have (the profile's BOARD_CALLS, tests): no one else's"""
+    others = without_tests(apart)
+
+    def named(some):
+        return set(re.findall(r"\bram\.(\w+)", re.sub(r"/\*.*?\*/", "", "\n".join(some), flags=re.S))) & set(fields)
+    return sorted(named(text for entry, text in apart.items() if entry not in others) - named(texts.values())
+                  - named(others.values())
+                  - set(game_profile.BOARD_CALLS["gone"]))
+
+
+def board_variable(field):
+    """A variable of the work RAM the game has not, as a macro over its place"""
+    if field.bits == 8 and field.count is None:
+        return f"#define {field.name} (*memory_byte(0x{field.address:04X}u))"
+    size = field.bits // 8 * (field.count or 1)
+    pointer = f"({'' if field.signed else 'u'}int{field.bits}_t *)memory_at(0x{field.address:04X}u, {size}u)"
+    return f"#define {field.name} ({'*' if field.count is None else ''}{pointer})"
+
+
+def write_board(out_dir, files, texts, prototypes, devices, gone):
     """The functions that only serve the board ('texts', in the files of 'files' they were in) as the board has them, in
     board/, with a header of their own: for reading, no part of the game. 'devices': {name: its #define}"""
     guard = game_profile.GUARD
@@ -1022,7 +1048,6 @@ def write_board(out_dir, files, texts, prototypes, devices):
            for path, description, entries in own if entries]
     if len({path for path, _, _ in own}) != len(own):
         raise SystemExit("board/: two files of one name")
-    gone = game_profile.BOARD_CALLS["gone"]
     texts = {entry: re.sub(rf"\bram\.({'|'.join(gone)})\b", r"\1", text) for entry, text in texts.items()}
     read = set(re.findall(r"\w+", "\n".join(texts.values())))
     (out_dir / "board").mkdir(parents=True, exist_ok=True)
@@ -1037,8 +1062,8 @@ def write_board(out_dir, files, texts, prototypes, devices):
         + "\n".join(game_profile.BOARD_CALLS["bus"]) + "\n\n/* the board's devices */\n"
         + "\n".join(line for name, line in devices.items()
                     if name in read or not re.fullmatch(r"[A-Z]+_[0-9A-F]{4}", name))
-        + "\n\n/* the game's copies of what it wrote to two of them, which only these functions read */\n"
-        + "\n".join(f"#define {name} (*memory_byte(0x{address:04X}u))" for name, address in gone.items())
+        + "\n\n/* variables of the work RAM only these functions have */\n"
+        + "\n".join(board_variable(field) for field in sorted(gone.values(), key=lambda field: (field.address, field.name)))
         + "\n\n" + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
     for path, description, entries in own:
         (out_dir / f"{path}.c").write_text(
