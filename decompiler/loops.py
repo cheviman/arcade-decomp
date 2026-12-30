@@ -97,7 +97,8 @@ class Facts:
                 self.tables[item.name] = f"const {'' if item.signed else 'u'}int{item.bits}_t"
         self.tables.update({name: "const struct" for name in getattr(parts, "records", ()) if name not in self.tables})
         self.gives, self.takes = {}, {}
-        text = re.sub(r"/\*.*?\*/", "", "\n".join(prototypes), flags=re.S)
+        self.links = {re.search(r"(\w+)\(", line)[1] for line in getattr(parts, "links", ())}    # (ram.h's, by links.py)
+        text = re.sub(r"/\*.*?\*/", "", "\n".join([*prototypes, *getattr(parts, "links", ())]), flags=re.S)
         for line in re.findall(r"^[a-z].*;$", text, re.M):
             function, = parse(line)
             self.gives[function.name] = function.type, function.stars
@@ -352,6 +353,8 @@ class Effects:
         """What a function that is not the program's writes"""
         if name is not None and (macro(name) or name in self.calm):
             return set()
+        if name in self.facts.links:     # (one that follows a link writes nothing, one that sets it a field)
+            return set() if self.facts.gives[name] != ("void", 0) else {ANY}
         return {ANY, BANK, OUT}
 
     def of_call(self, node):
@@ -671,8 +674,8 @@ class Tidier:
     def definitions(self):
         """(step, its number, name, value, [(step, slot)] what reads it) of each plain "name = value;" all of whose reads are
         only of it"""
-        for order, (atom, _) in enumerate(self.reached.definitions):
-            pair = self.look_at.assignment(atom)
+        for order, (atom, place) in enumerate(self.reached.definitions):
+            pair = self.look_at.assigned(atom, place)
             if pair is None or atom.index not in self.reached.live:
                 continue
             uses = self.reached.uses.get(order, [])

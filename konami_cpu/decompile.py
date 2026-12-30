@@ -1083,7 +1083,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     if apart is not None:
         # (the board's devices are board.h's, but the places of the memory the game's C still has by number)
         described = "the game's variables, tables and structures"
-        read = set(re.findall(r"\w+", "\n".join(texts.values())))
+        read = set(re.findall(r"\w+", "\n".join([*texts.values(), *(opened.structure.declarations() if opened is not None else ())])))
         devices = {item.name: f"#define {item.name} 0x{address:04X}u" for address, item in sorted(named.hardware.items())}
         kept = [line for name, line in devices.items() if name in read]
         gone = set(devices.values()) | set(memory.NOTES["hardware"])

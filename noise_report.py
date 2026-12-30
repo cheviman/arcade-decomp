@@ -46,10 +46,12 @@ MEMORY_ROUTINES = getattr(game_profile, "MEMORY_ROUTINES", {})
 # the names of the main CPU's registers, which its C names its values after until a line names them (rN by
 # default, the V60's; the profile's NOISE_REGISTERS for another CPU: the 68000's d0-d7 and a0-a6)
 CPU_REGISTER = getattr(game_profile, "NOISE_REGISTERS", r"r\d+")
+# a bool is a control variable of gotos.py's, but where the pass "flags" writes what is only true or false as one
+CONTROL = "\tbool " if "flags" not in getattr(game_profile, "PLAINER", ()) else None
 # whether a switch counts as one on code addresses by its cases, the code's address written as a number (case
 # 0x048F62u:), whatever its variable is called: the profile's CODE_SWITCH_CASES (TMNT's, whose switches on the handler a
 # table holds name their cases after the functions they run); by default, by its variable (jump_target)
-CODE_CASE = re.compile(r"\bcase 0x0[0-9A-F]{5}u:") if getattr(game_profile, "CODE_SWITCH_CASES", False) else None
+CODE_CASE = re.compile(r"\bcase 0x0[0-9A-F]{5}u?:") if getattr(game_profile, "CODE_SWITCH_CASES", False) else None
 BASELINE = ROOT / "tools" / "noise_baseline.txt"
 UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
 
@@ -63,7 +65,7 @@ CONVERTED = re.compile(r"^(\*?\w+ = |return )[A-Z][A-Z_]*\(([a-z_]\w*\(.*\))\);$
 # the Z80's registers, which the sound program's C (src/sound/) names its values after until a line names them
 Z80_REGISTER = r"(?:a|b|c|d|e|h|l|af|bc|de|hl|ix|iy|ixh|ixl|iyh|iyl)(?:_\d+)?"
 # (the value as it is, or converted to a record's address or pointer: ADDRESS(object), OBJECT(place))
-COPY_BACK = re.compile(r"^\t+\*p_(\w+) = (?:\w+|[A-Z][A-Z_]*\(\w+\)|\(\*p_\1 & 0x[0-9A-F]+u\) \| (?:\w+|\(\w+ & 0x[0-9A-F]+u\)));$")
+COPY_BACK = re.compile(r"^\t+\*p_(\w+) = (?:\w+|[A-Z][A-Z_]*\(\w+\)|\(\*p_\1 & 0x[0-9A-F]+u?\) \| (?:\w+|\(\w+ & 0x[0-9A-F]+u?\)));$")
 # kind -> (what it is, pattern counted in the code lines; None: counted below)
 KINDS = {
     "goto": ("goto statements", re.compile(r"\bgoto\b")),
@@ -119,7 +121,8 @@ INFORMATION = {
                        "the number",
     "shift_chains": "shifts by a constant of what one the same way shifted ((x << 1) << 1)",
     "copies": "a variable of a function set to another of its variables, or to the address of a table, as it is (x = y;)",
-    "partial_writes": "partial writes of a variable or a field ((x & ~0xFFFFu) | ..., (x & 0xFF00u) | ...)",
+    "partial_writes": "partial writes of a variable or a field ((x & ~0xFFFFu) | ..., (x & 0xFF00u) | ..., "
+                      "LOW_BYTE(x) = ...)",
     "mixed_partial_writes": "of those, the ones that put a part of one value into another ((y & ~0xFFu) | x)",
     "board_places": "reads and writes of the board's memory at a place the code works out, by what is there (the profile's "
                     "BOARD_PLACES: put_tile...)",
@@ -166,7 +169,7 @@ def only_passed(name, body):
     argument = re.compile(rf"\w\((?:[^;]*?(?:\(|, ))?&?{re.escape(name)}(?:,|\))")
     operated = re.compile(rf"[-+*/&|^<>=!]\s*{re.escape(name)}\b|\b{re.escape(name)}\s*[-+*/|^<>!]"
                           rf"|\({re.escape(name)}\)->|\b{re.escape(name)}->|\[{re.escape(name)}\]?")
-    kept = re.compile(rf"\(\(?(?:uint\d+_t\))?{re.escape(name)} & 0xFFu\) \| ")
+    kept = re.compile(rf"\(\(?(?:uint\d+_t\))?{re.escape(name)} & 0xFFu?\) \| ")
     for line in body:
         text = CONVERTED.sub(r"\1\2;", CONVERSION.sub(r"\1", line.strip()))
         if re.match(r"(?:const )?(?:uint\d+_t|int\d+_t|bool|struct \w+) \*?\w", text) or not word.search(text):
@@ -254,7 +257,7 @@ def count(paths):
                     counts["register_names"] += len(re.findall(rf"\b{Z80_REGISTER} = ", line))
                 counts["temp_names"] += len(re.findall(r"\bt\d+ = ", line))
                 counts["stack_names"] += len(re.findall(STACK_SLOT, line))
-            if line.startswith("\tbool "):
+            if CONTROL and line.startswith(CONTROL):
                 counts["control_variables"] += 1
             if COPY_BACK.match(line) and not COPY_BACK.match(lines[index - 1]):
                 # a run of results written back: counted when a return follows it (a way out before the
@@ -267,7 +270,7 @@ def count(paths):
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
             counts["offset_switches"] += bool(OFFSET_SWITCH.search(line))
             counts["shift_chains"] += bool(SHIFT_CHAIN.search(line))
-            counts["partial_writes"] += len(PARTIAL_WRITE.findall(line))
+            counts["partial_writes"] += len(PARTIAL_WRITE.findall(line)) + len(BYTE_WRITE.findall(line))
             if PARTIAL_WRITE.search(line) and not in_place(line):
                 counts["mixed_partial_writes"] += 1
             counts["board_places"] += len(BOARD_PLACE.findall(line))
@@ -283,6 +286,8 @@ BOARD_PLACE = re.compile(r"\b(?:" + "|".join(sorted(name for names in getattr(ga
 BLOCK_OPERATION = re.compile(r"\b(?:copy_bytes|fill_bytes|fill_words)\(")
 # (a byte of 16 bits kept: the low one or the high one)
 PARTIAL_WRITE = re.compile(r"& (?:~0xF+u?|0xFF00u?|0xFFu?)\) \|(?!\|)")
+# one byte of a variable written by its name, always in place
+BYTE_WRITE = re.compile(r"\b(?:HIGH|LOW)_BYTE\(")
 # one partial write: the value whose other parts it keeps, (VALUE & ~0xFFu) |
 PARTIAL_OCCURRENCE = re.compile(r"\(((?:[^()]|\([^()]*\))+?) & (?:~0xF+u?|0xFF00u?|0xFFu?)\) \|(?!\|)")
 
@@ -345,8 +350,9 @@ def clean_measure(paths, extra, registers=None, faithful=False):
             if line.strip() in ("", "{", "}"):
                 continue
             lines += 1
-            leftover = any(pattern.search(line) for pattern in checked) or line.startswith("\tbool ") \
-                or bool(PARTIAL_WRITE.search(line)) and not (faithful and in_place(line))
+            leftover = any(pattern.search(line) for pattern in checked) or CONTROL and line.startswith(CONTROL) \
+                or bool(PARTIAL_WRITE.search(line)) and not (faithful and in_place(line)) \
+                or bool(BYTE_WRITE.search(line)) and not faithful
             if not leftover and COPY_BACK.match(line):
                 end = index
                 while end < len(text) and COPY_BACK.match(text[end]):

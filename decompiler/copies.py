@@ -98,7 +98,9 @@ def lines_of(statements, depth):
         kind = statement.kind
         if kind == "declare":
             found.append(pad + declared(statement))
-            if number + 1 < len(statements) and statements[number + 1].kind != "declare":
+            # (a line apart after the ones a block starts with; one further down is a line as any other)
+            if number + 1 < len(statements) and statements[number + 1].kind != "declare" \
+                    and all(one.kind == "declare" for one in statements[:number]):
                 found.append("")
         elif kind == "expression":
             found.append(pad + said(statement.expressions[0]) + ";")
@@ -114,7 +116,7 @@ def lines_of(statements, depth):
         elif kind == "switch":
             found += [pad + f"switch ({said(statement.expressions[0])})", pad + "{"]
             for inner in statement.body[0].body:
-                found += lines_of([inner], depth + (0 if inner.kind == "case" else 1))
+                found += lines_of([inner], depth + (0 if inner.kind in ("case", "block") else 1))
             found.append(pad + "}")
         elif kind == "do":
             found += [pad + "do"] + inside(statement.body, depth)
@@ -521,6 +523,11 @@ class Changes:
             return node.parts[0].value, node.parts[1]
         return None
 
+    def assigned(self, atom, place):
+        """assignment(), where the step's event 'place' is what sets its name: "found = look(&object);" sets two variables"""
+        pair = self.assignment(atom)
+        return pair if pair is not None and atom.events[place][1] == pair[0] else None
+
     def run(self):
         for _ in range(1000):
             self.look()
@@ -868,7 +875,7 @@ class Changes:
     def answers(self):
         done = 0
         for number, (atom, place) in enumerate(self.reached.definitions):
-            pair = self.assignment(atom)
+            pair = self.assigned(atom, place)
             uses = self.reached.uses.get(number, [])
             if pair is None or atom.index not in self.reached.live or len(uses) != 1 \
                     or not (ANSWERS.match(pair[0]) or pair[0] in self.apart):
@@ -917,7 +924,7 @@ class Changes:
     def unpacked(self):
         """"saved = (negative << 7) | (zero << 6); ... (saved >> 6) & 1u" is "saved = zero; ... saved"."""
         for number, (atom, place) in enumerate(self.reached.definitions):
-            pair = self.assignment(atom)
+            pair = self.assigned(atom, place)
             uses = self.reached.uses.get(number, [])
             if pair is None or not uses or any(self.reached.reaching[one.index, at] != 1
                                                or one.events[at][0] != "use" for one, at in uses):
@@ -977,7 +984,7 @@ class Changes:
     def wrapped(self):
         """The carry of a sum in place asked for after it: a sum that wrapped is less than what was added"""
         for number, (atom, place) in enumerate(self.reached.definitions):
-            pair = self.assignment(atom)
+            pair = self.assigned(atom, place)
             only = self.only_use(number)
             if pair is None or only is None or len(atom.after) != 1 or not ANSWERS.match(pair[0]):
                 continue
@@ -1021,7 +1028,7 @@ class Changes:
     def turned(self):
         """"carry = high & 1u; high = high >> 1; low = (low >> 1) | (carry << 7)": the byte below first, no carry"""
         for number, (atom, place) in enumerate(self.reached.definitions):
-            pair = self.assignment(atom)
+            pair = self.assigned(atom, place)
             only = self.only_use(number)
             if pair is None or only is None or not ANSWERS.match(pair[0]) or not self.plain(pair[1]) \
                     or len(atom.after) != 1 or atom.after[0].after != [only[0]]:
@@ -1288,8 +1295,9 @@ def block_of(statements):
 OPPOSITE = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
 
 
-def opposite(node):
-    """The condition that is true where 'node' is not, as the decompiler writes one"""
+def opposite(node, told=False):
+    """The condition that is true where 'node' is not, as the decompiler writes one; 'told': what is asked with no comparison
+    is true or false (after flags.py), and its opposite is "!x" """
     inner = bare(node)
     if inner.kind == "binary" and inner.value in ("==", "!=") and number_of(inner.parts[1]) == 0 \
             and inner.parts[0].kind in ("name", "call"):
@@ -1299,13 +1307,15 @@ def opposite(node):
     if inner.kind == "binary" and inner.value in OPPOSITE:
         return Expression("binary", OPPOSITE[inner.value], inner.parts, 0, 0)
     if inner.kind == "binary" and inner.value in ("&&", "||"):
-        parts = [opposite(part) for part in inner.parts]
+        parts = [opposite(part, told) for part in inner.parts]
         if inner.value == "||":    # (not (a || b) is !a && !b: an && inside takes no parentheses, an || does)
             parts = [Expression("paren", None, [part], 0, 0) if bare(part).kind == "binary"
                      and bare(part).value == "||" and part.kind != "paren" else part for part in parts]
         return Expression("binary", "&&" if inner.value == "||" else "||", parts, 0, 0)
     if inner.kind == "unary" and inner.value == "!":
         return inner.parts[0]
+    if told and inner.kind in ("name", "call", "member", "index"):
+        return Expression("unary", "!", [inner], 0, 0)
     if inner.kind in ("name", "call"):
         return Expression("binary", "==", [inner, Expression("number", "0u", [], 0, 0)], 0, 0)
     if inner.kind in ("member", "index"):

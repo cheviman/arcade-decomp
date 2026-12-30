@@ -1419,7 +1419,8 @@ def headers_of(parts, opened, prototypes, said):
     pointers.STRUCT_FUNCTION = kept
     for name, (struct, *_) in getattr(parts, "records", {}).items():
         lines.append(f"#define {name} ((const {struct} *){name}_data)")
-    return [*texts, "\n".join(lines), "\n".join(opened.structure.declarations()), "\n".join(prototypes)]
+    return [*texts, "\n".join(lines), "\n".join(opened.structure.declarations()),
+            "\n".join([*prototypes, *getattr(parts, "links", ())])]           # (ram.h's functions of links.py)
 
 
 def tidy(texts, prototypes, parts, opened, said):

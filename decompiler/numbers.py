@@ -362,12 +362,14 @@ def the_call(body):
 class Program:
     """The functions of the program and what each does with its numbers"""
 
-    def __init__(self, units, alike):
+    def __init__(self, units, alike, links=()):
         self.units, self.alike, self.alike_seen = units, alike, set()
         self.params = {one: [param[2] for param in unit.function.params if param[2]] for one, unit in units.items()}
         self.kinds = {(one, param[2]): param[0] for one, unit in units.items() for param in unit.function.params}
         self.pointing = {one: unit.function.type.split()[-1] for one, unit in units.items()
                          if unit.function.stars == 1 and "struct " in unit.function.type}
+        self.pointing.update((found[2], found[1]) for found in (       # (the header's functions of links.py)
+            re.match(r"(?:const )?struct (\w+) \*(\w+)\(", line) for line in links) if found)
         self.looks = {}
         for one, unit in units.items():
             self.looks[one] = Look(unit, self)

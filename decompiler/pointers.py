@@ -1758,10 +1758,10 @@ class Layouts:
         return None if found is None else (found[1] or 0)
 
     def scoped_field(self, struct, family, offset):
-        """(view name, field name, field offset, field bits, signed) of the family's field holding 'offset',
-        or None."""
+        """(view name, field name, field offset, field bits, signed) of the family's field holding 'offset' (the one
+        that starts nearest, where one is inside another), or None."""
         fields = self.scoped.get(struct, {}).get(family, {})
-        for start, found in fields.items():
+        for start, found in sorted(fields.items(), reverse=True):
             width = found[1] // 8
             if start <= offset < start + width * SCOPED_ARRAYS.get((struct, family, start), (0, 1))[1]:
                 # (an array's element: where that element starts)

@@ -259,7 +259,11 @@ def clean(unit, results, program):
     unit.tidy()
     kept = copy.deepcopy(unit.function)
     try:
-        copies.Changes(unit.function, results, program).run()
+        look = copies.Changes(unit.function, results, program)
+        look.look()
+        if any(one.type not in copies.UNSIGNED for one in look.variables.values()):
+            raise copies.Unreadable("a signed variable")    # (casts.py's; copies.py knows none)
+        look.run()
     except copies.Unreadable:
         unit.function = kept
         Copied(unit.function, results, program).run()
