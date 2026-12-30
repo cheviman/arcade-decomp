@@ -256,10 +256,11 @@ def slot(offset):
 
 class Places:
     """What is known of where a pointer points: the stack's register (what is pushed is no variable, as everywhere in
-    the decompiler), and {register at the function's entry: (first, last) address of the records it points at one of}"""
+    the decompiler), {register at the function's entry: (first, last) address of the records it points at one of} and
+    {(register at the entry, offset): (first, last)} what the pointer kept at that offset of its record points at"""
 
-    def __init__(self, stack=None, records=None):
-        self.stack, self.records = stack, records or {}
+    def __init__(self, stack=None, records=None, held=None):
+        self.stack, self.records, self.held = stack, records or {}, held or {}
 
     def span(self, value, count):
         """(first, last) of the 'count' bytes at an address, or None"""
@@ -270,6 +271,11 @@ class Places:
         if base[0] == "in" and base[1] in self.records:
             first, last = self.records[base[1]]
             return first + offset, last + offset + count - 1
+        if base[0] == "load" and base[2] == 16:
+            record, place = apart(base[1])
+            if record is not None and record[0] == "in" and (record[1], place) in self.held:
+                first, last = self.held[record[1], place]
+                return first + offset, last + offset + count - 1
         # (a table and a signed byte: LEAX A,X)
         if base[:3] == ("op", "add", 16) and base[3][0] == "c" and base[4][0] == "pair" \
                 and base[4][1] == ("sign", base[4][2]):
@@ -723,10 +729,11 @@ class Folder:
         statements[:] = [one for entry in statements for one in (entry if isinstance(entry, list) else [entry])]
 
 
-def fold(function, word_at=lambda address: True, stack=None, records=None):
+def fold(function, word_at=lambda address: True, stack=None, records=None, held=None):
     """The sums of 'function' in one step, in place: ([origins done], [(origin, why not)]). 'word_at' tells whether the
     game keeps a word at a constant address (its variables), given as the values above say addresses; 'stack' is the
-    stack pointer's register, and 'records' {register: (first, last)} what the function's parameters point at one of"""
+    stack pointer's register, and 'records' {register: (first, last)} what the function's parameters point at one of; 'held' {(register, offset): (first,
+    last)} the same of the pointers their records hold"""
     done, left = [], []
     written, calls = set(), False
     before = {}
@@ -746,7 +753,9 @@ def fold(function, word_at=lambda address: True, stack=None, records=None):
         if previous is None:
             # (a parameter is still in its register where a block starts if nothing in the function writes it)
             places = Places(stack, {index: span for index, span in (records or {}).items()
-                                    if label == function.entry or not calls and index not in written})
+                                    if label == function.entry or not calls and index not in written},
+                            {(index, offset): span for (index, offset), span in (held or {}).items()
+                             if label == function.entry or not calls and index not in written})
         else:
             places = previous.places
         folder = folders[label] = Folder(block, word_at, places)

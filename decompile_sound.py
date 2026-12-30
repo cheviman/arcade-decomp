@@ -338,6 +338,7 @@ def write_c(program, out_dir, variables_path=None):
     # the pair's value changed in part, decompiler/variables.py)
     expressions.CARRY_COMPARISONS = getattr(game_profile, "SOUND_CARRY_COMPARISONS", False)
     expressions.SHIFTED_OUT_PARTS = expressions.CARRY_COMPARISONS
+    expressions.JOINED_SHIFTS = getattr(game_profile, "JOINED_SHIFTS", False)
     variables.JOIN_KEPT_PARTS = getattr(game_profile, "SOUND_JOIN_KEPT_PARTS", False)
 
     def is_variable(value):
@@ -535,6 +536,11 @@ def write_c(program, out_dir, variables_path=None):
     reports = REPORTS if out_dir.resolve() == (ROOT / "src" / "sound").resolve() else out_dir
     reports.mkdir(parents=True, exist_ok=True)
     write_reports(program, built, flow, names, reports)
+
+    # the copies of a variable that say nothing (the profile's NO_COPIES, off by default), as the game's (decompile.py)
+    if getattr(game_profile, "NO_COPIES", False):
+        from decompiler import copies
+        texts = copies.tidy_texts(texts, emitter.flag_answers())
 
     out_dir.mkdir(parents=True, exist_ok=True)
     entries = sorted(built)

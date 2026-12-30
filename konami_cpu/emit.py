@@ -280,6 +280,11 @@ def offset_terms(rest):
     return [rest]
 
 
+def worked_out(term):
+    """True for what a shift or a sum of D's two bytes leaves (wide_shifts.py): a number, not a pointer"""
+    return isinstance(term, ir.Temp) and term.name.endswith("2_whole")
+
+
 def signed_sum(rest):
     """True for an offset that adds the CPU's signed byte to something else (LEAX A,X then LDA B,X: a row and a
     column), or that is what DIVX worked out (a quotient, any number): a table read by its name and that offset"""
@@ -412,7 +417,8 @@ class Memory(memory.Memory):
             key = memory.own_copy(parts[0])
             item = self.tables.get(key)
             if item is not None and key in self.named_keys and not any(
-                    not isinstance(term, (ir.Op, ir.Const)) and term.bits > 8 for term in offset_terms(parts[1])):
+                    not isinstance(term, (ir.Op, ir.Const)) and term.bits > 8 and not worked_out(term)
+                    for term in offset_terms(parts[1])):
                 # (a table symbols.txt names, read by a 16-bit number the code works out, D after ASLB; ROLA: by its
                 # name and the bytes into it)
                 return f"TABLE{bits}({item.name}, {index_text(parts[1])})", False, False

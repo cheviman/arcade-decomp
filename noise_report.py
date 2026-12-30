@@ -118,6 +118,7 @@ INFORMATION = {
     "offset_switches": "switches on a number doubled for its table's entries (switch ((int8_t)(state << 1))), not on "
                        "the number",
     "shift_chains": "shifts by a constant of what one the same way shifted ((x << 1) << 1)",
+    "copies": "a variable of a function set to another of its variables, or to the address of a table, as it is (x = y;)",
     "partial_writes": "partial writes of a variable ((x & ~0xFFFFu) | ...)",
     "mixed_partial_writes": "of those, the ones that put a part of one value into another ((y & ~0xFFu) | x)",
     "board_places": "reads and writes of the board's memory at a place the code works out, by what is there (the profile's "
@@ -135,6 +136,7 @@ OFFSET_SWITCH = re.compile(r"\bswitch \(\(int(?:8|16)_t\).*<< \d+u?\)*$")
 SHIFT_CHAIN = re.compile(r"<< \d+u?\) << \d|>> \d+u?\) >> \d")
 # the kinds the original's own doing leaves in the C (see the module's notes), with the registers kept as globals
 FAITHFUL = ("wide_access",)
+COPY = re.compile(r"^\t+(\w+) = (\w+);$")
 # whether the parameters and locals named after a register or a flag that only pass a value along (declared, copied
 # from or to their pointer, given to calls, set by calls, handed back, kept in part while the code sets the other
 # byte) are counted apart from the ones the code uses: the profile's NOISE_PASSED_VALUES (the Konami CPU's handlers,
@@ -206,7 +208,8 @@ def count(paths):
                 named = re.findall(rf"(?<!\w)((?:p_)?{CPU_REGISTER}(?:_\d+)?)(?=[,)]|$)", found.group(2))
                 counts["register_names"] += len(named)
                 # (the function's names after a register or a flag and its lines, for PASSED_VALUES at its end)
-                current = {"register_names": list(named), "flag_variables": [], "body": []}
+                current = {"register_names": list(named), "flag_variables": [], "body": [],
+                           "variables": set(re.findall(r"(\w+)(?=,|\)*$)", found.group(2)))}
                 if z80:
                     counts["register_names"] += len(re.findall(rf"(?<!\w)(?:p_)?{Z80_REGISTER}(?=[,)]|$)",
                                                                found.group(2)))
@@ -223,6 +226,12 @@ def count(paths):
                                 counts[passed] += 1
                 continue
             current["body"].append(line)
+            if re.match(r"^\t(?:uint\d+_t|int\d+_t|struct \w+) \*?\w+ = ", line):
+                current["variables"] |= set(re.findall(r"(\w+) = ", line))
+            copied = COPY.match(line)
+            if copied and copied[1] in current["variables"] \
+                    and (copied[2] in current["variables"] or copied[2].endswith("_ADDRESS")):
+                counts["copies"] += 1
             for kind, (_, pattern) in KINDS.items():
                 if pattern is not None and not (kind == "code_switches" and CODE_CASE is not None):
                     counts[kind] += len(pattern.findall(line))

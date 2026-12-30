@@ -3692,6 +3692,13 @@ class Emitter:
             return self.flag_names[(entry, value[1])]
         return value_name(value)
 
+    def flag_answers(self):
+        """{function's name: {the C name of a flag: what the answer it hands back in it says}}, for copies.py"""
+        found = {}
+        for (entry, flag), name in self.flag_names.items():
+            found.setdefault(self.names.get(entry), {})[flag_name(flag)] = name
+        return found
+
     def local_sites_free(self):
         """local_sites without the names something global has."""
         if not hasattr(self, "_local_sites_free"):

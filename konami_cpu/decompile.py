@@ -57,6 +57,7 @@ from decompile import replaced_functions, source_files, twin, write_sources, wri
 from decompiler import carried  # noqa: E402
 from decompiler import cleanup  # noqa: E402
 from decompiler import conditions  # noqa: E402
+from decompiler import copies  # noqa: E402
 from decompiler import cpu  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import emit as decompiler_emit  # noqa: E402
@@ -68,10 +69,12 @@ from decompiler import memory  # noqa: E402
 from decompiler import open_ram  # noqa: E402
 from decompiler import pointers  # noqa: E402
 from decompiler import preserved  # noqa: E402
+from decompiler import sign_tests  # noqa: E402
 from decompiler import signatures  # noqa: E402
 from decompiler import stack  # noqa: E402
 from decompiler import structure  # noqa: E402
 from decompiler import variables  # noqa: E402
+from decompiler import wide_shifts  # noqa: E402
 from decompiler import wide_sums  # noqa: E402
 from decompiler.function import Block, Function  # noqa: E402
 from decompiler.gotos import GotoError  # noqa: E402
@@ -128,6 +131,7 @@ def configure():
     dataflow.HANDLER_SLOTS = ()
     dataflow.WORKLIST = True
     expressions.SHIFTED_OUT_PARTS = True
+    expressions.JOINED_SHIFTS = getattr(game_profile, "JOINED_SHIFTS", False)
     # (the profile's data flow settings, as the 68000's (m68000/decompile.py), off by default: what a function reads
     # to hand back a register, part by part; a register written with an operation that leaves some of its parts writes
     # only the others; what a function hands back is what its callers read once everything is known; a web
@@ -318,9 +322,30 @@ def finish_split(program, built, unfollowed):
     program.names = {entry: name for entry, name in program.names.items() if entry in program.entries}
 
 
-def sum_folds(known):
+def pointed_spans(known, rom):
+    """{(structure, offset): (first, last)}: where the pointers the records of the program's data hold at an offset point
+    at one, by the tables of those records ('rom': the program's bytes); none of a structure with a table of a length
+    symbols.txt does not say"""
+    found = {}
+    tables = {}
+    for address, (_, struct) in known.record_tables.items():
+        tables.setdefault(struct, []).append((address, known.counts.get(address)))
+    for (struct, offset), target in known.targets.items():
+        rows = tables.get(struct, [])
+        if struct not in known.rom_structs or target[1] != 16 or not rows or None in [count for _, count in rows]:
+            continue
+        size = known.structs[struct]
+        held = [rom[at] << 8 | rom[at + 1] for address, count in rows
+                for at in range(address + offset, address + offset + size * count, size)]
+        found[struct, offset] = min(held), max(held)
+    return found
+
+
+def sum_folds(known, rom=None):
     """What makes one sum of the ones a function does by parts (decompiler/wide_sums.py), for a function and its name:
-    'known' says where the game keeps words, and what the parameters point at"""
+    'known' says where the game keeps words, and what the parameters point at; 'rom', the program's bytes, what
+    the records of its data point at"""
+    spans = pointed_spans(known, rom) if rom is not None else {}
     arrays = getattr(game_profile, "STRUCT_ARRAYS", {})
     start, end = emit.WORK_RAM_AREA
     families = [family for struct, family in known.scoped if struct == "global"]
@@ -335,15 +360,23 @@ def sum_folds(known):
             declared = own.get(address[1]) or known.variables.get(address[1])
             return declared is not None and declared[1].endswith("16")
 
-        records = {}
+        records, held = {}, {}
         for (function_name, register), struct in known.param_structs.items():
             struct = struct.split(".")[0]
+            if function_name == name:
+                held.update({(register, offset): span for (owner, offset), span in spans.items() if owner == struct})
             if function_name != name or struct in known.rom_structs or struct not in known.structs:
                 continue
             size = known.structs[struct]
             first, count = arrays.get(struct, (start, None))
             records[register] = first, (first + count * size if count else end - size) - 1
-        return wide_sums.fold(function, word_at, functions.lift.S, records)
+        done, left = wide_sums.fold(function, word_at, functions.lift.S, records, held)
+        # (... and D's shifts, and its sums with a byte, that it does a byte at a time)
+        for block in function.blocks.values():
+            done += wide_shifts.join(block, functions.D)
+        sign_tests.join(function)    # (and a signed comparison whose overflow both its sides ask for)
+        done_at = set(done)
+        return done, [(origin, why) for origin, why in left if origin not in done_at]
     return folds
 
 
@@ -886,7 +919,8 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
     finish_split(program, built, unfollowed)
     program.handlers = [handler for handler in program.handlers if handler in built]
-    folds = sum_folds(disassemble.load_names(SYMBOLS, REGISTERS))
+    folds = sum_folds(disassemble.load_names(SYMBOLS, REGISTERS),
+                      analysis.rom.build_program(analysis.rom.load_set(ROOT / "rom")))
     sums = [folds(function, program.names[entry]) for entry, function in built.items()]
     print(f"sums:       {len({origin for done, _ in sums for origin in done})} by parts made one, "
           f"{len({origin for _, left in sums for origin, _ in left})} left as they are")
@@ -1221,6 +1255,10 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
             "/* the FIRQ's handler (the sprite DMA's) */\n"
             f"void game_firq(void)\n{{\n\t{names[firq]}();\n}}\n\n"
             + "\n".join(table_registry(named, texts)) + "\n", encoding="ascii")
+
+    # the copies of a variable that say nothing (the profile's NO_COPIES, off by default)
+    if getattr(game_profile, "NO_COPIES", False):
+        texts = copies.tidy_texts(texts, emitter.flag_answers())
 
     # the last step (the profile's OPEN_RAM: "variables", or "pointers" for the records' addresses too; off by default):
     # the C with the work RAM as a structure and the records as pointers; 'closed_dir' has it as it was before

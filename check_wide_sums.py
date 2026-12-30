@@ -179,7 +179,8 @@ def main():
     symbols = analysis.load_symbols(decompile.SYMBOLS)
     program = functions.Program(analysis.rom.build_program(analysis.rom.load_set(game_profile.ROOT / "rom")), symbols)
     builder = functions.Builder(program)
-    folds = decompile.sum_folds(disassemble.load_names(decompile.SYMBOLS, decompile.REGISTERS))
+    rom = analysis.rom.build_program(analysis.rom.load_set(game_profile.ROOT / "rom"))
+    folds = decompile.sum_folds(disassemble.load_names(decompile.SYMBOLS, decompile.REGISTERS), rom)
     checked, sums, problems, kept = 0, set(), [], {}
     part, parts = map(int, arguments[arguments.index("--part") + 1].split("/")) if "--part" in arguments else (1, 1)
     for entry in sorted(program.entries)[part - 1::parts]:

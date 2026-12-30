@@ -42,6 +42,8 @@ CARRY_COMPARISONS = False
 # whether a right shift drops what is or'd in below the bits it keeps (the sound program's, SOUND_CARRY_COMPARISONS
 # with it: decompile_sound.py)
 SHIFTED_OUT_PARTS = False
+# whether a value shifted by a constant twice the same way is shifted once by both (the profile's JOINED_SHIFTS)
+JOINED_SHIFTS = False
 # whether a register with a part written in place ("move.b ($5,A0), D0" over the D0 a word index is made of) stays
 # assigned where it is, not put into the one expression that reads it: the 68000's, with JOIN_KEPT_PARTS
 # (m68000/decompile.py)
@@ -202,6 +204,14 @@ def simplify_one(node):
             if isinstance(dropped, ir.Op) and dropped.name == "shl" and isinstance(dropped.args[1], ir.Const) \
                     and dropped.args[1].value >= bits - constants[1] and kept.bits == bits:
                 return ir.op("shl", (kept, args[1]), bits)
+    if JOINED_SHIFTS and name in ("shl", "shr", "sar") and constants[1] is not None and isinstance(args[0], ir.Op) \
+            and args[0].name == name and args[0].bits == bits and args[0].args[0].bits == bits \
+            and isinstance(args[0].args[1], ir.Const):
+        # (every bit goes the two distances; past the width a sar leaves the sign, the others nothing)
+        count = constants[1] + args[0].args[1].value
+        if count >= bits and name != "sar":
+            return ir.Const(0, bits)
+        return ir.op(name, (args[0].args[0], ir.Const(min(count, bits - 1), args[1].bits)), bits)
     if name in ("helper:shl", "helper:sha") and constants[1] is not None and args[0].bits == bits:
         # SHL / SHA by a constant: the count is a signed byte, negative to the right
         count = signed_count(constants[1])

@@ -67,10 +67,14 @@ Nothing here is a game's: no ROM, no names, no data.
   step a profile turns on (`OPEN_RAM`, for the 053248 so far; `open_ram.py`) writes the work RAM as one C structure
   laid out as the board's, in both byte orders, and the records' addresses as pointers. For the 053248,
   `wide_sums.py` makes one sum of what the CPU adds in two steps with a carry: a 24-bit place and its speed
-  (ADDD, then ADCA), and the decimal sums (ADDA or ADCA, then DAA); `high_params.py` hands a routine that takes a
+  (ADDD, then ADCA), and the decimal sums (ADDA or ADCA, then DAA); `wide_shifts.py` one step of a shift of D or a sum
+  with a byte done a byte at a time (ASRA, RORB), and `sign_tests.py` one test of a signed comparison whose overflow both
+  its sides ask for; `high_params.py` hands a routine that takes a
   number in A that byte, not D; and `joined_halves.py` keeps in one variable a 16-bit value that the function would keep
   in two, its bytes in A and B or on the stack. With `cprint.py`'s `PLAIN_C` (the 053248's) the C leaves out what says
-  nothing: one shift for several, no cast an `int` does not need, `-x` for `0u - x`; and a jump through a table of words
+  nothing (and `copies.py`, the profile's `NO_COPIES`, the copies of a variable that say nothing: a constant or a
+  variable is read where its copy was, and the answers one flag's variable keeps are a variable each, by the name of what
+  each says): one shift for several, no cast an `int` does not need, `-x` for `0u - x`; and a jump through a table of words
   is a `switch` on the number, not on the number doubled.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
@@ -78,7 +82,7 @@ Nothing here is a game's: no ROM, no names, no data.
 - `recompile.py`: the translation scaffold the decompiler grew from (the program an instruction at a time):
   the V60's and V70's, or the one the profile's `TRANSLATOR` names.
 - `check_structure.py`: the C's ifs, loops and switches run against the program's jumps, every function.
-- `check_wide_sums.py`: the blocks `wide_sums.py` changes, before and after, from random registers and memory.
+- `check_wide_sums.py`: the blocks `wide_sums.py` and `wide_shifts.py` change, before and after, from random registers and memory.
 - `check_handed_values.py`: the same for whole functions, the ones whose way of taking a value the 053248's generator
   changes and the ones whose halves it joins (these also with every branch going either way); the generator runs it
   itself, and writes nothing if one does something else.
