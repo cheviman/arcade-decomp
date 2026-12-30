@@ -602,7 +602,8 @@ class Rewrite:
             if kind == "declare":
                 for at, (name, stars, value) in enumerate(statement.names):
                     if value is not None and name not in self.first \
-                            and any(part.kind == "unary" and part.value == "*" for part in value.walk()):
+                            and any(part.kind == "unary" and part.value == "*"
+                                    or part.kind == "name" and part.value in self.dropped for part in value.walk()):
                         statement.names[at] = (name, stars, zero(statement.type, stars))
                         self.changed += 1
                 statement.expressions = [value for _, _, value in statement.names if value is not None]
@@ -632,6 +633,7 @@ class Rewrite:
         self.first = self.live_at_start()
         gone = [place for place, (_, out) in enumerate(function.params) if self.unread(function.name, place, out)]
         params = unit.function.params
+        self.dropped = {params[place][2] for place in gone}
         unit.function.body = self.statements(unit.function.body)
         if self.void and unit.function.body and unit.function.body[-1].kind == "return":
             unit.function.body.pop()

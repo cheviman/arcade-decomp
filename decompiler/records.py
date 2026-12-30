@@ -25,13 +25,21 @@ and there HIT_BOX(box)->width_depth, the record at the number 'box' holds. Two p
 The same goes for the address of plain values, a text or a list of speeds: "const uint8_t *text", "*text", "speeds[n]". What
 is added to an address goes round at 16 bits and to a pointer does not: it is a pointer where that cannot be told apart.
 
-The data is read through a bank the program chose: a function that chooses one, or calls what does, keeps its addresses.
+A variable of the caller's that a routine moves on goes the same way: "const uint8_t **p_text", given "&text".
+
+The data is read through a bank the program chose. A function of the window has its own bank there whenever it runs, whatever
+the ones it calls choose. One of the program that is always there and that chooses a bank, or calls what does, keeps its
+addresses, but for those that can only be of data that is always there too.
+
+A record whose fields the program also goes through a byte at a time (a picture's size and colour, then its tiles) is a list of
+bytes, if the profile says so (RECORDS = {"bytes": (structures)}): "cells[4]", "data_word(picture)"; and one it goes through a
+word at a time a list of words ("words").
 """
 import copy
 import re
 
 from . import copies
-from .board_calls import Locals
+from .board_calls import Locals, Rewriting, Rule
 from .c_text import Expression, Statement
 from .copies import bare, said
 from .leftovers import Unit
@@ -72,6 +80,23 @@ def stepped(node):
     return None
 
 
+def pointed(node):
+    """"*p_text" of the expression "*p_text"; None of anything else"""
+    node = bare(node)
+    return "*" + bare(node.parts[0]).value if node.kind == "unary" and node.value == "*" \
+        and bare(node.parts[0]).kind == "name" else None
+
+
+def variable_of(name):
+    """The expression of a variable, or of what a parameter points at"""
+    return Expression("unary", "*", [name_of(name[1:])], 0, 0) if name.startswith("*") else name_of(name)
+
+
+def one_term(node):
+    """'node' as something an index or an arrow can follow"""
+    return node if node.kind in ("name", "call", "index", "member", "paren") else Expression("paren", None, [node], 0, 0)
+
+
 def step_from(name, count):
     if not count:
         return name_of(name)
@@ -98,6 +123,10 @@ class Cursors(Locals):
             return "record", parent, place
         if parent.kind == "assign" and parent.value == "=" and place == 1 and parent.parts[0].kind == "name" \
                 and parent.parts[0].value in self.variables and self.variables[parent.parts[0].value].type == WORD:
+            return "step", parent, place
+        if parent.kind == "assign" and parent.value == "=" and place == 1 and pointed(parent.parts[0]) \
+                and (WORD, 1) == next(((kind, stars) for kind, stars, one, *_ in self.function.params
+                                       if "*" + one == pointed(parent.parts[0])), None):
             return "step", parent, place
         return None
 
@@ -174,7 +203,10 @@ class Records:
     functions the runtime calls, 'fields' {name of a record's field: its types}. After choose() and rewrite(): 'pointers'
     {(function, variable): type}, 'typed' {name of data: type}, 'whole_ones' the names of data read past their first one"""
 
-    def __init__(self, units, macros, words, sizes, places, given, fields, select):
+    def __init__(self, units, macros, words, sizes, places, given, fields, select, windowed=(), fixed=(), layouts=None):
+        """'windowed': the functions of the window; 'fixed': the names of the data that is always there; 'layouts': {structure
+        that is a list of plain values: (their type, {field: (its offset, its type)})}"""
+        self.windowed, self.fixed, self.layouts = set(windowed), set(fixed), layouts or {}
         self.units, self.macros, self.sizes, self.places, self.given = units, macros, sizes, places, given
         self.words, self.fields = words, fields
         self.macro_of = {}
@@ -187,6 +219,8 @@ class Records:
             for statement in unit.statements():
                 if statement.kind == "declare":
                     types.update({one: (statement.type, stars) for one, stars, _ in statement.names})
+            # (what a parameter points at is a variable as the others: "*p_text")
+            types.update({"*" + one: (WORD, 0) for kind, stars, one, *_ in unit.function.params if (kind, stars) == (WORD, 1)})
             self.types[name] = types
         self.params = {name: [one[2] for one in unit.function.params] for name, unit in units.items()}
         self.selecting = self.selectors(select)
@@ -208,7 +242,18 @@ class Records:
         node = bare(node)
         while node.kind == "cast" and node.value == WORD:
             node = bare(node.parts[0])
-        return node.value if node.kind == "name" and self.types[name].get(node.value) == (WORD, 0) else None
+        one = pointed(node) or (node.value if node.kind == "name" else None)
+        return one if self.types[name].get(one) == (WORD, 0) else None
+
+    def link(self, one, other):
+        """Two names of one variable: what a parameter points at, and the caller's"""
+        for a, b in ((one, other), (other, one)):
+            self.uses[a].append(("to", b))
+            self.sources.setdefault(b, []).append(("from", a))
+
+    def read_as(self, struct):
+        """The type of the pointer a structure is read through"""
+        return self.layouts[struct][0] if struct in self.layouts else struct
 
     # ---- which ----
 
@@ -265,7 +310,7 @@ class Records:
     def visit(self, name, node):
         kind = node.kind
         if kind == "assign":
-            target = self.variable(name, node.parts[0]) if bare(node.parts[0]).kind == "name" else None
+            target = self.variable(name, node.parts[0])
             if target is not None:
                 if node.value == "=":
                     self.value(name, (name, target), node.parts[1])
@@ -279,11 +324,19 @@ class Records:
         if kind in ("postfix", "unary") and node.value in ("++", "--") and self.variable(name, node.parts[0]):
             self.uses[name, self.variable(name, node.parts[0])].append(("over", [(1, number_at(1))], name))
             return
+        if kind == "binary" and node.value == "-" and all(self.variable(name, part) for part in node.parts):
+            # (how far one has gone from another: two of one list)
+            one, other = ((name, self.variable(name, part)) for part in node.parts)
+            for a, b in ((one, other), (other, one)):
+                self.uses[a] += [("to", b), ("bytes",)]
+            return
         if kind == "call" and called(node) in self.macros:
             struct, terms = self.macros[called(node)], self.terms(node.parts[1])
             base = self.variable(name, terms[0][1])
             if base is not None and len(node.parts) == 2:
-                self.uses[name, base].append(("record", struct))
+                self.uses[name, base].append(("record", self.read_as(struct)))
+                if struct in self.layouts:
+                    self.uses[name, base].append(("bytes",))
                 if len(terms) > 1:
                     self.uses[name, base].append(("over", terms[1:], name))
                     for _, term in terms[1:]:
@@ -292,8 +345,24 @@ class Records:
         if kind == "call" and called(node) in self.units:
             one = called(node)
             for place, part in enumerate(node.parts[1:]):
-                target = (one, self.params[one][place]) if self.types[one][self.params[one][place]] == (WORD, 0) else None
-                self.value(name, target, part)
+                kind = self.types[one][self.params[one][place]]
+                if kind == (WORD, 1):
+                    held, own = (one, "*" + self.params[one][place]), bare(part)
+                    if own.kind == "unary" and own.value == "&" and self.types[name].get(bare(own.parts[0]).value) == (WORD, 0):
+                        self.link((name, bare(own.parts[0]).value), held)
+                    elif own.kind == "name" and self.types[name].get(own.value) == (WORD, 1):
+                        self.link((name, "*" + own.value), held)
+                    else:
+                        self.uses[held].append(("bad",))
+                        self.visit(name, part)
+                    continue
+                self.value(name, (one, self.params[one][place]) if kind == (WORD, 0) else None, part)
+            return
+        if pointed(node) and self.variable(name, node):
+            self.uses[name, pointed(node)].append(("bad",))
+            return
+        if kind == "name" and self.types[name].get(node.value) == (WORD, 1):
+            self.uses[name, "*" + node.value].append(("bad",))
             return
         if kind == "name" and (name, node.value) in self.uses:
             self.uses[name, node.value].append(("bad",))
@@ -305,8 +374,8 @@ class Records:
         self.collect()
         good = {}
         for (name, one), uses in self.uses.items():
-            if uses and ("bad",) not in uses and not (name in self.given and one in self.params[name]) \
-                    and not self.chooses_bank(name):
+            if uses and ("bad",) not in uses and not (name in self.given and one.lstrip("*") in self.params[name]) \
+                    and (name in self.windowed or not self.chooses_bank(name) or self.always_there((name, one))):
                 good[name, one] = None
         while True:
             # (the structure of each: by its own reads, else by what it is given to)
@@ -323,7 +392,7 @@ class Records:
                 if not more:
                     break
             # (those that go on to other records, and those they come from)
-            self.stepping = {one for one in good if any(use[0] == "over" for use in self.uses[one])}
+            self.stepping = {one for one in good if any(use[0] in ("over", "bytes") for use in self.uses[one])}
             more = set(self.stepping)
             while more:
                 more = {source[1] for one in more for source in self.sources.get(one, ())
@@ -338,6 +407,23 @@ class Records:
             for one in bad:
                 del good[one]
         self.pointers = good
+
+    def always_there(self, one):
+        """True if all a variable can hold is the address of data no bank hides"""
+        seen, left = set(), [one]
+        while left:
+            one = left.pop()
+            if one in seen:
+                continue
+            seen.add(one)
+            for source in self.sources.get(one, ()):
+                if source[0] == "from":
+                    left.append(source[1])
+                elif source[0] != "named" or source[1] not in self.fixed:
+                    return False
+            if one[1].lstrip("*") in self.params[one[0]] and one not in self.sources:
+                return False
+        return any(source[0] == "named" for one in seen for source in self.sources.get(one, ()))
 
     def chooses_bank(self, name):
         return any(node.kind == "call" and called(node) in self.selecting for statement in self.units[name].statements()
@@ -363,6 +449,11 @@ class Records:
             return (low, high) if high <= 0x7FFF else None
         if node.kind == "binary":
             one, other = (self.reach(name, part, asked) for part in node.parts)
+            if node.value == "|":
+                if one is None or other is None or one[0] < 0 or other[0] < 0:
+                    return None
+                most = (1 << max(one[1], other[1]).bit_length()) - 1
+                return (0, most) if most <= 0x7FFF else None
             if node.value == "&":
                 known = [part[1] for part in (one, other) if part is not None and part[0] >= 0]
                 return (0, min(known)) if known else None
@@ -397,7 +488,9 @@ class Records:
             if stars:
                 return None
             if kind in WIDTHS and WIDTHS[kind][1] <= 0x7FFF:
-                return WIDTHS[kind]
+                given = None if node.value in self.params[name] else self.given_to(name, node.value)
+                numbers = [copies.number_of(bare(value)) for value in given or ()]
+                return (min(numbers), max(numbers)) if numbers and None not in numbers else WIDTHS[kind]
             given = None if node.value in asked or node.value in self.params[name] else self.given_to(name, node.value)
             ranges = [self.reach(name, value, (*asked, node.value)) for value in given or ()]
             if ranges and None not in ranges:
@@ -486,7 +579,7 @@ class Records:
         pointer = None
         if terms[0][0] > 0 and self.whole(name, rest, struct):
             if self.pointers.get((name, self.variable(name, base))) == struct:
-                pointer = name_of(self.variable(name, base))
+                pointer = variable_of(self.variable(name, base))
             elif base.kind == "name" and NAMED.match(base.value):
                 data = NAMED.match(base.value)[1]
                 if data in self.places and self.typed.setdefault(data, struct) == struct:
@@ -519,18 +612,29 @@ class Records:
     def inside(self, name, node):
         """An expression with the pointers in it"""
         kind = node.kind
-        if kind == "assign" and bare(node.parts[0]).kind == "name":
-            struct = self.pointers.get((name, bare(node.parts[0]).value))
+        if kind == "assign" and self.variable(name, node.parts[0]):
+            struct = self.pointers.get((name, self.variable(name, node.parts[0])))
             if struct:
-                target = name_of(bare(node.parts[0]).value)
+                own = self.variable(name, node.parts[0])
+                target = variable_of(own)
                 if node.value == "=":
-                    given = self.address(name, node.parts[1], struct, (name, target.value))
-                    if given.kind == "binary" and given.value in STEPS and bare(given.parts[0]).kind == "name" \
-                            and bare(given.parts[0]).value == target.value:
+                    given = self.address(name, node.parts[1], struct, (name, own))
+                    if given.kind == "binary" and given.value in STEPS and given.parts[0].kind in ("name", "unary") \
+                            and (pointed(given.parts[0]) or given.parts[0].value) == own:
                         return self.moved(target, given.value, given.parts[1])
                     return Expression("assign", "=", [target, given], 0, 0)
                 return self.moved(target, node.value[0], self.count(name, self.inside(name, node.parts[1]), struct))
-        if kind == "call" and called(node) in self.macros and len(node.parts) == 2:
+        if kind == "member" and node.value.startswith("->") and called(bare(node.parts[0])) in self.macros \
+                and self.macros[called(bare(node.parts[0]))] in self.layouts:
+            found = self.field(name, bare(node.parts[0]), node.value[2:])
+            if found is not None:
+                return found
+        if kind == "binary" and node.value == "-" and all((name, self.variable(name, part)) in self.pointers for part in node.parts):
+            size = self.sizes[self.pointers[name, self.variable(name, node.parts[0])]]
+            far = Expression("cast", WORD, [Expression("paren", None, [node], 0, 0)], 0, 0)
+            return far if size == 1 else Expression("binary", "*", [far, number_at(size)], 0, 0)
+        if kind == "call" and called(node) in self.macros and len(node.parts) == 2 \
+                and self.macros[called(node)] not in self.layouts:
             struct = self.macros[called(node)]
             before = copy.deepcopy(node.parts[1])
             pointer = self.address(name, node.parts[1], struct)
@@ -541,7 +645,7 @@ class Records:
             if not struct.startswith("struct"):
                 return self.value_at(pointer)
             if pointer.kind != "call":
-                return pointer if pointer.kind == "name" else Expression("paren", None, [pointer], 0, 0)
+                return one_term(pointer)
             return pointer
         if kind == "call" and called(node) in self.units:
             one = called(node)
@@ -561,19 +665,37 @@ class Records:
                 return Expression("member", "." + node.value[2:], [Expression("index", None, inner.parts, 0, 0)], 0, 0)
         return node
 
+    def field(self, name, call, field):
+        """A field of a record that is a list of plain values; None where its address is still one"""
+        element, fields = self.layouts[self.macros[called(call)]]
+        terms = self.terms(call.parts[1])
+        named = terms[0][1].kind == "name" and NAMED.match(terms[0][1].value)
+        if not named and self.pointers.get((name, self.variable(name, terms[0][1]))) != element:
+            return None
+        if named and self.typed.get(named[1], element) != element:
+            return None
+        offset, kind = fields[field]
+        at = Expression("binary", "+", [call.parts[1], number_at(offset)], 0, 0) if offset else call.parts[1]
+        pointer = self.address(name, at, element)
+        if named:
+            self.whole_ones.add(named[1])
+        found = Expression("call", None, [name_of(WORD_OF), pointer], 0, 0) if element == "uint8_t" and kind.endswith("int16_t") \
+            else self.value_at(pointer)
+        return found if kind in ("uint8_t", "uint16_t") else Expression("cast", kind, [found], 0, 0)
+
     @staticmethod
     def value_at(pointer):
         """The value a pointer to a plain one points at"""
         if pointer.kind == "unary" and pointer.value == "&":
             return pointer.parts[0]
         if pointer.kind == "binary" and pointer.value == "+":
-            return Expression("index", None, pointer.parts, 0, 0)
-        return Expression("unary", "*", [pointer if pointer.kind == "name" else Expression("paren", None, [pointer], 0, 0)], 0, 0)
+            return Expression("index", None, [one_term(pointer.parts[0]), pointer.parts[1]], 0, 0)
+        return Expression("unary", "*", [pointer if pointer.kind == "unary" else one_term(pointer)], 0, 0)
 
     @staticmethod
     def moved(target, mark, count):
         if copies.number_of(bare(count)) == 1:
-            return Expression("postfix", mark * 2, [target], 0, 0)
+            return Expression("postfix", mark * 2, [one_term(target)], 0, 0)
         return Expression("assign", mark + "=", [target, count], 0, 0)
 
     def rewrite(self, prototypes):
@@ -587,12 +709,25 @@ class Records:
                 else:
                     statement.expressions = [self.inside(name, node) for node in statement.expressions]
             self.declare(name, unit)
-            places = [place for place, one in enumerate(self.params[name]) if (name, one) in self.pointers]
+            places = [place for place, one in enumerate(self.params[name])
+                      if (name, one) in self.pointers or (name, "*" + one) in self.pointers]
             if places:
                 prototypes = self.head(name, unit, places, prototypes)
+            for one in [one for of, one in self.pointers if of == name and re.fullmatch(r"ignored16(?:_\d+)?", one)]:
+                self.renamed(unit, one, one.replace("ignored16", "ignored_data"))
             if places or unit.text() != before:
                 changed.add(name)
         return changed, prototypes
+
+    def renamed(self, unit, old, new):
+        """A variable no one reads, called after what it is now"""
+        if new in self.types[unit.name]:
+            raise SystemExit(f"RECORDS: {unit.name}: two variables {new}")
+        for statement in unit.statements():
+            statement.names = [(new if one == old else one, *rest) for one, *rest in statement.names]
+            for node in (inner for one in statement.expressions for inner in one.walk()):
+                if node.kind == "name" and node.value == old:
+                    node.value = new
 
     def declare(self, name, unit):
         found = []
@@ -625,9 +760,11 @@ class Records:
         words = words.split(", ")
         for place in places:
             one = self.params[name][place]
-            words[place] = f"const {self.pointers[name, one]} *{one}"
+            stars = 1 if (name, one) in self.pointers else 2
+            kind = f"const {self.pointers[name, one if stars == 1 else '*' + one]}"
+            words[place] = f"{kind} {'*' * stars}{one}"
             _, _, *rest = unit.function.params[place]
-            unit.function.params[place] = (f"const {self.pointers[name, one]}", 1, *rest)
+            unit.function.params[place] = (kind, stars, *rest)
         new = f"{start}({', '.join(words)})"
         unit.set_head(old + "\n", new + "\n")
         if not any(old + ";" in one for one in prototypes):
@@ -635,7 +772,35 @@ class Records:
         return [one.replace(old + ";", new + ";") for one in prototypes]
 
 
-def record_texts(texts, prototypes, macros, words, sizes, places, given, fields, select="select_data_bank", report=print):
+def chooses(function, select, bank):
+    """Takes "select(bank);" out of the function; how many there were"""
+    gone = 0
+
+    def without(statements):
+        nonlocal gone
+        left = []
+        for statement in statements:
+            node = bare(statement.expressions[0]) if statement.kind == "expression" else None
+            if node is not None and node.kind == "call" and called(node) == select:
+                if said(node.parts[1]) != bank:
+                    raise SystemExit(f"RECORDS: {function.name}: chooses a bank that is not {bank}")
+                gone += 1
+                continue
+            for part in ("body", "other"):
+                inside = getattr(statement, part)
+                if inside:
+                    kept = without(inside)
+                    if not kept:
+                        raise SystemExit(f"RECORDS: {function.name}: nothing but a bank chosen in a branch")
+                    setattr(statement, part, kept)
+            left.append(statement)
+        return left
+    function.body = without(function.body)
+    return gone
+
+
+def record_texts(texts, prototypes, macros, words, sizes, places, given, fields, windowed=lambda key: False, fixed=(),
+                 layouts=None, rules=None, bank=None, select="select_data_bank", report=print):
     """The C of the program ({key: C of a function}, its prototypes) with the records of its data by pointer, and {name of
     data: (type, whether it is read past its first record)} of what the game has to load by name for it"""
     units, keys, changed = {}, {}, set()
@@ -644,19 +809,36 @@ def record_texts(texts, prototypes, macros, words, sizes, places, given, fields,
     for key, text in texts.items():
         unit = Unit(text)
         units[unit.name], keys[unit.name] = unit, key
+        # (the profile's rules, {function: [as leftovers.py's]}: before anything else)
+        for rule in (Rule(*one) for one in (rules or {}).get(unit.name, ())):
+            if Rewriting(unit.function).apply(rule) != (rule.times or 1):
+                raise SystemExit(f"RECORDS: {unit.name}: not what its rule says: {rule.old!r}")
+            changed.add(unit.name)
         if any(macro + "(" in text for macro in macros):
             count = Cursors(unit.function).run()
             if count:
                 cursors += count
                 changed.add(unit.name)
                 unit.tidy()
-    records = Records(units, macros, words, sizes, places, given, fields, select)
+    if set(rules or ()) - set(units):
+        raise SystemExit(f"RECORDS: no function named {', '.join(sorted(set(rules) - set(units)))}")
+    records = Records(units, macros, words, sizes, places, given, fields, select,
+                      {name for name, key in keys.items() if windowed(key)}, fixed, layouts)
     records.choose()
     more, prototypes = records.rewrite(prototypes)
     changed |= more
+    chosen = 0
+    if bank:
+        # (the runtime reads the bank in the game's own variable, 'bank': choosing it is setting that)
+        for name, unit in units.items():
+            gone = chooses(unit.function, select, bank)
+            if gone:
+                chosen += gone
+                changed.add(name)
     for name in changed:
         units[name].tidy()
     new = {data: (struct, data in records.whole_ones) for data, struct in records.typed.items() if not places[data]}
     report(f"records:    {cursors} addresses a step into a record gone; {len(records.pointers)} variables and parameters are "
-           f"pointers to one; {len(new)} records of the data by name")
+           f"pointers to one; {len(new)} records of the data by name"
+           + (f"; {chosen} times the bank was chosen, gone" if bank else ""))
     return {key: units[one].text() if one in changed else texts[key] for one, key in keys.items()}, prototypes, new

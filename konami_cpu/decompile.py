@@ -130,7 +130,7 @@ SEEDED_BASE = 56
 # names the runtime the decompiled code includes already uses (game/support.h)
 TAKEN = {"frame_wait", "take_interrupts", "firq_point", "set_lines", "enable_irq", "disable_irq", "enable_firq",
          "disable_firq", "and_mask", "or_mask", "restore_mask", "interrupt_mask", "lost_stack", "illegal_opcode",
-         "game_entry", "game_irq", "game_firq", "game_tables", "game_table_count", "invalid_jump", "main",
+         "game_entry", "game_irq", "game_firq", "game_tables", "game_table_count", "game_data_bank", "invalid_jump", "main",
          "mem_read8", "mem_read16", "mem_write8", "mem_write16", "ram", "data_at", "data_record",
          *blocks.NAMES} | {name for names in getattr(game_profile, "BOARD_PLACES", {}).values() for name in names.values()}
 SETTLE_ROUNDS = 30
@@ -888,9 +888,34 @@ def by_record(texts, prototypes, parts, opened):
     fields = collections.defaultdict(set)
     for kind, name in re.findall(r"^\t+(\w+) (\w+)(?:\[\w+\])?;", "\n".join([*parts.layouts(), *opened.structure.declarations()]), re.M):
         fields[name].add(kind)
-    texts, prototypes, parts.records = records.record_texts(texts, prototypes, macros, words, sizes, places, parts.handlers,
-                                                            fields)
+    # (the data that is always there, and the functions that are not: those of the window)
+    fixed = {name for key, name in parts.data_labels.items() if emit.PLACES + analysis.FIXED_START <= key < emit.PLACES
+             + emit.PROGRAM_SIZE}
+    fixed |= {item.name for item in parts.named.tables.values() if emit.PLACES + analysis.FIXED_START <= item.address}
+    said = getattr(game_profile, "RECORDS", None)
+    layouts = {f"struct {struct}": (kind, fields_of(struct, "\n".join(parts.layouts())))
+               for word, kind in (("bytes", "uint8_t"), ("words", "uint16_t"))
+               for struct in (said.get(word, ()) if isinstance(said, dict) else ())}
+    texts, prototypes, parts.records = records.record_texts(
+        texts, prototypes, macros, words, sizes, places, parts.handlers, fields,
+        lambda key: (key - emit.PLACES if key >= emit.PLACES else key) < analysis.FIXED_START, fixed, layouts,
+        said.get("functions", {}) if isinstance(said, dict) else {}, said.get("bank") if isinstance(said, dict) else None)
     return texts, prototypes
+
+
+def fields_of(struct, declarations):
+    """{field: (its offset, its type)} of a structure of the program's data, in the program's order"""
+    # (write_program adds the big-endian order: here they are in a little-endian computer's, the last field first)
+    found = re.search(rf"^struct {struct}\n\{{\n(.*?)\}};", declarations, re.S | re.M)
+    if found is None or "#if" in found[1]:
+        raise SystemExit(f"RECORDS: no structure {struct}")
+    offset, fields = 0, {}
+    for kind, name, many in reversed(re.findall(r"^\t+(\w+) (\w+)(?:\[(\w+)\])?;", found[1], re.M)):
+        fields[name] = offset, kind
+        offset += int(re.search(r"\d+", kind)[0]) // 8 * (int(many, 0) if many else 1)
+    if offset != pointers.STRUCTS[struct]:
+        raise SystemExit(f"RECORDS: the fields of {struct} are not its {pointers.STRUCTS[struct]} bytes")
+    return fields
 
 
 def without_unused_places(header, texts):
@@ -940,6 +965,10 @@ def table_registry(named, texts, records=()):
     if not loaded:
         lines.append("\t{ 0, 0, 0, 0, 0 },")
     lines += ["};", "", f"const size_t game_table_count = {len(loaded)};"]
+    said = getattr(game_profile, "RECORDS", None)
+    if isinstance(said, dict) and "bank" in said:
+        lines += ["", "/* The bank whose data the program sees at 6000-7FFF */", "uint32_t game_data_bank(void)", "{",
+                  f"\treturn {said['bank']};", "}"]
     return lines
 
 

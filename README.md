@@ -97,7 +97,10 @@ Nothing here is a game's: no ROM, no names, no data.
 - `records.py` (the profile's `RECORDS`, for the 053248 so far): the last one. The variables that only hold the address
   of a record of the program's data, or of a list of plain values, as pointers to it, and the data they are given by
   name; it works out for the whole program what type each is, and leaves an address where a sum could go round at 16
-  bits, where a step is no whole record, and in the functions that choose the bank they read through.
+  bits, where a step is no whole record, and in the functions that choose the bank they read through, unless the data
+  are always there or in the function's own bank. A parameter that points at the caller's address is a pointer to its
+  pointer. The profile may name the structures that are plain lists (`RECORDS = {"bytes": (...), "words": (...)}`) and
+  give a function rules of its own (`"functions"`, as `leftovers.py`'s).
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.
