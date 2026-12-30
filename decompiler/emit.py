@@ -1364,6 +1364,8 @@ class FunctionWriter:
         if field is not None and field[0] == "io":
             # through a pointer into a device of the board: the bus, at the address the code works out
             return f"io_read{bits}({self.printer.any(field[2]).text})", False, False
+        if field is not None and field[0] in pointers.BOARD_PLACES:
+            return f"{self.board_function(field[0], 'read', bits)}({self.board_place(field)})", False, False
         if field is not None and field[0] in pointers.REGIONS:
             # through a pointer into the ROM: a table with a name, or the data read straight
             named = self.emitter.memory.access(address, bits, self.exact)
@@ -1386,6 +1388,27 @@ class FunctionWriter:
         if own is not None:
             return own
         return self.emitter.memory.access(address, bits, self.exact)
+
+    def board_function(self, kind, way, bits):
+        """The runtime's function that reads or writes 'bits' of one of the board's memories (pointers.BOARD_PLACES)"""
+        name = pointers.BOARD_PLACES[kind].get((way, bits))
+        if name is None:
+            raise EmitError(f"{self.function.name}: the profile has no function to {way} {bits} bits of a {kind}")
+        return name
+
+    def board_place(self, field):
+        """The C of the place an access of one of the board's memories is given: the address, or, for what lies a fixed
+        distance from the place the code holds (a tile's colour), that place"""
+        kind, _, address = field[:3]
+        distance = next((far for far, neighbour in pointers.BOARD_NEIGHBOURS.values() if neighbour == kind), 0)
+        if distance < 0:
+            base, moved = address, -distance
+            if isinstance(address, ir.Op) and address.name in ("add", "sub") and isinstance(address.args[1], ir.Const):
+                base = address.args[0]
+                moved += address.args[1].value if address.name == "add" else -address.args[1].value
+            moved = pointers.signed(moved)
+            address = ir.op("add" if moved > 0 else "sub", (base, ir.const(abs(moved), 16)), 16) if moved else base
+        return self.printer.any(address).text
 
     def own_element(self, address, bits):
         """(C, signed, True) for an element of a table in work RAM the function's family names its own way
@@ -2520,6 +2543,9 @@ class FunctionWriter:
             if field is not None and field[0] == "io":
                 # (through a pointer into a device of the board: the bus, at the address the code works out)
                 return [f"io_write{statement.bits}({self.printer.any(field[2]).text}, "
+                        f"{self.stored(value, statement.bits)});"]
+            if field is not None and field[0] in pointers.BOARD_PLACES:
+                return [f"{self.board_function(field[0], 'write', statement.bits)}({self.board_place(field)}, "
                         f"{self.stored(value, statement.bits)});"]
             target = self.memory(statement.address, statement.bits, id(statement))
             address = memory.constant_address(statement.address)

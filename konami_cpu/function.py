@@ -55,6 +55,7 @@ import game_profile
 import recompile
 
 from . import analysis
+from . import blocks
 from . import disassembler as dis
 from . import lift
 
@@ -821,7 +822,6 @@ class Builder:
     def build(self, entry):
         body = self.program.bodies[entry]
         function = Function(entry, self.program.names[entry])
-        self.extra_blocks = []
         self.function = function
         self.bytes = entry in self.byte_stack
         leaders = self.leaders(entry, body)
@@ -838,15 +838,10 @@ class Builder:
                 current = Block(place)
                 function.blocks[place] = current
             current.addresses.append(place)
-            before, extra = len(current.statements), len(self.extra_blocks)
+            before = len(current.statements)
             self.lift(function, current, placed)
             for statement in current.statements[before:]:
                 statement.origin = place
-            for block in self.extra_blocks[extra:]:
-                for statement in block.statements:
-                    statement.origin = place
-                if block.end is not None and not hasattr(block.end, "origin"):
-                    block.end.origin = place
             if current.end is not None and not hasattr(current.end, "origin"):
                 current.end.origin = place
             following = place + placed.length
@@ -855,8 +850,6 @@ class Builder:
                 current.end.origin = place
             if current.end is not None:
                 current = None
-        for block in self.extra_blocks:
-            function.blocks[block.label] = block
         stack_pointers(function)
         self.close_transfers(function)
         reached, work = set(), [entry]
@@ -878,9 +871,6 @@ class Builder:
                 if target != following:
                     leaders.add(target)
             if placed.flow in (dis.FLOW_BRANCH, dis.FLOW_JUMP, dis.FLOW_RETURN, dis.FLOW_CALL):
-                leaders.add(following)
-            opcode = self.analysis.view(placed.bank).r8(placed.cpu)
-            if opcode in BLOCK_MOVES:
                 leaders.add(following)
         return leaders & set(body)
 
@@ -1176,27 +1166,9 @@ class Builder:
             statements.append(ir.Effect("restore_mask", (loaded,)))
 
     def block_move(self, block, placed, opcode):
-        """BMOVE (a byte from Y on to X on), BSET (A to X on) and BSETW (A and B to X on): while U is not 0, one step,
-        U down by one"""
-        place = placed.place
-        following = place + placed.length
-        check, step = ("move", place), ("step", place)
-        statements = []
-        x, y, u = ir.Reg(X, 16), ir.Reg(Y, 16), ir.Reg(U, 16)
-        one = lift.const(1)
-        if opcode == 0xB6:
-            moved = ir.Temp(f"t{place:06X}_moved", 8)
-            statements += [ir.SetTemp(moved, ir.Load(y, 8)), ir.Store(x, moved, 8),
-                           ir.SetReg(Y, ir.op("add", (y, one), 16))]
-        else:
-            statements.append(ir.Store(x, pair_byte(A), 8))
-            if opcode == 0xD0:
-                statements.append(ir.Store(ir.op("add", (x, one), 16), pair_byte(B), 8))
-        statements.append(ir.SetReg(X, ir.op("add", (x, lift.const(2 if opcode == 0xD0 else 1)), 16)))
-        statements.append(ir.SetReg(U, ir.op("sub", (u, one), 16)))
-        self.extra_blocks.append(Block(check, [], ir.Branch(ir.op("ne", (u, lift.const(0)), 1), step, following)))
-        self.extra_blocks.append(Block(step, statements, ir.Goto(check)))
-        block.end = ir.Goto(check)
+        """BMOVE (a byte from Y on to X on), BSET (A to X on) and BSETW (A and B to X on), U times: blocks.py"""
+        name = {0xB6: blocks.COPY, 0xCF: blocks.FILL, 0xD0: blocks.FILL_WORDS}[opcode]
+        block.statements += blocks.statements(name, X, Y, U, pair_byte(A) if name == blocks.FILL else ir.Reg(D, 16))
 
 
 def mentions_stack(statement):

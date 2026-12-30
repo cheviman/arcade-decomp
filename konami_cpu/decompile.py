@@ -80,6 +80,7 @@ from z80 import pairs  # noqa: E402
 import disassemble  # noqa: E402
 
 from . import analysis  # noqa: E402
+from . import blocks  # noqa: E402
 from . import emit  # noqa: E402
 from . import function as functions  # noqa: E402
 
@@ -105,7 +106,8 @@ SEEDED_BASE = 56
 TAKEN = {"frame_wait", "take_interrupts", "firq_point", "set_lines", "enable_irq", "disable_irq", "enable_firq",
          "disable_firq", "and_mask", "or_mask", "restore_mask", "interrupt_mask", "lost_stack", "illegal_opcode",
          "game_entry", "game_irq", "game_firq", "game_tables", "game_table_count", "invalid_jump", "main",
-         "mem_read8", "mem_read16", "mem_write8", "mem_write16", "ram", "data_at", "data_record"}
+         "mem_read8", "mem_read16", "mem_write8", "mem_write16", "ram", "data_at", "data_record",
+         *blocks.NAMES} | {name for names in getattr(game_profile, "BOARD_PLACES", {}).values() for name in names.values()}
 SETTLE_ROUNDS = 30
 
 
@@ -732,6 +734,11 @@ def keyed_names(known):
     # (what a table leads to, under its key too: pointers.data_key finds it so)
     targets = {(("global", emit.PLACES + key[1]) if key[0] == "global" and key[1] in rom else key): value
                for key, value in known.targets.items()}
+    # (... each of its elements, where the table says how many it has: one the code reads at its own fixed place)
+    for address in rom:
+        key = "global", emit.PLACES + address
+        for number in range(1, known.counts.get(address, 0) if key in targets else 0):
+            targets.setdefault(("global", key[1] + number * (targets[key][1] // 8)), targets[key])
     return known._replace(tables=tables, record_tables=record_tables, counts=counts, targets=targets)
 
 
@@ -898,6 +905,8 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
             raise SystemExit(f"{entry:06X}: '{function_name}' cannot be a C function name")
     if len(set(names.values())) != len(names):
         raise SystemExit("two functions share a name")
+    fills = sum(blocks.filled(function) for function in built.values())
+    print(f"blocks:     {fills} copies of a byte onto the ones after it made the fill they are")
     for entry, function in built.items():
         pairs.split(function, flow, found[entry])
 
@@ -920,6 +929,8 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
                          + ", ".join(clashes))
     expressions.KEEP_SITES = {(spot, int(value[1:])) for (_, spot, value) in known.local_structs
                               if spot != "entry" and value.startswith("r")}
+    expressions.KEEP_TEMPS = {(spot, value) for (_, spot, value) in known.local_structs
+                              if spot != "entry" and value.startswith("t")}
     arguments = by_value(found)
     whole = set()
     live_after = {}
@@ -998,8 +1009,25 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
             hints.setdefault(entries_by_name[function_name], {})[int(value[1:])] = pointers.link_kind(struct)
         elif spot != "entry":
             site_hints[(spot, int(value[1:]))] = pointers.link_kind(struct)
+    # (a family's own variables and fields lead to what the family's lines say: as decompile.py's)
+    global_names = sorted({family for struct, family in known.scoped if struct == "global"}, key=len, reverse=True)
+    global_families = {}
+    for entry in built:
+        family = next((one for one in global_names if names[entry] == one or names[entry].startswith(one + "_")), None)
+        if family is not None:
+            global_families[entry] = family
+    instance_families = {}
+    for (address, prefix), family in getattr(game_profile, "INSTANCE_FAMILIES_BY_FUNCTION", {}).items():
+        for entry in built:
+            if names[entry] == prefix or names[entry].startswith(prefix + "_"):
+                instance_families.setdefault(entry, {})[address] = family
+    scoped_targets = dict(known.scoped_targets)
+    for (struct, family), own in known.scoped.items():
+        if struct == "global":
+            for address, (_, kind) in own.items():
+                scoped_targets.setdefault(("global", family, address), (None, int(kind[1:])))
     typing = pointers.Program(built, flow, found, results_of_calls, signatures.CONTEXT, known.targets, hints,
-                              site_hints)
+                              site_hints, scoped_targets, None, global_families, instance_families)
     fields, accesses_typed = typing.run()
     for function in built.values():
         keep_alive(alive, function)

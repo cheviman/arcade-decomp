@@ -85,6 +85,12 @@ TARGETS = {}
 # (struct, family, offset) -> (what it points at, bits): a field one family of functions uses as a pointer;
 # ("global", family, address) the same for a variable of the work RAM the family uses its own way
 SCOPED_TARGETS = {}
+# whether an access through the address a variable holds, itself reached by a register that has the variable's address,
+# reads as what the variable's own line says it points at: the 053248's (konami_cpu/emit.py)
+DOUBLE_LINKS = False
+# whether a pointer to a structure of one byte plus a number the code works out is a pointer to another of them (a
+# player's initials by the number of the one being changed): the 053248's
+BYTES_BY_NUMBER = False
 GLOBAL_FAMILY = None          # the family whose own names of the work RAM the function being analysed uses
 CONTEXT_KINDS = {}
 OBJECT_REGISTERS = ()      # what the game keeps here it reads as objects, wherever it put them
@@ -100,6 +106,11 @@ REGIONS = {"rom", "io"}       # kinds that are a memory, not a structure: the pr
 # where the board's devices answer (the palettes, the mixers, the I/O chips, the link board...): a pointer
 # there reaches a device, which the bus hands every read and write (game profile)
 DEVICE_AREAS = ()
+# the board's memories symbols.txt gives a type of their own (a tile's cell, a colour), read and written by functions of
+# the runtime's: kind -> {("read" or "write", bits): function}; and the ones a fixed distance from another: kind -> (how
+# far, the kind there). None by default; the 053248's (konami_cpu/emit.py)
+BOARD_PLACES = {}
+BOARD_NEIGHBOURS = {}
 OFFSET = ("offset", 0)        # not a pointer: a value below 0x10000 (a halfword read, a mask...), an offset
 CONFLICT = ("conflict", 0)    # callers that know different things: nothing is known
 UNKNOWN = ("unknown", 0)      # a caller that does not know
@@ -138,6 +149,7 @@ INSTANCES = {}
 # the family the structure at a fixed address always is (a game profile's: TMNT's objects 0-3 are the turtles), whose
 # fields an access by that address reads; none by default
 INSTANCE_FAMILIES = {}
+LOCAL_INSTANCES = {}          # the same for the function being analysed alone (Program's 'instance_families')
 # records at a fixed address the code reaches only by a number (a constant there is a name of its own, not their
 # field): start -> struct
 NUMBERED_RECORDS = {}
@@ -164,7 +176,8 @@ BASES = {}                     # name -> address of the program's data, for "STR
 # (ELEMENTS), fields that are arrays and tables of records are not laid out that way (Layouts says so)
 REVERSED = False
 # with REVERSED, the macro of the C that is 1 on a big-endian host (GAME_BIG_ENDIAN), where the board keeps its work RAM
-# as the program has it: the structures of the work RAM are declared in both orders. None: in the reversed one only
+# as the program has it and reads the program's records so: the structures of both are declared in both orders. None: in
+# the reversed one only
 BOTH_ORDERS = None
 # ... and whose loader turns a table of records to the host's order a whole record at a time (its registry gives the
 # record's size), so that each record runs backwards as a structure does and the table reads name[i].field: the
@@ -623,6 +636,26 @@ def low_zeros(node, zeros):
     return 0
 
 
+def board_place(name, args, state, zeros):
+    """(kind, how far its neighbour is) for a place of the board's (BOARD_PLACES) moved by an offset, or None: the same
+    memory, or the one a fixed distance away (BOARD_NEIGHBOURS), when the offset is about that distance"""
+    if not BOARD_PLACES:
+        return None
+    kinds = [kind_of(arg, state, zeros) if not isinstance(arg, ir.Const) else None for arg in args]
+    if name == "sub":
+        kinds[1] = None
+    found = [kind[0] for kind in kinds if kind is not None and kind[0] in BOARD_PLACES]
+    if len(found) != 1:
+        return None
+    kind, constant = found[0], args[1]
+    if isinstance(constant, ir.Const) and kind in BOARD_NEIGHBOURS:
+        distance, neighbour = BOARD_NEIGHBOURS[kind]
+        moved = signed(constant.value if name == "add" else -constant.value)
+        if abs(moved - distance) < abs(distance) // 2:
+            return neighbour, distance
+    return kind, 0
+
+
 def kind_of(node, state, zeros):
     """The kind of the value 'node' computes, or None."""
     if isinstance(node, ir.Reg):
@@ -695,6 +728,9 @@ def kind_of(node, state, zeros):
             # (a table of records, by its address, plus something other than a number of records)
             kinds = [("rom", 0) if isinstance(arg, ir.Const) and rom_records_kind(kind) else kind
                      for kind, arg in zip(kinds, args)]
+        moved = board_place(name, args, state, zeros)
+        if moved is not None:
+            return moved[0], 0
         for region in ("rom", "io"):
             # (a device's place moved by an offset: still that device, the bus's; a constant added to a
             # device's place is a displacement, whatever address it looks like: the link board's 1002[R12])
@@ -868,6 +904,15 @@ def target_of(address, state, bits):
     return found[0] if found is not None and found[1] == bits else None
 
 
+def outside_loads(address, registers):
+    """True if 'address' adds one of 'registers' itself, not only what is read through it"""
+    if isinstance(address, ir.Reg):
+        return address.index in registers
+    if isinstance(address, ir.Op):
+        return any(outside_loads(arg, registers) for arg in address.args)
+    return False
+
+
 def access(address, state, zeros=None):
     """(struct, offset of the field, base register, how far into the struct the base points, the family of
     the structure or None) for a memory access at 'address', or None. Through a pointer to a variable:
@@ -881,6 +926,12 @@ def access(address, state, zeros=None):
         rebuilt = ir.rebuild(address, change)
         if rebuilt != address:
             folded = ir.rebuild(rebuilt, fold)
+            if DOUBLE_LINKS and not outside_loads(address, globals_):
+                # the variable holds an address, and the access is through that one ("STA [,Y]", Y the variable's)
+                others = {index: kind for index, kind in state.items() if index not in globals_}
+                through = access(address, others, zeros) or access(folded, others, zeros)
+                if through is not None:
+                    return through
             return ("global", folded)
     # a record by its number, or an element of a field that is an array, before "into the ROM, no more": a
     # table of records plus a row and a column is both
@@ -904,8 +955,14 @@ def access(address, state, zeros=None):
         return in_field_array(kind[0], kind[1], address, kind[1], family_of(kind))
     if isinstance(address, ir.Const):
         found = instance_of(address.value & ADDRESS_MASK)
-        return (found[1], found[2], ir.Const(found[0], POINTER_BITS), 0, INSTANCE_FAMILIES.get(found[0])) \
+        return (found[1], found[2], ir.Const(found[0], POINTER_BITS), 0,
+                LOCAL_INSTANCES.get(found[0]) or INSTANCE_FAMILIES.get(found[0])) \
             if found is not None else None
+    if BYTES_BY_NUMBER and isinstance(address, ir.Op) and address.name == "add" \
+            and not any(isinstance(arg, ir.Const) for arg in address.args):
+        kinds = [kind_of(arg, state, {}) for arg in address.args]
+        if kinds[1] is None and kinds[0] is not None and kinds[0][0] in RUNS and STRUCTS.get(kinds[0][0]) == 1:
+            return kinds[0][0], 0, address, 0, None
     base, displacement = address, 0
     if isinstance(address, ir.Op) and address.name in ("add", "sub") and isinstance(address.args[1], ir.Const):
         base = address.args[0]
@@ -1237,13 +1294,14 @@ class Program:
     """The kinds of every function's registers, across calls."""
 
     def __init__(self, functions, flow, signatures, call_results, context, targets=None, hints=None, site_hints=None,
-                 scoped_targets=None, families=None, global_families=None):
+                 scoped_targets=None, families=None, global_families=None, instance_families=None):
         TARGETS.clear()
         TARGETS.update(targets or {})
         SCOPED_TARGETS.clear()
         SCOPED_TARGETS.update(scoped_targets or {})
         self.families = families or {}       # entry -> the family of the object the function runs on (by its name)
         self.global_families = global_families or {}    # entry -> the family of its own names of the work RAM
+        self.instance_families = instance_families or {}    # entry -> {address of a structure: its family there}
         self.hints = hints or {}             # entry -> {register: kind}: what symbols.txt says a parameter is
         self.site_hints = site_hints or {}   # (instruction address, register) -> kind: what symbols.txt says a
                                              # local variable written there is; "tN", "pN" or "sN" in the register's
@@ -1523,8 +1581,9 @@ class Program:
                         found[id(node)] = hit
 
     def analyse(self, entry, record):
-        global GLOBAL_FAMILY
+        global GLOBAL_FAMILY, LOCAL_INSTANCES
         GLOBAL_FAMILY = self.global_families.get(entry)
+        LOCAL_INSTANCES = self.instance_families.get(entry, {})
         if ENTERING is not None:
             ENTERING(entry)
         function = self.functions[entry]
@@ -1942,7 +2001,7 @@ class Layouts:
                 self.names[struct], self.signed[struct] = {}, {}
             lines.append(f"struct {struct}")
             lines.append("{")
-            if REVERSED and BOTH_ORDERS and struct not in ROM_STRUCTS and struct not in BOARD_STRUCTS:
+            if REVERSED and BOTH_ORDERS and struct not in BOARD_STRUCTS:
                 lines += [f"#if {BOTH_ORDERS}"] + self.forward_lines(struct, size) + ["#else"]
                 lines += self.reversed_lines(struct, size) + ["#endif"]
             elif REVERSED:

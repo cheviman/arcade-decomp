@@ -120,6 +120,10 @@ INFORMATION = {
     "shift_chains": "shifts by a constant of what one the same way shifted ((x << 1) << 1)",
     "partial_writes": "partial writes of a variable ((x & ~0xFFFFu) | ...)",
     "mixed_partial_writes": "of those, the ones that put a part of one value into another ((y & ~0xFFu) | x)",
+    "board_places": "reads and writes of the board's memory at a place the code works out, by what is there (the profile's "
+                    "BOARD_PLACES: put_tile...)",
+    "block_operations": "stretches of memory copied or filled by the CPU's block instructions (copy_bytes, fill_bytes, "
+                        "fill_words)",
     "board_registers": "reads and writes of a device of the board, through the bus (io_read8...)",
     "clean_functions": "functions with nothing of the above in them (the partial writes too), per thousand",
     "clean_lines": "lines of code in the functions with nothing of the above, per thousand",
@@ -255,10 +259,15 @@ def count(paths):
             counts["partial_writes"] += len(re.findall(r"& ~0xF+u\) \|", line))
             if PARTIAL_WRITE.search(line) and not in_place(line):
                 counts["mixed_partial_writes"] += 1
+            counts["board_places"] += len(BOARD_PLACE.findall(line))
+            counts["block_operations"] += len(BLOCK_OPERATION.findall(line))
             counts["board_registers"] += len(re.findall(r"\bio_(?:read|write)\d+\(", line))
     return counts
 
 
+BOARD_PLACE = re.compile(r"\b(?:" + "|".join(sorted(name for names in getattr(game_profile, "BOARD_PLACES", {}).values()
+                                                     for name in names.values()) or ["(?!)"]) + r")\(")
+BLOCK_OPERATION = re.compile(r"\b(?:copy_bytes|fill_bytes|fill_words)\(")
 PARTIAL_WRITE = re.compile(r"& ~0xF+u\) \|")
 # one partial write: the value whose other parts it keeps, (VALUE & ~0xFFu) |
 PARTIAL_OCCURRENCE = re.compile(r"\(((?:[^()]|\([^()]*\))+?) & ~0xF+u\) \|")

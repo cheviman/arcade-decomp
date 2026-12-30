@@ -20,6 +20,7 @@ A part put back into the register it was copied from, the register unchanged sin
 out of DE after a call and put back before the next one: DE = (DE & 0xFF00) | E), leaves the register
 as it was: the write goes (drop_repacks), and the copy with it when nothing else reads it.
 """
+import re
 from v60 import ir
 
 from . import cpu
@@ -31,6 +32,10 @@ from . import dataflow
 # type): such a register stays a variable where its one use is the address of a memory access, so that the
 # access reads as the structure's field (decompile.py)
 KEEP_SITES = set()
+# (instruction address, "tN") of the temporaries symbols.txt says point at a structure: an address the instruction adds
+# up stays a variable of its own, so that what is reached through it reads as that structure's (konami_cpu/decompile.py)
+KEEP_TEMPS = set()
+TEMP_SITE = re.compile(r"([tp])([0-9A-F]{4,6})_(\d+)_\w+")
 # whether the borrow of a subtraction with a borrow in ("sbc hl,de") reads as the comparison it is, a < b + borrow,
 # instead of the CPU's helper: off by default; the sound program's (decompile_sound.py, SOUND_CARRY_COMPARISONS)
 CARRY_COMPARISONS = False
@@ -423,6 +428,12 @@ def temp_uses(statement, name):
     return count
 
 
+def kept_temp(name):
+    """True if symbols.txt says what the temporary points at (KEEP_TEMPS)"""
+    site = TEMP_SITE.fullmatch(name)
+    return site is not None and (int(site.group(2), 16), site.group(1) + site.group(3)) in KEEP_TEMPS
+
+
 def inline_block(block, flow):
     """One pass over a block; returns True if a temporary went into its uses."""
     statements = block.statements
@@ -441,6 +452,9 @@ def inline_block(block, flow):
         total = sum(count for _, count in uses)
         if total == 0:
             continue
+        if KEEP_TEMPS and isinstance(value, ir.Op) and kept_temp(name) \
+                and only_addresses([everything[position] for position, _ in uses], name):
+            continue    # (a pointer symbols.txt types, which the access is made through)
         if total > 1 and not cheap(value) and not (
                 indexed_address(value) and only_addresses([everything[position] for position, _ in uses], name)):
             continue    # (an index mode's address goes into its read and its write: the field it reaches)

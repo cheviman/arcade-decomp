@@ -527,11 +527,13 @@ def load_names(path, registers=None):
         if record not in names.rom_structs:
             raise SystemExit(f"{path.name}: the table {name} holds '{record}', which is no record of the program ROM "
                              "(struct NAME SIZE rom, or elements)")
+    # (what is a memory and no structure: the program ROM, a device, the profile's memories of the board)
+    regions = {"rom", "io"} | set(getattr(game_profile, "BOARD_PLACES", {}))
     for (pointed, _) in list(names.targets.values()) + list(names.scoped_targets.values()):
-        if not structure(pointed) and pointed not in ("rom", "io"):
+        if not structure(pointed) and pointed not in regions:
             raise SystemExit(f"{path.name}: points at '{pointed}', which is no struct (nor 'rom' or 'io')")
     for (function, _), pointed in names.param_structs.items():
-        if not structure(pointed) and pointed not in ("rom", "io"):
+        if not structure(pointed) and pointed not in regions:
             raise SystemExit(f"{path.name}: a parameter of {function} points at '{pointed}', which is no struct "
                              "(nor 'rom' or 'io')")
     variable_names = {name for name, _ in names.variables.values()}
@@ -540,7 +542,7 @@ def load_names(path, registers=None):
             continue    # (a pointer to a variable: &NAME, the test mode's R20 at its settings)
         # (none: an address the code works on whatever is there, that points at no structure the C names, though one
         # starts there: TMNT's clear_objects zeroes the objects from their end down, where the players' slots begin)
-        if not structure(pointed) and pointed not in ("rom", "io", "none"):
+        if not structure(pointed) and pointed not in regions | {"none"}:
             raise SystemExit(f"{path.name}: a local of {function} points at '{pointed}', which is no struct "
                              "(nor 'rom' or 'io')")
     return names

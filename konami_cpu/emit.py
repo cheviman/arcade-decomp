@@ -47,6 +47,7 @@ from v60 import ir
 import game_profile
 
 from . import analysis
+from . import blocks
 from . import function as functions
 
 WORK_RAM_AREA = getattr(game_profile, "WORK_RAM_AREA", (0x4000, 0x6000))
@@ -171,6 +172,13 @@ def use_memory_map(names):
     pointers.HANDLER_FIELD = None
     pointers.WORK_RAM = WORK_RAM_AREA
     pointers.DEVICE_AREAS = ((0x0000, 0x4000),)
+    # the board's memories the program reaches by a place it works out, each with functions of its own (the profile's
+    # BOARD_PLACES: kind -> {("read" or "write", bits): the runtime's function}), and the ones that lie a fixed
+    # distance from another (BOARD_NEIGHBOURS: kind -> (how far, kind): a tile's colour 0x2000 before its code); none
+    # by default
+    pointers.BOARD_PLACES = dict(getattr(game_profile, "BOARD_PLACES", {}))
+    pointers.BOARD_NEIGHBOURS = dict(getattr(game_profile, "BOARD_NEIGHBOURS", {}))
+    pointers.REGIONS = {"rom", "io"} | set(pointers.BOARD_PLACES)
     pointers.ADDRESS_MASK = 0xFFFF
     pointers.POINTER_BITS = 16
     pointers.PAGE_LINKS = False
@@ -208,6 +216,8 @@ def use_memory_map(names):
     pointers.PAGED = False
     pointers.REVERSED = True
     pointers.RECORDS_LOADED_WHOLE = True
+    pointers.DOUBLE_LINKS = True
+    pointers.BYTES_BY_NUMBER = True
     # (the profile's ELEMENT_READS, off by default: the values a pointer walks, symbols.txt elements lines, read one at a
     # time at their address, NAME(p), as the records' copies run: data_record)
     pointers.ELEMENT_READS = getattr(game_profile, "ELEMENT_READS", False)
@@ -577,6 +587,10 @@ class Writer(emit.FunctionWriter):
                         and isinstance(statement.value, ir.Const) \
                         and self.vars.def_name(statement, statement.index) not in pointing:
                     found.add(id(statement.value))
+                if isinstance(statement, ir.Effect) and statement.name in blocks.NAMES:
+                    # (how many, and what a fill writes)
+                    found |= {id(arg) for arg in statement.args[2 if statement.name == blocks.COPY else 1:]
+                              if isinstance(arg, ir.Const)}
             # (and what an accumulator is compared with: CMPD #$4000, a zoom's limit, is no floor_map_ADDRESS)
             for statement in block.statements + [block.end]:
                 for expression in ir.statement_expressions(statement):
@@ -597,6 +611,8 @@ class Writer(emit.FunctionWriter):
             return ["take_interrupts();"]
         if name == "firq_point":
             return ["firq_point();"]
+        if name in blocks.NAMES:
+            return [f"{name}({', '.join(self.expr(arg) for arg in args)});"]
         if name == "set_lines":
             return [f"set_lines({self.exact(args[0])});"]
         if name == "and_mask":
