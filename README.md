@@ -86,6 +86,9 @@ Nothing here is a game's: no ROM, no names, no data.
   written back as it was, the one result of a routine that wrote it back before several returns (it returns it now), and
   the high byte of a word handed back of which every caller, looked at one by one, reads the low byte alone. What only
   the game's data can tell is a rule of the profile, with how many times it is there.
+- `handed.py` (the profile's `HANDED`, for the 053248 so far): after it, the globals `carried.py` made of what a routine
+  leaves in a register for another, as parameters of the routines that read them, followed through the whole program.
+  It stops at a routine that would read what an earlier one, not its caller, left there.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.

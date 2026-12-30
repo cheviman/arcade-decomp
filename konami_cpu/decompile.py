@@ -48,6 +48,9 @@ reading.
 
 Where it has LEFTOVERS, the last step over the C is decompiler/leftovers.py: the halves of a value put together again,
 the results written back as they were, and the like, gone where the function shows they say nothing.
+
+Where it has HANDED, decompiler/handed.py follows it: the globals of what the registers carry (decompiler/carried.py) are
+parameters of the routines that read them, and the game has none.
 """
 import copy
 import dataclasses
@@ -72,6 +75,7 @@ from decompiler import cpu  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import emit as decompiler_emit  # noqa: E402
 from decompiler import expressions  # noqa: E402
+from decompiler import handed  # noqa: E402
 from decompiler import high_params  # noqa: E402
 from decompiler import joined_halves  # noqa: E402
 from decompiler import knownbits  # noqa: E402
@@ -928,7 +932,13 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     """The program's files in 'out_dir'; 'parts': what write_c knows of the program besides its functions' C; 'opened':
     open_ram.Pointers where the C has the work RAM as a structure; 'apart': where the C calls no board (board_calls.py),
     the functions that only serve it, ({entry: C}, their prototypes), which go to board/"""
-    guard, globals_names, named = game_profile.GUARD, parts.globals_names, parts.named
+    guard, named = game_profile.GUARD, parts.named
+    # (what a routine left for another in a register: the game's, or, where every one is handed over, no one's)
+    handed_over = getattr(parts, "handed", set())
+    globals_names = [name for name in parts.globals_names if name not in handed_over]
+    if globals_names and handed_over:
+        raise SystemExit("HANDED: some of what the registers carry, and not all of it, is handed over")
+    carried_text = parts.carried_text if globals_names else ""
     reset, irq, firq = parts.handlers
     files = parts.files
     if apart is not None:
@@ -940,7 +950,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     (out_dir / "game.h").write_text(
         file_header("game.h", "prototypes of the game's functions")
         + f"#ifndef {guard}_GAME_H\n#define {guard}_GAME_H\n\n"
-        + "#include \"game/support.h\"\n#include \"ram.h\"\n\n" + parts.carried_text
+        + "#include \"game/support.h\"\n#include \"ram.h\"\n\n" + carried_text
         + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
     # (the work RAM's structures and variables: as macros over their addresses, or opened, as one structure)
     pointers.STRUCT_FUNCTION = "ram_at" if opened is not None else "ram"
@@ -963,7 +973,8 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
         declarations = [line for line in declarations if line not in gone]
         if kept:
             declarations += ["/* a place of the game's memory that is no variable of its own */"] + kept
-        write_board(out_dir, parts.files, *apart, {name: line for name, line in devices.items() if name not in read}, without)
+        write_board(out_dir, parts.files, *apart, {name: line for name, line in devices.items() if name not in read}, without,
+                    "" if globals_names else parts.carried_text)
     declared = set(re.findall(r"^#define (\w+)_ADDRESS ", "\n".join(declarations + layouts), re.M))
     labels = [f"#define {name}_ADDRESS 0x{emit.cpu_of_key(key):04X}u    /* {key - emit.PLACES:06X} */"
               for key, name in sorted(parts.data_labels.items())
@@ -987,7 +998,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     # handler runs (the IRQ's saves every register and its RTI puts them back; the FIRQ's handler pushes and pulls
     # what it uses)
     if apart is not None:
-        said = ("/* the same, for the runtime to put back what it found there after each of the frame's two routines */\n",
+        said = ("" if not globals_names else "/* the same, for the runtime to put back what it found there after each of the frame's two routines */\n",
                 "what the game starts with, what it does at each frame, and the tables it loads by name",
                 (("game_entry", "the start: it does not come back", reset),
                  ("game_frame_routine", "the game's own code of each frame", irq),
@@ -1005,7 +1016,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
                     + said[0]
                     + (f"uint16_t *const game_context[] = {{ {', '.join('&' + name for name in globals_names)} }};\n"
                        if globals_names else "uint16_t *const game_context[1] = { 0 };\n")
-                    + f"const size_t game_context_count = {len(globals_names)};\n\n")
+                    + f"const size_t game_context_count = {len(globals_names)};\n\n") if globals_names or not handed_over else ""
     (out_dir / "table.c").write_text(
         file_header("table.c", said[1]) + '#include "game.h"\n\n' + context_text
         + "".join(f"/* {what} */\nvoid {name}(void)\n{{\n\t{handler}();\n}}\n\n" for name, what, handler in said[2])
@@ -1038,9 +1049,10 @@ def board_variable(field):
     return f"#define {field.name} ({'*' if field.count is None else ''}{pointer})"
 
 
-def write_board(out_dir, files, texts, prototypes, devices, gone):
+def write_board(out_dir, files, texts, prototypes, devices, gone, carried_text):
     """The functions that only serve the board ('texts', in the files of 'files' they were in) as the board has them, in
-    board/, with a header of their own: for reading, no part of the game. 'devices': {name: its #define}"""
+    board/, with a header of their own: for reading, no part of the game. 'devices': {name: its #define}; 'carried_text': the
+    globals of what the registers carry, where the game has none"""
     guard = game_profile.GUARD
     own = [(f"board/{Path(path).name}", description, [entry for entry in entries if entry in texts])
            for path, description, entries in files]
@@ -1064,7 +1076,7 @@ def write_board(out_dir, files, texts, prototypes, devices, gone):
                     if name in read or not re.fullmatch(r"[A-Z]+_[0-9A-F]{4}", name))
         + "\n\n/* variables of the work RAM only these functions have */\n"
         + "\n".join(board_variable(field) for field in sorted(gone.values(), key=lambda field: (field.address, field.name)))
-        + "\n\n" + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
+        + "\n\n" + carried_text + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
     for path, description, entries in own:
         (out_dir / f"{path}.c").write_text(
             file_header(f"{path}.c", description) + '#include "board/board.h"\n\n'
@@ -1382,6 +1394,11 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     table = getattr(game_profile, "LEFTOVERS", None)
     if table is not None and opened is not None:
         texts, prototypes = leftovers.tidy_texts(texts, prototypes, table)
+    # ... and what a routine leaves in a register for one it calls as a parameter of it (the profile's HANDED; off by default)
+    table = getattr(game_profile, "HANDED", None)
+    if table is not None and opened is not None:
+        texts, prototypes = handed.handed_texts(texts, prototypes, table, program_parts.handlers)
+        program_parts.handed = set(table)
     write_program(out_dir, program_parts, texts, prototypes, opened, apart)
 
     reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir

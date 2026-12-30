@@ -213,7 +213,8 @@ class Rewriting:
                         for inner in value.walk()}
                 sets = {node.parts[0].value for statement in new for inner in statement.walk()
                         if id(inner) not in stay for expression in inner.expressions for node in expression.walk()
-                        if node.kind == "assign" and node.parts[0].kind == "name"}
+                        if (node.kind == "assign" or node.kind == "unary" and node.value == "&")
+                        and node.parts[0].kind == "name"}
                 for statement in old:
                     for inner in statement.walk():
                         if id(inner) not in stay:
