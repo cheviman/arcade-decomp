@@ -27,9 +27,14 @@ is added to an address goes round at 16 bits and to a pointer does not: it is a 
 
 A variable of the caller's that a routine moves on goes the same way: "const uint8_t **p_text", given "&text".
 
+A pointer that goes through a list of bytes and is put in the game's state (a field of its memory) is put there as the
+place the program holds for that byte, data_place(pointer), and read back with DATA_LIST; a rule asks for that place by
+writing data_place(address). A record at such a place is DATA_AT(struct child_object, pointer).
+
 The data is read through a bank the program chose. A function of the window has its own bank there whenever it runs, whatever
 the ones it calls choose. One of the program that is always there and that chooses a bank, or calls what does, keeps its
-addresses, but for those that can only be of data that is always there too.
+addresses, but for those that can only be of data that is always there too, and those only read while the bank is the one
+their value was taken in (Banks): the pointer is made there, and lasts whatever is chosen after.
 
 A record whose fields the program also goes through a byte at a time (a picture's size and colour, then its tiles) is a list of
 bytes, if the profile says so (RECORDS = {"bytes": (structures)}): "cells[4]", "data_word(picture)"; and one it goes through a
@@ -49,6 +54,9 @@ BYTE, SIGNED_BYTE = (0, 0xFF), (-0x80, 0x7F)
 WIDTHS = {"uint8_t": BYTE, "int8_t": SIGNED_BYTE, "uint16_t": (0, 0xFFFF), "int16_t": (-0x8000, 0x7FFF)}
 LIST_OF = "DATA_LIST"                          # the runtime's: what is at an address, with what follows it
 WORD_OF = "data_word"                          # the runtime's: the two bytes at a pointer, the first the high one
+PLACE_OF = "data_place"                        # the runtime's: the place of the byte a list's pointer is at
+RECORD_AT = "DATA_AT"                          # the runtime's: the record at a list's pointer
+BYTES = "uint8_t"
 NAMED = re.compile(r"^(\w+)_ADDRESS$")
 STEPS = ("+", "-")
 
@@ -195,6 +203,148 @@ class Cursors(Locals):
         return False
 
 
+# ---- the bank a variable is read in ----
+
+class Banks:
+    """Which variables of one function are only read with the bank chosen that was chosen when they were given their value
+    (a parameter: when the function was called). 'bank' is the program's variable that holds the bank, 'calls' the functions
+    that change it, 'leaving' {those of them that leave a bank that is known: it}. A bank is known by a mark: the one at the
+    function's start, a number, or the step that chose it; one saved in a variable and put back is the one it was"""
+
+    def __init__(self, function, bank, calls, leaving, units):
+        self.bank, self.calls, self.leaving, self.units = bank, calls, leaving, units
+        look = Locals(function)
+        look.look()
+        self.variables, self.way = look.variables, look.way
+
+    def states(self):
+        """{an atom's number: (the bank chosen, {variable: the bank its value is of}, {where a bank is saved: it})}
+        at its start, for those the function can get to"""
+        entry = ("entry", {name: "entry" for name in self.variables}, {})
+        found, pending = {0: entry}, [self.way.entry]
+        while pending:
+            atom = pending.pop()
+            state = self.step(atom, found[atom.index])[0]
+            for after in atom.after:
+                new = state if after.index not in found else self.meet(found[after.index], state, after.index)
+                if found.get(after.index) != new:
+                    found[after.index] = new
+                    pending.append(after)
+        return found
+
+    def meet(self, one, other, at):
+        """The state where two ways join: what is of the bank chosen on both is of the bank chosen"""
+        bank = one[0] if one[0] == other[0] else ("meet", at)
+
+        def joined(a, b, key):
+            if a == one[0] and b == other[0]:
+                return bank
+            return a if a == b and a != bank else ("other", at, key)
+        values = {name: joined(one[1][name], other[1][name], name) if name in one[1] and name in other[1]
+                  else one[1].get(name, other[1].get(name)) for name in set(one[1]) | set(other[1])}
+        return bank, values, {key: joined(mark, other[2][key], key) for key, mark in one[2].items() if key in other[2]}
+
+    def step(self, atom, state):
+        """(the state after an atom, the variables it reads in another bank than theirs)"""
+        bank, values, saved = state[0], dict(state[1]), dict(state[2])
+        wrong = {event[1] for event in atom.events if event[0] != "def" and values.get(event[1], bank) != bank}
+        statement = atom.statement
+        expressions = [] if statement is None else list(statement.expressions)
+        if statement is not None and statement.kind == "for" and statement.other:
+            expressions += statement.other[0].expressions
+        nodes = [node for one in expressions for node in one.walk()]
+
+        def chosen(mark):
+            """The bank is another one now: what was of an earlier one chosen at this step is not of it"""
+            for held in (values, saved):
+                for key in [key for key, one in held.items() if one == mark]:
+                    held[key] = ("old", atom.index, key)
+            return mark
+
+        for node in nodes:
+            if node.kind == "call" and called(node) in self.units:
+                # (what a routine that is called saves in the game's variables is not what was saved there)
+                saved = {key: mark for key, mark in saved.items() if key in self.variables}
+                if called(node) in self.calls:
+                    mark = self.leaving.get(called(node))
+                    if mark != "entry":
+                        bank = mark or chosen(("call", atom.index))
+        for node in nodes:
+            if node.kind not in ("assign", "postfix", "unary") or node.kind != "assign" and node.value not in ("++", "--"):
+                continue
+            target = said(node.parts[0])
+            plain = node.kind == "assign" and node.value == "="
+            source = said(bare(node.parts[1])) if plain else None
+            if target == self.bank:
+                number = copies.number_of(bare(node.parts[1])) if plain else None
+                if number is not None:
+                    bank = ("number", number)
+                else:
+                    bank = saved[source] if source in saved else chosen(("chosen", atom.index))
+            elif source == self.bank:
+                saved[target] = bank
+            else:
+                saved.pop(target, None)
+        if statement is not None and statement.kind == "declare":
+            for name, _, value in statement.names:
+                if value is not None and said(value) == self.bank:
+                    saved[name] = bank
+                else:
+                    saved.pop(name, None)
+        values.update({event[1]: bank for event in atom.events if event[0] == "def"})
+        return (bank, values, saved), wrong
+
+    def unmoved(self):
+        """The variables read only in their own bank"""
+        wrong = set()
+        for atom, state in ((self.way.atoms[number], state) for number, state in self.states().items()):
+            wrong |= self.step(atom, state)[1]
+        return set(self.variables) - wrong
+
+    def leaves(self):
+        """The mark of the bank the function always leaves: the one it found, or a number; None where that is not known"""
+        states = self.states()
+        ends = {self.step(atom, states[atom.index])[0][0] for atom in self.way.ends if atom.index in states}
+        mark = ends.pop() if len(ends) == 1 else None
+        return mark if mark == "entry" or mark is not None and mark[0] == "number" else None
+
+
+def banked(units, selecting, bank):
+    """{(function, variable)} of the functions that change the bank whose variables are only read in their own bank"""
+    calls = {name: {called(node) for statement in unit.statements() for one in statement.expressions
+                    for node in one.walk() if node.kind == "call"} for name, unit in units.items()}
+    changing = {name for name, unit in units.items() if name in selecting or any(
+        node.kind == "assign" and said(node.parts[0]) == bank
+        for statement in unit.statements() for one in statement.expressions for node in one.walk())}
+    while True:
+        more = changing | {name for name, some in calls.items() if some & changing}
+        if more == changing:
+            break
+        changing = more
+    ways = {}
+    for name in changing:
+        try:
+            ways[name] = Banks(units[name].function, bank, changing, {}, units)
+        except copies.Unreadable:
+            pass
+    leaving = {}                 # (found from those that call none: what is not proved is not known)
+    while True:
+        more = {}
+        for name, way in ways.items():
+            way.leaving = leaving
+            mark = None if name in leaving else way.leaves()
+            if mark:
+                more[name] = mark
+        if not more:
+            break
+        leaving.update(more)
+    found = set()
+    for name, way in ways.items():
+        way.leaving = leaving
+        found |= {(name, one) for one in way.unmoved()}
+    return found
+
+
 # ---- the variables that are a record's address ----
 
 class Records:
@@ -203,7 +353,8 @@ class Records:
     functions the runtime calls, 'fields' {name of a record's field: its types}. After choose() and rewrite(): 'pointers'
     {(function, variable): type}, 'typed' {name of data: type}, 'whole_ones' the names of data read past their first one"""
 
-    def __init__(self, units, macros, words, sizes, places, given, fields, select, windowed=(), fixed=(), layouts=None):
+    def __init__(self, units, macros, words, sizes, places, given, fields, select, windowed=(), fixed=(), layouts=None,
+                 bank=None):
         """'windowed': the functions of the window; 'fixed': the names of the data that is always there; 'layouts': {structure
         that is a list of plain values: (their type, {field: (its offset, its type)})}"""
         self.windowed, self.fixed, self.layouts = set(windowed), set(fixed), layouts or {}
@@ -224,6 +375,7 @@ class Records:
             self.types[name] = types
         self.params = {name: [one[2] for one in unit.function.params] for name, unit in units.items()}
         self.selecting = self.selectors(select)
+        self.banked = banked(units, self.selecting, bank) if bank else set()
         self.typed = {name: struct for name, struct in places.items() if struct}
         self.whole_ones = set()
 
@@ -247,6 +399,7 @@ class Records:
 
     def link(self, one, other):
         """Two names of one variable: what a parameter points at, and the caller's"""
+        self.shared |= {one, other}
         for a, b in ((one, other), (other, one)):
             self.uses[a].append(("to", b))
             self.sources.setdefault(b, []).append(("from", a))
@@ -259,7 +412,7 @@ class Records:
 
     def collect(self):
         """{(function, variable): [("record", struct) | ("to", another variable) | ("over", terms, function) | ("bad",)]}, and what each is given"""
-        self.sources = {}
+        self.sources, self.shared = {}, set()
         self.uses = {(name, one): [] for name, types in self.types.items() for one, kind in types.items() if kind == (WORD, 0)}
         for name, unit in self.units.items():
             for statement in unit.statements():
@@ -321,6 +474,12 @@ class Records:
                     self.uses[name, target].append(("bad",))
                     self.visit(name, node.parts[1])
                 return
+            # (a place of the data the state keeps: "object->script = script + 1u;")
+            if node.value == "=" and bare(node.parts[0]).kind == "member" and self.kept(name, node.parts[1]):
+                self.visit(name, node.parts[0])
+                return
+        if kind == "call" and called(node) == PLACE_OF and self.kept(name, node.parts[1]):
+            return
         if kind in ("postfix", "unary") and node.value in ("++", "--") and self.variable(name, node.parts[0]):
             self.uses[name, self.variable(name, node.parts[0])].append(("over", [(1, number_at(1))], name))
             return
@@ -370,12 +529,26 @@ class Records:
         for part in node.parts:
             self.visit(name, part)
 
+    def kept(self, name, node):
+        """'node' is a place of the data that is kept as a number: a list's pointer there; False where it is no variable's"""
+        terms = self.terms(node)
+        base = self.variable(name, terms[0][1]) if terms[0][0] > 0 else None
+        if base is None:
+            return False
+        self.uses[name, base].append(("kept",))
+        if len(terms) > 1:
+            self.uses[name, base].append(("over", terms[1:], name))
+            for _, term in terms[1:]:
+                self.visit(name, term)
+        return True
+
     def choose(self):
         self.collect()
         good = {}
         for (name, one), uses in self.uses.items():
             if uses and ("bad",) not in uses and not (name in self.given and one.lstrip("*") in self.params[name]) \
-                    and (name in self.windowed or not self.chooses_bank(name) or self.always_there((name, one))):
+                    and (name in self.windowed or not self.chooses_bank(name) or self.always_there((name, one))
+                         or self.seen_in_its_bank((name, one))):
                 good[name, one] = None
         while True:
             # (the structure of each: by its own reads, else by what it is given to)
@@ -386,19 +559,24 @@ class Records:
                 for one in good:
                     found = {use[1] for use in self.uses[one] if use[0] == "record"} \
                         | {good[use[1]] for use in self.uses[one] if use[0] == "to" and good.get(use[1])}
+                    if not found and ("kept",) in self.uses[one]:
+                        # (one that is only kept: what it was given)
+                        found = {good[source[1]] for source in self.sources.get(one, ())
+                                 if source[0] == "from" and good.get(source[1])}
                     new = found.pop() if len(found) == 1 else "" if found else None
                     if new is not None and good[one] is None:
                         good[one], more = new, True
                 if not more:
                     break
             # (those that go on to other records, and those they come from)
-            self.stepping = {one for one in good if any(use[0] in ("over", "bytes") for use in self.uses[one])}
+            self.stepping = {one for one in good if any(use[0] in ("over", "bytes", "kept") for use in self.uses[one])}
             more = set(self.stepping)
             while more:
                 more = {source[1] for one in more for source in self.sources.get(one, ())
                         if source[0] == "from"} - self.stepping
                 self.stepping |= more
             bad = {one for one, struct in good.items() if not struct
+                   or struct != BYTES and ("kept",) in self.uses[one]
                    or any(use[0] == "to" and good.get(use[1]) != struct
                           or use[0] == "record" and use[1] != struct
                           or use[0] == "over" and not self.whole(use[2], use[1], struct) for use in self.uses[one])}
@@ -424,6 +602,25 @@ class Records:
             if one[1].lstrip("*") in self.params[one[0]] and one not in self.sources:
                 return False
         return any(source[0] == "named" for one in seen for source in self.sources.get(one, ()))
+
+    def seen_in_its_bank(self, one):
+        """True if a variable is only read in the bank its value was taken in, and none of the data it can be of is named
+        in the window: the name is of one bank's, and the bank chosen may be another. A variable a routine sets for its
+        caller is not looked at"""
+        if one not in self.banked or one in self.shared:
+            return False
+        seen, left = set(), [one]
+        while left:
+            one = left.pop()
+            if one in seen:
+                continue
+            seen.add(one)
+            for source in self.sources.get(one, ()):
+                if source[0] == "from":
+                    left.append(source[1])
+                elif source[0] == "named" and source[1] not in self.fixed:
+                    return False
+        return True
 
     def chooses_bank(self, name):
         return any(node.kind == "call" and called(node) in self.selecting for statement in self.units[name].statements()
@@ -571,6 +768,10 @@ class Records:
             inner = bare(inner.parts[0])
         if copies.number_of(inner) == 0:
             return name_of("NULL")
+        if inner.kind == "name" and self.types[name].get(inner.value, (None, 0))[1]:
+            return inner                    # (a rule's own pointer: it is one already)
+        if inner.kind == "call" and called(inner) == PLACE_OF and struct.startswith("struct"):
+            return Expression("call", None, [name_of(RECORD_AT), name_of(struct), self.inside(name, inner.parts[1])], 0, 0)
         if inner.kind == "ternary":
             return Expression("ternary", None, [self.inside(name, inner.parts[0]),
                                                 *(self.address(name, part, struct, target) for part in inner.parts[1:])], 0, 0)
@@ -624,6 +825,14 @@ class Records:
                         return self.moved(target, given.value, given.parts[1])
                     return Expression("assign", "=", [target, given], 0, 0)
                 return self.moved(target, node.value[0], self.count(name, self.inside(name, node.parts[1]), struct))
+        if kind == "assign" and node.value == "=" and bare(node.parts[0]).kind == "member":
+            place = self.place(name, node.parts[1])
+            if place is not None:
+                return Expression("assign", "=", [self.inside(name, node.parts[0]), place], 0, 0)
+        if kind == "call" and called(node) == PLACE_OF:
+            place = self.place(name, node.parts[1])
+            if place is not None:
+                return place
         if kind == "member" and node.value.startswith("->") and called(bare(node.parts[0])) in self.macros \
                 and self.macros[called(bare(node.parts[0]))] in self.layouts:
             found = self.field(name, bare(node.parts[0]), node.value[2:])
@@ -664,6 +873,15 @@ class Records:
                     and (name, bare(inner.parts[0]).value) in self.pointers:
                 return Expression("member", "." + node.value[2:], [Expression("index", None, inner.parts, 0, 0)], 0, 0)
         return node
+
+    def place(self, name, node):
+        """data_place() of the list's pointer 'node' is; None where it is none"""
+        terms = self.terms(node)
+        base = self.variable(name, terms[0][1]) if terms[0][0] > 0 else None
+        struct = self.pointers.get((name, base)) if base else None
+        if not struct:
+            return None
+        return Expression("call", None, [name_of(PLACE_OF), self.address(name, node, struct)], 0, 0)
 
     def field(self, name, call, field):
         """A field of a record that is a list of plain values; None where its address is still one"""
@@ -823,7 +1041,7 @@ def record_texts(texts, prototypes, macros, words, sizes, places, given, fields,
     if set(rules or ()) - set(units):
         raise SystemExit(f"RECORDS: no function named {', '.join(sorted(set(rules) - set(units)))}")
     records = Records(units, macros, words, sizes, places, given, fields, select,
-                      {name for name, key in keys.items() if windowed(key)}, fixed, layouts)
+                      {name for name, key in keys.items() if windowed(key)}, fixed, layouts, bank)
     records.choose()
     more, prototypes = records.rewrite(prototypes)
     changed |= more

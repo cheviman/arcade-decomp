@@ -100,7 +100,8 @@ Nothing here is a game's: no ROM, no names, no data.
   bits, where a step is no whole record, and in the functions that choose the bank they read through, unless the data
   are always there or in the function's own bank. A parameter that points at the caller's address is a pointer to its
   pointer. The profile may name the structures that are plain lists (`RECORDS = {"bytes": (...), "words": (...)}`) and
-  give a function rules of its own (`"functions"`, as `leftovers.py`'s).
+  give a function rules of its own (`"functions"`, as `leftovers.py`'s). Where the state keeps a place in the data, the
+  C gives it the pointer's (`data_place(script)`), which the game's runtime works out.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.
@@ -112,7 +113,7 @@ Nothing here is a game's: no ROM, no names, no data.
   changes and the ones whose halves it joins (these also with every branch going either way); the generator runs it
   itself, and writes nothing if one does something else.
 - `noise_report.py`: what the C still has of the CPU and of the ROM's places, against the game's
-  `tools/noise_baseline.txt`.
+  `tools/noise_baseline.txt`; and how many places it still has as numbers (`address_uses`, `addresses_taken`).
 - `coverage.py`: every byte of the program ROM classified as code, data or fill, with the profile's
   `ANALYSIS`; with `--reads`, the bytes the reference read as data in the scenarios (`--rom-reads` of
   `s32ref` and `kref`) too, and the code it read as data; with the profile's `DATA_WALK` (a module of the

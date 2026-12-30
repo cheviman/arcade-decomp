@@ -739,6 +739,22 @@ def straight(unit):
 
 # ---- the program ----
 
+def retyped(unit, types, prototypes):
+    """The function with its parameters of the profile's "params" ({name: type}) of that plain type: what the program hands
+    on in a register can be taken for another thing than it is. Its rules say how they are used then"""
+    old = unit.head.rstrip("\n").rsplit("\n", 1)[-1]
+    new = old
+    for place, (kind, stars, one, *rest) in enumerate(unit.function.params):
+        if one in types:
+            new = new.replace(f"{kind} {'*' * stars}{one}", f"{types[one]} {one}")
+            unit.function.params[place] = (types[one], 0, one, *rest)
+    if new == old or not any(old + ";" in one for one in prototypes):
+        raise SystemExit(f"LEFTOVERS: {unit.name}: its parameters are not as the profile says")
+    unit.set_head(old + "\n", new + "\n")
+    unit.changed = True
+    return [one.replace(old + ";", new + ";") for one in prototypes]
+
+
 def tidy_texts(texts, prototypes, table, report=print):
     """The C of the program ({key: C of a function}, its prototypes) without its leftovers. 'table': the profile's
     LEFTOVERS"""
@@ -750,6 +766,11 @@ def tidy_texts(texts, prototypes, table, report=print):
         units[unit.name], keys[unit.name] = unit, key
         if not unit.same and unit.function.body:
             raise SystemExit(f"LEFTOVERS: {unit.name}: not written back as it was")
+    for name, types in table.get("params", {}).items():
+        if name not in units:
+            problems.append(f"no function named {name}")
+            continue
+        prototypes = retyped(units[name], types, prototypes)
     rules = {name: [Rule(*rule) for rule in some] for name, some in table.get("functions", {}).items()}
     everywhere = [Rule(*rule) for rule in table.get("expressions", ())]
     for name in sorted(set(rules) - set(units)):

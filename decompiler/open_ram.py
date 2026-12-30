@@ -420,6 +420,30 @@ class Pointers:
                          for argument, called, param in self.handed(unit, node) if (called, param) not in self.pure}
             unit.unread = {name for name in unit.declared if not reads[unit][name] and name not in handed_in}
 
+    def always_sets(self, unit, param, asked=frozenset()):
+        """Whether a function surely sets what its parameter 'param' points at, before it reads it: a statement of its
+        body's first level assigns it, or hands the parameter on to one that does, and nothing before it names it,
+        returns or jumps away"""
+        if (unit, param) in asked:
+            return False
+        for statement in unit.function.body:
+            node = statement.expressions[0] if statement.kind == "expression" else None
+            names = sum(part.kind == "name" and part.value == param
+                        for inner in statement.walk() for one in inner.expressions for part in one.walk())
+            if node is not None and names == 1:
+                if node.kind == "assign" and node.value == "=" and node.parts[0].kind == "unary" \
+                        and node.parts[0].value == "*" and node.parts[0].parts[0].value == param:
+                    return True
+                if node.kind == "call" \
+                        and any(self.always_sets(called, other, asked | {(unit, param)})
+                                for argument, called, other in self.handed(unit, node)
+                                if argument.kind == "name" and argument.value == param):
+                    return True
+            if names or any(inner.kind == "return" or inner.kind == "jump" and inner.value.startswith("goto")
+                            for inner in statement.walk()):
+                return False
+        return False
+
     # ---- which ones are pointers ----
 
     def key_of(self, unit, node):
@@ -995,7 +1019,8 @@ class Rewriter:
                     if name is None:
                         known = expression(argument, known)
                         continue
-                    if name in watched and name not in known and outputs.get(id(argument)) not in program.pure:
+                    if name in watched and name not in known and outputs.get(id(argument)) not in program.pure \
+                            and not self.always_written(node, name):
                         found.add(name)
                     written.add(name)
                 # (a parameter only written through is not always written: what it leaves alone is still unset)
@@ -1079,15 +1104,7 @@ class Rewriter:
         return found
 
     def always_written(self, node, name):
-        """Whether a call surely sets the variable it is handed the address of: the called function sets it in its
-        body's first level, or hands it on (then no: not followed)"""
-        for argument, called, param in self.program.handed(self.unit, node):
-            if self.program.by_address(argument) != name:
-                continue
-            returns = any(statement.kind == "return" for top in called.function.body for statement in top.walk())
-            sets = any(top.kind == "expression" and top.expressions[0].kind == "assign"
-                       and top.expressions[0].value == "=" and top.expressions[0].parts[0].kind == "unary"
-                       and top.expressions[0].parts[0].parts[0].value == param for top in called.function.body)
-            if sets and not returns:
-                return True
-        return False
+        """Whether a call surely sets the variable it is handed the address of"""
+        return any(self.program.always_sets(called, param)
+                   for argument, called, param in self.program.handed(self.unit, node)
+                   if self.program.by_address(argument) == name)

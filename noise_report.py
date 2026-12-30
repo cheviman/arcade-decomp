@@ -126,6 +126,8 @@ INFORMATION = {
     "block_operations": "stretches of memory copied or filled by the CPU's block instructions (copy_bytes, fill_bytes, "
                         "fill_words)",
     "board_registers": "reads and writes of a device of the board, through the bus (io_read8...)",
+    "address_uses": "places of the program's data as numbers (NAME_ADDRESS), where the C could have a pointer",
+    "addresses_taken": "places of the work RAM as numbers (ADDRESS(...)), for the state that keeps them or a check",
     "clean_functions": "functions with nothing of the above in them (the partial writes too), per thousand",
     "clean_lines": "lines of code in the functions with nothing of the above, per thousand",
     "faithful_functions": "functions with nothing of the above but the faithful leftovers (the globals' registers, "
@@ -271,6 +273,8 @@ def count(paths):
             counts["board_places"] += len(BOARD_PLACE.findall(line))
             counts["block_operations"] += len(BLOCK_OPERATION.findall(line))
             counts["board_registers"] += len(re.findall(r"\bio_(?:read|write)\d+\(", line))
+            counts["address_uses"] += len(re.findall(r"\w_ADDRESS\b", line))
+            counts["addresses_taken"] += len(re.findall(r"\bADDRESS\(", line))
     return counts
 
 
