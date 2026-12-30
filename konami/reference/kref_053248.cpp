@@ -5,7 +5,7 @@
  *                 Simpsons'), to find code and record state per frame
  *    Version:     0.1.0
  *    Created:     05-11-2026
- *    Modified:    05-11-2026
+ *    Modified:    30-12-2026
  *    Author:      Sebastian Toyos
  *
  *    Not part of the game. Usage:
@@ -55,8 +55,9 @@
  *    from line 16. As simpsons.cpp's screen updates after VBLANK, frame N's picture is drawn when its VBLANK
  *    ends (line 16), with the scroll the K052109 takes then and the sprites the DMA copied as the VBLANK before
  *    it started; its hash goes with the frame's state hash.
- *    --video-check draws every frame with the game's own video too (runtime/src/video.c) and writes "FRAME
- *    REFERENCE OWN" hashes; the first frame that differs goes to DIR/reference_N.bmp and DIR/own_N.bmp.
+ *    --video-check draws every frame with the game's own drawer too (runtime/src/screen.c, the board's state said in its
+ *    terms by runtime/src/board_video.c) and writes "FRAME REFERENCE OWN" hashes; the first frame that differs
+ *    goes to DIR/reference_N.bmp and DIR/own_N.bmp.
  *
  *    The CPU sees 64 KB, the program's banks one at a time at 6000-7FFF: the addresses this writes are the
  *    program ROM's places (its region's offsets, 000000-07FFFF: the bank's at 6000-7FFF when the instruction
@@ -66,13 +67,15 @@
  *    --script applies a control script (runtime/include/simpsons/script.h) when each VBLANK starts, and runs
  *    the frames its "end" says unless --frames is given.
  *
- *    --hashes writes "FRAME HASH" per frame (simpsons_state_hash); --trace and --calls the addresses executed
+ *    --hashes writes "FRAME HASH" per frame (simpsons_state_hash: the state the game keeps too, in the game's terms,
+ *    runtime/include/game/state.h); --trace and --calls the addresses executed
  *    and the ones reached by JSR, BSR or LBSR, one per line; --jumps where each JMP or JSR whose target the
  *    instruction does not hold went ("FROM TO": through a register, a table, the direct page), the ones the
  *    static analysis has to work out; --rom-reads the program ROM's bytes the program reads as data (not as its
  *    instructions), by the instruction that reads them: "PC FIRST-LAST" ranges (FFFFFF for the CPU's own reads
  *    of its vectors), a measure for the coverage of the ROM; --text prints the K052109's fixed layer of those
- *    frames as text; --dump writes the board's memories at the end of those frames, a file each; --service
+ *    frames as text; --dump writes the board's memories at the end of those frames, a file each, and
+ *    the state in the game's terms, in the files the game's own --dump writes; --service
  *    turns the test switch on; --interrupts writes a line per interrupt the CPU takes: "FRAME IRQ|FIRQ PLACE",
  *    the place of the instruction it came after; --order FIRST LAST FILE writes every instruction the frames
  *    FIRST to LAST run, in order, with the registers it starts with ("FRAME PLACE D= X= Y= U= S= CC="): what a
@@ -375,17 +378,29 @@ void run_until(reference_cpu &cpu, uint64_t cycle)
 	}
 }
 
-// The board's memories at the end of a frame, a file each: DIR/FRAME_work_ram.bin...
+// The board's memories at the end of a frame, a file each: DIR/FRAME_work_ram.bin...; and the state as the game says
+// its own (game/state.h), in the files the game's --dump writes, to be compared with them: memory (by its places,
+// 0000-5FFF), settings, tiles (the text's, layer A's, layer B's), colours (two bytes each, the high one first)
 void dump_frame(const std::string &folder, uint64_t frame)
 {
-	// (the work RAM in the order of its addresses: the board keeps it the other way round)
-	uint8_t work_ram[SIMPSONS_WORK_RAM_SIZE];
-	for (uint32_t offset = 0; offset < SIMPSONS_WORK_RAM_SIZE; offset++)
-		work_ram[offset] = *simpsons_work_ram_byte(uint16_t(SIMPSONS_WORK_RAM + offset));
 	static uint8_t tile_ram[SIMPSONS_TILE_RAM_SIZE];
 	simpsons_tile_ram_copy(tile_ram);
+	static game_state state;
+	simpsons_state(&state);
+	static uint8_t tiles[LAYERS * LAYER_TILES], colours[2 * SCREEN_COLOURS];
+	for (int layer = 0; layer < LAYERS; layer++)
+		std::memcpy(&tiles[layer * LAYER_TILES], state.screen.layer[layer].tile, LAYER_TILES);
+	for (int colour = 0; colour < SCREEN_COLOURS; colour++)
+	{
+		colours[2 * colour] = uint8_t(state.screen.colour[colour] >> 8);
+		colours[2 * colour + 1] = uint8_t(state.screen.colour[colour]);
+	}
 	const struct { const char *name; const uint8_t *data; size_t size; } memories[] = {
-		{ "work_ram", work_ram, sizeof(work_ram) },
+		{ "memory", state.memory, sizeof(state.memory) },
+		{ "settings", state.settings, sizeof(state.settings) },
+		{ "tiles", tiles, sizeof(tiles) },
+		{ "colours", colours, sizeof(colours) },
+		{ "work_ram", simpsons_board.work_ram, SIMPSONS_WORK_RAM_SIZE },
 		{ "extra_ram", simpsons_board.extra_ram, sizeof(simpsons_board.extra_ram) },
 		{ "palette", simpsons_board.palette, sizeof(simpsons_board.palette) },
 		{ "tile_ram", tile_ram, sizeof(tile_ram) },
@@ -658,7 +673,7 @@ int main(int argc, char **argv)
 	simpsons_reset();
 	simpsons_board.now = present;
 	if (service)
-		simpsons_board.test &= uint8_t(~SIMPSONS_TEST_SERVICE);
+		simpsons_board.controls.test &= uint8_t(~CONTROL_TEST);
 	simpsons_script *script = nullptr;
 	if (!script_path.empty())
 	{
@@ -671,7 +686,7 @@ int main(int argc, char **argv)
 		}
 		if (!frames_given && simpsons_script_frames(script))
 			frames = simpsons_script_frames(script);
-		simpsons_script_apply(script, 0);
+		simpsons_script_apply(script, 0, &simpsons_board.controls, simpsons_write);
 	}
 
 	reference_cpu cpu;
@@ -691,7 +706,7 @@ int main(int argc, char **argv)
 		hashes.open(hashes_path);
 	if (!video_hashes_path.empty())
 		video_hashes.open(video_hashes_path);
-	// --video-check: the game's own video (runtime/src/video.c) draws every frame too, and the two are compared
+	// --video-check: the game's own drawer (runtime/src/screen.c) draws every frame too, and the two are compared
 	std::ofstream video_check;
 	if (!video_check_path.empty())
 		video_check.open(video_check_path);
@@ -773,7 +788,7 @@ int main(int argc, char **argv)
 			simpsons_frame_vblank((g_cpu->cc() & 0x10) != 0);
 		else
 			simpsons_vblank_start();
-		simpsons_script_apply(script, simpsons_board.frame);
+		simpsons_script_apply(script, simpsons_board.frame, &simpsons_board.controls, simpsons_write);
 		sync_lines();
 		if (sound)
 		{

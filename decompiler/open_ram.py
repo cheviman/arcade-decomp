@@ -6,7 +6,7 @@ Description: a last step over the C the decompiler has written: the work RAM's v
              structure, and the variables that hold a record's address as pointers to it
 Version:     0.1.0
 Created:     29-12-2026
-Modified:    29-12-2026
+Modified:    30-12-2026
 Author:      Sebastian Toyos
 
 For a program whose work RAM the board keeps the other way round on a little-endian host (pointers.REVERSED). The C it
@@ -35,6 +35,9 @@ from . import pointers
 RAM = "ram"                 # the work RAM's name in the C
 STRUCT = "work_ram"         # its structure's
 BIG_ENDIAN = "GAME_BIG_ENDIAN"
+# the C of where the structure is, for a runtime that knows the memory by its places (the profile's RAM_PLACE; None:
+# the runtime's work_ram_bytes())
+BY_PLACE = None
 IGNORED = re.compile(r"ignored\d*(?=_|$)")
 WIDTHS = {8: "uint8_t", 16: "uint16_t", 32: "uint32_t"}
 
@@ -180,18 +183,25 @@ class Variables:
     def declarations(self):
         size = self.size
         names = [f"{start:04X}-{end - 1:04X}" for start, end in self.areas]
-        spare = f" and, after it, the spare RAM the game keeps variables in too ({', '.join(names[1:])})" \
-            if names[1:] else ""
-        lines = [f"/* the work RAM ({names[0]}){spare}, as",
-                 "   the board has it: the game's variables and its objects. A host that is little",
-                 "   endian keeps it the other way round (simpsons/machine.h). Where the game gives some bytes several "
-                 "uses, each use",
-                 "   is a member of a union, under the routines it is of */" if self.shared() else "   */",
-                 "#pragma pack(push, 1)", f"struct {STRUCT}", "{", f"#if {BIG_ENDIAN}"]
+        if BY_PLACE:
+            lines = [f"/* the game's variables and its objects, in the order of their places ({names[0]}); a pad is what no",
+                     "   variable of its own is at. A little-endian computer has them the other way round (game/memory.h).",
+                     "   Where the game gives some bytes several uses, each use is a member of a union, under the routines",
+                     "   it is of */" if self.shared() else "   */"]
+            said, place = f"struct {STRUCT} is the game's memory from its first variable on", BY_PLACE
+        else:
+            spare = f" and, after it, the spare RAM the game keeps variables in too ({', '.join(names[1:])})" \
+                if names[1:] else ""
+            lines = [f"/* the work RAM ({names[0]}){spare}, as",
+                     "   the board has it: the game's variables and its objects. A host that is little",
+                     "   endian keeps it the other way round (simpsons/machine.h). Where the game gives some bytes several "
+                     "uses, each use",
+                     "   is a member of a union, under the routines it is of */" if self.shared() else "   */"]
+            said, place = f"struct {STRUCT} is the board's work RAM", "work_ram_bytes()"
+        lines += ["#pragma pack(push, 1)", f"struct {STRUCT}", "{", f"#if {BIG_ENDIAN}"]
         lines += self.lines(True) + ["#else"] + self.lines(False) + ["#endif", "};", "#pragma pack(pop)", ""]
-        lines += [f"_Static_assert(sizeof(struct {STRUCT}) == 0x{size:X}, "
-                  f"\"struct {STRUCT} is the board's work RAM\");", "",
-                  f"#define {RAM} (*(struct {STRUCT} *)work_ram_bytes())"]
+        lines += [f"_Static_assert(sizeof(struct {STRUCT}) == 0x{size:X}, \"{said}\");", "",
+                  f"#define {RAM} (*(struct {STRUCT} *){place})"]
         for struct in pointers.ARRAYS:
             lines.append(f"#define {struct.upper()}_NUMBER(n) (&ELEMENT({RAM}.{struct}s, (n)))    "
                          "/* one of them, from 0 */")

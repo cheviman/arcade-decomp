@@ -4,7 +4,7 @@ Description: counts what is left of the CPU and of the decompiler in the C (src/
              with the counts last saved
 Version:     0.1.0
 Created:     17-10-2026
-Modified:    29-12-2026
+Modified:    30-12-2026
 Author:      Sebastian Toyos
 
 Every kind of leftover the C can still have, counted in one pass over the generated C, so a round of work
@@ -88,8 +88,8 @@ KINDS = {
 
     "context_registers": ("uses of the registers the C keeps as globals, still named after them (src/game.h)", None),
     "var_fields": ("object fields without a name (var_XX)", re.compile(r"\bvar_[0-9A-F]{2}\b")),
-    "mem_access": ("memory reached through a computed address (mem_read/mem_write)",
-                   re.compile(r"\bmem_(?:read|write)\d+\(")),
+    "mem_access": ("memory reached through a computed address (mem_read/mem_write, byte_at/word_at, put_byte/put_word)",
+                   re.compile(r"\b(?:mem_(?:read|write)\d+|(?:byte|word)_at|put_(?:byte|word))\(")),
     "wide_access": ("several fields read or written at once (AS/AT, ACROSS16), a table read at another width (TABLE16)",
                     re.compile(r"\b(?:A[ST]|ACROSS|TABLE)\d+\(")),
     "copy_backs": ("results written back again before an early return (*p_x = x; return;)", None),
@@ -359,7 +359,8 @@ def main():
     source = ROOT / "src"
     if "--src" in arguments:
         source = Path(arguments[arguments.index("--src") + 1]).resolve()
-    sources = sorted(path for path in source.rglob("*.c"))
+    # (board/: the functions only the original's board needs, kept for reading, no part of the program: board_calls.py)
+    sources = sorted(path for path in source.rglob("*.c") if path.relative_to(source).parts[0] != "board")
     counts = count(sources)
     # the tables src/ram.h and src/sound/sound.h define over an address ("#define NAME ((const uint16_t
     # *)rom(NAME_ADDRESS))"): every use of one reads by the address, which the game has to read by name

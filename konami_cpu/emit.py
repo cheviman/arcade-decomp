@@ -5,7 +5,7 @@ Name:        emit.py
 Description: writes a Konami CPU program's functions as C, through the decompiler's writer
 Version:     0.1.0
 Created:     06-11-2026
-Modified:    29-12-2026
+Modified:    30-12-2026
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the 053248's memory, its effects
@@ -40,6 +40,7 @@ import re
 from decompiler import cprint
 from decompiler import emit
 from decompiler import memory
+from decompiler import open_ram
 from decompiler import pointers
 from decompiler import structure
 from v60 import ir
@@ -54,6 +55,9 @@ WORK_RAM_AREA = getattr(game_profile, "WORK_RAM_AREA", (0x4000, 0x6000))
 # the stretches of the board's devices' RAM where the game keeps variables too (the profile's SPARE_RAM: [(first
 # address, end)]): variables as the work RAM's, which the runtime keeps after it (ram.h's struct work_ram)
 SPARE_RAM = tuple(getattr(game_profile, "SPARE_RAM", ()))
+# the stretches struct work_ram has, one after another (decompiler/open_ram.py): the RAMs above, or, as the profile's
+# RAM_STRUCTURE says, one that holds them all, with what is in between
+RAM_STRUCTURE = tuple(getattr(game_profile, "RAM_STRUCTURE", (WORK_RAM_AREA,) + SPARE_RAM))
 PLACES = 0x100000           # the key the decompiler names the program's data by: PLACES + its place
 OUTSIDE = 0x200000          # the key of a window address whose bank is not known (no name)
 PROGRAM_SIZE = analysis.CODE_END
@@ -111,6 +115,7 @@ def use_memory_map(names):
     (disassemble.Names, its program's addresses already keyed by canonical()) gives the structures"""
     memory.WORK_RAM = WORK_RAM_AREA
     memory.SPARE_RAM = pointers.SPARE_RAM = SPARE_RAM
+    open_ram.BY_PLACE = getattr(game_profile, "RAM_PLACE", None)
     # (the places first: the area memory.Memory bounds a table's reach by, the keys the tables are named by)
     memory.ROM_AREAS = ((PLACES, PLACES + PROGRAM_SIZE), (analysis.WINDOW, 0x10000))
     memory.ADDRESS_MASK = 0xFFFFFF

@@ -6,7 +6,7 @@ Description: decompiles a Konami CPU program (the 053248's, banked) into readabl
              function
 Version:     0.1.0
 Created:     06-11-2026
-Modified:    29-12-2026
+Modified:    30-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--checks] [--trace] [--out DIR] [--symbols FILE]
@@ -40,12 +40,18 @@ mistaken table leads to it) is written as lost_stack().
 The functions the board puts its own in place of (runtime/replaced.txt, a name a line: the boot's ROM test's sum,
 which reads the program's code) are written as BOARD_ORIGINAL(name), and declared both ways in game.h; those a port's
 console build puts its own in place of (console/replaced.txt, where the port has one), as CONSOLE_ORIGINAL(name).
+
+Where the profile has BOARD_CALLS, the C calls no board (decompiler/board_calls.py): ram.h has none of its registers,
+table.c gives the game's start, its frame's routine and the one that follows the sprites' taking (game_entry,
+game_frame_routine, game_sprites_taken), and the functions that only serve the board are apart, in src/board/, for
+reading.
 """
 import copy
 import dataclasses
 import re
 import sys
 import time
+import types
 from collections import Counter
 from pathlib import Path
 
@@ -54,6 +60,7 @@ import game_profile  # noqa: E402  (the game's: its root, its ROM set, its setti
 from decompile import call_results, fewer_controls, fewer_write_backs, grouped_prototypes  # noqa: E402
 from decompile import name_params_by_use  # noqa: E402
 from decompile import replaced_functions, source_files, twin, write_sources, write_variables  # noqa: E402
+from decompiler import board_calls  # noqa: E402
 from decompiler import carried  # noqa: E402
 from decompiler import cleanup  # noqa: E402
 from decompiler import conditions  # noqa: E402
@@ -913,6 +920,128 @@ def keep_alive(alive, function):
                 alive.extend(ir.walk(expression))
 
 
+def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
+    """The program's files in 'out_dir'; 'parts': what write_c knows of the program besides its functions' C; 'opened':
+    open_ram.Pointers where the C has the work RAM as a structure; 'apart': where the C calls no board (board_calls.py),
+    the functions that only serve it, ({entry: C}, their prototypes), which go to board/"""
+    guard, globals_names, named = game_profile.GUARD, parts.globals_names, parts.named
+    reset, irq, firq = parts.handlers
+    files = parts.files
+    if apart is not None:
+        files = [(path, description, [entry for entry in entries if entry in texts]) for path, description, entries in files]
+        files = [(path, description, entries) for path, description, entries in files if entries]
+        for name in game_profile.BOARD_CALLS["gone"]:
+            opened.structure.fields.pop(name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "game.h").write_text(
+        file_header("game.h", "prototypes of the game's functions")
+        + f"#ifndef {guard}_GAME_H\n#define {guard}_GAME_H\n\n"
+        + "#include \"game/support.h\"\n#include \"ram.h\"\n\n" + parts.carried_text
+        + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
+    # (the work RAM's structures and variables: as macros over their addresses, or opened, as one structure)
+    pointers.STRUCT_FUNCTION = "ram_at" if opened is not None else "ram"
+    pointers.BOTH_ORDERS = open_ram.BIG_ENDIAN if opened is not None else None
+    layouts = cpu_addresses(parts.layouts())
+    # (a place of the work RAM named after its address that no function's C uses any more, now read as a routine's
+    # variable or an object's field, is no declaration of ram.h)
+    used = set(re.findall(r"\bunk_[0-9A-F]+\b", "\n".join(texts.values())))
+    declarations = [line for line in named.declarations(work_ram_too=opened is None)
+                    if not (re.match(r"#define (unk_[0-9A-F]+)(?:_ADDRESS)? ", line)
+                            and re.match(r"#define (unk_[0-9A-F]+)", line).group(1) not in used)]
+    described = "the game's variables, tables, board registers and structures"
+    if apart is not None:
+        # (the board's devices are board.h's, but the places of the memory the game's C still has by number)
+        described = "the game's variables, tables and structures"
+        read = set(re.findall(r"\w+", "\n".join(texts.values())))
+        devices = {item.name: f"#define {item.name} 0x{address:04X}u" for address, item in sorted(named.hardware.items())}
+        kept = [line for name, line in devices.items() if name in read]
+        gone = set(devices.values()) | set(memory.NOTES["hardware"])
+        declarations = [line for line in declarations if line not in gone]
+        if kept:
+            declarations += ["/* a place of the game's memory that is no variable of its own */"] + kept
+        write_board(out_dir, parts.files, *apart, {name: line for name, line in devices.items() if name not in read})
+    declared = set(re.findall(r"^#define (\w+)_ADDRESS ", "\n".join(declarations + layouts), re.M))
+    labels = [f"#define {name}_ADDRESS 0x{emit.cpu_of_key(key):04X}u    /* {key - emit.PLACES:06X} */"
+              for key, name in sorted(parts.data_labels.items())
+              if emit.PLACES <= key < emit.PLACES + emit.PROGRAM_SIZE and name not in declared]
+    (out_dir / "ram.h").write_text(
+        file_header("ram.h", described)
+        + f"#ifndef {guard}_RAM_H\n#define {guard}_RAM_H\n\n"
+        + "\n".join(declarations) + "\n\n/* data of the program symbols.txt and the assets label (their CPU "
+        "addresses) */\n" + "\n".join(labels)
+        + "\n\n/* numbers the code uses, by name (symbols.txt constant lines) */\n" + "\n".join(parts.numbers) + "\n\n/* the game's structures */\n"
+        + "\n".join(layouts) + ("\n\n" + "\n".join(opened.structure.declarations()) if opened is not None else "")
+        + "\n\n#endif\n", encoding="ascii")
+    write_sources(out_dir, files, texts, "game.h", header=file_header, keep=("sound", "board"))
+    if opened is not None:
+        (out_dir / "ram_places.c").write_text(
+            file_header("ram_places.c", "no code: every variable of the work RAM is at its place in struct "
+                        "work_ram, or this does not compile")
+            + '#include "game.h"\n\n' + "\n".join(opened.structure.checks()) + "\n", encoding="ascii")
+
+    # the globals of what the registers carry, and the list the runtime keeps a copy of while an interrupt's
+    # handler runs (the IRQ's saves every register and its RTI puts them back; the FIRQ's handler pushes and pulls
+    # what it uses)
+    if apart is not None:
+        said = ("/* the same, for the runtime to put back what it found there after each of the frame's two routines */\n",
+                "what the game starts with, what it does at each frame, and the tables it loads by name",
+                (("game_entry", "the start: it does not come back", reset),
+                 ("game_frame_routine", "the game's own code of each frame", irq),
+                 ("game_sprites_taken", "what follows the screen's taking the frame's sprites", firq)))
+    else:
+        said = ("/* the same, for the runtime to put back what an interrupt's handler found there when it returns, as the\n"
+                "   CPU does */\n",
+                "the code the board runs by itself (the reset's, the interrupts' handlers) and the tables the game loads by "
+                "name",
+                (("game_entry", "the code at the reset vector", reset),
+                 ("game_irq", "the IRQ's handler (the K052109's, at VBLANK)", irq),
+                 ("game_firq", "the FIRQ's handler (the sprite DMA's)", firq)))
+    context_text = ((f"/* what the code carries in its registers (game.h) */\nuint16_t "
+                     + ", ".join(f"{name} = 0u" for name in globals_names) + ";\n\n" if globals_names else "")
+                    + said[0]
+                    + (f"uint16_t *const game_context[] = {{ {', '.join('&' + name for name in globals_names)} }};\n"
+                       if globals_names else "uint16_t *const game_context[1] = { 0 };\n")
+                    + f"const size_t game_context_count = {len(globals_names)};\n\n")
+    (out_dir / "table.c").write_text(
+        file_header("table.c", said[1]) + '#include "game.h"\n\n' + context_text
+        + "".join(f"/* {what} */\nvoid {name}(void)\n{{\n\t{handler}();\n}}\n\n" for name, what, handler in said[2])
+        + "\n".join(table_registry(named, texts if apart is None else {**texts, **apart[0]})) + "\n", encoding="ascii")
+
+
+def write_board(out_dir, files, texts, prototypes, devices):
+    """The functions that only serve the board ('texts', in the files of 'files' they were in) as the board has them, in
+    board/, with a header of their own: for reading, no part of the game. 'devices': {name: its #define}"""
+    guard = game_profile.GUARD
+    own = [(f"board/{Path(path).name}", description, [entry for entry in entries if entry in texts])
+           for path, description, entries in files]
+    own = [(path, f"{description}: what only the arcade's board needs, not built", entries)
+           for path, description, entries in own if entries]
+    if len({path for path, _, _ in own}) != len(own):
+        raise SystemExit("board/: two files of one name")
+    gone = game_profile.BOARD_CALLS["gone"]
+    texts = {entry: re.sub(rf"\bram\.({'|'.join(gone)})\b", r"\1", text) for entry, text in texts.items()}
+    read = set(re.findall(r"\w+", "\n".join(texts.values())))
+    (out_dir / "board").mkdir(parents=True, exist_ok=True)
+    for stale in (out_dir / "board").glob("*.c"):
+        stale.unlink()
+    (out_dir / "board" / "board.h").write_text(
+        file_header("board/board.h", "the board's devices, and the game's functions that only serve them")
+        + f"#ifndef {guard}_BOARD_H\n#define {guard}_BOARD_H\n\n"
+        "/* For reading: nothing of board/ is built. Where the game calls one of these functions, the runtime has its own\n"
+        "   (runtime/replaced.txt) */\n#include \"game.h\"\n\n"
+        "/* the board's bus, and the processor's masks of its interrupts */\n"
+        + "\n".join(game_profile.BOARD_CALLS["bus"]) + "\n\n/* the board's devices */\n"
+        + "\n".join(line for name, line in devices.items()
+                    if name in read or not re.fullmatch(r"[A-Z]+_[0-9A-F]{4}", name))
+        + "\n\n/* the game's copies of what it wrote to two of them, which only these functions read */\n"
+        + "\n".join(f"#define {name} (*memory_byte(0x{address:04X}u))" for name, address in gone.items())
+        + "\n\n" + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
+    for path, description, entries in own:
+        (out_dir / f"{path}.c").write_text(
+            file_header(f"{path}.c", description) + '#include "board/board.h"\n\n'
+            + "\n".join(texts[entry] for entry in entries), encoding="ascii")
+
+
 def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None):
     built, failures, unfollowed = settle(program)
     if failures:
@@ -1197,64 +1326,9 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
         if emitter.wrapper(handler) is not None:
             raise SystemExit(f"the handler at {handler:06X} takes parameters")
 
-    def write_program(out_dir, texts, prototypes, opened):
-        """The program's files in 'out_dir'; 'opened': open_ram.Pointers where the C has the work RAM as a structure"""
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "game.h").write_text(
-            file_header("game.h", "prototypes of the game's functions")
-            + f"#ifndef {guard}_GAME_H\n#define {guard}_GAME_H\n\n"
-            + "#include \"game/support.h\"\n#include \"ram.h\"\n\n" + carried_text
-            + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
-        # (the work RAM's structures and variables: as macros over their addresses, or opened, as one structure)
-        pointers.STRUCT_FUNCTION = "ram_at" if opened is not None else "ram"
-        pointers.BOTH_ORDERS = open_ram.BIG_ENDIAN if opened is not None else None
-        layouts = cpu_addresses(emitter.layouts.declarations())
-        # (a place of the work RAM named after its address that no function's C uses any more, now read as a routine's
-        # variable or an object's field, is no declaration of ram.h)
-        used = set(re.findall(r"\bunk_[0-9A-F]+\b", "\n".join(texts.values())))
-        declarations = [line for line in named.declarations(work_ram_too=opened is None)
-                        if not (re.match(r"#define (unk_[0-9A-F]+)(?:_ADDRESS)? ", line)
-                                and re.match(r"#define (unk_[0-9A-F]+)", line).group(1) not in used)]
-        declared = set(re.findall(r"^#define (\w+)_ADDRESS ", "\n".join(declarations + layouts), re.M))
-        labels = [f"#define {name}_ADDRESS 0x{emit.cpu_of_key(key):04X}u    /* {key - emit.PLACES:06X} */"
-                  for key, name in sorted(emitter.data_labels.items())
-                  if emit.PLACES <= key < emit.PLACES + emit.PROGRAM_SIZE and name not in declared]
-        (out_dir / "ram.h").write_text(
-            file_header("ram.h", "the game's variables, tables, board registers and structures")
-            + f"#ifndef {guard}_RAM_H\n#define {guard}_RAM_H\n\n"
-            + "\n".join(declarations) + "\n\n/* data of the program symbols.txt and the assets label (their CPU "
-            "addresses) */\n" + "\n".join(labels)
-            + "\n\n/* numbers the code uses, by name (symbols.txt constant lines) */\n" + "\n".join(numbers) + "\n\n/* the game's structures */\n"
-            + "\n".join(layouts) + ("\n\n" + "\n".join(opened.structure.declarations()) if opened is not None else "")
-            + "\n\n#endif\n", encoding="ascii")
-        write_sources(out_dir, files, texts, "game.h", header=file_header, keep=("sound",))
-        if opened is not None:
-            (out_dir / "ram_places.c").write_text(
-                file_header("ram_places.c", "no code: every variable of the work RAM is at its place in struct "
-                            "work_ram, or this does not compile")
-                + '#include "game.h"\n\n' + "\n".join(opened.structure.checks()) + "\n", encoding="ascii")
-
-        # the globals of what the registers carry, and the list the runtime keeps a copy of while an interrupt's
-        # handler runs (the IRQ's saves every register and its RTI puts them back; the FIRQ's handler pushes and pulls
-        # what it uses)
-        context_text = ((f"/* what the code carries in its registers (game.h) */\nuint16_t "
-                         + ", ".join(f"{name} = 0u" for name in globals_names) + ";\n\n" if globals_names else "")
-                        + "/* the same, for the runtime to put back what an interrupt's handler found there when it "
-                        "returns, as the\n   CPU does */\n"
-                        + (f"uint16_t *const game_context[] = {{ {', '.join('&' + name for name in globals_names)} }};\n"
-                           if globals_names else "uint16_t *const game_context[1] = { 0 };\n")
-                        + f"const size_t game_context_count = {len(globals_names)};\n\n")
-        (out_dir / "table.c").write_text(
-            file_header("table.c", "the code the board runs by itself (the reset's, the interrupts' handlers) and the "
-                        "tables the game loads by name")
-            + '#include "game.h"\n\n' + context_text +
-            "/* the code at the reset vector */\n"
-            f"void game_entry(void)\n{{\n\t{names[reset]}();\n}}\n\n"
-            "/* the IRQ's handler (the K052109's, at VBLANK) */\n"
-            f"void game_irq(void)\n{{\n\t{names[irq]}();\n}}\n\n"
-            "/* the FIRQ's handler (the sprite DMA's) */\n"
-            f"void game_firq(void)\n{{\n\t{names[firq]}();\n}}\n\n"
-            + "\n".join(table_registry(named, texts)) + "\n", encoding="ascii")
+    program_parts = types.SimpleNamespace(
+        files=files, named=named, layouts=emitter.layouts.declarations, data_labels=emitter.data_labels, numbers=numbers,
+        globals_names=globals_names, carried_text=carried_text, handlers=(names[reset], names[irq], names[firq]))
 
     # the copies of a variable that say nothing (the profile's NO_COPIES, off by default)
     if getattr(game_profile, "NO_COPIES", False):
@@ -1264,12 +1338,18 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     # the C with the work RAM as a structure and the records as pointers; 'closed_dir' has it as it was before
     level = getattr(game_profile, "OPEN_RAM", None)
     if closed_dir is not None:
-        write_program(closed_dir, texts, prototypes, None)
+        write_program(closed_dir, program_parts, texts, prototypes, None)
     opened = None
     if level is not None:
         texts, prototypes, opened = open_ram.open_texts(texts, prototypes, named, emitter.layouts, known,
-                                                        (emit.WORK_RAM_AREA,) + emit.SPARE_RAM, level)
-    write_program(out_dir, texts, prototypes, opened)
+                                                        emit.RAM_STRUCTURE, level)
+    # ... and, after it, the C with no board (the profile's BOARD_CALLS; off by default): what it did with the board's
+    # devices as calls of the runtime, and the functions that only serve the board apart, in board/
+    apart = None
+    calls = getattr(game_profile, "BOARD_CALLS", None)
+    if calls is not None and opened is not None:
+        texts, prototypes, *apart = board_calls.board_texts(texts, prototypes, calls)
+    write_program(out_dir, program_parts, texts, prototypes, opened, apart)
 
     reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir
     reports.mkdir(parents=True, exist_ok=True)
