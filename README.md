@@ -69,7 +69,9 @@ Nothing here is a game's: no ROM, no names, no data.
   `wide_sums.py` makes one sum of what the CPU adds in two steps with a carry: a 24-bit place and its speed
   (ADDD, then ADCA), and the decimal sums (ADDA or ADCA, then DAA); `high_params.py` hands a routine that takes a
   number in A that byte, not D; and `joined_halves.py` keeps in one variable a 16-bit value that the function would keep
-  in two, its bytes in A and B or on the stack.
+  in two, its bytes in A and B or on the stack. With `cprint.py`'s `PLAIN_C` (the 053248's) the C leaves out what says
+  nothing: one shift for several, no cast an `int` does not need, `-x` for `0u - x`; and a jump through a table of words
+  is a `switch` on the number, not on the number doubled.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.

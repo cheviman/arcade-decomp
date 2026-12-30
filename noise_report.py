@@ -115,6 +115,9 @@ INFORMATION = {
     "functions": "functions",
     "lines": "lines of C",
     "casts": "casts",
+    "offset_switches": "switches on a number doubled for its table's entries (switch ((int8_t)(state << 1))), not on "
+                       "the number",
+    "shift_chains": "shifts by a constant of what one the same way shifted ((x << 1) << 1)",
     "partial_writes": "partial writes of a variable ((x & ~0xFFFFu) | ...)",
     "mixed_partial_writes": "of those, the ones that put a part of one value into another ((y & ~0xFFu) | x)",
     "board_registers": "reads and writes of a device of the board, through the bus (io_read8...)",
@@ -124,6 +127,8 @@ INFORMATION = {
                           "fields at once, parts changed in place, the memory routines' addresses), per thousand",
     "faithful_lines": "lines of code in those functions with nothing but those, per thousand",
 }
+OFFSET_SWITCH = re.compile(r"\bswitch \(\(int(?:8|16)_t\).*<< \d+u?\)*$")
+SHIFT_CHAIN = re.compile(r"<< \d+u?\) << \d|>> \d+u?\) >> \d")
 # the kinds the original's own doing leaves in the C (see the module's notes), with the registers kept as globals
 FAITHFUL = ("wide_access",)
 # whether the parameters and locals named after a register or a flag that only pass a value along (declared, copied
@@ -245,6 +250,8 @@ def count(paths):
                 if end < len(lines) and lines[end].strip().startswith("return"):
                     counts["copy_backs"] += end - index
             counts["casts"] += len(re.findall(r"\((?:u?int\d+_t)\)", line))
+            counts["offset_switches"] += bool(OFFSET_SWITCH.search(line))
+            counts["shift_chains"] += bool(SHIFT_CHAIN.search(line))
             counts["partial_writes"] += len(re.findall(r"& ~0xF+u\) \|", line))
             if PARTIAL_WRITE.search(line) and not in_place(line):
                 counts["mixed_partial_writes"] += 1

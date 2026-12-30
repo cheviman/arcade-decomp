@@ -20,7 +20,9 @@ back, or hands back written whole whichever way it takes. Where each read of tha
 function put there, it is read from its register, and the pair is not written for it: a caller that goes on with what it
 had there still has it. Where a read is of either, by the way it came, the function starts by putting the byte where the
 pair has it, which only one that writes the whole pair anyway can do. A low byte alone needs none of this: the parameter
-is the pair's variable, a byte wide (emit.py: param_widths).
+is the pair's variable, a byte wide (emit.py: param_widths). But a function that first puts that byte in its own register
+("ANDA #0", D split in it) had two variables for it, state and state_2: low_in_place reads the parameter where the copy
+was read.
 """
 from . import dataflow
 from v60 import ir
@@ -172,6 +174,69 @@ def read_from_byte(statement, state, pair, high):
             statement.value = ir.op("or", (kept, ir.rebuild(rest, change)), 16)
             return
     ir.map_statement(statement, change)
+
+
+def low_in_place(flow, function, results, pair, low):
+    """The copies in register 'low' of the low byte of a parameter 'pair' whose high byte nobody reads, left out: what read
+    the copy reads the parameter, which is still what came in there. The statements left out; none where something else
+    may be in that register too, or a call, a jump or the way out takes the copy"""
+    if {variable[2] for variable in flow.summaries[function.entry].reads if variable[:2] == ("r", pair)} != {LOW}:
+        return []
+    reaching = Reaching(flow, function, pair)
+    copies = {id(statement): statement for block in function.blocks.values() for statement in block.statements
+              if isinstance(statement, ir.SetReg) and statement.index == low
+              and statement.value == ir.trunc(ir.Reg(pair, 16), 8)
+              and reaching.at.get(id(statement), (None,))[LOW] == {ENTRY}}
+    if not copies:
+        return []
+    into, waiting, at = {function.entry: frozenset([ENTRY])}, [function.entry], {}
+    while waiting:
+        label = waiting.pop()
+        state, block = into[label], function.blocks[label]
+        for statement in block.statements + [block.end]:
+            at[id(statement)] = state
+            if isinstance(statement, ir.SetReg) and statement.index == low:
+                state = frozenset([id(statement)])
+            elif isinstance(statement, (ir.Call, ir.Effect)):
+                effect = flow.call_effect if isinstance(statement, ir.Call) else flow.effect
+                _, written, always = effect(statement)
+                if any(variable[:2] == ("r", low) for variable in written):
+                    kept = frozenset() if any(variable[:2] == ("r", low) for variable in always) else state
+                    state = kept | {OTHER}
+        for successor in block.successors():
+            old = into.get(successor)
+            new = state if old is None else old | state
+            if new != old:
+                into[successor] = new
+                waiting.append(successor)
+    reading = []
+    for block in function.blocks.values():
+        for statement in block.statements + [block.end]:
+            writes = at.get(id(statement))
+            if writes is None or not writes & set(copies):
+                continue
+            taken = set(results) if isinstance(statement, (ir.Return, ir.InterruptReturn, ir.TailCall)) else set()
+            if isinstance(statement, ir.Call):
+                taken |= {variable[:2] for variable in flow.call_effect(statement)[0]}
+            elif isinstance(statement, ir.Effect):
+                taken |= {variable[:2] for variable in flow.effect(statement)[0]}
+            elif isinstance(statement, ir.TailCall):
+                taken |= {variable[:2] for variable in flow.combine([statement.target])[0]}
+            if ("r", low) in taken:
+                return []
+            if reads_pair(statement, low):
+                if not writes <= set(copies) or reaching.at[id(statement)][LOW] != {ENTRY}:
+                    return []
+                reading.append(statement)
+
+    def change(node):
+        return ir.trunc(ir.Reg(pair, 16), node.bits) if is_pair(node, low) else None
+
+    for statement in reading:
+        ir.map_statement(statement, change)
+    for block in function.blocks.values():
+        block.statements = [statement for statement in block.statements if id(statement) not in copies]
+    return list(copies.values())
 
 
 def changing(flow, built, taking):

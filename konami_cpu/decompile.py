@@ -546,6 +546,18 @@ def halves_joined(function, flow, results, function_name, known, halved):
     return done
 
 
+def byte_in_place(function, flow, results, function_name):
+    """decompiler/high_params.py's low_in_place over a function: a byte that comes in D's low half is read there, not from a
+    copy in B. Run before and after from random states; stops if it does something else. True if something changed"""
+    before = copy.deepcopy(function.blocks)
+    if not high_params.low_in_place(flow, function, results, functions.D, functions.B):
+        return False
+    differs = check_handed_values.compare(flow, function, before, any_way=60)
+    if differs:
+        raise SystemExit(f"  {function_name}, its byte read where it comes: {differs}")
+    return True
+
+
 def names_of_bytes(known, names, moved, put):
     """What symbols.txt says of D where A is handed over instead (bytes_handed_over), said of A too, but for what it says
     of A itself"""
@@ -912,7 +924,7 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     whole = set()
     live_after = {}
     live_at_start = {}
-    halved = {}
+    halved, in_place = {}, 0
     alive = []    # (keep_alive: every statement and node the notes are keyed by, until the C is written)
     for entry, function in built.items():
         keep_alive(alive, function)
@@ -937,8 +949,10 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
             keep_alive(alive, function)
             expressions.simplify_function(function)
         keep_alive(alive, function)
+        copied = byte_in_place(function, flow, found[entry].results, names[entry])
+        in_place += bool(copied)
         notes = halves_joined(function, flow, found[entry].results, names[entry], known, halved)
-        if notes:
+        if notes or copied:
             keep_alive(alive, function)
             after, start = cleanup.eliminate(flow, function, found[entry].results, signatures.CONTEXT, arguments)
             keep_alive(alive, function)
@@ -946,6 +960,7 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
             keep_alive(alive, function)
         live_after[entry] = after
         live_at_start[entry] = start
+    print(f"in place:   {in_place} functions read a byte they take where it comes, with no copy of it")
     print(f"halves:     {sum(len(notes) for notes in halved.values())} writes of a value's two bytes made one, "
           f"in {len(halved)} functions")
     results_of_calls = {entry: call_results(function, found, flow) for entry, function in built.items()}

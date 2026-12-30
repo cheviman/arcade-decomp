@@ -1569,11 +1569,12 @@ class FunctionWriter:
             down = cpu.byte_shift(within, width // 8, count)
             up = cpu.byte_shift(position, bits // 8, count)
             if down:
-                value = f"({value} >> {down}u)"
+                value = f"({value} >> {cprint.shift_count(down)})"
             if count * 8 < width - down:
                 value = f"({value} & 0x{(1 << count * 8) - 1:X}u)"
             if up:
-                value = f"((uint32_t){value} << {up}u)"
+                cast = "" if cprint.PLAIN_C and up + count * 8 <= 16 else "(uint32_t)"    # (an int holds it)
+                value = f"({cast}{value} << {cprint.shift_count(up)})"
             terms.append(value)
         return "(" + " | ".join(terms) + ")"
 
@@ -1623,11 +1624,12 @@ class FunctionWriter:
                 else:
                     lines.append(f"{target} = ({target} & 0x{keep:X}u) | 0x{part << down:X}u;")
                 continue
-            part = text if not up else f"({text} >> {up}u)"
+            part = text if not up else f"({text} >> {cprint.shift_count(up)})"
             if whole:
                 lines.append(f"{target} = ({cprint.UNSIGNED[width]}){part};")
                 continue
-            shifted = f"({part} & 0x{mask:X}u)" if not down else f"(({part} & 0x{mask:X}u) << {down}u)"
+            shifted = f"({part} & 0x{mask:X}u)" if not down \
+                else f"(({part} & 0x{mask:X}u) << {cprint.shift_count(down)})"
             lines.append(f"{target} = ({target} & 0x{keep:X}u) | {shifted};")
         return lines
 
@@ -2862,7 +2864,9 @@ class FunctionWriter:
         value = statement.value
         while isinstance(value, ir.Op) and value.name in ("trunc", "fits", "zext"):
             value = value.args[0]
-        if not isinstance(value, ir.Op) or value.name not in ("add", "sub", "and", "or", "xor"):
+        shifted = cprint.PLAIN_C and isinstance(value, ir.Op) and value.name in ("shl", "shr") \
+            and isinstance(value.args[1], ir.Const)
+        if not isinstance(value, ir.Op) or value.name not in ("add", "sub", "and", "or", "xor") and not shifted:
             return None
         width = self.widths.get(name, 32)
         if value.bits < width:
@@ -2874,6 +2878,9 @@ class FunctionWriter:
             return isinstance(node, ir.Reg) and node.index == statement.index and node.bits >= width \
                 and self.vars.use_name(node) == name
         left, right = value.args
+        if shifted:
+            left, count = cprint.one_shift(value.name, left, right.value)
+            return f"{name} {'<<=' if value.name == 'shl' else '>>='} {count};" if own(left) and count < width else None
         if not own(left) and value.name != "sub" and own(right):
             left, right = right, left
         if not own(left):

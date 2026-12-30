@@ -219,6 +219,7 @@ def use_memory_map(names):
     # (the profile's NESTED_FAMILIES, off by default: a family's view takes the fields of the families its name extends)
     pointers.NESTED_FAMILIES = getattr(game_profile, "NESTED_FAMILIES", False)
     pointers.SIGNED_OFFSETS = False
+    cprint.PLAIN_C = True
     pointers.SIGNED_RECORD_INDEXES = True    # (a table of records by "LDA A,X" after ASLA: name[(int8_t)(x << 1) / 2])
     pointers.GAP_NAMES_BY_FAMILY = True    # (the common view's bytes each kind uses its own way: per_kind_XX)
     # (the tables of records and what the tables lead to are keyed by place: a constant of the code is the place it
@@ -280,6 +281,13 @@ def signed_sum(rest):
     return bool(signed) and all(term in signed or memory.small(term) for term in terms)
 
 
+def signed_byte(text):
+    """'text' (a byte's C) as the signed byte the CPU's index is: (int8_t)x, also of (uint8_t)x"""
+    if text.startswith("(uint8_t)") and wrapped(text[9:]) == text[9:]:
+        text = text[9:]
+    return f"(int8_t){wrapped(text)}"
+
+
 def wrapped(text):
     """'text' as one operand of a cast: in parentheses unless it is a name or a number, or in them already"""
     if re.fullmatch(r"[\w.]+", text):
@@ -297,6 +305,48 @@ def wrapped(text):
 
 # the accumulators A, B and D: what the program counts and computes in, never an address
 ACCUMULATORS = (functions.A, functions.B, functions.D)
+
+
+def linear_byte(node):
+    """(times, number, more) for a byte worked out as times * number + more, all of it cut to 8 bits: the number the
+    additions, shifts and products by constants start from (times 1 and more 0: the node itself)"""
+    if isinstance(node, ir.Op):
+        if node.name in ("zext", "fits", "trunc") and node.args[0].bits >= 8 and node.bits >= 8:
+            times, number, more = linear_byte(node.args[0])
+            return (times, number, more) if (times, more) != (1, 0) else (1, node, 0)
+        constant = node.args[1].value if len(node.args) == 2 and isinstance(node.args[1], ir.Const) else None
+        if node.name in ("shl", "mul") and constant is not None and node.bits >= 8:
+            factor = 1 << constant if node.name == "shl" and constant < 8 else constant if node.name == "mul" else 0
+            times, number, more = linear_byte(node.args[0])
+            return times * factor & 0xFF, number, more * factor & 0xFF
+        if node.name in ("add", "sub") and node.bits >= 8:
+            sign = 1 if node.name == "add" else -1
+            if constant is not None:
+                times, number, more = linear_byte(node.args[0])
+                return times, number, more + sign * constant & 0xFF
+            left, right = (linear_byte(arg) for arg in node.args)
+            if same_byte(left[1], right[1]):
+                return left[0] + sign * right[0] & 0xFF, left[1], left[2] + sign * right[2] & 0xFF
+    return 1, node, 0
+
+
+def same_byte(a, b):
+    """True for two expressions with the same low byte: the same, once what widens or cuts them is left out"""
+    def plain(node):
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc") and node.args[0].bits >= 8 \
+                and node.bits >= 8:
+            node = node.args[0]
+        return node
+    return plain(a) == plain(b)
+
+
+def case_number(number, whole):
+    """(the order, the C) of a case's number: 3, 0x10; one near the end of what the switch tells apart is a byte the
+    game keeps as 0xFF, 0xFE...: 0xFEu & 0x7Fu"""
+    if number >= whole - whole // 8:
+        kept = 0x100 - whole + number
+        return kept, f"0x{kept:X}u" + (f" & 0x{whole - 1:X}u" if whole < 0x100 else "")
+    return number, str(number) if number < 10 else f"0x{number:X}"
 
 
 class Memory(memory.Memory):
@@ -382,7 +432,7 @@ class Memory(memory.Memory):
         if item is None:
             return None
         size = item.bits // 8
-        text = f"(int8_t){wrapped(index_text(offset.args[0]))}"
+        text = signed_byte(index_text(offset.args[0]))
         if item.bits == bits and not byte and (size == 1 or doubled(offset) >= size.bit_length() - 1) \
                 and not before % size:
             index = text if size == 1 else f"{text} / {size}"
@@ -568,9 +618,41 @@ class Writer(emit.FunctionWriter):
             return [f"invalid_jump({self.exact(args[0])});"]
         return super().effect(statement)
 
+    def numbered_cases(self, subject, cases):
+        """For a switch on a table's byte offset the code works out from a number (a state doubled, for a table of
+        words): (the C of the number, {the offset: that number's}), or None. The number is a byte; what the doubling
+        drops of it (its bit 7) is left out of the switch as well, so that each number still goes where it went"""
+        times, number, more = linear_byte(subject)
+        shift = (times & -times).bit_length() - 1 if times else 8
+        if not times or times == 1 and not more or shift > 6:
+            return None
+        whole = 0x100 >> shift
+        odd = pow(times >> shift, -1, whole)
+        numbers = {}
+        for values, _ in cases:
+            for value in values:
+                left = (value - more) & 0xFF
+                if left & ((1 << shift) - 1):
+                    return None         # (an offset between two entries: no number gives it)
+                numbers[value] = (left >> shift) * odd % whole
+        known = emit.largest_value(number)
+        if number.bits < 8 or known is None or known >= whole:
+            printed = self.printer.any(number)
+            if number.bits != 8 or shift:
+                return (f"{self.printer.wrap(printed, cprint.BIT_AND)} & 0x{whole - 1:X}u",
+                        {value: case_number(n, whole) for value, n in numbers.items()})
+        return self.printer.exact(number).text, {value: case_number(n, 0x100) for value, n in numbers.items()}
+
     def case_lines(self, pad, key, signed, cases):
         """The lines of a switch on a case key: its subject, then each group of cases"""
         subject = key.args[0] if isinstance(key, ir.Op) and key.name == "case_key" else key
+        numbered = self.numbered_cases(subject, cases) if signed and subject.bits == 8 else None
+        if numbered is not None:
+            text, numbers = numbered
+            lines = [pad + f"switch ({text})", pad + "{"]
+            for values, body in cases:
+                lines += [pad + f"case {shown}:" for _, shown in sorted(numbers[value] for value in values)] + body
+            return lines + emit.checked_default(pad, text) + [pad + "}"]
         value = self.printer.exact(subject)
         text = value.text
         if signed:
