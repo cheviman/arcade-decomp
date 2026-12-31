@@ -1106,7 +1106,8 @@ def tidy(texts, prototypes, parts, opened, said, report=print):
             continue
         units[unit.name], keys[key] = unit, unit.name
     program = Program(units, said.get("ALIKE", {}))
-    taken = set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", "\n".join([*texts.values(), *parts.numbers])))
+    # (a comment may say one of the names this gives: it is not taken by that)
+    taken = set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", re.sub(r"/\*.*?\*/", "", "\n".join([*texts.values(), *parts.numbers]), flags=re.S)))
     naming = Naming(program, said, taken)
     naming.run()
     report(f"numbers:    {sum(naming.count.values())} by name: "

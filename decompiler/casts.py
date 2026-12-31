@@ -36,7 +36,7 @@ from collections import Counter, defaultdict
 
 from . import c_text, pointers
 from .c_text import BINARY, Expression, Statement
-from .copies import bare
+from .copies import bare, said
 from .leftovers import Unit
 from .open_ram import STRUCT, cut as best
 
@@ -170,6 +170,8 @@ def joined(mark, one, other):
             return Value(signed, -high, high), exact, False
         ends = [abs(end) // by * (1 if end >= 0 else -1) for end in (one.low, one.high) for by in (other.low, other.high)]
         return Value(signed, min(ends), max(ends)), exact, False
+    if mark in ("/", "%") and other.low == 0 and other.high > 0:    # (by 0 there is none, whatever the types)
+        return joined(mark, one, Value(other.signed, 1, other.high))[0], exact, False
     return whole(signed), False, True
 
 
@@ -306,7 +308,10 @@ class Types:
                     fields[inner] = ("struct", f"{name}.{inner}")
                 reader.at = end
             else:
-                kind = self.kind(reader.type_words())
+                words = reader.type_words()
+                while reader.peek() == "*":
+                    words += reader.take()[1]
+                kind = self.kind(words)
                 while True:
                     field, one = reader.take()[1], kind
                     if reader.peek() == "[":
@@ -512,6 +517,8 @@ class Body:
             number = int(node.value.rstrip("uUlL"), 0)
             signed = "u" not in node.value.lower() and number <= MOST
             return Value(signed, number, number) if number < TOP else None
+        if kind == "text" and re.fullmatch(r"'[^\\\\]'", node.value):
+            return Value(True, ord(node.value[1]), ord(node.value[1]))
         if kind == "name":
             if node.value in self.ranges:
                 return self.ranges[node.value]
@@ -545,6 +552,8 @@ class Body:
         if kind == "binary":
             one, other = (self.value(part) for part in node.parts)
             if one is None or other is None:
+                if node.value == "-" and self.types.ranges:    # (how far one place of a list is from another)
+                    return self.types.ranges.get(f"{said(node.parts[0])} - {said(node.parts[1])}")
                 return Value(True, 0, 1) if node.value in COMPARES or node.value in ("&&", "||") else None
             return joined(node.value, one, other)[0]
         if kind == "ternary":
@@ -1430,7 +1439,8 @@ def tidy(texts, prototypes, parts, opened, said):
                     and re.fullmatch(rf"\(\(const u?int\d+_t \*\){name}_data\)", found[1])}
     for name in types.ranges:
         owner, _, field = name.rpartition(".")
-        if name not in types.macros and field not in types.records.get(owner, {}):
+        if name not in types.macros and field not in types.records.get(owner, {}) and not (
+                " - " in name and any(name in text for text in texts.values())):
             raise SystemExit(f"casts: RANGES has {name}, and the program has none")
     bodies, before, count = {}, 0, Counter()
     for key, text in texts.items():

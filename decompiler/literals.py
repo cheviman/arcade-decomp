@@ -149,7 +149,7 @@ def value_of(text):
 class Suffixes:
     def __init__(self, bodies, types):
         self.bodies, self.types = bodies, types
-        self.left = Counter()
+        self.left, self.places = Counter(), []
 
     # ---- the named numbers ----
 
@@ -246,6 +246,7 @@ class Suffixes:
                     kept.append((statement, way, node, body.why))
             if len(kept) == len(waiting):
                 self.left.update(why for *_, why in kept)
+                self.places += [f"{body.unit.name}: {said(way[0][0] if way else node)}: {why}" for _, way, node, why in kept]
                 return
             waiting = [one[:3] for one in kept]
 
@@ -448,4 +449,6 @@ def tidy(texts, prototypes, parts, opened, rules):
     print(f"literals:   {before[0]} numbers with a \"u\" before, {after[0]} now; {before[1]} compared with 0 before, {after[1]} now: "
           f"{asks} tests of bits; {pairs} two in one; {casts} casts gone; {sums} of two numbers; {minus} negated; parentheses: {gone} gone, {come} put")
     print("literals:   those that stay: " + ", ".join(f"{count} {why}" for why, count in suffixes.left.most_common()))
+    for one in suffixes.places:
+        print(f"            {one}")
     return texts, prototypes

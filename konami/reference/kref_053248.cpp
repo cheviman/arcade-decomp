@@ -94,6 +94,7 @@
 #include "game/data.h"
 #include "game/extract.h"
 #include "game/assets.h"
+#include "simpsons/data_places.h"
 #include "simpsons/machine.h"
 #include "simpsons/script.h"
 #include "simpsons/video.h"
@@ -515,7 +516,7 @@ void sound_sync()
 // the ROM's)
 int check_assets(const std::string &folder)
 {
-	const uint8_t *const from_rom[GAME_ASSETS_REGIONS] = { game_program, game_sound, game_tiles, game_sprites,
+	const uint8_t *const from_rom[GAME_ASSETS_REGIONS] = { game_sound, game_tiles, game_sprites,
 		game_samples, game_eeprom };
 	std::vector<std::vector<uint8_t>> memories(GAME_ASSETS_REGIONS), given(GAME_ASSETS_REGIONS);
 	game_assets_memory into[GAME_ASSETS_REGIONS];
@@ -552,6 +553,21 @@ int check_assets(const std::string &folder)
 			count, size, wrong, wrong ? " (the first, assets/ROM:" : "", wrong ? (first + ")").c_str() : "");
 		differ += wrong != 0;
 	}
+	// (the 053248 program's data, which the assets give by name: simpsons/data_places.h)
+	size_t data_count = 0, data_wrong = 0;
+	if (!data_places_load(DATA_PLACES_FILE))
+	{
+		std::cerr << DATA_PLACES_FILE << " is not there, or not whole (tools/extract_assets.py)\n";
+		return 1;
+	}
+	for (uint32_t at = 0; at < GAME_PROGRAM_SIZE; at++)
+		if (const uint8_t *byte = data_places_at(at))
+		{
+			data_count++;
+			data_wrong += *byte != game_program[at];
+		}
+	std::printf("%-8s %7zu of %7zu bytes given, %zu differ\n", "program", data_count, size_t(GAME_PROGRAM_SIZE), data_wrong);
+	differ += data_wrong != 0;
 	return differ ? 1 : 0;
 }
 

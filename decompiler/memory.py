@@ -636,14 +636,16 @@ class Memory:
         return sorted(found)
 
 
-def table_registry(tables, digits, prefix="game"):
+def table_registry(tables, digits, prefix="game", widths=None):
     """The C of the table registry (LOADED_TABLES): each table's pointer and what sets it, the table's
     name and its address, which say which piece of the assets it is ('prefix': game_tables, of type
-    game_table; sound_tables for the sound program)."""
+    game_table; sound_tables for the sound program). 'widths' ({name: bytes}): the size of each one's values too,
+    for a loader that has to turn them to the computer's order."""
     lines = [f"const void *{name}_data;" for _, name in tables]
     lines += ["", "/* the tables the game loads from its assets: their names, addresses and pointers */",
               f"const {prefix}_table {prefix}_tables[] =", "{"]
-    lines += [f"\t{{ \"{name}\", 0x{address:0{digits}X}u, &{name}_data }}," for address, name in tables]
+    lines += [f"\t{{ \"{name}\", 0x{address:0{digits}X}u, &{name}_data{f', {widths[name]}' if widths else ''} }},"
+              for address, name in tables]
     lines += ["};", "", f"const size_t {prefix}_table_count = {len(tables)};"]
     return lines
 

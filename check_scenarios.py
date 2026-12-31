@@ -16,7 +16,7 @@ Usage: python tools/check_scenarios.py [NAME ...] [--reference-only] [--native-o
                   analysis finds them all
                   (the scripts of what the profile says the game does not have, SCENARIOS_WITHOUT, only run on the
                   reference and on the translated program, and the state is compared from SCENARIOS_FROM on)
-  --native-only   reuse the reference results already in build/scenarios/ (a script without them
+  --native-only   reuse the reference results already in the runs' folder (a script without them
                   still runs on the reference)
   --translated    run the translation scaffold (tools/recompile.py) instead of the decompiled game
   --video         compare the frames too: MAME's video in the reference (video_hashes.txt) against the
@@ -29,10 +29,10 @@ Usage: python tools/check_scenarios.py [NAME ...] [--reference-only] [--native-o
                   runs cycle by cycle
   --jobs N        run N scripts at a time (half the processors by default)
   --bin DIR       the executables to run (build/bin by default): another build of the game
-  --out DIR       where the runs go (build/scenarios by default)
+  --out DIR       where the runs go (the profile's SCENARIOS_RESULTS, or build/scenarios)
 
 For every script: the reference (build/bin/s32ref, or the profile's REFERENCE) writes
-build/scenarios/NAME/{executed,called,hashes}.txt, the game (build/bin/GAME_game_headless, from
+RUNS/NAME/{executed,called,hashes}.txt (RUNS as --out says), the game (build/bin/GAME_game_headless, from
 tools/decompile.py) writes game_hashes.txt, and the two hash lists are compared. Then the static analysis (tools/disassemble.py, symbols.txt, no traces) is run once,
 and every address the reference executed in any scenario has to be among the instructions it found:
 the ones that are not are listed by the place they are entered from, which is where symbols.txt or the
@@ -60,7 +60,7 @@ if STATIC_ANALYSIS:
     dis = importlib.import_module(getattr(game_profile, "DISASSEMBLER", "v60.disassembler"))
 
 CONTROLS = ROOT / "tests" / "controls"
-RESULTS = ROOT / "build" / "scenarios"
+RESULTS = ROOT / getattr(game_profile, "SCENARIOS_RESULTS", "build/scenarios")
 BIN = ROOT / "build" / "bin"
 SOUND_TIMING = ROOT / "build" / "sound" / "timing.txt"
 # what the reference takes to run as the game runs, for the comparison (mdref: --timing frames; kref and s32ref
@@ -71,6 +71,12 @@ REFERENCE_OPTIONS = list(getattr(game_profile, "REFERENCE_OPTIONS", []))
 def executable(name):
     path = BIN / (name + ".exe")
     return path if path.exists() else BIN / name
+
+
+def ended(code):
+    """What is said of a program that stopped with nothing to say: its code (Windows's in hexadecimal: C0000135 a
+    library that is not found, C00000FD the stack's end; on Linux and macOS a signal's number, negative)"""
+    return f"it ended with code {code:X}" if code > 0xFFFF else f"it ended with code {code}"
 
 
 def run_reference(script, out, video, sound=False, timing=True, options=()):
@@ -86,7 +92,9 @@ def run_reference(script, out, video, sound=False, timing=True, options=()):
     stopped = [line for line in result.stderr.splitlines() if line.startswith(f"{game_profile.CPU} stopped")]
     if not stopped and result.returncode != 0:
         # the run did not start: the reference says why on its first lines
-        stopped = [" ".join(line for line in result.stderr.splitlines() if not line.startswith("[s32]"))[:200]]
+        # (and one that the system stopped, a library not found or its stack out, may say nothing)
+        stopped = [" ".join(line for line in result.stderr.splitlines() if not line.startswith("[s32]"))[:200]
+                   or ended(result.returncode)]
     return stopped[0] if stopped else None
 
 
@@ -109,12 +117,14 @@ def run_native(script, out, game, video, sound=False):
         return "did not finish in 15 minutes"
     problems = [line for line in result.stderr.splitlines()
                 if not line.startswith("[s32] unmapped write E")]
-    return problems[0] if problems else None
+    return problems[0] if problems else ended(result.returncode) if result.returncode else None
 
 
 def compare(reference_file, native_file, start=0):
     """(frames compared, first frame whose hash differs or None); the lines before 'start' are not looked at"""
     if not native_file.exists():
+        return 0, 0
+    if not reference_file.exists():
         return 0, 0
     reference = reference_file.read_text(encoding="ascii").split("\n")
     native = native_file.read_text(encoding="ascii").split("\n")

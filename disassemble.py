@@ -136,7 +136,7 @@ def parse_layout(attributes, where):
 
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
-              "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "flag")    # names for the decompiled C (load_names; file lines:
+              "file", "anchor", "comment", "describe", "elements", "constant", "window", "task", "unread", "flag")    # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
 
@@ -225,6 +225,7 @@ class Names(NamedTuple):
                          # ('flag FUNCTION cy NAME': what the carry says there, "found", "done")
     windows: dict        # (function name, low, high) -> (macro, its other arguments): the function's unsigned test
                          # of a value against that range, as the runtime's MACRO(value, ...) (window lines)
+    descriptions: dict = None    # a header's datum, by its path in the C -> what the C says beside it (describe lines)
 
 
 def load_names(path, registers=None):
@@ -281,6 +282,8 @@ def load_names(path, registers=None):
                                          VARIABLE (the list's head) as its field at OFFSET (the link the walk
                                          follows), so the C writes it as VARIABLE's address less OFFSET
         comment  FUNCTION TEXT           what the C says about the function, in a /* */ block above it
+        describe PATH TEXT               what a header's datum holds, beside it (decompiler/data_comments.py);
+                                         TEXT is the rest of the line, '#' and all
         constant FUNCTION VALUE NAME     a number the function uses (VALUE in hexadecimal), by name: a
                                          divisor, a count, a code the program compares with; NAME(ARGS)
                                          is a macro of the runtime's (its value VALUE in the original, a
@@ -297,7 +300,7 @@ def load_names(path, registers=None):
     'registers' ({name: number}) lets param and local lines name a register by its name (hl, iy) on a
     processor whose registers have names; RN works on any."""
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
-                  set(), {}, set(), set(), {}, {}, {}, {})
+                  set(), {}, set(), set(), {}, {}, {}, {}, descriptions={})
     registers = registers or {}
 
     def register_number(text):
@@ -318,8 +321,8 @@ def load_names(path, registers=None):
             table[key] = (name, kind)
             name, kind = old
         names.overlays[overlay_key + (int(kind[1:]),)] = (name, kind)
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = line.split("#", 1)[0].strip()
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
         parts = line.split()
         if not parts:
             continue
@@ -366,6 +369,14 @@ def load_names(path, registers=None):
             if words[1] in names.comments:
                 raise SystemExit(f"{where}: {words[1]} has a comment already")
             names.comments[words[1]] = words[2]
+            continue
+        if parts[0] == "describe":
+            words = raw.strip().split(None, 2)    # (the whole rest of the line: there a '#' is of the text)
+            if len(words) != 3 or not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*", words[1]) or "*/" in words[2] or "/*" in words[2]:
+                raise SystemExit(f"{where}: expected 'describe PATH TEXT'")
+            if words[1] in names.descriptions:
+                raise SystemExit(f"{where}: {words[1]} is described already")
+            names.descriptions[words[1]] = words[2]
             continue
         if parts[0] == "struct":
             if len(parts) not in (3, 4) or (len(parts) == 4 and parts[3] not in ("rom", "board")):

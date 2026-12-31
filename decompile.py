@@ -533,7 +533,7 @@ def call_results(function, found, flow):
 
 def write_index(out_dir, program, built, flow, names, texts, entries):
     """index.txt: for every function, where its C is, its size, who calls it and what it calls, the
-    named things its C mentions, and whether a scenario of tests/controls ran it (build/scenarios)."""
+    named things its C mentions, and whether a scenario of tests/controls ran it (the profile's SCENARIOS_RESULTS)."""
     callers = {entry: set() for entry in built}
     callees = {entry: set() for entry in built}
     for entry, function in built.items():
@@ -552,7 +552,7 @@ def write_index(out_dir, program, built, flow, names, texts, entries):
                     callees[entry].add(target)
                     callers[target].add(entry)
     executed = set()
-    traces = sorted((ROOT / "build" / "scenarios").glob("*/executed.txt"))
+    traces = sorted((ROOT / getattr(game_profile, "SCENARIOS_RESULTS", "build/scenarios")).glob("*/executed.txt"))
     if traces:
         found, _ = disassemble.load_trace(traces, fold_mirrors=False)
         executed = {address & 0xFFFFFF for address in found}

@@ -157,10 +157,11 @@ def merge(first, second):
 
 
 def known(values):
-    """The values the analysis knows (UNKNOWN and TOO_MANY left out)"""
+    """The values the analysis knows (UNKNOWN and TOO_MANY left out), always in the same order: a table read with more than
+    one bank keeps what the first read gave (read_code_table), and a set's own order changes from one run to another"""
     if values is None or values == TOO_MANY:
         return ()
-    return tuple(value for value in values if value != UNKNOWN)
+    return tuple(sorted((value for value in values if value != UNKNOWN), key=repr))
 
 
 def unknown_too(values):

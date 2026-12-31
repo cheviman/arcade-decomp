@@ -70,6 +70,10 @@ def macro(name):
     return name.upper() == name and not name.startswith("_")
 
 
+# the macros that write a record's fields (every other one only says a value or a place): board.py writes them
+FIELD_WRITERS = ("CLEAR_FIELDS", "COPY_FIELDS")
+
+
 def called(node):
     return node.parts[0].value if node.kind == "call" and node.parts[0].kind == "name" else None
 
@@ -351,6 +355,8 @@ class Effects:
 
     def outside(self, name):
         """What a function that is not the program's writes"""
+        if name in FIELD_WRITERS:    # (which fields is in their names, not places the analysis knows: any)
+            return {ANY}
         if name is not None and (macro(name) or name in self.calm):
             return set()
         if name in self.facts.links:     # (one that follows a link writes nothing, one that sets it a field)
@@ -421,6 +427,8 @@ class Effects:
                 name = called(node)
                 if name is None or not macro(name) and name not in self.calm:
                     places.update((ANY, BANK, OUT))
+                elif name in FIELD_WRITERS:    # (COPY_FIELDS reads the other record's fields)
+                    places.add(ANY)
                 elif name in self.banks or self.facts.macros.get(name, "").startswith("const"):
                     places.update((ANY, BANK))
                 elif name in self.calm:
@@ -510,6 +518,14 @@ class Tidier:
         return statement.expressions[atom.number]
 
     def effect(self, atom, but=()):
+        statement = atom.statement
+        if statement is not None and statement.kind == "declare":    # (what the values it declares with write)
+            places, names = set(), set()
+            for _, _, value in statement.names:
+                if value is not None:
+                    more = self.effects.written(value, self.types, but)
+                    places, names = places | more[0], names | more[1]
+            return places, names
         node = self.expression_of(atom)
         return self.effects.written(node, self.types, but) if node is not None else (set(), set())
 

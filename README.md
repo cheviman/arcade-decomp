@@ -19,6 +19,9 @@ Nothing here is a game's: no ROM, no names, no data.
 
 ## What is here
 
+- `c_reader/`: a reading of C11 as a compiler makes it, for a computer that has none: preprocessor, types on five computers, the
+  language's constraints, each function's flow, the targets of a `CMakeLists.txt`. `faults.py` has a fault of each kind, to try it. A
+  game's `tools/check_build.py` runs it
 - `v60/`: the NEC V60 and V70's decoder, disassembler and lift into the decompiler's IR (the V70's extra
   instructions too).
 - `z80/`: the Z80's decoder, analysis, lift, timing model and C writer, for the sound boards' programs. The
@@ -109,7 +112,12 @@ Nothing here is a game's: no ROM, no names, no data.
   `numbers.py` (the numbers that have a name), `casts.py` (signs, and the casts that change nothing), `bytes.py` (a byte of a
   word written alone), `results.py` (results, not places to write them), `flags.py` (`bool`), `links.py` (a record that leads
   to another, in one place), `board.py` (cells drawn, records cleared and copied), `units.py` (frames, pixels, speeds,
-  headings), `repeated.py` (the same code once, long functions in parts), `literals.py` (no `u` where it changes nothing) and
+  headings), `repeated.py` (the same code once, long functions in parts), `requests.py` (an entry that jumps by a number its
+  caller has just put), `pairs.py` (a word that is two things), `masks.py` (a switch's number not cut to seven bits; it
+  follows who puts what in every byte of the memory), `carry_bits.py` (a carry that is always 0), `heads.py` (results nobody
+  asks for, parameters nobody reads), `wholes.py` (halves and sums of bytes as whole numbers; what only the plays show is a
+  rule, and the pass writes the C that asks it), `second_names.py` (a function that only calls another), `literals.py` (no
+  `u` where it changes nothing) and
   `declared.py` (variables where they are first set). What only a game
   can tell them is in its `plain_rules/`, a file for each; a rule that matches nothing stops the run.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.

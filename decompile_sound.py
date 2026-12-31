@@ -3,10 +3,12 @@ Name:        decompile_sound.py
 Description: decompiles the Z80 sound program into readable C, one C function per original function
 Version:     0.1.0
 Created:     13-10-2026
-Modified:    01-11-2026
+Modified:    31-12-2026
 Author:      Sebastian Toyos
 
-Usage: python tools/decompile_sound.py [--check] [--checks] [--out DIR] [--timing FILE]
+Usage: python tools/decompile_sound.py [--timed] [--check] [--checks] [--out DIR] [--timing FILE]
+  --timed     the C with the Z80's time and the chips' registers in it, for a game whose own has neither (game_profile's
+              SOUND_PROGRAM_TIME = False, sound_symbols.txt's event lines: z80/events.py); it needs --out
   --check     build every function's IR and report what does not lift and what the analysis finds,
               without writing anything
   --checks    a jump through a table with an index the table does not have stops the program
@@ -30,10 +32,11 @@ V60's side (decompile.py), a function nothing calls takes every register it read
 hands back what sound_symbols.txt's "result" lines say.
 
 The functions the game's sound board puts its own in place of (runtime/sound_replaced.txt, a name a line, as
-runtime/replaced.txt is for the main program: TMNT's ROM test) are written as BOARD_ORIGINAL(name), and declared
-both ways in sound.h.
+runtime/replaced.txt is for the main program: TMNT's ROM test; with --timed, where the two differ,
+runtime/sound_board_replaced.txt) are written as BOARD_ORIGINAL(name), and declared both ways in sound.h.
 """
 import re
+import runpy
 import sys
 import time
 from collections import Counter
@@ -62,6 +65,7 @@ from decompiler import memory  # noqa: E402
 from decompiler import pointers  # noqa: E402
 from decompiler import conditions  # noqa: E402
 from decompiler import cpu  # noqa: E402
+from decompiler import data_comments  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import expressions  # noqa: E402
 from decompiler import knownbits  # noqa: E402
@@ -73,6 +77,7 @@ from decompiler import variables  # noqa: E402
 from v60 import ir  # noqa: E402
 from z80 import analysis  # noqa: E402
 from z80 import emit  # noqa: E402
+from z80 import events  # noqa: E402
 from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
 from z80 import pairs  # noqa: E402
@@ -266,7 +271,7 @@ def file_header(name, description):
             f" *    Modified:    {time.strftime('%d-%m-%Y')}\n"
             " *    Author:      Sebastian Toyos\n"
             " *\n"
-            f" *    {game_profile.GAME}: the Z80 sound program decompiled into C by\n"
+            f" *    {game_profile.GAME}: the {'Z80 ' if TIMED else ''}sound program decompiled into C by\n"
             " *    tools/decompile_sound.py, with the names of sound_symbols.txt.\n"
             " */\n")
 
@@ -291,10 +296,92 @@ def sound_files(entries):
                         "the sound program's functions, part {number:02} (in the order of their Z80 addresses)")
 
 
+def registers_written(program, entries):
+    """{entry: {register: the bits of it a call leaves changed}}, from the program's data flow as it is (no events)."""
+    flow = analyse(program, build_functions(program)[0])
+    found = {entry: flow.call_effect(ir.Call(target=entry))[1] for entry in entries}
+    return {entry: {index: dataflow.parts_mask(writes, index)
+                    for index in {variable[1] for variable in writes if variable[0] == "r"}}
+            for entry, writes in found.items()}
+
+
+# the C with the processor's time in it (z80_block...) and the chips' registers; --timed makes it so where the profile's
+# (SOUND_PROGRAM_TIME) is without, for the reference tools, which compare with the original's cycles
+TIMED = getattr(game_profile, "SOUND_PROGRAM_TIME", True)
+
+
+def without_chips(program, built):
+    """The program as the game plays it: what it writes to the sound chips as the events of the game's sound layer
+    (sound_symbols.txt's event lines: z80/events.py), and no time of its processor's in it. The functions the runtime
+    has its own of (runtime/sound_replaced.txt) stay as they are but for the time: nothing builds them."""
+    chips = [(first, end) for first, end, _ in game_profile.SOUND_HARDWARE]
+    kept = {entry for entry, function in program.names.items() if function in replaced_names()}
+
+    def device(address):
+        return any(first <= address < end for first, end in chips)
+    events.apply(built, program, SYMBOLS, device, lambda entries: registers_written(program, entries))
+    events.untimed(built, program, SYMBOLS, ())
+    events.check_played(built, device, (), SYMBOLS.name, kept)
+
+
+def replaced_names():
+    """{the functions something of the runtime's is in place of: the macro their own C is written with}: the game's,
+    or with the time in the C the reference tools' (their board has chips to add up, so it replaces fewer)."""
+    name = "sound_board_replaced.txt" if TIMED and (ROOT / "runtime" / "sound_board_replaced.txt").exists() \
+        else "sound_replaced.txt"
+    return replaced_functions([(ROOT / "runtime" / name, "BOARD_ORIGINAL")])
+
+
+def apart(files, names, replaced):
+    """The files with the functions the runtime has its own of in one more, the profile's SOUND_REPLACED_FILE (its path
+    and description): the game does not build that one."""
+    path, description = game_profile.SOUND_REPLACED_FILE
+    rest = [(file, about, [entry for entry in entries if names[entry] not in replaced]) for file, about, entries in files]
+    own = [entry for _, _, entries in files for entry in entries if names[entry] in replaced]
+    return [file for file in rest if file[2]] + ([(path, description, own)] if own else [])
+
+
+def value_sizes(header, tables):
+    """{name: the bytes of each of its values} of the tables the C reads by name, as sound.h has them"""
+    sizes = {}
+    for _, name in tables:
+        found = re.search(rf"\(const u?int(\d+)_t \*\)\(?{re.escape(name)}_data\b", header)
+        if found is None:
+            raise SystemExit(f"{name}: sound.h does not say what its values are")
+        sizes[name] = int(found[1]) // 8
+    return sizes
+
+
+def check_layer(texts, names, replaced):
+    """Stops at a function of the game's C that still goes over the processor's bus: a chip or a computed address the
+    symbols say nothing about."""
+    left = sorted(f"{names[entry]}: {match[0]}" for entry, text in texts.items() if names[entry] not in replaced
+                  for match in re.finditer(r"\b(?:z80_\w+|move_block|port_\w+|interrupts_\w+)\([^;]*;", text))
+    if left:
+        raise SystemExit("the C still reaches the board:\n  " + "\n  ".join(left[:20]))
+
+
+def without_own_casts(text):
+    """A function's C without the casts of a parameter to the type it has: (uint8_t)level, a uint8_t"""
+    head = text[:text.find(")\n{")]
+    for kind, parameter in re.findall(r"\b(u?int\d+_t) (\w+)(?=,|$)", head[head.rfind("(") + 1:]):
+        text = re.sub(rf"\({kind}\)({re.escape(parameter)})\b(?!->|\[)", r"\1", text)
+    return text
+
+
 def write_c(program, out_dir, variables_path=None):
     built, failures = build_functions(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:04X} {failures[0][1]}")
+    emit.TIMED = TIMED
+    if not TIMED:
+        if getattr(game_profile, "SOUND_BOTH_ORDERS", None):
+            pointers.REVERSED = pointers.ELEMENT_READS = True
+            pointers.BOTH_ORDERS = game_profile.SOUND_BOTH_ORDERS
+            # (the tables of records are places here, load_patch(fm_effect_01_patch_ADDRESS): value_sizes stops at one the
+            # C reads by its records, which the runtime's loader does not turn)
+            pointers.RECORDS_LOADED_WHOLE = True
+        without_chips(program, built)
     flow = analyse(program, built)
     found = signatures.compute(flow)
     names = dict(program.names)
@@ -463,7 +550,7 @@ def write_c(program, out_dir, variables_path=None):
         decompiler_emit.SWITCH_ON_VALUE = True
     emitter.comments = dict(known.comments)
     emitter.constants = dict(known.constants)    # (sound_symbols.txt's constant lines: a number a function uses, by name)
-    emitter.replaced = replaced_functions([(ROOT / "runtime" / "sound_replaced.txt", "BOARD_ORIGINAL")])
+    emitter.replaced = replaced_names()
     entries_by_name = {name: entry for entry, name in names.items()}
     unknown = sorted({function for function, _ in known.params if function not in entries_by_name}
                      | {function for function, spot, _ in known.locals if function not in entries_by_name})
@@ -472,6 +559,9 @@ def write_c(program, out_dir, variables_path=None):
               + ", ".join(unknown[:5]))
     emitter.param_names = {(entries_by_name[function], register): name
                            for (function, register), name in known.params.items() if function in entries_by_name}
+    if not TIMED:
+        emitter.param_names.update({(entries_by_name[function], REGISTERS[register]): name
+                                    for (function, register), name in events.load(SYMBOLS).params.items()})
     emitter.result_names = {(entries_by_name[function], register): name
                             for (function, register), name in known.results.items() if function in entries_by_name}
     emitter.local_sites = {(spot, value): name for (function, spot, value), name in known.locals.items()
@@ -566,14 +656,28 @@ def write_c(program, out_dir, variables_path=None):
     reports.mkdir(parents=True, exist_ok=True)
     write_reports(program, built, flow, names, reports)
 
+    if not TIMED:
+        texts = {entry: without_own_casts(text) for entry, text in texts.items()}
     # the copies of a variable that say nothing (the profile's NO_COPIES, off by default), as the game's (decompile.py)
     if getattr(game_profile, "NO_COPIES", False):
         from decompiler import copies
         texts = copies.tidy_texts(texts, emitter.flag_answers())
+    # (the profile's SOUND_NATIVE, off by default: the state is a structure of the computer's, z80/native.py)
+    state = None
+    if not TIMED and getattr(game_profile, "SOUND_NATIVE", None):
+        from z80 import native
+        state = native.Native(known, arrays, game_profile.SOUND_NAMED_BASES,
+                              runpy.run_path(str(ROOT / "tools" / "plain_rules" / game_profile.SOUND_NATIVE)),
+                              lambda place: program.image[place] | program.image[place + 1] << 8)
+        texts = state.texts(texts)
+        built = {entry: function for entry, function in built.items() if entry in texts}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     entries = sorted(built)
     files = sound_files(entries)
+    if not TIMED:
+        check_layer(texts, names, emitter.replaced)
+        files = apart(state.files(files) if state else files, names, emitter.replaced)
     # (a function the board replaces is declared twice: as the program calls it and as its original)
     prototypes = grouped_prototypes(files, lambda entry: emitter.prototype(entry) + (
         ";\n" + emitter.definition(entry) if names[entry] in emitter.replaced else ""))
@@ -581,7 +685,9 @@ def write_c(program, out_dir, variables_path=None):
     header = (
         file_header("sound.h", "the sound program's ports, variables, tables, structures and functions")
         + f"#ifndef {game_profile.GUARD}_SOUND_H\n#define {game_profile.GUARD}_SOUND_H\n\n"
-        + "#include \"sound/support.h\"\n\n"
+        + ("#include \"sound/support.h\"\n#include \"sound/layer.h\"\n\n" if not TIMED
+           else f"#include \"{game_profile.SOUND_TIMED_SUPPORT}\"\n\n" if hasattr(game_profile, "SOUND_TIMED_SUPPORT")
+           else "#include \"sound/support.h\"\n\n")
         + ("/* registers the whole program keeps (sound_symbols.txt's register lines; defined in tables.c) */\n"
            + "\n".join(f"extern {context_type(index)} {emitter.context_name(index)};" for index in signatures.CONTEXT)
            + "\n\n" if signatures.CONTEXT else "")
@@ -615,18 +721,35 @@ def write_c(program, out_dir, variables_path=None):
         header = "\n".join(line for line in header.split("\n")
                            if not (re.fullmatch(r"extern const void \*\w+_data;", line) and line[19:-6] in unused)
                            and not (line.startswith("#define ") and line.split()[1] in unused))
+    if state:
+        header = state.header(header)
+        # (and the passes the game's C takes last)
+        from z80 import plain
+        texts, header = plain.plainer(texts, header, [(ROOT / each).read_text(encoding="utf-8")
+                                                      for each in state.said["HEADERS"]], state.said)
+        # (the comments of its data, sound_symbols.txt's describe lines, last of all: nothing but comments changes. The
+        # reference's header, with the board's chips, declares other things and has none)
+        header, = data_comments.apply([header], known.descriptions, {}, SYMBOLS.name)
     (out_dir / "sound.h").write_text(header, encoding="ascii")
     write_sources(out_dir, files, texts, "sound.h", header=file_header)
+    if not TIMED and emitter.replaced:
+        # (what is there still goes over the board's bus)
+        path = out_dir / f"{game_profile.SOUND_REPLACED_FILE[0]}.c"
+        path.write_text(path.read_text(encoding="ascii").replace(
+            '#include "sound.h"\n', f'#include "sound.h"\n#include "{game_profile.SOUND_BUS_HEADER}"\n'
+            + (f"\n{state.ports}" if state else ""), 1), encoding="ascii")
     if loaded or signatures.CONTEXT:
-        (out_dir / "tables.c").write_text(
+        source = (
             file_header("tables.c", "the tables the sound program reads by name, which the board sets"
                         + (", and the registers it keeps" if signatures.CONTEXT else ""))
             + "#include \"sound.h\"\n\n"
             + ("/* registers the whole program keeps */\n"
                + "\n".join(f"{context_type(index)} {emitter.context_name(index)};" for index in signatures.CONTEXT)
                + "\n\n" if signatures.CONTEXT else "")
-            + ("\n".join(memory.table_registry(loaded, 4, "sound")) + "\n" if loaded else ""),
-            encoding="ascii")
+            # (the native program's tables are its own rules': state.tables)
+            + ("\n".join(memory.table_registry(loaded, 4, "sound", None if TIMED else value_sizes(header, loaded))) + "\n"
+               if loaded and not state else ""))
+        (out_dir / "tables.c").write_text(state.tables(source) if state else source, encoding="ascii")
     left = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     gotos = sum(text.count("goto ") for text in texts.values())
     print(f"functions:  {len(entries)} in {out_dir}")
@@ -783,9 +906,12 @@ def write_timing(program, path):
 
 
 def main():
-    global SYMBOLS
+    global SYMBOLS, TIMED
     arguments = sys.argv[1:]
     out_dir = ROOT / "src" / "sound"
+    TIMED = TIMED or "--timed" in arguments
+    if "--timed" in arguments and "--out" not in arguments:
+        raise SystemExit("--timed is the C of the reference tools: say where with --out FOLDER (src/sound is the game's)")
     if "--out" in arguments:
         position = arguments.index("--out")
         out_dir = Path(arguments[position + 1])

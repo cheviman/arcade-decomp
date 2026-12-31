@@ -67,16 +67,19 @@ from collections import Counter
 from pathlib import Path
 
 import check_handed_values  # noqa: E402
+import data_assets  # noqa: E402
 import game_profile  # noqa: E402  (the game's: its root, its ROM set, its settings)
 from decompile import call_results, fewer_controls, fewer_write_backs, grouped_prototypes  # noqa: E402
 from decompile import name_params_by_use  # noqa: E402
 from decompile import replaced_functions, source_files, twin, write_sources, write_variables  # noqa: E402
 from decompiler import board_calls  # noqa: E402
+from decompiler import by_name  # noqa: E402
 from decompiler import carried  # noqa: E402
 from decompiler import cleanup  # noqa: E402
 from decompiler import conditions  # noqa: E402
 from decompiler import copies  # noqa: E402
 from decompiler import cpu  # noqa: E402
+from decompiler import data_comments  # noqa: E402
 from decompiler import dataflow  # noqa: E402
 from decompiler import demand  # noqa: E402
 from decompiler import direct  # noqa: E402
@@ -89,6 +92,7 @@ from decompiler import joined_halves  # noqa: E402
 from decompiler import knownbits  # noqa: E402
 from decompiler import leftovers  # noqa: E402
 from decompiler import memory  # noqa: E402
+from decompiler import native  # noqa: E402
 from decompiler import open_ram  # noqa: E402
 from decompiler import plainer  # noqa: E402
 from decompiler import pointers  # noqa: E402
@@ -134,7 +138,8 @@ TAKEN = {"frame_wait", "take_interrupts", "firq_point", "set_lines", "enable_irq
          "disable_firq", "and_mask", "or_mask", "restore_mask", "interrupt_mask", "lost_stack", "illegal_opcode",
          "game_entry", "game_irq", "game_firq", "game_tables", "game_table_count", "game_pointer_tables", "game_pointer_table_count",
          "invalid_jump", "main", "mem_read8", "mem_read16", "mem_write8", "mem_write16", "ram", "data_at", "data_record",
-         "data_list", "data_place", "data_record_of", "data_list_of", "data_record_beside", "data_record_at",
+         "data_list", "data_place", "data_record_of", "data_list_of", "data_record_beside", "data_record_at", "data_bytes_of",
+         "data_bytes_from", "object_in_data",
          *blocks.NAMES} | {name for names in getattr(game_profile, "BOARD_PLACES", {}).values() for name in names.values()}
 SETTLE_ROUNDS = 30
 
@@ -801,20 +806,13 @@ def keyed_names(known):
 
 
 def piece_names():
-    """{key: name} of the pieces of the program's data the assets hold (assets/data/layout.txt): the names the tables
-    the C reads take, so without the file there is no C"""
-    layout = ROOT / "assets" / "data" / "layout.txt"
-    found = {}
-    if not layout.exists():
-        raise SystemExit(f"{layout} is not there: the C reads the program's data by the names of the assets' pieces")
-    for line in layout.read_text(encoding="ascii").splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and not line.startswith("#") and IDENTIFIER.match(parts[0]):
-            try:
-                found[emit.PLACES + int(parts[1], 16)] = parts[0]
-            except ValueError:
-                continue
-    return found
+    """{key: name} of the pieces of the program's data the assets hold, by where each was in the program, which only the
+    extractor says (build/data_places.txt): the names the tables the C reads take, so without the file there is no C"""
+    places = ROOT / "build" / "data_places.txt"
+    if not places.exists():
+        raise SystemExit(f"{places} is not there (tools/extract_assets.py writes it): the C reads the program's data by the "
+                         "names of the assets' pieces")
+    return {emit.PLACES + place: name for name, place in data_assets.read_places(places).items() if IDENTIFIER.match(name)}
 
 
 def statement_accesses(statement):
@@ -1065,7 +1063,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
         files = [(path, description, [entry for entry in entries if entry in texts]) for path, description, entries in files]
         files = [(path, description, entries) for path, description, entries in files if entries]
         without = {name: opened.structure.fields.pop(name)
-                   for name in [*game_profile.BOARD_CALLS["gone"], *tests_variables(texts, apart[0], opened.structure.fields)]}
+                   for name in [*game_profile.BOARD_CALLS["gone"], *tests_variables(texts, apart[0], opened.structure.fields, getattr(parts, "native", None))]}
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "game.h").write_text(
         file_header("game.h", "prototypes of the game's functions")
@@ -1094,7 +1092,7 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
         if kept:
             declarations += ["/* a place of the game's memory that is no variable of its own */"] + kept
         write_board(out_dir, parts.files, *apart, {name: line for name, line in devices.items() if name not in read}, without,
-                    "" if globals_names else parts.carried_text)
+                    "" if globals_names else parts.carried_text, opened, getattr(parts, "native", None))
     # (the data's records by name: records.py)
     keys = {name: key for key, name in sorted(parts.data_labels.items(), reverse=True)}
     loaded_records = {name: (keys[name], *how) for name, how in getattr(parts, "records", {}).items()}
@@ -1118,13 +1116,29 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
         + "\n\n#endif\n")
     if getattr(parts, "records", None):
         header = without_unused_places(header, [*texts.values(), *(apart[0].values() if apart is not None else ())])
+    if getattr(parts, "by_name", None):      # (by_name.py: no place of the program's data, and the tables by name and type)
+        tables = set(re.findall(r"[A-Za-z_]\w*", re.sub(r"/\*.*?\*/", "", "\n".join(texts.values()), flags=re.S)))
+        before, header = header, by_name.header(header, parts.by_name, tables)
+        if apart is not None:
+            by_name.board_header(out_dir / "board" / "board.h", before, header, apart[0].values())
+        loaded = {name: key for key, name in named.loaded_tables()} | {name: key for name, (key, _, _) in loaded_records.items()}
+        registry = by_name.registry(sorted(tables & set(loaded), key=lambda name: loaded[name]), header)
+    else:
+        registry = table_registry(named, texts if apart is None else {**texts, **without_tests(apart[0])}, loaded_records,
+                                  getattr(parts, "pointers", {}))
+    if getattr(parts, "native", None):                          # (what its comments say of the variables)
+        header = parts.native[2].written(header, native.STATE, set())
     (out_dir / "ram.h").write_text(header, encoding="ascii")
     write_sources(out_dir, files, texts, "game.h", header=file_header, keep=("sound", "board"))
-    if opened is not None:
+    if opened is not None and opened.structure.checks():
         (out_dir / "ram_places.c").write_text(
             file_header("ram_places.c", "no code: every variable of the work RAM is at its place in struct "
                         "work_ram, or this does not compile")
             + '#include "game.h"\n\n' + "\n".join(opened.structure.checks()) + "\n", encoding="ascii")
+    if getattr(parts, "native", None):
+        (out_dir / "state_places.c").write_text(
+            file_header("state_places.c", "the game's state, and where the original has each thing of it, for what compares the two")
+            + '#include "game.h"\n#include "game/projection.h"\n\n' + "\n".join(native.table(*parts.native)) + "\n", encoding="ascii")
 
     # the globals of what the registers carry, and the list the runtime keeps a copy of while an interrupt's
     # handler runs (the IRQ's saves every register and its RTI puts them back; the FIRQ's handler pushes and pulls
@@ -1152,8 +1166,21 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
     (out_dir / "table.c").write_text(
         file_header("table.c", said[1]) + '#include "game.h"\n\n' + context_text
         + "".join(f"/* {what} */\nvoid {name}(void)\n{{\n\t{handler}();\n}}\n\n" for name, what, handler in said[2])
-        + "\n".join(table_registry(named, texts if apart is None else {**texts, **without_tests(apart[0])}, loaded_records,
-                                   getattr(parts, "pointers", {}))) + "\n", encoding="ascii")
+        + "\n".join(registry) + "\n", encoding="ascii")
+    comment_data(out_dir)
+
+
+def comment_data(out_dir):
+    """The comments of the headers' data (symbols.txt's describe lines), last of all, over the headers as they stand:
+    nothing but comments and blank lines changes."""
+    descriptions = disassemble.load_names(SYMBOLS, REGISTERS).descriptions
+    headers = [out_dir / "ram.h", out_dir / "game.h"]
+    before = [path.read_text(encoding="ascii") for path in headers]
+    after = data_comments.apply(before, descriptions, {}, SYMBOLS.name)
+    for path, text, was in zip(headers, after, before):
+        if text != was:
+            path.write_text(text, encoding="ascii")
+    print(f"comments:   {len(descriptions)} data of the headers have theirs from {SYMBOLS.name}")
 
 
 def without_tests(apart):
@@ -1162,38 +1189,78 @@ def without_tests(apart):
     return {entry: text for entry, text in apart.items() if board_calls.name_of(text) not in tests}
 
 
-def tests_variables(texts, apart, fields):
-    """The work RAM's variables only the board's tests have (the profile's BOARD_CALLS, tests): no one else's"""
+def tests_variables(texts, apart, fields, native_parts=None):
+    """The work RAM's variables only the board's tests have (the profile's BOARD_CALLS, tests): no one else's, and none of
+    the state's where there is one (native.py)"""
     others = without_tests(apart)
 
     def named(some):
         return set(re.findall(r"\bram\.(\w+)", re.sub(r"/\*.*?\*/", "", "\n".join(some), flags=re.S))) & set(fields)
     return sorted(named(text for entry, text in apart.items() if entry not in others) - named(texts.values())
                   - named(others.values())
+                  - {name for name in fields if native_parts and native_parts[2].has(name)}
                   - set(game_profile.BOARD_CALLS["gone"]))
 
 
-def board_variable(field):
+# the memory by its places, as only the board's own code has it once the variables are the game's state (native.py)
+BOARD_MEMORY = """/* the arcade's memory, by its places: where 'size' bytes of it are. The game has none: its variables are struct game's */
+void *board_memory(uint32_t place, uint32_t size);
+void fill_bytes(uint32_t place, uint32_t value, uint32_t count);
+
+struct byte_variable
+{
+	uint8_t value;
+};
+
+struct word_variable
+{
+	uint16_t value;
+};
+
+#define BYTE_VARIABLE(place) ((struct byte_variable *)board_memory((place), 1u))
+#define WORD_VARIABLE(place) ((struct word_variable *)board_memory((place), 2u))
+
+"""
+
+
+def board_variable(field, at="memory_at"):
     """A variable of the work RAM the game has not, as a macro over its place"""
-    if field.bits == 8 and field.count is None:
+    if field.bits == 8 and field.count is None and at == "memory_at":
         return f"#define {field.name} (*memory_byte(0x{field.address:04X}u))"
     size = field.bits // 8 * (field.count or 1)
-    pointer = f"({'' if field.signed else 'u'}int{field.bits}_t *)memory_at(0x{field.address:04X}u, {size}u)"
+    pointer = f"({'' if field.signed else 'u'}int{field.bits}_t *){at}(0x{field.address:04X}u, {size}u)"
     return f"#define {field.name} ({'*' if field.count is None else ''}{pointer})"
 
 
-def write_board(out_dir, files, texts, prototypes, devices, gone, carried_text):
+def as_state(texts, gone, opened, native_parts):
+    """The board's functions where the game's variables are its state's (native.py): the state's by their names in it, the rest
+    by their places, with those that go into 'gone' ({name: field}); [the texts], in their order"""
+    variables, fields = native_parts[2], {**opened.structure.fields, **gone}
+    done = []
+    for text in texts:
+        text = re.sub(r"\bADDRESS\(&(?:ram\.)?(\w+)\)", lambda found: f"0x{fields[found[1]].address:04X}u", text)
+        text = variables.written(text, native.STATE, set())
+        gone.update({name: fields[name] for name in re.findall(r"\bram\.(\w+)", text)})
+        done.append(re.sub(r"\bELEMENT\((\w+), (\w+)\)", r"\1[\2]", re.sub(r"\bram\.(\w+)", r"\1", text)))
+    return done
+
+
+def write_board(out_dir, files, texts, prototypes, devices, gone, carried_text, opened=None, native_parts=None):
     """The functions that only serve the board ('texts', in the files of 'files' they were in) as the board has them, in
     board/, with a header of their own: for reading, no part of the game. 'devices': {name: its #define}; 'carried_text': the
     globals of what the registers carry, where the game has none"""
     guard = game_profile.GUARD
     own = [(f"board/{Path(path).name}", description, [entry for entry in entries if entry in texts])
            for path, description, entries in files]
-    own = [(path, f"{description}: what only the arcade's board needs, not built", entries)
+    # (what a file has there may be another thing than what it has in the game: BOARD_CALLS's "files", {name: its description})
+    described = game_profile.BOARD_CALLS.get("files", {})
+    own = [(path, f"{described.get(Path(path).name, description)}: what only the arcade's board needs, not built", entries)
            for path, description, entries in own if entries]
     if len({path for path, _, _ in own}) != len(own):
         raise SystemExit("board/: two files of one name")
     texts = {entry: re.sub(rf"\bram\.({'|'.join(gone)})\b", r"\1", text) for entry, text in texts.items()}
+    if native_parts:
+        texts = dict(zip(texts, as_state(texts.values(), gone, opened, native_parts)))
     read = set(re.findall(r"\w+", "\n".join(texts.values())))
     (out_dir / "board").mkdir(parents=True, exist_ok=True)
     for stale in (out_dir / "board").glob("*.c"):
@@ -1207,8 +1274,9 @@ def write_board(out_dir, files, texts, prototypes, devices, gone, carried_text):
         + "\n".join(game_profile.BOARD_CALLS["bus"]) + "\n\n/* the board's devices */\n"
         + "\n".join(line for name, line in devices.items()
                     if name in read or not re.fullmatch(r"[A-Z]+_[0-9A-F]{4}", name))
-        + "\n\n/* variables of the work RAM only these functions have */\n"
-        + "\n".join(board_variable(field) for field in sorted(gone.values(), key=lambda field: (field.address, field.name)))
+        + "\n\n" + (BOARD_MEMORY if native_parts else "")
+        + "/* variables of the work RAM only these functions have */\n"
+        + "\n".join(board_variable(field, *(["board_memory"] if native_parts else [])) for field in sorted(gone.values(), key=lambda field: (field.address, field.name)))
         + "\n\n" + carried_text + "\n".join(prototypes) + "\n\n#endif\n", encoding="ascii")
     for path, description, entries in own:
         (out_dir / f"{path}.c").write_text(

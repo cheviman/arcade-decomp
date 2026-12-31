@@ -23,6 +23,8 @@ from decompiler import cpu
 from decompiler import emit
 from v60 import ir
 
+from . import events
+
 SHARED_RAM = (0xE000, 0x10000)
 PROGRAM_ROM = (0x0000, 0xA000)
 BLOCK_FETCHES = True    # a block's z80_block() says its opcode fetches too, which count R up (the game's runtime
@@ -128,11 +130,26 @@ def use_memory_map(names, arrays):
     emit.NAMES_PAST_STORES = getattr(game_profile, "SOUND_NAMES_PAST_STORES", False)
 
 
+def repeats_byte(source, destination, count, upward):
+    """Whether a block's move is LDIR from a place to the next: the byte at the first over the ones after it"""
+    return all(isinstance(arg, ir.Const) for arg in (source, destination, count, upward)) and upward.value == 1 \
+        and destination.value == source.value + 1 and count.value
+
+
+TIMED = True    # the C with the processor's time and the board's bus in it (decompile_sound.py's TIMED)
+
+
 class SoundNames(emit.Names):
     def memory(self, load):
         found = super().memory(load)
         if found is not None:
             return found
+        if not TIMED:
+            # a port of the program's (sound_symbols.txt's event_port lines), or a computed address: the program's data
+            if isinstance(load.address, ir.Const) and load.address.value in events.PORTS:
+                return f"{events.PORTS[load.address.value]}()", False
+            if not self.writer.of_the_runtime:
+                return f"SOUND_ROM{load.bits}({self.writer.address(load.address)})", False
         # a computed address: over the board's bus
         return f"z80_read{load.bits}({self.writer.address(load.address)})", False
 
@@ -169,6 +186,8 @@ class SoundWriter(emit.FunctionWriter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.printer = SoundPrinter(self)
+        # (a function the runtime has its own of keeps what it does to the board as it is: decompile_sound.py)
+        self.of_the_runtime = self.emitter.names.get(self.function.entry) in self.emitter.replaced
 
     def numbers(self):
         """The decompiler's numbers, and with the profile's SOUND_NUMBER_ARGUMENTS ({function name: registers}, none
@@ -215,6 +234,8 @@ class SoundWriter(emit.FunctionWriter):
                 return [self.assignment(target[0], statement, target[1])]
             if target is not None:
                 raise emit.EmitError(f"{self.function.name}: writes the program ROM")
+            if not TIMED and isinstance(statement.address, ir.Const) and statement.address.value in events.PORTS:
+                return [f"{events.PORTS[statement.address.value]}({self.stored(statement.value, statement.bits)});"]
             return [f"z80_write{statement.bits}({self.address(statement.address)}, {self.stored(statement.value, statement.bits)});"]
         return super().statement(statement)
 
@@ -225,6 +246,16 @@ class SoundWriter(emit.FunctionWriter):
             return self.exact(node)
         finally:
             self.printer.addressing = False
+
+    def chosen_temp(self, temp):
+        """An event's argument kept to the call (events.outline): event_ and the argument's name."""
+        name = events.argument_of(temp)
+        if name is None:
+            return super().chosen_temp(temp)
+        taken, count = set(self.temps.values()), 1
+        while (found := f"event_{name}" + (f"_{count}" if count > 1 else "")) in taken:
+            count += 1
+        return found
 
     def port(self, node):
         name = self.emitter.ports.get(node.value) if isinstance(node, ir.Const) else None
@@ -250,7 +281,11 @@ class SoundWriter(emit.FunctionWriter):
             return ["interrupts_on_after_block();" if args[0].value else "interrupts_on();"]
         if name == "port_out":
             return [f"port_out({self.port(args[0])}, {self.exact(args[1])});"]
+        if name == events.NAME:
+            return [events.text(args, [self.exact(arg) for arg in args[1:]])]
         if name == "move_block":
+            if not TIMED and not self.of_the_runtime and repeats_byte(*args):
+                return [f"repeat_byte({self.exact(args[0])}, {self.exact(args[2])});"]
             source, destination, count, upward = (self.exact(arg) for arg in args)
             return [f"move_block({source}, {destination}, {count}, {upward});"]
         raise emit.EmitError(f"{self.function.name}: effect {name}")

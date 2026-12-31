@@ -517,6 +517,11 @@ def steady_step(program, given, prototypes, new_line, count):
                         else:
                             continue
                     if statement.kind == "return" and name in void:
+                        # (what it gives back is another's result, which stays one: the call is for what it does)
+                        if statement.expressions and any(part.kind == "call" for part in statement.expressions[0].walk()):
+                            first = Statement("expression", 0)
+                            first.expressions = [bare(statement.expressions[0])]
+                            done.append(first)
                         statement.expressions = []
                     done.append(statement)
                 return done
