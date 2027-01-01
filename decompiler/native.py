@@ -29,6 +29,7 @@ tools/plain_rules/native.py says, of the game:
     EVERYWHERE = [(a regular expression, what to write for it)]: in every function, before TEXTS
     TEXTS   = {function: [(what its C says once this is done, what to write for it)]}
     LAST    = {function: [(what its C says when all this is done, what to write for it)]}
+    PROJECTED = {"structure.field": the kind (game/projection.h)}: the fields whose numbers the original has in a way of its own
     DIGITS  = the paths, "structure.field" or a variable's name, of the numbers the original keeps in decimal digits: here they are numbers
     OVER    = {structure: fields over the bytes of another that are not the same thing}, in one that has no kinds
     NOBODY  = [(the state's name for it, its structure, its comment, its fields)]: what the original takes for a record where a link leads to
@@ -783,6 +784,7 @@ def table(records, said, variables, beside=()):
             what = {"byte": "STATE_BYTE", "word": "STATE_WORD"}.get(kind) or (
                 kind if kind.startswith("STATE_") else "STATE_DATA_LINK" if to_data(kind) else "STATE_LINK")
             what = {"STATE_BYTE": "STATE_DIGITS", "STATE_WORD": "STATE_DIGITS_WORD"}[what] if f"{struct}.{path}" in digits else what
+            what = variables.said.get("PROJECTED", {}).get(f"{struct}.{path}", what)
             of_row = f", offsetof(struct {struct}, {row})" if row else ""
             lines.append(f"\t{{ offsetof(struct {struct}, {path}), 0x{place:02X}, {what}, {count}{of_row} }},")
         lines += ["};", ""]

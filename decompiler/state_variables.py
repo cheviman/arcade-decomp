@@ -30,6 +30,8 @@ The rules (tools/plain_rules/native.py) say besides:
     MORE     = {name: (its type, its place)}: a variable that has no name in symbols.txt, or that only the runtime has
     KINDS    = {name: its type}, of the same bytes, where a function has a pointer to it or to another
     READS    = {name: what the C reads for it}: a name for a part of another variable
+    ADDED    = {name: (its structure, what it is, [(a path in it, its place, how many bytes one after another, their kind if not STATE_BYTE)])}: a part of the state
+               that only other versions of the program have (decompiler/variants.py), after all the rest: bytes, where those have them
 """
 import re
 from collections import defaultdict
@@ -221,6 +223,8 @@ class Variables:
             lines += item.lines()
         for name, struct, comment, _ in self.said.get("NOBODY", ()):
             lines += ["", f"\t/* {comment} */", f"\tstruct {struct} {name};"]
+        for name, (struct, comment, _) in self.said.get("ADDED", {}).items():
+            lines += ["", f"\t/* {comment} */", f"\tstruct {struct} {name};"]
         return lines
 
     def rows(self, structs):
@@ -231,4 +235,6 @@ class Variables:
             if set(item.names) & set(self.said.get("DIGITS", ())):
                 what = {"STATE_BYTE": "STATE_DIGITS", "STATE_WORD": "STATE_DIGITS_WORD"}[what]
             rows.append((item.names[0], item.place, what, item.count or 1))
+        for name, (_, _, places) in self.said.get("ADDED", {}).items():
+            rows += [(f"{name}.{path}", place, *(kind or ["STATE_BYTE"]), count) for path, place, count, *kind in places]
         return rows

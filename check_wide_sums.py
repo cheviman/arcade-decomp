@@ -38,7 +38,7 @@ def signed(value, bits):
 
 
 def daa(a, h, c):
-    """The CPU's DAA: (the byte, its carry), as runtime/src/konami_ops.c"""
+    """The CPU's DAA: (the byte, its carry), as the processor does it"""
     fix, top, below = 0, a & 0xF0, a & 0x0F
     if below > 9 or h:
         fix |= 6

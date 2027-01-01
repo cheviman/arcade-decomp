@@ -120,6 +120,13 @@ Nothing here is a game's: no ROM, no names, no data.
   `u` where it changes nothing) and
   `declared.py` (variables where they are first set). What only a game
   can tell them is in its `plain_rules/`, a file for each; a rule that matches nothing stops the run.
+- `native.py`, `state_variables.py`, `scratch.py`, `cells.py`, `by_name.py` (passes of `PLAINER` too): the state as one plain C structure with
+  pointers in it, what is only of one function out of it, the screen by columns and rows, and the data by their names.
+- `variants.py`: the other versions' own functions, written in the C's own style in the game's `variants/`, each behind a rule that is asked when
+  the game runs. `versions.py` and `konami_cpu/versions.py` name what a version has by comparing it with one that is named already, and
+  `merge_versions.py` makes one tree of the C of several.
+- `complete.py`: the last step, for a program that is to be a game of its own: what it had only because it was an arcade's out, and the game's own
+  in its place, by the files of the game's `plain_rules/complete/`. `record_kinds.py` writes what the data are made of for who loads them.
 - `disassemble.py`: the static analysis of the main program from `symbols.txt` (no traces), and its listing.
 - `decompile.py`, `decompile_sound.py`: the game's C, `src/` and `src/sound/`, from its ROM set, `symbols.txt`
   and `sound_symbols.txt`.

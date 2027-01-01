@@ -4,7 +4,7 @@ Description: writes the decompiled functions as C: one C function per V60 functi
              variables, results through pointers
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    01-11-2026
+Modified:    26-11-2026
 Author:      Sebastian Toyos
 
 Every function becomes "void name(parameters)", or returns the one value it hands back. Its parameters
@@ -40,6 +40,7 @@ from . import floats
 from . import memory
 from . import pointers
 from . import signatures
+from . import stack
 from . import structure
 from . import variables
 
@@ -1359,10 +1360,11 @@ class FunctionWriter:
             if self.entry not in self.emitter.needs_return_address:
                 raise EmitError(f"{self.function.name}: reads its return address")
             return "return_address"
-        if node.offset > 0:
+        if node.offset > 0 and not stack.STACK_ARGUMENTS:
             raise EmitError(f"{self.function.name}: reads its caller's stack at {node.offset:+d}")
+        # (with STACK_ARGUMENTS the slots at a positive offset are the copies of the arguments' registers: stackargs.py)
         name = self.slots.get(node.offset) or self.slot_chosen(node.offset) or self.slot_hint(node.offset) \
-            or f"stack_{-node.offset:X}"
+            or (f"stack_{-node.offset:X}" if node.offset < 0 else f"argument_{node.offset:X}")
         self.slots[node.offset] = name
         bits = self.slot_widths.setdefault(node.offset, node.bits)
         if bits != node.bits:
@@ -1401,8 +1403,10 @@ class FunctionWriter:
                 return named
             return f"{memory.ROM_MACRO}{bits}({self.printer.any(field[2]).text})", False, False
         if field is not None and field[0] == "global":
-            # through a pointer to a variable: as the variable
-            own = self.own_variable(field[1], bits)
+            # through a pointer to a variable: as the variable (the family's own name for it at a constant address,
+            # or the bytes an index on from it), else the variable's element
+            value = memory.constant_address(field[1])
+            own = self.own_variable(value, bits) if value is not None else self.own_element(field[1], bits)
             return own if own is not None else self.emitter.memory.access(field[1], bits, self.exact, indexed=True)
         if field is not None:
             text, signed = self.field_access(field, bits)
@@ -1469,6 +1473,17 @@ class FunctionWriter:
                 name = f"{item.name}[0]" if item.indexed else item.name
                 return cprint.part(bits, name, address - start, item.bits), False, True
         return None
+
+    def own_element(self, address, bits):
+        """(C, False, True) for work RAM an index on from a variable the function's family names its own way
+        ("scoped global") and that is no array: RAM8(results_places_ADDRESS + index), the 2 players version's
+        bonus_1_results reading its byte by the character; None otherwise."""
+        items = self.emitter.memory.scoped.get(self.global_family) if self.global_family else None
+        parts = memory.based(address) if items else None
+        item = items.get(parts[0]) if parts is not None else None
+        if item is None or item.indexed:
+            return None
+        return f"{memory.RAM_MACRO}{bits}({item.name}_ADDRESS + {self.exact(parts[1])})", False, True
 
     def family_splits(self, statement):
         """True for a store through an object of a family whose own field at that place is narrower than
@@ -2554,7 +2569,7 @@ class FunctionWriter:
         if isinstance(statement, ir.SetFlag):
             return [f"{self.use(('f', statement.name))} = {self.exact(statement.value)};"]
         if isinstance(statement, ir.SetStack):
-            if statement.offset >= 0:
+            if statement.offset >= 0 and not (stack.STACK_ARGUMENTS and statement.offset >= cpu.current.return_address_bytes):
                 raise EmitError(f"{self.function.name}: writes its caller's stack at {statement.offset:+d}")
             name = self.slot_name(ir.Stack(statement.offset, statement.bits))
             return [f"{name} = {self.stored(statement.value, statement.bits)};"]
@@ -3340,6 +3355,8 @@ class FunctionWriter:
 
     def write(self):
         """The function's C. Written again (once emitter.shared_results is known), only its last steps run."""
+        if getattr(self.function, "argument_problem", None):
+            raise EmitError(self.function.argument_problem)    # (its stack arguments, decompiler/stackargs.py)
         if self.written is None:
             tree, self.labels = structure.structured(self.function, self.control_name)
             self.written = self.name_controls(self.nodes(tree, 1))

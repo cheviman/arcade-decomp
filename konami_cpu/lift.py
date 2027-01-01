@@ -43,14 +43,14 @@ The indexed postbyte (konami.lst INDEXED), on the bits the CPU looks at (postbyt
   with r 2 X, 3 Y, 5 U, 6 S, 7 PC (bits 4-6). Indirect: the word at that address, read high byte first.
 Konami's register addressing: an operand may be A, B or D (CLRA, NEGD, LSRDI #n...), the same steps on a register.
 
-Effects (the runtime does them, runtime/include/konami/ops.h; the interpreter, here):
+Effects (the runtime does them, tools/placed/konami/ops.h; the interpreter, here):
   set_lines VALUE       SETLN: the CPU's output lines (the board's bank and its other lines)
   rti                   RTI: CC pulled from S, then A B DP X Y U PC when its E bit is set, else the PC alone (into
                         the PC register, 7)
   bmove / bset / bsetw  the block instructions: while U is not 0, a byte from [Y+] to [X+] (bset: A to [X+]; bsetw:
                         A then B to [X+]), U down by one each time; MOVE is one step of BMOVE, lifted as IR
   illegal               an opcode the CPU does not know: MAME logs it and goes on to the next byte
-Helpers (helper:NAME, runtime/include/konami/ops.h; here: helper()): the shifts by a count (lsrdi, rordi, asrdi, asldi,
+Helpers (helper:NAME, tools/placed/konami/ops.h; here: helper()): the shifts by a count (lsrdi, rordi, asrdi, asldi,
 roldi, each with _s _z _ov _cy for its flags: the count's low 4 bits steps, the flags as they were for none), daa
 (and daa_cy), divx and divx_rem (DIV X,B: 0 and 0 when B is 0).
 Control is the instruction's Control (lifter.control): how execution goes on after it. The interrupts (IRQ, FIRQ)

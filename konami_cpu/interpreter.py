@@ -16,7 +16,7 @@ lists MAME's: ('R' or 'W', the address, the byte), and SETLN's lines as ('L', 0,
 bytes are the lift's constants: the core reads them through its opcode space, which neither lists.
 
 The helpers the lift uses (helper:NAME) and its effects are defined here as the core does them;
-runtime/include/konami/ops.h has the same in C. An interrupt is taken after the instruction when its line is held
+tools/placed/konami/ops.h has the same in C. An interrupt is taken after the instruction when its line is held
 and the CC lets it through, as the core's MAIN takes it before the next one: FIRQ first (F clear), then IRQ (I
 clear); the IRQ pushes the entire state (E set), the FIRQ the PC and CC (E clear), and the vector is read.
 """

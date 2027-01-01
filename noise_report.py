@@ -96,7 +96,7 @@ COORDINATE_CALLS = getattr(game_profile, "NOISE_COORDINATE_CALLS", ())    # call
 SOUND_BUS_CALLS = getattr(game_profile, "NOISE_SOUND_BUS_CALLS", ())      # the sound's calls that stand for a register
 _REPLACED = getattr(game_profile, "SOUND_REPLACED_FILE", None)
 UNBUILT = (f"sound/{_REPLACED[0]}.c",) if _REPLACED else ()              # files of src/ the game does not build
-UNNAMED_ADDRESSES = ROOT / "build" / "decompile" / "unnamed_addresses.txt"
+UNNAMED_ADDRESSES = getattr(game_profile, "DECOMPILE_REPORTS", ROOT / "build" / "decompile") / "unnamed_addresses.txt"
 
 
 def built(path, source):
@@ -595,6 +595,11 @@ def address_names(text, inside):
     return ours, others
 
 
+def state_header(source):
+    """The header of the game's state: state.h where the C is a game of its own (decompiler/complete.py), ram.h before that"""
+    return source / ("state.h" if (source / "state.h").exists() else "ram.h")
+
+
 def work_ram_fields(header):
     """[(line from 0, name)] of the variables of struct work_ram (one byte order's), where ram.h lays it over the
     memory; none where 'ram' is no place of the memory's."""
@@ -654,7 +659,7 @@ def memory_model(source, sources, table_use):
     in the game's C under 'source' ('sources': its .c files; 'table_use': the pattern of the tables named over an
     address)."""
     hits = []
-    ram_h, game_h = source / "ram.h", source / "game.h"
+    ram_h, game_h = state_header(source), source / "game.h"
     if not ram_h.exists():
         return hits
     header = read(ram_h)
@@ -832,7 +837,7 @@ def made_up_names(source):
                      for found in made_up.finditer(comment.group(0))]
         if path.suffix == ".c":
             code_words.update(re.findall(r"\w+", stripped(text)))
-    for header in (source / "ram.h", source / "sound" / "sound.h"):
+    for header in (state_header(source), source / "sound" / "sound.h"):
         if header.exists():
             text = read(header)
             hits += [["made_up_names", header, text.count("\n", 0, found.start(1)), "", found.group(1)]
@@ -933,7 +938,7 @@ def in_commented_run(lines, number):
 def uncommented_data(source):
     """[uncommented_data, path, line, "", path of the datum] of the headers' data without a comment."""
     hits = []
-    for header in (source / "ram.h", source / "game.h", source / "sound" / "sound.h"):
+    for header in (state_header(source), source / "game.h", source / "sound" / "sound.h"):
         if not header.exists():
             continue
         text = one_byte_order(PLACE_COMMENT.sub("", read(header)))
@@ -988,7 +993,7 @@ def list_kind(source, hits, kind):
 
 def main():
     arguments = sys.argv[1:]
-    source = ROOT / "src"
+    source = getattr(game_profile, "SOURCE", ROOT / "src")
     if "--src" in arguments:
         source = Path(arguments[arguments.index("--src") + 1]).resolve()
     sources = sorted(path for path in source.rglob("*.c") if built(path, source))
@@ -997,7 +1002,7 @@ def main():
     # the tables src/ram.h and src/sound/sound.h define over an address ("#define NAME ((const uint16_t
     # *)rom(NAME_ADDRESS))"): every use of one reads by the address, which the game has to read by name
     tables = []
-    for header, function in ((source / "ram.h", "rom"), (source / "sound" / "sound.h", "sound_rom_at")):
+    for header, function in ((state_header(source), "rom"), (source / "sound" / "sound.h", "sound_rom_at")):
         if header.exists():
             tables += re.findall(r"^#define (\w+) \(\(const (?:struct )?\w+ \*\)\(?" + function + r"\(",
                                  header.read_text(encoding="ascii"), re.M)
@@ -1087,7 +1092,7 @@ def main():
             found = count([path])
             if found["rom_reads"] or found["rom_names"]:
                 print(f"{found['rom_reads']:9d} {found['rom_names']:9d}  {path.relative_to(source).as_posix()}")
-    if "--save" in arguments and source == ROOT / "src":
+    if "--save" in arguments and "--src" not in arguments:
         BASELINE.write_text("# KIND COUNT: tools/noise_report.py --save writes it\n" +
                             "".join(f"{kind} {value}\n" for kind, value in counts.items()), encoding="ascii")
         print(f"saved in {BASELINE.relative_to(ROOT)}")

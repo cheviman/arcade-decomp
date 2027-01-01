@@ -10,7 +10,7 @@ Modified:    30-12-2026
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--checks] [--trace] [--out DIR] [--symbols FILE]
-                                 [--variables FILE]
+                                 [--variables FILE] [--interfaces FILE]
        (the core's decompile.py runs this when the game's profile says DECOMPILER = "konami_cpu.decompile")
   --check     build every function's IR and report what does not lift or whose stack the C cannot follow, without
               writing anything
@@ -20,6 +20,8 @@ Usage: python tools/decompile.py [rom folder or .zip] [--check] [--checks] [--tr
   --out       where to write the C (src/ by default)
   --symbols   the names to use instead of symbols.txt
   --variables also list every function's local variables and the instructions that write them
+  --interfaces write what each function takes and hands back, and the calls that read what one hands back
+              themselves, by name (two versions of the program compare), instead of the C
 
 The program goes through the decompiler the V60, 68000 and Z80 programs go through (decompiler/), with the Konami
 CPU's profile (konami_cpu/function.KONAMI): konami_cpu/function.py splits it into functions from the static
@@ -67,13 +69,12 @@ from collections import Counter
 from pathlib import Path
 
 import check_handed_values  # noqa: E402
-import data_assets  # noqa: E402
 import game_profile  # noqa: E402  (the game's: its root, its ROM set, its settings)
 from decompile import call_results, fewer_controls, fewer_write_backs, grouped_prototypes  # noqa: E402
 from decompile import name_params_by_use  # noqa: E402
 from decompile import replaced_functions, source_files, twin, write_sources, write_variables  # noqa: E402
 from decompiler import board_calls  # noqa: E402
-from decompiler import by_name  # noqa: E402
+from decompiler import by_name, complete, variants  # noqa: E402
 from decompiler import carried  # noqa: E402
 from decompiler import cleanup  # noqa: E402
 from decompiler import conditions  # noqa: E402
@@ -116,8 +117,8 @@ from . import emit  # noqa: E402
 from . import function as functions  # noqa: E402
 
 ROOT = game_profile.ROOT
-SYMBOLS = ROOT / "symbols.txt"
-REPORTS = ROOT / "build" / "decompile"
+SYMBOLS = game_profile.SYMBOLS
+REPORTS = game_profile.DECOMPILE_REPORTS
 CREATED = getattr(game_profile, "DECOMPILED", "06-11-2026")    # when src/ was first written
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 REGISTERS = {name: index for index, name in functions.KONAMI.register_names.items()}    # param and local lines
@@ -439,6 +440,26 @@ def declared_results(program, open_set):
     return found
 
 
+def declared_unread(program):
+    """symbols.txt's unread lines: {entry: {register number}}, the registers a function reads before setting them only
+    on paths the game never takes (request_absent_player_palettes of the 2 players version hands palette_request U,
+    which only its kind 1 reads, with kind 2): no parameter, they start at 0, as decompile.py's"""
+    entries = {name: entry for entry, name in program.names.items()}
+    found = {}
+    for function_name, register in disassemble.load_names(SYMBOLS, REGISTERS).unread:
+        entry = entries.get(function_name)
+        if entry is None:
+            raise SystemExit(f"{SYMBOLS.name}: an unread register of {function_name}, which is no function")
+        found.setdefault(entry, set()).add(register)
+    return found
+
+
+def zero_unread(flow):
+    """The unread registers (signatures.UNREAD) start at 0 in their functions: the data flow takes them for no input"""
+    for entry, registers in signatures.UNREAD.items():
+        flow.zeroed[entry] = flow.zeroed.get(entry, set()) | {("r", register) for register in registers}
+
+
 def caller_exits_always_said(built, exiting):
     """A function that may return past its caller (stack.link_caller_exits: PULLS D,PC) sets LEFT_CALLER on that way
     out; on its others it clears it, so that whether it did is a result it always hands back, not a value it passes
@@ -481,6 +502,8 @@ def analyse(program, built):
     flow = dataflow.Program(built, program.analysis, interrupt_handlers(program), signatures.CONTEXT)
     signatures.OPEN = open_entries(program, built)
     flow.declared = declared_results(program, signatures.OPEN)
+    signatures.UNREAD = declared_unread(program)
+    zero_unread(flow)
     flow.solve()
     # (with CARRIED, the registers that can carry something are never taken for put back: a PUSHS Y ... PULLS Y around
     # code that hands on what Y carries is a save and a restore of that global, which the C keeps as code)
@@ -585,6 +608,7 @@ def carry(program, built, flow, found):
     flow.context = frozenset(("r", virtual[key], part) for key, parts in found_carried.carried_groups().items()
                              if key in virtual and virtual[key] in used for part in parts)
     flow.declared = declared_results(program, signatures.OPEN)
+    zero_unread(flow)
     flow.solve()
     flow.shrink_outputs()
     flow.conditions_recovered = recovered
@@ -806,13 +830,10 @@ def keyed_names(known):
 
 
 def piece_names():
-    """{key: name} of the pieces of the program's data the assets hold, by where each was in the program, which only the
-    extractor says (build/data_places.txt): the names the tables the C reads take, so without the file there is no C"""
-    places = ROOT / "build" / "data_places.txt"
-    if not places.exists():
-        raise SystemExit(f"{places} is not there (tools/extract_assets.py writes it): the C reads the program's data by the "
-                         "names of the assets' pieces")
-    return {emit.PLACES + place: name for name, place in data_assets.read_places(places).items() if IDENTIFIER.match(name)}
+    """{key: name} of the pieces of the program's data, by where the ROM has each, as the extractor names them
+    (tools/extract_assets.py): the names that the tables the C reads take"""
+    import extract_assets      # (here, for what it puts in the path of the modules)
+    return {emit.PLACES + place: name for name, place in extract_assets.places_of_pieces().items() if IDENTIFIER.match(name)}
 
 
 def statement_accesses(statement):
@@ -1012,7 +1033,7 @@ def write_index(out_dir, program, built, names, entries, files):
                         callees[entry].add(target)
                         callers[target].add(entry)
     executed = set()
-    for trace in sorted((ROOT / "build" / "scenarios_frames").glob("*/executed.txt")):
+    for trace in sorted(game_profile.FRAME_SCENARIOS.glob("*/executed.txt")):
         for line in trace.read_text(encoding="ascii").splitlines():
             if line and not line.startswith("#"):
                 executed.add(int(line.split()[0], 16))
@@ -1122,7 +1143,13 @@ def write_program(out_dir, parts, texts, prototypes, opened, apart=None):
         if apart is not None:
             by_name.board_header(out_dir / "board" / "board.h", before, header, apart[0].values())
         loaded = {name: key for key, name in named.loaded_tables()} | {name: key for name, (key, _, _) in loaded_records.items()}
-        registry = by_name.registry(sorted(tables & set(loaded), key=lambda name: loaded[name]), header)
+        names_read = sorted(tables & set(loaded), key=lambda name: loaded[name])
+        if getattr(parts, "variants", None):                    # (variants.py: what the program's other versions have)
+            names_read += parts.variants[1]
+            header = variants.header(header, parts.variants, tables)
+        registry = by_name.registry(names_read, header)
+        if getattr(parts, "variants", None):
+            registry += variants.registry(parts.variants, names_read)
     else:
         registry = table_registry(named, texts if apart is None else {**texts, **without_tests(apart[0])}, loaded_records,
                                   getattr(parts, "pointers", {}))
@@ -1284,14 +1311,44 @@ def write_board(out_dir, files, texts, prototypes, devices, gone, carried_text, 
             + "\n".join(texts[entry] for entry in entries), encoding="ascii")
 
 
-def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None):
+def write_interfaces(path, program, flow, found):
+    """--interfaces: what each function takes and hands back ('interface NAME params=... results=...', from its
+    signature) and the calls that read a value a function hands back themselves ('read CALLER PLACE CALLEE VALUE',
+    flow.direct_reads: where a value handed back starts being needed), by name, so that two versions of the program
+    compare"""
+    def name(entry):
+        return program.names.get(entry, f"{entry:06X}")
+
+    def value_name(value):
+        if value[0] != "r":
+            return str(value[1])
+        return cpu.current.register_names.get(value[1]) or cpu.current.variable_names.get(value[1]) or f"r{value[1]}"
+
+    lines = []
+    for entry in sorted(found, key=name):
+        signature = found[entry]
+        params = ",".join(sorted(value_name(value) for value in signature.params)) or "-"
+        results = ",".join(sorted(value_name(value) for value in signature.results)) or "-"
+        lines.append(f"interface {name(entry)} params={params} results={results}")
+    reads = set()
+    for caller, call, target, variable in flow.direct_reads():
+        if variable[0] == "r" and variable[1] in signatures.CONTEXT:
+            continue
+        origin = getattr(call, "origin", None)
+        reads.add((name(caller), "?" if origin is None else f"{origin:06X}", name(target), value_name(variable)))
+    lines += [f"read {caller} {origin} {target} {value}" for caller, origin, target, value in sorted(reads)]
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"interfaces: {len(found)} functions, {len(reads)} reads of values handed back, in {path}")
+
+
+def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None, interfaces_path=None):
     built, failures, unfollowed = settle(program)
     if failures:
         raise SystemExit(f"{len(failures)} functions do not lift, the first: {failures[0][0]:06X} {failures[0][1]}")
     finish_split(program, built, unfollowed)
     program.handlers = [handler for handler in program.handlers if handler in built]
     folds = sum_folds(disassemble.load_names(SYMBOLS, REGISTERS),
-                      analysis.rom.build_program(analysis.rom.load_set(ROOT / "rom")))
+                      analysis.rom.build_program(analysis.rom.load_set(game_profile.ROM)))
     sums = [folds(function, program.names[entry]) for entry, function in built.items()]
     print(f"sums:       {len({origin for done, _ in sums for origin in done})} by parts made one, "
           f"{len({origin for _, left in sums for origin, _ in left})} left as they are")
@@ -1304,6 +1361,9 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
         flow, found, carrying = carry(program, built, flow, found)
         print(f"carried:    {len(carrying)} registers' values kept as globals: "
               + ", ".join(cpu.current.variable_names[number] for number in carrying))
+    if interfaces_path is not None:
+        write_interfaces(interfaces_path, program, flow, found)
+        return 0
     names = dict(program.names)
     for entry, function_name in names.items():
         if not IDENTIFIER.match(function_name) or function_name in TAKEN:
@@ -1557,8 +1617,10 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
                      if (function, value) not in emitter.constants_used]
                     + [f"window {function} {low:X} {high:X}" for function, low, high in emitter.windows
                        if (function, low, high) not in emitter.windows_used])
-    if unused:
+    if unused and not getattr(game_profile, "VERSION", False):
         raise SystemExit(f"{SYMBOLS.name} names numbers the C does not use: " + ", ".join(unused))
+    if unused:                                          # (a version's names are the base's, carried: some are of code it has not)
+        print(f"unused:     {len(unused)} of the base's names for numbers: " + ", ".join(unused))
     # (a macro of the runtime's, NAME(ARGS), is the runtime's to define)
     numbers = [f"#define {name} 0x{value:X}u" for value, name in sorted({(value, name) for (_, value), name
                                                                           in emitter.constants.items()})
@@ -1607,8 +1669,12 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None)
     if getattr(game_profile, "RECORDS", False) and opened is not None:
         texts, prototypes = by_record(texts, prototypes, program_parts, opened)
     write_program(out_dir, program_parts, texts, prototypes, opened, apart)
+    # ... and the last step: what the program had only because it was an arcade's (decompiler/complete.py; none by default)
+    last = Path(game_profile.__file__).resolve().parent / "plain_rules" / "complete"
+    if opened is not None and last.exists():
+        complete.finish(out_dir, last, "game")
 
-    reports = REPORTS if out_dir.resolve() == (ROOT / "src").resolve() else out_dir
+    reports = REPORTS if out_dir.resolve() == game_profile.SOURCE.resolve() else out_dir
     reports.mkdir(parents=True, exist_ok=True)
     write_index(reports, program, built, names, entries, files)
     kept = {names.get(entry, ""): text for entry, text in texts.items()}
@@ -1637,10 +1703,9 @@ def main(arguments):
     global SYMBOLS
     arguments = list(arguments)
     decompiler_emit.CHECKED_JUMPS = "--checks" in arguments
-    out_dir = ROOT / "src"
-    variables_path = None
-    closed_dir = None
-    for option in ("--out", "--symbols", "--variables", "--closed"):
+    out_dir = game_profile.SOURCE
+    variables_path = closed_dir = interfaces_path = None
+    for option in ("--out", "--symbols", "--variables", "--closed", "--interfaces"):
         if option in arguments:
             position = arguments.index(option)
             value = Path(arguments[position + 1])
@@ -1651,8 +1716,10 @@ def main(arguments):
                 SYMBOLS = value
             elif option == "--closed":
                 closed_dir = value
-            else:
+            elif option == "--variables":
                 variables_path = value
+            else:
+                interfaces_path = value
     checking = "--check" in arguments
     tracing = "--trace" in arguments
     arguments = [argument for argument in arguments if argument not in ("--check", "--checks", "--trace")]
@@ -1660,11 +1727,11 @@ def main(arguments):
     if not checking:
         piece_names()    # (before the analysis: without the assets' pieces there is no C to write)
     started = time.time()
-    program = load_program(Path(arguments[0]) if arguments else ROOT / "rom")
+    program = load_program(Path(arguments[0]) if arguments else game_profile.ROM)
     print(f"analysis:   {len(program.entries)} functions, {time.time() - started:.0f} s")
     if checking:
         return check(program)
-    return write_c(program, out_dir, variables_path, tracing, closed_dir)
+    return write_c(program, out_dir, variables_path, tracing, closed_dir, interfaces_path)
 
 
 if __name__ == "__main__":

@@ -396,11 +396,14 @@ void dump_frame(const std::string &folder, uint64_t frame)
 		colours[2 * colour] = uint8_t(state.screen.colour[colour] >> 8);
 		colours[2 * colour + 1] = uint8_t(state.screen.colour[colour]);
 	}
+	static uint16_t screen[STATE_SCREEN_WORDS];
+	const size_t screen_words = game_state_screen_words(&state.screen, screen);
 	const struct { const char *name; const uint8_t *data; size_t size; } memories[] = {
 		{ "memory", state.memory, sizeof(state.memory) },
 		{ "settings", state.settings, sizeof(state.settings) },
 		{ "tiles", tiles, sizeof(tiles) },
 		{ "colours", colours, sizeof(colours) },
+		{ "screen", reinterpret_cast<const uint8_t *>(screen), 2 * screen_words },
 		{ "work_ram", simpsons_board.work_ram, SIMPSONS_WORK_RAM_SIZE },
 		{ "extra_ram", simpsons_board.extra_ram, sizeof(simpsons_board.extra_ram) },
 		{ "palette", simpsons_board.palette, sizeof(simpsons_board.palette) },
@@ -517,7 +520,7 @@ void sound_sync()
 int check_assets(const std::string &folder)
 {
 	const uint8_t *const from_rom[GAME_ASSETS_REGIONS] = { game_sound, game_tiles, game_sprites,
-		game_samples, game_eeprom };
+		game_samples };
 	std::vector<std::vector<uint8_t>> memories(GAME_ASSETS_REGIONS), given(GAME_ASSETS_REGIONS);
 	game_assets_memory into[GAME_ASSETS_REGIONS];
 	for (int region = 0; region < GAME_ASSETS_REGIONS; region++)
@@ -684,6 +687,7 @@ int main(int argc, char **argv)
 		std::cerr << "The ROM set in " << rom_folder << " cannot be read: " << problem << '\n';
 		return 1;
 	}
+	simpsons_version = uint8_t(game_rom_set);    // the version it read (where its program waits: frame.h)
 	if (!assets_folder.empty())
 		return check_assets(assets_folder);
 	simpsons_reset();

@@ -82,9 +82,10 @@ from z80 import function as functions  # noqa: E402
 from z80 import lift  # noqa: E402
 from z80 import pairs  # noqa: E402
 
-SYMBOLS = ROOT / "sound_symbols.txt"
-ROM_SET = ROOT / "rom"
-REPORTS = ROOT / "build" / "sound"    # the listing and the index naming works from
+SYMBOLS = getattr(game_profile, "SOUND_SYMBOLS", ROOT / "sound_symbols.txt")
+ROM_SET = getattr(game_profile, "ROM", ROOT / "rom")
+REPORTS = getattr(game_profile, "SOUND_REPORTS", ROOT / "build" / "sound")    # the listing and the index naming works from
+SOURCE = getattr(game_profile, "SOURCE", ROOT / "src")    # (the sound program's C goes to its sound/)
 INTERRUPT_HANDLER = 0x0038
 # when the C was first written (the profile's SOUND_CREATED; System 32's by default); the files say when it was
 # last written too
@@ -652,7 +653,7 @@ def write_c(program, out_dir, variables_path=None):
     if variables_path is not None:
         write_variables(variables_path, writers, names, texts)
     # the reports of the sound program's source go beside the build; those of another copy, with it
-    reports = REPORTS if out_dir.resolve() == (ROOT / "src" / "sound").resolve() else out_dir
+    reports = REPORTS if out_dir.resolve() == (SOURCE / "sound").resolve() else out_dir
     reports.mkdir(parents=True, exist_ok=True)
     write_reports(program, built, flow, names, reports)
 
@@ -663,7 +664,7 @@ def write_c(program, out_dir, variables_path=None):
         from decompiler import copies
         texts = copies.tidy_texts(texts, emitter.flag_answers())
     # (the profile's SOUND_NATIVE, off by default: the state is a structure of the computer's, z80/native.py)
-    state = None
+    state = more = None
     if not TIMED and getattr(game_profile, "SOUND_NATIVE", None):
         from z80 import native
         state = native.Native(known, arrays, game_profile.SOUND_NAMED_BASES,
@@ -730,6 +731,11 @@ def write_c(program, out_dir, variables_path=None):
         # (the comments of its data, sound_symbols.txt's describe lines, last of all: nothing but comments changes. The
         # reference's header, with the board's chips, declares other things and has none)
         header, = data_comments.apply([header], known.descriptions, {}, SYMBOLS.name)
+        # (the profile's SOUND_VARIANTS, off by default: what another revision of the program has more, z80/variants.py)
+        if getattr(game_profile, "SOUND_VARIANTS", None):
+            from z80 import variants
+            more = runpy.run_path(str(ROOT / "tools" / "plain_rules" / game_profile.SOUND_VARIANTS))
+            texts, header, files = variants.tidy(texts, header, files, more)
     (out_dir / "sound.h").write_text(header, encoding="ascii")
     write_sources(out_dir, files, texts, "sound.h", header=file_header)
     if not TIMED and emitter.replaced:
@@ -749,7 +755,12 @@ def write_c(program, out_dir, variables_path=None):
             # (the native program's tables are its own rules': state.tables)
             + ("\n".join(memory.table_registry(loaded, 4, "sound", None if TIMED else value_sizes(header, loaded))) + "\n"
                if loaded and not state else ""))
-        (out_dir / "tables.c").write_text(state.tables(source) if state else source, encoding="ascii")
+        (out_dir / "tables.c").write_text(variants.tables(state.tables(source), more) if more else state.tables(source) if state else source,
+                                         encoding="ascii")
+    if more:
+        # (and the last step: what the program had only because it was an arcade's, decompiler/complete.py)
+        from decompiler import complete
+        complete.finish(out_dir, ROOT / "tools" / "plain_rules" / "complete", "sound")
     left = sum(len(block.statements) for function in built.values() for block in function.blocks.values())
     gotos = sum(text.count("goto ") for text in texts.values())
     print(f"functions:  {len(entries)} in {out_dir}")
@@ -908,7 +919,7 @@ def write_timing(program, path):
 def main():
     global SYMBOLS, TIMED
     arguments = sys.argv[1:]
-    out_dir = ROOT / "src" / "sound"
+    out_dir = SOURCE / "sound"
     TIMED = TIMED or "--timed" in arguments
     if "--timed" in arguments and "--out" not in arguments:
         raise SystemExit("--timed is the C of the reference tools: say where with --out FOLDER (src/sound is the game's)")
@@ -927,7 +938,7 @@ def main():
         del arguments[position:position + 2]
     from decompiler import emit as decompiler_emit
     decompiler_emit.CHECKED_JUMPS = "--checks" in arguments
-    timing_path = ROOT / "build" / "sound" / "timing.txt"
+    timing_path = getattr(game_profile, "SOUND_TIMING", ROOT / "build" / "sound" / "timing.txt")
     if "--timing" in arguments:
         position = arguments.index("--timing")
         timing_path = Path(arguments[position + 1])

@@ -548,7 +548,7 @@ class Printer(emit.Printer):
         if name.startswith("bcd_add"):    # (decompiler/wide_sums.py: runtime/include/game/support.h)
             if len(args) == 3:
                 if args[2] != ir.Const(0, 1):
-                    raise ValueError(f"{name}: a decimal sum of a byte with a carry has no function")
+                    return cprint.Value(f"{name}_with_carry({', '.join(values)})", cprint.PRIMARY, True, "u32")
                 values.pop()
             return cprint.Value(f"{name}({', '.join(values)})", cprint.PRIMARY, True, "u32")
         if name == "interrupt_mask":

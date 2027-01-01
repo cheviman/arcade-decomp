@@ -518,7 +518,8 @@ class Memory:
         if base == VARIABLES:
             macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
             return f"{macro}(GAME_VARIABLES + {index_text(rest)})", False, lvalue
-        if index is not None and item.bits == bits:
+        if index is not None and item.bits == bits and item.indexed:
+            # (an index on from a variable that is no array is the bytes after it, below: its element would not be C)
             return self.indexed_text(items, item, index_text(index)), item.signed, lvalue
         if LOADED_TABLES and not lvalue:
             # a loaded table read at another width than its elements': by its name and the offset in bytes
