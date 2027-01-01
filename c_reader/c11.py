@@ -2002,7 +2002,10 @@ class Reader:
             n = self.rvalue(n)
             found = n.a[0] if n.op in ("addr", "decay") else None
             while found is not None and found.op in ("member", "index") and found.a[0].op != "deref":
-                found = found.a[0].a[0] if found.a[0].op == "decay" else found.a[0]
+                within = found.a[0]
+                if found.op == "index" and within.op != "decay":     # (an element of what a pointer leads to)
+                    within = None
+                found = within.a[0] if within is not None and within.op == "decay" else within
             if found is not None and found.op == "var" and not found.x.static:
                 self.say("return-local", f"it gives back the place of {found.x.name}, which ends with it", tok)
         if self.function.sym.type.noreturn:

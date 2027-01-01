@@ -132,6 +132,7 @@ FAULTS = [
     ("switch-enum", "int f(enum colour a);\nint f(enum colour a) { switch (a) { case RED: return 1; case BLUE: return 2; } return 0; }\n"),
     ("missing-braces", "static const struct part a[1] = { 1, 2, NULL };\nint f(void);\nint f(void) { return a[0].kind; }\n"),
     ("return-local", "const uint8_t *f(void);\nconst uint8_t *f(void) { uint8_t a[2] = { 0 }; return a; }\n"),
+    ("return-local", "const uint8_t *f(int b);\nconst uint8_t *f(int b) { uint8_t a[2][2] = { { 0 } }; return &a[b][1]; }\n"),
     ("array-bounds", "int f(void);\nint f(void) { static int a[2]; return a[2]; }\n"),
     ("noreturn-returns", "_Noreturn void f(void);\n_Noreturn void f(void) { counter = 1; }\n"),
     ("unknown-pragma", "#pragma something\n"),
@@ -180,6 +181,11 @@ static const char *const words[] = { "a", "b" "c" };
 static const struct part parts[2] = { { 1, 2, list }, { .size = 3, .data = &list[1] } };
 typedef int (*does)(int, int);
 static const does table[] = { added, added };
+const uint8_t *behind(const struct part **p, int a);
+const uint8_t *behind(const struct part **p, int a)
+{
+	return &p[a][1].data[a];
+}
 int f(int a, uint8_t b, struct part *p);
 int f(int a, uint8_t b, struct part *p)
 {

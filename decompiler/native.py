@@ -28,6 +28,15 @@ tools/plain_rules/native.py says, of the game:
     FIELDS  = {structure: {"kind.name": (type, place; None: the one it has)}}: what one name was of two things; the C's rules say which each is
     EVERYWHERE = [(a regular expression, what to write for it)]: in every function, before TEXTS
     TEXTS   = {function: [(what its C says once this is done, what to write for it)]}
+    LAST    = {function: [(what its C says when all this is done, what to write for it)]}
+    DIGITS  = the paths, "structure.field" or a variable's name, of the numbers the original keeps in decimal digits: here they are numbers
+    OVER    = {structure: fields over the bytes of another that are not the same thing}, in one that has no kinds
+    NOBODY  = [(the state's name for it, its structure, its comment, its fields)]: what the original takes for a record where a link leads to
+              none, which it finds at place 0; of two over the same bytes, the last one says what is there
+    CLEARS  = {a group of the state's: (the function that clears it, field by field, its comment, one of the file it goes in[, a group inside
+              it that has its own])}
+    FORGETS = [(the function that clears a record's fields from one on, field by field, its structure, that field, its comment, one of the file it
+              goes in[, the function that clears the last of them])]
     AFTER_CELLS  = what is other of all this where cells.py has been over the C before: native_after_cells.py
     NUMBERS_GONE = the macros of ram.h that nothing needs any more
     FIRST, AFTER_STATE = what ram.h says right before the state, and right after it
@@ -38,6 +47,7 @@ tools/plain_rules/native.py says, of the game:
 and of the variables what state_variables.py says.
 """
 import re
+import textwrap
 from collections import Counter, defaultdict
 
 from decompiler import by_name, copies, loops, pointers
@@ -83,6 +93,8 @@ class Field:
         """The storage: an array of links has its own, after the rest"""
         if self.count and not self.link and self.view:
             raise NativeError(f"native: {self.path}: an array of numbers in a kind of record")
+        if self.apart and not self.cell:
+            return self.size, self.place + 0.25
         if self.cell:                           # (apart from what another kind has in those bytes: it is not said the same way)
             return self.size, self.place + (0.25 if self.apart else 0.5)
         if to_data(self.link):                  # (apart from a link to the state: neither is ever the other)
@@ -169,6 +181,11 @@ class Record:
         """The storages a kind of the record has a name for, in order: those of the bytes, of the words, of the links"""
         return sorted({field.slot for field in self.fields if field.view})
 
+    def in_order(self):
+        """The fields every kind has, as the structure has them: by its parts"""
+        plain = sorted((field for field in self.fields if self.is_plain(field)), key=lambda one: one.place)
+        return [field for _, *stretches in self.parts for field in plain if any(first <= field.place < end for first, end in stretches)]
+
     def lines(self, comment=None):
         """The structure: first what every kind has, then what each has of its own"""
         plain = [field for field in self.fields if self.is_plain(field)]
@@ -183,7 +200,7 @@ class Record:
         if plain:
             raise NativeError(f"native: PARTS: {self.name}: in none of them: " + ", ".join(field.name for field in plain))
         if not any(field.view for field in self.fields):
-            over = [f"{one.name}, {other.name}" for one in self.fields for other in self.fields if one.place < other.place + other.size * (
+            over = [f"{one.name}, {other.name}" for one in self.fields for other in self.fields if not one.apart and not other.apart and one.place < other.place + other.size * (
                 other.count or 1) and other.place < one.place + one.size * (one.count or 1) and one.slot < other.slot]
             if over:
                 raise NativeError(f"native: {self.name}: the same bytes by two widths, one to be DROPPED: " + "; ".join(over))
@@ -490,25 +507,16 @@ def pointed(text):
 def after_cells(said):
     """The rules where cells.py has been over the C: what native_after_cells.py says in place of them"""
     now = said["AFTER_CELLS"]
-
-    def nobodys(text):
-        for old, new in now["NOBODYS"]:
-            text = re.sub(old, new, text)
-        return text
-
-    def with_nobodys(rules):
-        return [(old, nobodys(new), *many) for old, new, *many in rules]
     fields = {struct: {path: what for path, what in table.items() if path not in now["CELLS"].get(struct, ())}
               for struct, table in said["FIELDS"].items()}
     for struct, table in now["FIELDS"].items():
         fields[struct].update(table)
     return {**said, "FIELDS": fields, "NUMBERS": now["NUMBERS"],
-            "TEXTS": {name: {one: with_nobodys(some) for one, some in rules.items()} if isinstance(rules, dict) else with_nobodys(rules)
-                      for name, rules in {**said["TEXTS"], **now["TEXTS"]}.items()},
+            "TEXTS": {**said["TEXTS"], **now["TEXTS"]},
             "NOT_LINKS": [name for name, (_, what, *_) in now["CELL_VARIABLES"].items() if what == "STATE_FLOOR_CELL"], "CELLS": now["CELLS"], "APART": now["APART"],
             "DROPPED": {struct: (*said["DROPPED"].get(struct, ()), *now["DROPPED"].get(struct, ())) for struct in said["DROPPED"]},
             "MORE": {**said["MORE"], **now["MORE"]},
-            "EVERYWHERE": [*said["EVERYWHERE"], *now["EVERYWHERE"]], "ELSEWHERE": now["ELSEWHERE"], "FUNCTIONS": now["FUNCTIONS"] + nobodys(said["FUNCTIONS"]),
+            "EVERYWHERE": [*said["EVERYWHERE"], *now["EVERYWHERE"]], "ELSEWHERE": now["ELSEWHERE"], "FUNCTIONS": now["FUNCTIONS"] + said["FUNCTIONS"],
             "ACCESS": {**said["ACCESS"], **now["ACCESS"]}, "GONE": (*said["GONE"], *now["GONE"]),
             "AFTER_STATE": said["AFTER_STATE"].replace(now["NO_FUNCTION"], "")}
 
@@ -563,6 +571,7 @@ def tidy(texts, prototypes, parts, opened, said, report=print):
                 fields = [field for field in fields if field.path not in names and field.path != path]
                 field = Field(view or None, own, kind, 2 if kind.startswith("struct") else int(re.search(r"\d+", kind)[0]) // 8, many, place)
                 field.link = kind[7:] if kind.startswith("struct ") else None
+                field.apart = path in said.get("OVER", {}).get(struct, ())
                 fields.append(field)
                 renamed.update({one: f"{path}[{index}]" for one, index in names.items()})
         for path, (link, place) in said.get("LOW_BYTES", {}).get(struct, {}).items():
@@ -591,7 +600,7 @@ def tidy(texts, prototypes, parts, opened, said, report=print):
     done, count, changed = dict(texts), Counter(), 0
     prototypes = list(prototypes)
     where = {re.search(r"(\w+)\(", one)[1]: index for index, one in enumerate(prototypes) if re.match(r"\w[^;{]*\(", one)}
-    rules, wrong = dict(said.get("TEXTS", {})), []
+    rules, last, wrong = dict(said.get("TEXTS", {})), dict(said.get("LAST", {})), []
     marks = re.compile(r"\b(?:AFTER|value|" + "|".join([*links, *of_variables, *(f"{one.upper()}_NUMBER|NO_{one.upper()}" for one in numbered[0])]) + r")\b")
     lost, notes = {}, Notes()
     for key, text in texts.items():
@@ -614,11 +623,13 @@ def tidy(texts, prototypes, parts, opened, said, report=print):
             done[key] = rewritten(done[key], rules.pop(title), title, wrong)
         lost[title] = set()
         done[key] = variables.written(done[key], STATE, lost[title])
+        if title in last:
+            done[key] = rewritten(done[key], last.pop(title), title, wrong)
         head = re.search(rf"^(?!static )(\w[^\n;]*\b{title}\([^\n;]*\))$", done[key], re.M)
         if head and title in where:                # (its parameters may be others now)
             prototypes[where[title]] = head[1] + ";"
         changed += done[key] != text
-    wrong += [f"TEXTS for no function: {title}" for title in rules]
+    wrong += [f"TEXTS for no function: {title}" for title in [*rules, *last]]
     left = {title: names for title, names in lost.items() if names}
     left_places = re.compile(r"\b(?:ADDRESS|AFTER|ELEMENT|ACROSS16|" + "|".join(one.upper() for one in [*records, *POINTED, *said.get("GONE", ())]) + r")\(")
     for key, text in done.items():
@@ -629,6 +640,7 @@ def tidy(texts, prototypes, parts, opened, said, report=print):
         raise NativeError("native: " + "\n@@ ".join(wrong))
     of_rules = [said.get("FIRST", ""), said.get("AFTER_STATE", ""), said.get("FUNCTIONS", ""), *said["ACCESS"].values()]
     unsaid = variables.keep("\n".join([*done.values(), *of_rules]))
+    by_their_names(Functions(done, prototypes, parts), variables, records, said)
     gone = said.get("GONE", ())
     for struct in gone:
         if any(re.search(rf"\bstruct {struct}\b|\b{struct.upper()}\(", text) for text in done.values()):
@@ -643,6 +655,73 @@ def tidy(texts, prototypes, parts, opened, said, report=print):
     opened.structure.checks = Lines(opened.structure.checks, header)
     report(f"native: {dict(count)}; {changed} functions; {len(unsaid)} names nothing uses")
     return done, prototypes
+
+
+# ---- what the original clears by blocks: each field by its name ----
+
+class Functions:
+    """The program's functions, to add some"""
+
+    def __init__(self, texts, prototypes, parts):
+        self.texts, self.prototypes, self.parts = texts, prototypes, parts
+        self.entries = {name_of(text): key for key, text in texts.items()}
+
+    def add(self, name, text, near):
+        """A function 'name' before 'near', in its file and among its prototypes"""
+        at = entry = self.entries[near]
+        while entry in self.texts:
+            entry -= 1
+        self.texts[entry], self.entries[name] = text, entry
+        self.parts.files = [(path, description, [one for other in entries for one in ((entry, other) if other == at else (other,))])
+                            for path, description, entries in self.parts.files]
+        where = next(index for index, line in enumerate(self.prototypes) if re.match(rf"[a-z][^;(]*\b{near}\(", line))
+        self.prototypes.insert(where, re.search(rf"^(\w[^\n;]*\b{name}\([^\n;]*\))$", text, re.M)[1] + ";")
+
+
+def comment_of(text):
+    lines = textwrap.wrap(text, 100, initial_indent="/* ", subsequent_indent="   ")
+    return "\n".join(lines) + " */\n"
+
+
+def by_their_names(functions, variables, records, said):
+    """The C with a call where it clears a stretch of the state or of a record; the functions called, which say each field"""
+    groups, clears, calls = said.get("GROUPS", {}), said.get("CLEARS", {}), {}
+    for name, comment, near, *inner in clears.values():
+        first, end, _ = next(groups[group] for group, one in clears.items() if one[0] == name)
+        lines = variables.zeros(STATE, first, groups[inner[0]][0] if inner else end) + ([f"\t{clears[inner[0]][0]}();"] if inner else [])
+        functions.add(name, f"{comment_of(comment)}void {name}(void)\n{{\n" + "\n".join(lines) + "\n}\n", near)
+    for name, struct, first, comment, near, *rest in said.get("FORGETS", ()):
+        plain = records[struct].in_order()
+        at = next(index for index, field in enumerate(plain) if field.name == first)
+        own = struct.split("_")[-1]
+        if rest:
+            last, below = rest
+            end = next(index for index, field in enumerate(plain) if field.name == below)
+            body = f"\t{last}({own});\n" + "\n".join(f"\t{own}->{field.name} = {'NULL' if field.link else 0};" for field in plain[at:end])
+        else:
+            body = (f"\tconst struct {struct} was = *{own};\n\n\tmemset({own}, 0, sizeof(*{own}));\n"
+                    + "\n".join(f"\t{own}->{field.name} = was.{field.name};" for field in plain[:at]))
+        functions.add(name, f"{comment_of(comment)}void {name}(struct {struct} *{own})\n{{\n{body}\n}}\n", near)
+        calls[first] = name
+    left = []
+
+    def stretch(found):
+        group = variables.cleared.get((found[1], found[2]))
+        if group not in clears:
+            left.append(found[0])
+            return found[0]
+        return f"{clears[group][0]}();"
+
+    def of_record(found):
+        if found[2] not in calls:
+            left.append(found[0])
+            return found[0]
+        return f"{calls[found[2]]}({found[1]});"
+    for key, text in functions.texts.items():
+        text = re.sub(rf"\bCLEAR_FIELDS\(&{STATE}, (\w+), (\w+)\);", stretch, text)
+        functions.texts[key] = re.sub(r"\bCLEAR_FROM\((\w+), (\w+)\);", of_record, text)
+    if left:
+        raise NativeError("native: no CLEARS nor FORGETS for " + ", ".join(left))
 
 
 class Header:
@@ -681,7 +760,7 @@ class Header:
         wrong += [f"ram.h: by places: {line}" for line in text.split("\n") if line.startswith("#define") and left.search(line)]
         if wrong:
             raise NativeError("native: " + "\n".join(wrong)[:9000])
-        state = ["", "/* The game's state, in the order the original has it in: a new game and a stage clear stretches of it. What the original has at",
+        state = ["", "/* The game's state, in the order the original has it in. What the original has at",
                  "   one place by turns, now one thing and now another, is a union if the two are of a kind and variables apart if not */", f"struct {STATE}", "{", *self.variables.lines(), "};", "",
                  f"extern struct {STATE} {STATE};", ""]
         at = text.index("/* Which one of theirs a record is")
@@ -697,17 +776,29 @@ def table(records, said, variables, beside=()):
     for name_, place, what, count in variables.rows(records):
         lines.append(f"\t{{ offsetof(struct {STATE}, {name_}), 0x{place:04X}, {what}, {count} }},")
     lines += ["};", ""]
+    digits, nobody = variables.said.get("DIGITS", ()), variables.said.get("NOBODY", ())
     for struct, (array, many, first) in said.items():
         lines += [f"static const struct state_place k_{array}[] =", "{"]
         for path, place, kind, count, row in records[struct].places():
             what = {"byte": "STATE_BYTE", "word": "STATE_WORD"}.get(kind) or (
                 kind if kind.startswith("STATE_") else "STATE_DATA_LINK" if to_data(kind) else "STATE_LINK")
+            what = {"STATE_BYTE": "STATE_DIGITS", "STATE_WORD": "STATE_DIGITS_WORD"}[what] if f"{struct}.{path}" in digits else what
             of_row = f", offsetof(struct {struct}, {row})" if row else ""
             lines.append(f"\t{{ offsetof(struct {struct}, {path}), 0x{place:02X}, {what}, {count}{of_row} }},")
+        lines += ["};", ""]
+    for name_, struct, _, wanted in nobody:
+        lines += [f"static const struct state_place k_{name_}[] =", "{"]
+        for field in sorted((field for field in records[struct].fields if field.path in wanted), key=lambda one: one.place):
+            lines.append(f"\t{{ offsetof(struct {struct}, {field.path}), 0x{field.place:02X}, {({1: 'STATE_BYTE', 2: 'STATE_WORD'})[field.size]}, 1 }},")
+        if len(lines) - lines.index(f"static const struct state_place k_{name_}[] =") - 2 != len(wanted):
+            raise NativeError(f"native: NOBODY: not all of its fields are {struct}'s")
         lines += ["};", ""]
     lines += ["const struct state_records state_records[] =", "{",
               f"\t{{ 0, sizeof(struct {STATE}), 1, 0, 0, k_variables, sizeof(k_variables) / sizeof(k_variables[0]) }},"]
     for struct, (array, many, first) in said.items():
         lines.append(f"\t{{ offsetof(struct {STATE}, {array}), sizeof(struct {struct}), {many}, 0x{first:04X}, 0x{records[struct].size:02X}, "
                      f"k_{array}, sizeof(k_{array}) / sizeof(k_{array}[0]) }},")
-    return lines + ["};", "", f"const size_t state_records_count = {len(said) + 1};"]
+    for name_, struct, _, _ in nobody:
+        lines.append(f"\t{{ offsetof(struct {STATE}, {name_}), sizeof(struct {struct}), 1, 0, 0x{records[struct].size:02X}, k_{name_}, "
+                     f"sizeof(k_{name_}) / sizeof(k_{name_}[0]) }},")
+    return lines + ["};", "", f"const size_t state_records_count = {len(said) + 1 + len(nobody)};"]

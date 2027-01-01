@@ -120,6 +120,7 @@ class Variables:
                 Variable([name], {name: kind}, place, int(re.search(r"\d+", kind)[0]) // 8))
         self.items = sorted([*self.variables, *self.arrays], key=lambda one: (one.place, getattr(one, "names", [""])[0]))
         self.names = {name for one in [*self.variables, *self.scratch] for name in one.names}
+        self.cleared = {}                       # {(the first field of a stretch the C clears, the last): the group of them}
 
     @staticmethod
     def within(array, records, name, field):
@@ -155,6 +156,7 @@ class Variables:
             first, end, _ = self.groups[found[1]]
             inside = [one for one in self.items if first <= one.place < end]
             title = [one.names[0] if isinstance(one, Variable) else one.name for one in (inside[0], inside[-1])]
+            self.cleared[tuple(title)] = found[1]
             return f"CLEAR_FIELDS(&{state}, {title[0]}, {title[1]});"
         text = re.sub(rf"memset\(ram\.({'|'.join(self.groups)}), 0, sizeof\(ram\.\1\)\);", cleared, text)
         text = text.replace("memset(&ram, 0, sizeof(ram));", f"memset(&{state}, 0, sizeof({state}));")
@@ -188,6 +190,19 @@ class Variables:
             return found[0]
         return re.sub(r"\bram\.(\w+)", named, text)
 
+    def zeros(self, state, first, end):
+        """The lines that put to 0 each field of the state the original has from the place 'first' up to 'end'"""
+        lines = []
+        for one in self.items:
+            if not first <= one.place < end:
+                continue
+            if isinstance(one, Array) or one.count:
+                name = one.name if isinstance(one, Array) else one.names[0]
+                lines.append(f"\tmemset({state}.{name}, 0, sizeof({state}.{name}));")
+            else:
+                lines.append(f"\t{state}.{one.names[0]} = {'NULL' if one.link else 0};")
+        return lines
+
     # ---- the structure, and the table of the places ----
 
     def lines(self):
@@ -204,6 +219,8 @@ class Variables:
         lines += ["", "\t/* what a routine leaves for the ones it calls, or finds from them */"]
         for item in self.scratch:
             lines += item.lines()
+        for name, struct, comment, _ in self.said.get("NOBODY", ()):
+            lines += ["", f"\t/* {comment} */", f"\tstruct {struct} {name};"]
         return lines
 
     def rows(self, structs):
@@ -211,5 +228,7 @@ class Variables:
         rows = []
         for item in sorted(self.variables, key=lambda one: (one.place, one.size)):
             what = "STATE_DATA_LINK" if (item.link or "").startswith("const ") else "STATE_LINK" if item.link else {1: "STATE_BYTE", 2: "STATE_WORD"}[item.size]
+            if set(item.names) & set(self.said.get("DIGITS", ())):
+                what = {"STATE_BYTE": "STATE_DIGITS", "STATE_WORD": "STATE_DIGITS_WORD"}[what]
             rows.append((item.names[0], item.place, what, item.count or 1))
         return rows
