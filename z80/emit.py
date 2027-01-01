@@ -5,7 +5,7 @@ Name:        emit.py
 Description: writes the sound program's functions as C, through the decompiler's writer
 Version:     0.1.0
 Created:     13-10-2026
-Modified:    13-11-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 The decompiler's FunctionWriter does the work (decompiler/emit.py); this gives it the Z80's memory and
@@ -13,11 +13,13 @@ effects. MEMORY_MAP is the Z80's for decompiler/memory.py and decompiler/pointer
 with the main CPU (E000-FFFF) holds the variables and the structures sound_symbols.txt names, read and
 written as lvalues over those bytes (SOUND_RAM8, VOICE(p)->field); the program ROM (0000-9FFF) the tables;
 the banked page of the sound ROM (A000-BFFF) and the sound chip (C000-DFFF) are the board's, reached through
-its bus by name (game_profile.SOUND_HARDWARE). A computed address no structure explains goes over the bus, z80_read8/16() and z80_write8/16()
+its bus by name (game_profile.SOUND_HARDWARE). Another board gives its own map in the profile: SOUND_RAM_AREA and
+SOUND_ROM_AREA (TMNT: the Z80's own RAM at 8000-87FF, its program at 0000-7FFF, the chips at 9000-F000). A computed address no structure explains goes over the bus, z80_read8/16() and z80_write8/16()
 (runtime/include/sound/support.h). The timing model's Effects (z80_block, z80_cycles), DI and EI, OUT and
 the block moves print as calls of that header, the ports by the names sound_symbols.txt gives them.
 """
 from decompiler import cprint
+from decompiler import cpu
 from decompiler import emit
 from decompiler import memory
 from decompiler import pointers
@@ -33,8 +35,13 @@ from z80 import rom_moves
 SHARED_RAM = (0xE000, 0x10000)
 PROGRAM_ROM = (0x0000, 0xA000)
 TIMED = True            # (decompile_sound.TIMED: without its time, the refresh register is a random number's)
+PLAYED = False          # the C as the game plays it, with no chip, no bus and no time of the board's in it: what it reads at
+                        # a computed address is the program's data (decompile_sound.without_chips)
 BLOCK_FETCHES = True    # a block's z80_block() says its opcode fetches too, which count R up (the game's runtime
                         # keeps R: game_profile.SOUND_BLOCK_FETCHES)
+NUMBER_ARGUMENTS = {}   # {function name: registers} whose constants are numbers (game_profile.SOUND_NUMBER_ARGUMENTS)
+SPLIT_STORES = False    # a store of a constant over several named fields as one assignment each, as the main CPU's C
+                        # writes it (game_profile.SOUND_JOIN_CONSTANT_STORES, whose joined bytes may be two fields)
 
 
 def use_memory_map(names, arrays):
@@ -44,8 +51,12 @@ def use_memory_map(names, arrays):
     import game_profile
     from decompiler import memory
     from decompiler import pointers
-    global BLOCK_FETCHES
+    global BLOCK_FETCHES, SHARED_RAM, PROGRAM_ROM, NUMBER_ARGUMENTS, SPLIT_STORES
     BLOCK_FETCHES = getattr(game_profile, "SOUND_BLOCK_FETCHES", True)
+    NUMBER_ARGUMENTS = dict(getattr(game_profile, "SOUND_NUMBER_ARGUMENTS", {}))
+    SPLIT_STORES = getattr(game_profile, "SOUND_JOIN_CONSTANT_STORES", False)
+    SHARED_RAM = getattr(game_profile, "SOUND_RAM_AREA", SHARED_RAM)
+    PROGRAM_ROM = getattr(game_profile, "SOUND_ROM_AREA", PROGRAM_ROM)
     memory.WORK_RAM = SHARED_RAM
     memory.ROM_AREAS = (PROGRAM_ROM,)
     memory.ADDRESS_MASK = 0xFFFF
@@ -53,6 +64,9 @@ def use_memory_map(names, arrays):
     memory.RAM_MACRO, memory.ROM_MACRO = "SOUND_RAM", "SOUND_ROM"
     memory.RAM_FUNCTION, memory.ROM_FUNCTION = "sound_ram_at", "sound_data_at"
     memory.LOADED_TABLES = getattr(game_profile, "SOUND_LOADED_TABLES", False)
+    memory.COUNTED_FROM_ONE = getattr(game_profile, "SOUND_COUNTED_FROM_ONE", False)
+    memory.NAMES_BEFORE_TABLES = getattr(game_profile, "SOUND_NAMES_BEFORE_TABLES", 0)
+    memory.UNBOUNDED_READS = getattr(game_profile, "SOUND_TABLE_REGISTERS", False)
     memory.PAGED = False
     memory.PLAYER_FIELDS = None
     memory.CANONICAL = lambda address: address
@@ -157,7 +171,43 @@ def use_memory_map(names, arrays):
     pointers.PAGE_MOVES = memory.STATE_PAGED_WALKS
     pointers.PAGE_STEPS = memory.STATE_PAGE_STEPS
     host_links.configure(names, arrays)
-
+    # the records of the arrays (array lines) are structures at a fixed address too, whose fields the code reaches by
+    # their own address (the profile's SOUND_INSTANCES, off by default: each such address a variable of its own,
+    # unk_8301), and the records that have a name of their own (SOUND_NAMED_BASES: CHANNEL(SPEECH_CHANNEL)->sound
+    # rather than CHANNEL(CHANNEL_ADDRESS(12))->sound)
+    pointers.INSTANCES = {first + number * names.structs[struct]: (struct, names.structs[struct])
+                          for struct, (first, count) in arrays.items() for number in range(count)} \
+        if getattr(game_profile, "SOUND_INSTANCES", False) else {}
+    memory.NAMED_BASES = dict(getattr(game_profile, "SOUND_NAMED_BASES", {}))
+    # the structure a family of the program's functions names its own way (scoped lines), and the register its
+    # handlers find theirs in, kept on the stack across a call too (PUSH IX ... POP IX): the profile's
+    # SOUND_FAMILY_STRUCT and SOUND_OBJECT_REGISTER, none by default (no families)
+    family = getattr(game_profile, "SOUND_FAMILY_STRUCT", None)
+    if family is not None:
+        registers = {name: index for index, name in cpu.current.register_names.items()}
+        emit.FAMILY_STRUCT = family
+        emit.OWN_OBJECT = (registers[game_profile.SOUND_OBJECT_REGISTER],)
+        emit.OWN_THROUGH_STACK = True
+    # (the profile's SOUND_NESTED_FAMILIES, off by default: a family whose name starts with another's takes its fields)
+    pointers.NESTED_FAMILIES = getattr(game_profile, "SOUND_NESTED_FAMILIES", False)
+    # (the profile's SOUND_INSTANCE_FAMILIES, none by default: the family a record at a fixed address is in, in the
+    # functions whose names start so, {(address, prefix): family}, as the 68000's INSTANCE_FAMILIES_BY_FUNCTION: The
+    # Simpsons' sound_main sets up the K053260's records, whose chip bytes are the pcm family's)
+    emit.INSTANCE_FAMILIES_BY_FUNCTION = dict(getattr(game_profile, "SOUND_INSTANCE_FAMILIES", {}))
+    # the names the 68000's C takes from what the code does (decompiler/emit.py), for the sound program's: the
+    # profile's SOUND_PARAMS_BY_USE, SOUND_NAMES_BY_STORES, SOUND_PARAMS_FROM_CALLERS and SOUND_NAMES_BY_COMPARISONS,
+    # off by default
+    emit.PARAMS_BY_USE = getattr(game_profile, "SOUND_PARAMS_BY_USE", False)
+    emit.NAMES_BY_STORES = getattr(game_profile, "SOUND_NAMES_BY_STORES", False)
+    emit.PARAMS_FROM_CALLERS = getattr(game_profile, "SOUND_PARAMS_FROM_CALLERS", False)
+    emit.NAMES_BY_COMPARISONS = getattr(game_profile, "SOUND_NAMES_BY_COMPARISONS", False)
+    # (the profile's SOUND_NAMES_PAST_STORES, off by default: a value only stored as it is, besides passed on, takes the
+    # name of the calls it is passed to)
+    emit.NAMES_PAST_STORES = getattr(game_profile, "SOUND_NAMES_PAST_STORES", False)
+    # (the profile's SOUND_NARROW_RESULTS, off by default: a result of 8 or 16 bits goes on through the caller's pointer too)
+    emit.NARROW_RESULTS = getattr(game_profile, "SOUND_NARROW_RESULTS", False)
+    # (the profile's SOUND_REGISTER_NAMES_KEPT, off by default: no local takes the name of a register, which a parameter may have)
+    emit.REGISTER_NAMES_KEPT = getattr(game_profile, "SOUND_REGISTER_NAMES_KEPT", False)
 
 
 def record_arrays(names):
@@ -189,6 +239,12 @@ def page_step_pairs(names, arrays):
     return found
 
 
+def repeats_byte(source, destination, count, upward):
+    """Whether a block's move is LDIR from a place to the next: the byte at the first over the ones after it"""
+    return all(isinstance(arg, ir.Const) for arg in (source, destination, count, upward)) and upward.value == 1 \
+        and destination.value == source.value + 1 and count.value
+
+
 class SoundNames(emit.Names):
     def memory(self, load):
         host_links.reached(self.writer, load)
@@ -198,6 +254,12 @@ class SoundNames(emit.Names):
         found = super().memory(load)
         if found is not None:
             return found
+        if PLAYED:
+            # a port of the program's (sound_symbols.txt's event_port lines), or a computed address: the program's data
+            if isinstance(load.address, ir.Const) and load.address.value in events.PORTS:
+                return f"{events.PORTS[load.address.value]}()", False
+            if not self.writer.of_the_runtime:
+                return f"SOUND_ROM{load.bits}({self.writer.address(load.address)})", False
         device = self.writer.named_device(load.address)
         if device is not None:
             return f"{memory.DEVICE_READ}{load.bits}({device})", False    # (a register by its number: DEVICE_NUMBERS)
@@ -268,6 +330,41 @@ class SoundWriter(emit.FunctionWriter):
         self.fills = {}         # id of a fill's move_block -> its fill_block (memory.STATE_FILLS)
         self.filled = set()     # ids of the stores those fills start with
         self.fill_links = {}    # id of a fill's move_block -> the lines after it for the links it clears (host_links)
+        # (a function the runtime has its own of keeps what it does to the board as it is: decompile_sound.py)
+        self.of_the_runtime = self.emitter.names.get(self.function.entry) in self.emitter.replaced
+
+    def numbers(self):
+        """The decompiler's numbers, and with the profile's SOUND_NUMBER_ARGUMENTS ({function name: registers}, none
+        by default) the constants a block sets those registers to before it calls (or jumps to) that function: a
+        pitch is a number whatever data of the program ROM is at that address (The Simpsons' set_pitch)."""
+        found = super().numbers()
+        arguments = NUMBER_ARGUMENTS
+        if not arguments or getattr(self, "_argument_numbers", False):
+            return found
+        self._argument_numbers = True
+        registers = {name: index for index, name in cpu.current.register_names.items()}
+        wanted = {}
+        for entry, name in self.emitter.names.items():
+            if name in arguments:
+                wanted[entry] = {registers[register] for register in arguments[name]}
+        for block in self.function.blocks.values():
+            statements = block.statements + [block.end]
+            for position, statement in enumerate(statements):
+                target = statement.target if isinstance(statement, (ir.Call, ir.TailCall)) else None
+                if target is None or target not in wanted:
+                    continue
+                left = set(wanted[target])
+                for earlier in reversed(statements[:position]):
+                    if isinstance(earlier, ir.SetReg) and earlier.index in left:
+                        left.discard(earlier.index)
+                        value = earlier.value
+                        while isinstance(value, ir.Op) and value.name in ("zext", "sext", "trunc", "fits"):
+                            value = value.args[0]
+                        if isinstance(value, ir.Const):
+                            found.add(id(value))
+                    if not left:
+                        break
+        return found
 
     def written_statements(self, node):
         statements = super().written_statements(node)
@@ -411,6 +508,12 @@ class SoundWriter(emit.FunctionWriter):
         if isinstance(statement, ir.Store):
             target = self.memory(statement.address, statement.bits, id(statement))
             if target is not None and target[2]:
+                if SPLIT_STORES:
+                    # (a constant over two named fields, one assignment each: count = 0x2A, timer = 0x20; any other part
+                    # of a field is written as the part it is)
+                    split = self.split_store(statement) if target[0].startswith(("AS", "AT")) \
+                        or self.family_splits(statement) else None
+                    return split if split is not None else [self.assignment(target[0], statement, target[1])]
                 assigned = self.assignment(target[0], statement, target[1])
                 if assigned.startswith(("AS", "AT")):
                     # (no name covers what it writes: the fields it writes bytes of, each by its name, as the
@@ -421,6 +524,8 @@ class SoundWriter(emit.FunctionWriter):
                 return [assigned]
             if target is not None:
                 raise emit.EmitError(f"{self.function.name}: writes the program ROM")
+            if PLAYED and isinstance(statement.address, ir.Const) and statement.address.value in events.PORTS:
+                return [f"{events.PORTS[statement.address.value]}({self.stored(statement.value, statement.bits)});"]
             device = self.named_device(statement.address)
             if device is not None:
                 # (a register by its number: DEVICE_NUMBERS)
@@ -494,6 +599,8 @@ class SoundWriter(emit.FunctionWriter):
             return [f"{self.register_set(args[1].value)} = refresh_read({args[0].value});"]
         if name == "z80_cycles":
             return [f"z80_cycles({args[0].value});"]
+        if name == "z80_halt":
+            return ["z80_halt();"]
         if name == "interrupts_off":
             return ["interrupts_off();"]
         if name == "interrupts_on":
@@ -508,6 +615,8 @@ class SoundWriter(emit.FunctionWriter):
             copied = rom_moves.text(self, statement)    # (from the ROM's data: memory.STATE_ROM_MOVES)
             if copied is not None:
                 return [copied]
+            if PLAYED and not self.of_the_runtime and repeats_byte(*args):
+                return [f"repeat_byte({self.exact(args[0])}, {self.exact(args[2])});"]
             source, destination, count, upward = (self.exact(arg) for arg in args)
             return [f"move_block({source}, {destination}, {count}, {upward});"]
         raise emit.EmitError(f"{self.function.name}: effect {name}")
@@ -517,8 +626,9 @@ class SoundEmitter(emit.Emitter):
     """emit.Emitter with nothing of the V60 program's: no context registers; the sound program's
     structures (pointers.Layouts) and ports."""
 
-    def __init__(self, functions, signatures, names, memory_, always, layouts, ports):
-        super().__init__(functions, signatures, names, (), set(), memory_, always, lambda address: 0)
+    def __init__(self, functions, signatures, names, memory_, always, layouts, ports, context=()):
+        # (context: the registers the whole program keeps, global variables; none by default)
+        super().__init__(functions, signatures, names, tuple(context), set(), memory_, always, lambda address: 0)
         self.layouts = layouts
         self.ports = dict(ports)
         self.saved_locals = True

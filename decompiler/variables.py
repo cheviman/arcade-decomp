@@ -63,6 +63,18 @@ FULL_PARTS = (0, 1, 2)
 # Whether a register that an address reads only through an operation of 16 bits or fewer ((int8_t)x added to a
 # table: an index) points at nothing, and so does not keep the two variables of a partial write apart (record).
 INDEXES_ARE_NO_POINTERS = False
+# whether a web that symbols.txt names twice ("local" lines at two of its definitions, with different names) takes the
+# name of the definition first in the program: off by default (the first one found, which hangs on the order the web's
+# definitions were joined in, an order of sets); the 68000's (m68000/decompile.py, the profile's CHOSEN_IN_ORDER)
+CHOSEN_IN_ORDER = False
+# whether a write of a part of a register that keeps the rest, where the rest is read afterwards ("move.b #3, D0" on a
+# counter whose high byte the dbra after it counts with), is the same variable changed in part: off by default (a new
+# value, as a sound number put in the low byte of whatever R0 held, when nothing reads the rest); the 68000's
+# (m68000/decompile.py, the profile's JOIN_KEPT_PARTS)
+JOIN_KEPT_PARTS = False
+# whether such a write, where JOIN_KEPT_PARTS does not say so, is the same variable changed once every web is made, unless one
+# of them is a pointer (the V60's: the module's notes); off in the 68000's and the Konami driver's, a new value there
+KEPT_PARTS_LATE = True
 
 
 def outside_loads(expression):
@@ -308,7 +320,16 @@ class Variables:
                         if isinstance(node, ir.Reg) and node.index == index:
                             for previous in self.uses.get(id(node), ()):
                                 self.webs.join(previous, definition)
-                    if keep and self.after is not None and id(statement) not in self.low_parts and any(
+                    if JOIN_KEPT_PARTS and keep and self.after is not None:
+                        # (the rest it keeps is read afterwards: what the register held goes on in it, changed in
+                        # part, R = (R & keep) | rest in place)
+                        live = self.after.get(id(statement)) or ()
+                        kept = {part for part, bits in dataflow.PARTS if keep & bits}
+                        if any(variable[0] == "r" and variable[1] == index and len(variable) > 2
+                               and variable[2] in kept for variable in live):
+                            for previous in self.uses.get(id(statement.value.args[0].args[0]), ()):
+                                self.webs.join(previous, definition)
+                    elif KEPT_PARTS_LATE and keep and self.after is not None and id(statement) not in self.low_parts and any(
                             ("r", index, part) in self.after.get(id(statement), ())
                             for part, bits in dataflow.PARTS if keep & bits):
                         # (the part it keeps is read afterwards: the same value, a part of it changed; joined
@@ -691,7 +712,11 @@ class Variables:
 
     def chosen_name(self, register, items):
         """The name symbols.txt gives the web, by any of its definitions, or None."""
-        for spot, value, _ in self.sites(register, items):
+        sites = self.sites(register, items)
+        if CHOSEN_IN_ORDER:
+            # (the definition first in the program: the function's start, then by address)
+            sites = sorted(sites, key=lambda site: (site[0] != "entry", site[0] if site[0] != "entry" else 0, site[1]))
+        for spot, value, _ in sites:
             name = self.chosen.get((spot, value))
             if name is not None:
                 return name

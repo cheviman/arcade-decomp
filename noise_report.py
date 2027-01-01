@@ -4,7 +4,7 @@ Description: counts what is left of the CPU and of the decompiler in the C (src/
              with the counts last saved
 Version:     0.1.0
 Created:     17-10-2026
-Modified:    28-12-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 Every kind of leftover the C can still have, counted in one pass over the generated C, so a round of work
@@ -800,6 +800,11 @@ def model_measure(source, patterns):
 
 
 def main():
+    other = getattr(game_profile, "NOISE_REPORT", None)
+    if other:
+        # (a game whose C has nothing of its board's left is measured by another meter: plain_noise_report.py)
+        import importlib
+        return importlib.import_module(other).main()
     arguments = sys.argv[1:]
     source = ROOT / "src"
     if "--src" in arguments:

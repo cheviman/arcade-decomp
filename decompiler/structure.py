@@ -3,7 +3,7 @@ Name:        structure.py
 Description: turns a function's blocks and jumps into if / else, loops, switch, break and continue
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    01-12-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 The control flow graph is read with dominators. A block a back edge jumps to heads a loop: its body is
@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 
 from v60 import ir
 
+from . import cpu
 from . import floats
 from . import memory
 from . import scoped
@@ -675,6 +676,11 @@ def split_small_exits(function, notes):
                 end.cases = {case: twin.label if target == label else target for case, target in end.cases.items()}
 
 
+# whether split_shared_blocks takes a function's first block too, when jumps go back to it (the 68000's driver and the
+# Konami CPU's turn it on, and a sound program's profile with SOUND_COPIED_ENTRIES)
+COPIED_ENTRIES = False
+
+
 def split_shared_blocks(function, notes, heads_only=False):
     """A small block (no more than SMALL_EXIT statements) that only jumps on, and that several blocks jump
     to, gets a copy for each of them: where it heads a loop around another one (init_screen's course
@@ -692,7 +698,8 @@ def split_shared_blocks(function, notes, heads_only=False):
         def shared(label):
             block = function.blocks[label]
             return isinstance(block.end, ir.Goto) and len(block.statements) <= SMALL_EXIT \
-                and len(set(predecessors.get(label, []))) >= 2 and label != function.entry \
+                and (label != function.entry or COPIED_ENTRIES) \
+                and len(set(predecessors.get(label, []))) >= (1 if label == function.entry else 2) \
                 and block.end.target != label \
                 and (not heads_only or label in loops and block.end.target in loops)
         found = [label for label in function.blocks if shared(label)]
@@ -702,7 +709,8 @@ def split_shared_blocks(function, notes, heads_only=False):
             return
         for label in found:
             block = function.blocks[label]
-            for number, source in enumerate(list(dict.fromkeys(predecessors[label]))[1:], 2):
+            # (the function's own start is one more way in: every jump back to it gets a copy)
+            for number, source in enumerate(list(dict.fromkeys(predecessors[label]))[label != function.entry:], 2):
                 made = {}
                 twin = copy.copy(block)
                 KEPT.append(twin)
@@ -898,9 +906,10 @@ def stored_value(block, state, bits):
             place = inline(statement.address, values)
             shift = covers(place, statement.bits, state, bits)
             if shift is not None:
-                # (the state is the store or a part of it: its bytes, low first)
+                # (the state is the store or a part of it: its bytes, in the CPU's order)
                 value = inline(statement.value, values)
-                found = (value.value >> (8 * shift)) & ((1 << bits) - 1) if isinstance(value, ir.Const) else None
+                down = cpu.byte_shift(shift, statement.bits // 8, bits // 8)
+                found = (value.value >> down) & ((1 << bits) - 1) if isinstance(value, ir.Const) else None
             elif found is not None and not apart(place, statement.bits, state, bits):
                 return None    # (memory written after it: it may be the state)
         elif isinstance(statement, (ir.SetTemp, ir.SetReg, ir.SetFlag)):
@@ -2114,6 +2123,9 @@ CASE_STOPS = False          # a case of a switch stops where another case starts
                             # into it when it goes just before it: fall_into_cases), rather than writing that case's
                             # code as its own (structured tries it)
 LARGER_GROWTH = 30          # statements a function may grow by for that
+MORE_WAYS = True            # structured tries the ways with a loop's last statements written once and with short ways out
+                            # left where they are too, and larger copies may hold whole loops (off in the 68000's and the
+                            # Konami driver's)
 MODES = scoped.Gate()       # the modes above are the module's, which a call of structure() that sets them (and puts
                             # them back) has to itself while others on threads read them: see structure()
 
@@ -2141,7 +2153,7 @@ def _structure(function, control_name=None, copies=None, meet_follow=False, case
     usual = TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS, MEET_FOLLOW, CASE_STOPS, COPY_LOOPS, COPY_LATCHES, LEAVE_SHARED
     if copies is not None:
         TAIL_COPY, REGION_COPY, WAY_OUT_BLOCKS = copies
-        COPY_LOOPS = True
+        COPY_LOOPS = MORE_WAYS
     MEET_FOLLOW = meet_follow
     CASE_STOPS = case_stops
     COPY_LATCHES = latches
@@ -2174,9 +2186,9 @@ def structured(function, control_name):
     best, chosen = (len(labels), size(tree)), (None, False)
     if labels:
         for way in ((LARGER_COPIES, False), (None, True), (LARGER_COPIES, True), (None, False, True),
-                    (LARGER_COPIES, False, True), (LARGER_COPIES, False, False, False),
+                    (LARGER_COPIES, False, True)) + (((LARGER_COPIES, False, False, False),
                     (LARGER_COPIES, True, False, False), (LARGER_COPIES, True, False, True, True),
-                    (LARGER_COPIES, False, False, True, True)):
+                    (LARGER_COPIES, False, False, True, True)) if MORE_WAYS else ()):
             other, other_labels = structure(function, None, *way)
             found = (len(other_labels), size(other))
             if found[0] < best[0] and found[1] <= size(tree) + LARGER_GROWTH \

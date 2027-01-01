@@ -4,7 +4,7 @@ Description: makes the statements of a function read as expressions: temporaries
              uses them, constants fold, and register writes that keep bits nobody reads write the value
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    01-12-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 The lifter binds every value an instruction reads or computes to a temporary, in the order MAME's core
@@ -20,6 +20,7 @@ A part put back into the register it was copied from, the register unchanged sin
 out of DE after a call and put back before the next one: DE = (DE & 0xFF00) | E), leaves the register
 as it was: the write goes (drop_repacks), and the copy with it when nothing else reads it.
 """
+import re
 from v60 import ir
 
 from . import cpu
@@ -35,6 +36,33 @@ KEEP_SITES = set()
 # the functions where a read of a device goes straight into the statement after it (held_numbers.py's: the number they
 # keep makes such reads of what the rest of the program reads through a register)
 DEVICE_READS_INLINE = set()
+# (instruction address, "tN") of the temporaries symbols.txt says point at a structure: an address the instruction adds
+# up stays a variable of its own, so that what is reached through it reads as that structure's (konami_cpu/decompile.py)
+KEEP_TEMPS = set()
+TEMP_SITE = re.compile(r"([tp])([0-9A-F]{4,6})_(\d+)_\w+")
+# whether the borrow of a subtraction with a borrow in ("sbc hl,de") reads as the comparison it is, a < b + borrow,
+# instead of the CPU's helper: off by default; the sound program's (decompile_sound.py, SOUND_CARRY_COMPARISONS)
+CARRY_COMPARISONS = False
+# whether a right shift drops what is or'd in below the bits it keeps (the sound program's, SOUND_CARRY_COMPARISONS
+# with it: decompile_sound.py)
+SHIFTED_OUT_PARTS = False
+# whether a value shifted by a constant twice the same way is shifted once by both (the profile's JOINED_SHIFTS)
+JOINED_SHIFTS = False
+# whether a register with a part written in place ("move.b ($5,A0), D0" over the D0 a word index is made of) stays
+# assigned where it is, not put into the one expression that reads it: the 68000's, with JOIN_KEPT_PARTS
+# (m68000/decompile.py)
+PARTIAL_WRITES_STAY = False
+
+
+def highest_bits(node):
+    """A mask of the bits 'node' can have set: a zero-extended value's width, a mask's constant, else all of them."""
+    if isinstance(node, ir.Const):
+        return node.value
+    if isinstance(node, ir.Op) and node.name == "zext":
+        return mask_of(node.args[0].bits)
+    if isinstance(node, ir.Op) and node.name == "and" and isinstance(node.args[1], ir.Const):
+        return node.args[1].value
+    return mask_of(node.bits)
 
 
 # ---- simplifying one expression ----
@@ -66,6 +94,22 @@ def fits(node, bits):
         inner = node.args[0] if node.name == "zext" else node
         return getattr(inner, "bits", 32) <= bits
     return getattr(node, "bits", 32) <= bits
+
+
+def without_above(node, bits):
+    """The expression without the parts or'd in above its low 'bits', where what is above them does not count: what an
+    addition, a subtraction or a logical operation has in its low bits comes from the operands' low bits alone"""
+    if not isinstance(node, ir.Op) or node.name not in ("or", "add", "sub", "and", "xor"):
+        return node
+    if node.name == "or":
+        for kept, dropped in (node.args, node.args[::-1]):
+            if isinstance(dropped, ir.Op) and dropped.name == "shl" and isinstance(dropped.args[1], ir.Const) \
+                    and dropped.args[1].value >= bits and kept.bits == node.bits:
+                return without_above(kept, bits)
+    args = tuple(without_above(arg, bits) for arg in node.args)
+    if all(new is old for new, old in zip(args, node.args)):
+        return node
+    return ir.op(node.name, args, node.bits)
 
 
 def narrowed_operand(node, bits):
@@ -156,10 +200,47 @@ def simplify_one(node):
             return ir.trunc(inner.args[0], bits)
         if isinstance(inner, ir.Op) and inner.name == "zext" and inner.args[0].bits < bits:
             return ir.zext(inner.args[0], bits)
+        if SHIFTED_OUT_PARTS:
+            # a part or'd in above the bits that stay: (uint8_t)(((a << 8) | b) + c) is (uint8_t)(b + c)
+            shorter = without_above(inner, bits)
+            if shorter is not inner:
+                return ir.trunc(shorter, bits)
     if name == "zext":
         inner = args[0]
         if isinstance(inner, ir.Op) and inner.name == "zext":
             return ir.zext(inner.args[0], bits)
+    if SHIFTED_OUT_PARTS and name == "shr" and constants[1] is not None and isinstance(args[0], ir.Op) \
+            and args[0].name in ("or", "and") and args[0].bits == bits:
+        # the bits a right shift drops: a part or'd in below them, a mask that keeps all of the ones it leaves
+        # (((hl & ~0xFF) | l) >> 8 is hl >> 8, the H of a pair whose L was written)
+        count, inner = constants[1], args[0]
+        below = (1 << count) - 1
+        if inner.name == "or":
+            for kept, dropped in ((inner.args[0], inner.args[1]), (inner.args[1], inner.args[0])):
+                if highest_bits(dropped) & ~below == 0 and kept.bits == bits:
+                    return ir.op("shr", (kept, args[1]), bits)
+        elif isinstance(inner.args[1], ir.Const) and inner.args[1].value | below == mask_of(bits) \
+                and inner.args[0].bits == bits:
+            return ir.op("shr", (inner.args[0], args[1]), bits)
+    if SHIFTED_OUT_PARTS and name == "shr" and constants[1] is not None and isinstance(args[0], ir.Op) \
+            and args[0].name == "shl" and args[0].bits == bits and args[0].args[1] == args[1] \
+            and args[0].args[0].bits == bits and not highest_bits(args[0].args[0]) & ~(mask_of(bits) >> constants[1]):
+        return args[0].args[0]    # (a byte moved up and back down: (a << 8) >> 8)
+    if SHIFTED_OUT_PARTS and name == "shl" and constants[1] is not None and constants[1] < bits \
+            and isinstance(args[0], ir.Op) and args[0].name == "or" and args[0].bits == bits:
+        # the bits a left shift drops: ((a << 8) | b) << 8 is b << 8 in 16 bits
+        for kept, dropped in (args[0].args, args[0].args[::-1]):
+            if isinstance(dropped, ir.Op) and dropped.name == "shl" and isinstance(dropped.args[1], ir.Const) \
+                    and dropped.args[1].value >= bits - constants[1] and kept.bits == bits:
+                return ir.op("shl", (kept, args[1]), bits)
+    if JOINED_SHIFTS and name in ("shl", "shr", "sar") and constants[1] is not None and isinstance(args[0], ir.Op) \
+            and args[0].name == name and args[0].bits == bits and args[0].args[0].bits == bits \
+            and isinstance(args[0].args[1], ir.Const):
+        # (every bit goes the two distances; past the width a sar leaves the sign, the others nothing)
+        count = constants[1] + args[0].args[1].value
+        if count >= bits and name != "sar":
+            return ir.Const(0, bits)
+        return ir.op(name, (args[0].args[0], ir.Const(min(count, bits - 1), args[1].bits)), bits)
     if name in ("helper:shl", "helper:sha") and constants[1] is not None and args[0].bits == bits:
         # SHL / SHA by a constant: the count is a signed byte, negative to the right
         count = signed_count(constants[1])
@@ -194,6 +275,15 @@ def simplify_one(node):
     if name in ("helper:div", "helper:rem") and constants[1] and constants[1] != mask_of(args[1].bits):
         # by a constant that is neither 0 nor -1 (MIN / -1 overflows): C's signed division, which truncates
         return ir.op("sdiv" if name == "helper:div" else "srem", args, bits)
+    if CARRY_COMPARISONS and name == "carry_sub" and constants[2] != 0 and args[0].bits <= 16:
+        # a - b - borrow borrows when a < b + borrow: a sum that cannot wrap in 32 bits; when a and b are numbers,
+        # a > b never borrows, a < b always does, and a == b borrows the borrow in
+        if constants[0] is not None and constants[1] is not None:
+            if constants[0] != constants[1]:
+                return ir.Const(int(constants[0] < constants[1]), 1)
+            return ir.trunc(args[2], 1) if args[2].bits > 1 else args[2]
+        return ir.op("ult", (ir.zext(args[0], 32),
+                             ir.op("add", (ir.zext(args[1], 32), ir.zext(args[2], 32)), 32)), 1)
     if name in ("carry_sub", "carry_add", "overflow_sub", "overflow_add") and constants[2] == 0:
         width = args[0].bits
         if name == "carry_sub":
@@ -389,6 +479,12 @@ def read_next(value, statements, index, name):
                    for node in ir.walk(expression))
 
 
+def kept_temp(name):
+    """True if symbols.txt says what the temporary points at (KEEP_TEMPS)"""
+    site = TEMP_SITE.fullmatch(name)
+    return site is not None and (int(site.group(2), 16), site.group(1) + site.group(3)) in KEEP_TEMPS
+
+
 def inline_block(block, flow, device_reads=False):
     """One pass over a block; returns True if a temporary went into its uses."""
     statements = block.statements
@@ -407,6 +503,9 @@ def inline_block(block, flow, device_reads=False):
         total = sum(count for _, count in uses)
         if total == 0:
             continue
+        if KEEP_TEMPS and isinstance(value, ir.Op) and kept_temp(name) \
+                and only_addresses([everything[position] for position, _ in uses], name):
+            continue    # (a pointer symbols.txt types, which the access is made through)
         if total > 1 and not cheap(value) and not (
                 indexed_address(value) and only_addresses([everything[position] for position, _ in uses], name)):
             continue    # (an index mode's address goes into its read and its write: the field it reaches)
@@ -575,6 +674,11 @@ def drop_repacks(function, flow):
 # computed call's address needs may be lost where one of its functions leaves a part as it was
 CALLS_MUST_WRITE = False
 
+# whether a value goes into the rest a partial write keeps, or into what reads a part just written with the rest, as into
+# any other use (the 053248's driver and the 68000's turn it on, and a sound program's profile with SOUND_PARTS_INLINED);
+# off, a part of one value changed in place is a step of its own (inline_register_block)
+PARTS_INLINED = False
+
 
 def register_reads(statement, index):
     """How many times a statement's expressions read register 'index'."""
@@ -720,6 +824,8 @@ def inline_register_block(block, flow, after, context):
         user = everything[use]
         if (getattr(statement, "origin", None), register) in KEEP_SITES and in_address(user, register):
             continue    # (a pointer symbols.txt types, which the access is made through)
+        if PARTIAL_WRITES_STAY and dataflow.partial_write(statement)[2] and not writes_register(user, flow, register):
+            continue    # (a part of the register changed in place stays a statement of its own, x = (x & ~0xFFu) | y)
         # dead after its use: the use writes it again, or nothing reads it later
         always = always_written(user, flow) if CALLS_MUST_WRITE and use < len(statements) else None
         if use < len(statements) and (always is not None or not writes_register(user, flow, register)):
@@ -740,7 +846,7 @@ def inline_register_block(block, flow, after, context):
         if not movable:
             continue
 
-        if isinstance(user, ir.SetReg) and user.index == register:
+        if isinstance(user, ir.SetReg) and user.index == register and not PARTS_INLINED:
             _, written, keep = dataflow.partial_write(user)
             low, width = value_bits(value, registers_before(statements, index))
             if keep and ir.Reg(register) not in set(ir.walk(written)) and not isinstance(value, ir.Reg) \
@@ -748,7 +854,7 @@ def inline_register_block(block, flow, after, context):
                 continue    # (the rest a partial write of a new value keeps, where neither the part it writes nor
                             # that rest was 0; a copy of another register is a place in its page: LINKED)
         _, rest, keep = dataflow.partial_write(statement)
-        if keep and ir.Reg(register) not in set(ir.walk(rest)) \
+        if keep and not PARTS_INLINED and ir.Reg(register) not in set(ir.walk(rest)) \
                 and (isinstance(user, ir.Store) or isinstance(user, ir.SetReg) and user.index == register) \
                 and not in_address(user, register) and reads_kept(user, register, keep):
             low, width = value_bits(ir.Reg(register), registers_before(statements, index))
@@ -1070,6 +1176,20 @@ def table_read_index(statements, position, switch, flow):
     return True
 
 
+def switch_table_address(function):
+    """"hl = TABLE + index * 2; jump to [hl]", the write the last thing in the block before the jump: the jump goes to
+    [TABLE + index * 2], so that the switch reads the index (emit.word_table_index). Returns how many."""
+    changed = 0
+    for block in function.blocks.values():
+        switch, last = block.end, block.statements[-1] if block.statements else None
+        if isinstance(switch, ir.Switch) and isinstance(switch.address, ir.Load) and isinstance(last, ir.SetReg) \
+                and isinstance(switch.address.address, ir.Reg) and switch.address.address.index == last.index \
+                and isinstance(last.value, ir.Op) and last.value.name == "add":
+            switch.address = ir.Load(last.value, switch.address.bits)
+            changed += 1
+    return changed
+
+
 def reads_register(expression, register):
     return any(isinstance(node, ir.Reg) and node.index == register for node in ir.walk(expression))
 
@@ -1234,6 +1354,214 @@ def constants_after(statement, known, call_results, context):
     elif isinstance(statement, ir.Effect):
         # (what an effect writes is not spelled out: none of the registers is known after it)
         known.clear()
+
+
+def table_bases(function, call_results, context, is_table):
+    """A load through a register that holds the same constant on every way to it, an address 'is_table' says is one
+    of the program's tables ("lea table, A6" before a loop that reads "(A6,D7.w)"): the load reads at that constant
+    plus the rest, so that it reads as that table's element (decompiler/memory.py), wherever the register was set.
+    Only the loads change: the register keeps its value for anything else that uses it. Returns how many changed."""
+    blocks = function.blocks
+    predecessors = {}
+    for label, block in blocks.items():
+        for successor in block.successors():
+            predecessors.setdefault(successor, []).append(label)
+    order, seen, stack = [], {function.entry}, [(function.entry, iter(blocks[function.entry].successors()))]
+    while stack:
+        label, children = stack[-1]
+        child = next(children, None)
+        if child is None:
+            order.append(label)
+            stack.pop()
+        elif child not in seen and child in blocks:
+            seen.add(child)
+            stack.append((child, iter(blocks[child].successors())))
+    order.reverse()
+    # (what each block leaves in the registers: None until the block is seen, then {register: constant}; the meet of
+    # its ways in is what all of them agree on, repeated until nothing changes)
+    out = {label: None for label in order}
+
+    def entering(label):
+        if label == function.entry:
+            return {}
+        sources = [out[source] for source in predecessors.get(label, []) if source in out]
+        known = None
+        for found in sources:
+            if found is None:
+                continue
+            known = dict(found) if known is None else {index: value for index, value in known.items()
+                                                       if found.get(index) == value}
+        return known or {}
+    def after(statement, known):
+        constants_after(statement, known, call_results, context)
+        if isinstance(statement, ir.SetReg) and (getattr(statement, "origin", None), statement.index) in KEEP_SITES:
+            known.pop(statement.index, None)    # (a pointer symbols.txt types there: it reads as that structure)
+    changed = True
+    rounds = 0
+    while changed and rounds < 50:
+        changed = False
+        rounds += 1
+        for label in order:
+            known = entering(label)
+            for statement in blocks[label].statements:
+                after(statement, known)
+            if known != out[label]:
+                out[label] = known
+                changed = True
+    count = 0
+    for label in order:
+        known = entering(label)
+
+        def change(node, known=known):
+            if isinstance(node, ir.Load):
+                address = ir.rebuild(node.address, lambda inner: known[inner.index]
+                                     if isinstance(inner, ir.Reg) and inner.index in known
+                                     and is_table(known[inner.index].value & 0xFFFFFF) else None)
+                if address is not node.address and address != node.address:
+                    return ir.Load(ir.rebuild(address, simplify_node), node.bits)
+            return None
+        for statement in blocks[label].statements + [blocks[label].end]:
+            before = repr(statement)
+            ir.map_statement(statement, change)
+            if repr(statement) != before:
+                count += 1
+            if statement is not blocks[label].end:
+                after(statement, known)
+    return count
+
+
+QUIET_EFFECTS = ("z80_block", "z80_cycles", "interrupts_on", "interrupts_off", "port_out")    # (constant_addresses)
+
+
+def constant_addresses(function, call_results, context, is_address):
+    """A memory access through a register that holds the same constant on every way to it, an address 'is_address' says
+    is one of the program's variables ("ld hl,$83DF; dec (hl)" in one block, "ld a,(hl)" in the next one; "inc hl" and
+    the next variable): the access reads or writes that address, as the C names it already, so that the register is no
+    longer set for it. The constants follow what the registers are set to, a constant or one worked out from the known
+    ones ("inc hl"), as table_bases follows them. Only the accesses' addresses change. Returns how many statements
+    changed."""
+    blocks = function.blocks
+    predecessors = {}
+    for label, block in blocks.items():
+        for successor in block.successors():
+            predecessors.setdefault(successor, []).append(label)
+    order, seen, stack = [], {function.entry}, [(function.entry, iter(blocks[function.entry].successors()))]
+    while stack:
+        label, children = stack[-1]
+        child = next(children, None)
+        if child is None:
+            order.append(label)
+            stack.pop()
+        elif child not in seen and child in blocks:
+            seen.add(child)
+            stack.append((child, iter(blocks[child].successors())))
+    order.reverse()
+    out = {label: None for label in order}
+
+    def entering(label):
+        if label == function.entry:
+            return {}
+        known = None
+        for source in predecessors.get(label, []):
+            found = out.get(source)
+            if found is None:
+                continue
+            known = dict(found) if known is None else {index: value for index, value in known.items()
+                                                       if found.get(index) == value}
+        return known or {}
+
+    def substituted(node, known):
+        return ir.rebuild(ir.rebuild(node, lambda inner: known.get(inner.index) if isinstance(inner, ir.Reg) else None),
+                          simplify_node)
+
+    def after(statement, known):
+        if isinstance(statement, ir.Effect) and statement.name in QUIET_EFFECTS:
+            return    # (the timing model's and the interrupts': no register written)
+        worked_out = None
+        if isinstance(statement, ir.SetReg) and not isinstance(statement.value, ir.Const):
+            worked_out = substituted(statement.value, known)
+        constants_after(statement, known, call_results, context)
+        if isinstance(worked_out, ir.Const):
+            known[statement.index] = worked_out
+    changed = True
+    rounds = 0
+    while changed and rounds < 50:
+        changed = False
+        rounds += 1
+        for label in order:
+            known = entering(label)
+            for statement in blocks[label].statements:
+                after(statement, known)
+            if known != out[label]:
+                out[label] = known
+                changed = True
+    count = 0
+    for label in order:
+        known = entering(label)
+
+        def constant(address, known=known):
+            if not any(isinstance(inner, ir.Reg) and inner.index in known for inner in ir.walk(address)):
+                return None
+            value = substituted(address, known)
+            return value if isinstance(value, ir.Const) and is_address(value.value) else None
+
+        def change(node):
+            if isinstance(node, ir.Load):
+                address = constant(node.address)
+                if address is not None:
+                    return ir.Load(address, node.bits)
+            return None
+        for statement in blocks[label].statements + [blocks[label].end]:
+            before = repr(statement)
+            if isinstance(statement, ir.Store):
+                address = constant(statement.address)
+                if address is not None:
+                    statement.address = address
+            ir.map_statement(statement, change)
+            if repr(statement) != before:
+                count += 1
+            if statement is not blocks[label].end:
+                after(statement, known)
+    return count
+
+
+def table_registers(function, flow, is_table):
+    """A load through a register the same block set to a table's address plus an index ("ld hl,$106C; add hl,de;
+    ld e,(hl); inc hl; ld d,(hl)"), where neither the register nor what the index is made of has changed since:
+    the load reads at that sum, so that it reads as that table's element by its name (decompiler/memory.py).
+    'is_table' says whether an expression is a table's address plus the rest. Only the loads change: the
+    register keeps its value for anything else that uses it. Returns how many statements changed."""
+    count = 0
+    for block in function.blocks.values():
+        held = {}    # {register: the table's address plus the rest it holds}
+
+        def substituted(node):
+            return ir.rebuild(node, lambda inner: held[inner.index]
+                              if isinstance(inner, ir.Reg) and inner.index in held else None)
+
+        def change(node):
+            if isinstance(node, ir.Load):
+                address = substituted(node.address)
+                if address is not node.address and address != node.address:
+                    return ir.Load(ir.rebuild(address, simplify_node), node.bits)
+            return None
+        for statement in block.statements + [block.end]:
+            before = repr(statement)
+            ir.map_statement(statement, change)
+            if repr(statement) != before:
+                count += 1
+            if statement is block.end:
+                break
+            written, _ = writes_of(statement, flow)
+            value = ir.rebuild(substituted(statement.value), simplify_node) \
+                if isinstance(statement, ir.SetReg) else None
+            held = {index: kept for index, kept in held.items() if ("r", index) not in written
+                    and not any(("r", node.index) in written for node in ir.walk(kept) if isinstance(node, ir.Reg))}
+            if value is not None and is_table(value) \
+                    and not any(isinstance(node, ir.Load) or isinstance(node, ir.Reg) and node.index == statement.index
+                                for node in ir.walk(value)):
+                held[statement.index] = value
+    return count
 
 
 def fold_kept_constants(function, call_results, context):

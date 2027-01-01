@@ -3,7 +3,7 @@ Name:        decompile.py
 Description: decompiles the game's V70 program into readable C, one C function per original function
 Version:     0.1.1
 Created:     11-10-2026
-Modified:    28-12-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 Usage: python tools/decompile.py [rom folder or .zip] [--check] [--trace] [--checks] [--out DIR] [--symbols FILE]
@@ -133,7 +133,7 @@ from decompiler import structure  # noqa: E402
 from decompiler import stack  # noqa: E402
 from decompiler import state_bytes  # noqa: E402
 from decompiler import table_places  # noqa: E402
-from decompiler import variants  # noqa: E402
+from decompiler import record_variants  # noqa: E402
 from decompiler import native_state  # noqa: E402  (step 9, p9)
 from decompiler import dropped_bytes  # noqa: E402  (step 9, p9)
 from decompiler import register_places  # noqa: E402  (step 9, b9b)
@@ -965,7 +965,8 @@ def write_sources(out_dir, files, texts, include, header=None, keep=()):
 def replaced_functions(lists):
     """{function name: the macro its definition is written with} from the lists of the game's functions
     something else puts its own in place of, [(path, macro)]: a name a line, '#' starts a comment. The
-    board's (runtime/replaced.txt) is BOARD_ORIGINAL (game/support.h)."""
+    board's (runtime/replaced.txt) is BOARD_ORIGINAL (game/support.h); a port's console build's
+    (console/replaced.txt, where a port has one) is CONSOLE_ORIGINAL."""
     found = {}
     for path, macro in lists:
         if path.exists():
@@ -1085,7 +1086,7 @@ def write_index(out_dir, program, built, flow, names, texts, entries):
     named things its C mentions, and whether a scenario of tests/controls ran it (build/scenarios)."""
     callers, callees = call_graph(built, flow)
     executed = set()
-    traces = sorted((ROOT / "build" / "scenarios").glob("*/executed.txt"))
+    traces = sorted((ROOT / getattr(game_profile, "SCENARIOS_RESULTS", "build/scenarios")).glob("*/executed.txt"))
     if traces:
         found, _ = disassemble.load_trace(traces, fold_mirrors=False)
         executed = {address & 0xFFFFFF for address in found}
@@ -1407,7 +1408,71 @@ def other_way(writer):
         raise
 
 
-def fewer_controls(texts, writers, write_way, notes_of, read=None):
+def name_params_by_use(emitter, writers, make_writer, rounds=8):
+    """The names of the parameters and results symbols.txt does not name, from what each function does with them
+    (decompiler/emit.py's entry_hints: the structure read through it, or what the functions it only passes it on
+    to call it), into emitter.param_names, and 'writers' made again where they change: the function itself and its
+    callers, whose variables passed as one take its name. A name that comes from the functions called is known once
+    theirs are, so the rounds go on until nothing changes; symbols.txt's names stand. (The 68000's driver and the
+    sound program's use it, with the profile's PARAMS_BY_USE.)"""
+    named = set(emitter.param_names) | set(emitter.result_names)
+    named |= {(entry, int(value[1:])) for entry, spot, value in emitter.local_names
+              if spot == "entry" and re.fullmatch(r"r\d+", value)}
+    given = dict(emitter.param_names)
+    callers = {}
+    for entry, writer in writers.items():
+        for target in writer.callees():
+            callers.setdefault(target, set()).add(entry)
+    inferred = {}
+    for _ in range(rounds):
+        found = {}
+        passed = {}
+        if emit.PARAMS_FROM_CALLERS:
+            for writer in writers.values():
+                for key, names in writer.passed_names().items():
+                    passed.setdefault(key, set()).update(names)
+        for entry, writer in writers.items():
+            # (two of a function's parameters that are the same kind of thing: object, object_2)
+            taken = {emitter.param_name(entry, value) for value in writer.params + writer.results
+                     if value[0] != "r" or (entry, value[1]) in named}
+            hints = writer.entry_hints()
+            # (else what every caller passes in the register, when they all have a name for it and agree:
+            # constants say nothing; a variable still named after the register, that it is anything)
+            for value in writer.params:
+                if value[0] != "r" or value[1] in hints or (entry, value[1]) in named:
+                    continue
+                names = passed.get((entry, value[1]), set()) - {emit.CONSTANT_PASSED}
+                if len(names) == 1 and None not in names:
+                    name = emitter.local_name(next(iter(names)))
+                    if name is not None:
+                        hints[value[1]] = name
+            for register, name in sorted(hints.items()):
+                if (entry, register) in named:
+                    continue
+                number, unique = 1, name
+                while unique in taken:
+                    number += 1
+                    unique = f"{name}_{number}"
+                taken.add(unique)
+                found[(entry, register)] = unique
+        if found == inferred:
+            break
+        changed = {key[0] for key, _ in set(found.items()) ^ set(inferred.items())}
+        inferred = found
+        emitter.param_names = {**inferred, **given}
+        # (the function, its callers, whose variables passed to it take its names, and the functions it calls,
+        # whose parameters take its variables')
+        callees = {entry: writer.callees() for entry, writer in writers.items()} \
+            if emit.PARAMS_FROM_CALLERS else {}
+        for entry in changed | {caller for target in changed for caller in callers.get(target, ())} \
+                | {callee for entry in changed for callee in callees.get(entry, ())}:
+            if entry in writers:
+                writers[entry] = make_writer(entry)
+    print(f"parameters: {len(inferred)} named by what the functions do with them")
+    return inferred
+
+
+def fewer_controls(texts, writers, write_way, notes_of, read=None, bases_of=None, known_tests=True):
     """A function the structure leaves control variables in, written again with more code copied: a loop
     entered at two places from a larger piece of it (split_loop_entries with SPLIT_COPY), small blocks
     several jump to, one each (split_shared_blocks: the heads of loops whose body starts with another loop,
@@ -1417,9 +1482,12 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
     the fewest control variables, then the fewest lines, is kept, when it has fewer than the usual one and
     is no more than SPLIT_GROWTH lines longer. 'write_way' (entry, function) is the writer of a way,
     'notes_of' (entry) the function's notes (what is live after each statement, and pointers.py's fields).
+    'bases_of' (entry), when given, are the function's other ways (its ways back joined into one: join_exits), each
+    tried as the usual one is; the results written back before an early return then count before the lines.
+    Without 'known_tests' no way goes straight on past a test already made.
     Returns the entries kept another way."""
     changed = set()
-    ways = [(limit, shared, again, threads) for threads in (False, True) for again in (False, True)
+    ways = [(limit, shared, again, threads) for threads in ((False, True) if known_tests else (False,)) for again in (False, True)
             for shared in (None, "heads", "all") for limit in (None, SPLIT_COPY) if threads or again or shared or limit]
     for entry in list(texts):
         _, controls, lines = write_backs(texts[entry])
@@ -1428,9 +1496,11 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
         notes = notes_of(entry)
         base, usual = writers[entry].function, texts[entry]
         registers = set(re.findall(r"\br\d+\b", usual))
-        best = (controls, lines)
+        early = write_backs(usual)[0] if bases_of is not None else 0
+        best = (controls, early, lines)
         fields = notes[1]
-        for limit, shared, again, threads in ways:
+        bases = [base] + (list(bases_of(entry)) if bases_of is not None else [])
+        for base, (limit, shared, again, threads) in [(base, way) for base in bases for way in ways]:
             if again and read is None:
                 continue
             way = twin(base, notes)
@@ -1447,11 +1517,13 @@ def fewer_controls(texts, writers, write_way, notes_of, read=None):
                 text = other_way(other)
             except (emit.EmitError, GotoError, OtherWayRefused):
                 continue    # (a way of writing it the structure cannot take)
-            _, other_controls, other_lines = write_backs(text)
+            other_early, other_controls, other_lines = write_backs(text)
+            other_early = other_early if bases_of is not None else 0
             if set(re.findall(r"\br\d+\b", text)) - registers:
                 continue    # (a register the copy's notes do not find a variable for: not the same C)
-            if other_controls < controls and other_lines <= lines + SPLIT_GROWTH and (other_controls, other_lines) < best:
-                best = (other_controls, other_lines)
+            if other_controls < controls and other_lines <= lines + SPLIT_GROWTH \
+                    and (other_controls, other_early, other_lines) < best:
+                best = (other_controls, other_early, other_lines)
                 writers[entry], texts[entry] = other, text
                 changed.add(entry)
     return changed
@@ -1891,7 +1963,7 @@ def board_link_member(emitter, kind, name, offset, bits, signed, count, target):
     arrays = [(start, each, number) for start, array, each, number in memory.board_arrays() if array in (member, step)]
     if step is not None:
         if member is not None or bits != 32 or signed or count is not None or target is not None \
-                or kind in variants.RECORDS or len(arrays) != 1 or memory.half_kind(arrays[0][1]):
+                or kind in record_variants.RECORDS or len(arrays) != 1 or memory.half_kind(arrays[0][1]):
             raise SystemExit(f"BOARD_STEP_MEMBERS: {kind}.{name}: no single unsigned 32-bit number of a record of one "
                              "size, of bytes of values of an array of the board's areas")
         return name, offset, "step", (step, memory.element_bytes(arrays[0][1])), None
@@ -1899,7 +1971,7 @@ def board_link_member(emitter, kind, name, offset, bits, signed, count, target):
         if memory.BOARD_RECORD_ADDRESSES and bits == 32 and memory.BOARD_LINK_ADDRESSES else []
     if records:
         # (the whole address of a record of an array of BOARD_RECORD_ARRAYS: memory.BOARD_RECORD_ADDRESSES, v9c)
-        if signed or count is not None or target is not None or kind in variants.RECORDS or len(records) != 1 \
+        if signed or count is not None or target is not None or kind in record_variants.RECORDS or len(records) != 1 \
                 or f"{kind}.{name}" in memory.BOARD_LINK_CLOSINGS:
             raise SystemExit(f"BOARD_RECORD_ADDRESSES: {kind}.{name}: no single unsigned 32-bit value of a record of "
                              "one size that holds addresses of records of an array of the board's areas")
@@ -1907,12 +1979,12 @@ def board_link_member(emitter, kind, name, offset, bits, signed, count, target):
         return name, offset, "board", (member, None, emitter.pointer_ctype(records[0][2])), None
     if bits == 32 and memory.BOARD_LINK_ADDRESSES:
         # (the whole address of a value of the array: memory.BOARD_LINK_ADDRESSES; no page, no closing value)
-        if signed or count is not None or kind in variants.RECORDS or len(arrays) != 1 \
+        if signed or count is not None or kind in record_variants.RECORDS or len(arrays) != 1 \
                 or memory.element_bytes(arrays[0][1]) != 2 or f"{kind}.{name}" in memory.BOARD_LINK_CLOSINGS:
             raise SystemExit(f"BOARD_LINK_ADDRESSES: {kind}.{name}: no single unsigned 32-bit value of a record of one "
                              "size that holds links into an array of halfwords of the board's areas")
         return name, offset, "board", (member, None, emitter.pointer_ctype(arrays[0][1])), None
-    if bits != 16 or count is not None or target is not None or kind in variants.RECORDS or len(arrays) != 1 \
+    if bits != 16 or count is not None or target is not None or kind in record_variants.RECORDS or len(arrays) != 1 \
             or memory.element_bytes(arrays[0][1]) != 2 \
             or arrays[0][0] >> 16 != (arrays[0][0] + 2 * arrays[0][2] - 1) >> 16:
         raise SystemExit(f"BOARD_LINK_MEMBERS: {kind}.{name}: no single 16-bit value of a record of one size that "
@@ -1945,7 +2017,7 @@ def state_byte_member(emitter, kind, name, offset, bits, signed, count, target):
     if held is None:
         return None
     elements, page = held
-    if bits != 8 or signed or count is not None or target is not None or kind in variants.RECORDS \
+    if bits != 8 or signed or count is not None or target is not None or kind in record_variants.RECORDS \
             or elements not in pointers.ELEMENTS or elements in pointers.ROM_STRUCTS \
             or elements in pointers.BOARD_STRUCTS or not isinstance(page, int) or page & 0xFF \
             or not memory.WORK_RAM[0] <= page < memory.WORK_RAM[1]:
@@ -1970,7 +2042,7 @@ def closed_values_member(kind, name, offset, bits, count, last):
     count, of 8 or 16 bits, stops the decompile."""
     if kind not in memory.CLOSED_RECORDS or not last:
         return None
-    if count != 0 or bits not in (8, 16) or kind in variants.RECORDS:
+    if count != 0 or bits not in (8, 16) or kind in record_variants.RECORDS:
         raise SystemExit(f"CLOSED_RECORDS: {kind}'s last field {name} is no array of 8 or 16 bits with no count of a "
                          "record of one size")
     return name, offset, "values", bits, 0
@@ -2337,7 +2409,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     known = own_web_names(disassemble.load_names(SYMBOLS))
     # the native records of several sizes (memory.ROM_LINK_RECORDS with variant lines): each member of each case at a
     # place of its own, which the rewriting below gives the reads
-    variants.lay_out(known, memory.ROM_LINK_RECORDS)
+    record_variants.lay_out(known, memory.ROM_LINK_RECORDS)
     # the variables, tables and registers are macros: a field by the same name would be taken for one of them
     macros = {name for name, _ in list(known.variables.values()) + list(known.tables.values())
               + list(known.hardware.values()) + list(known.record_tables.values())}
@@ -2509,18 +2581,18 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     # what symbols.txt says a parameter, or a local variable where an instruction writes it, points at
     entries_by_name = {program.names[entry]: entry for entry in built}
     hints = {}
-    variant_hints, variant_sites = {}, {}    # (those that point into records of several sizes: variants.hinted)
+    variant_hints, variant_sites = {}, {}    # (those that point into records of several sizes: record_variants.hinted)
     for (function, *_), struct in list(known.param_structs.items()) + list(known.local_structs.items()):
         kind, dot, _case = struct.partition(".")
-        if dot and kind in known.variants and kind not in variants.RECORDS:
-            # (with its kind not native, its cases say nothing: variants.lay_out)
+        if dot and kind in known.variants and kind not in record_variants.RECORDS:
+            # (with its kind not native, its cases say nothing: record_variants.lay_out)
             raise SystemExit(f"ROM_LINK_RECORDS: {function} has a {struct}, a case of a kind that is not in it")
     for (function, register), struct in known.param_structs.items():
         if function in entries_by_name:
             hints.setdefault(entries_by_name[function], {})[register] = pointers.link_kind(struct)
-            if variants.hinted(struct) is not None:
-                variant_hints.setdefault(entries_by_name[function], {})[register] = variants.hinted(struct)
-                hints[entries_by_name[function]][register] = (variants.hinted(struct)[0], 0)
+            if record_variants.hinted(struct) is not None:
+                variant_hints.setdefault(entries_by_name[function], {})[register] = record_variants.hinted(struct)
+                hints[entries_by_name[function]][register] = (record_variants.hinted(struct)[0], 0)
     site_hints = {}
     variable_addresses = {name: address for address, (name, _) in known.variables.items()}
 
@@ -2534,14 +2606,14 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             continue    # (a temporary or a stack slot: the structure is for registers only)
         if spot == "entry" and function in entries_by_name:
             hints.setdefault(entries_by_name[function], {})[int(value[1:])] = hinted_kind(struct)
-            if variants.hinted(struct) is not None:
-                variant_hints.setdefault(entries_by_name[function], {})[int(value[1:])] = variants.hinted(struct)
-                hints[entries_by_name[function]][int(value[1:])] = (variants.hinted(struct)[0], 0)
+            if record_variants.hinted(struct) is not None:
+                variant_hints.setdefault(entries_by_name[function], {})[int(value[1:])] = record_variants.hinted(struct)
+                hints[entries_by_name[function]][int(value[1:])] = (record_variants.hinted(struct)[0], 0)
         elif spot != "entry":
             site_hints[(spot, int(value[1:]))] = hinted_kind(struct)
-            if variants.hinted(struct) is not None:
-                variant_sites[(spot, int(value[1:]))] = variants.hinted(struct)
-                site_hints[(spot, int(value[1:]))] = (variants.hinted(struct)[0], 0)
+            if record_variants.hinted(struct) is not None:
+                variant_sites[(spot, int(value[1:]))] = record_variants.hinted(struct)
+                site_hints[(spot, int(value[1:]))] = (record_variants.hinted(struct)[0], 0)
     # the object a function of a family runs on is that family's: the longest family (scoped object lines)
     # whose name starts the function's (fire_front_chase is fire_front's), as emit.py reads its fields
     object_families = sorted({family for (struct, family) in known.scoped if struct == "object"}, key=len, reverse=True)
@@ -2573,8 +2645,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                               {entry: call_results(function, found, flow) for entry, function in built.items()},
                               signatures.CONTEXT, known.targets, hints, site_hints, scoped_targets, families,
                               global_families)
-    if variants.RECORDS:
-        variants.rewrite(built, flow, found, names, variant_hints, variant_sites, families, program.mem.r32)
+    if record_variants.RECORDS:
+        record_variants.rewrite(built, flow, found, names, variant_hints, variant_sites, families, program.mem.r32)
     if pointers.CLOSED_LISTS:
         closed_lists.rewrite(built, names, found, site_hints)
     if memory.CLOSED_RECORD_WALKS or memory.CLOSED_RECORD_NEXTS:
@@ -3112,7 +3184,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     # members from symbols.txt's fields, a link's with the kind it leads to
     pointers.LINK_RECORDS = {}
     pointers.LINK_STATE = set()
-    pointers.LINK_VARIANTS = dict(variants.RECORDS)
+    pointers.LINK_VARIANTS = dict(record_variants.RECORDS)
     pointers.LINK_MIXED = {}
     emitter.link_records = {}
     emitter.link_mixed = {}
@@ -3157,9 +3229,9 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 or any(inner == kind and not nested_records.held_natively(outer, kind)
                        for outer, found in pointers.MEMBERS.items() for _name, inner, _count in found.values()):
             raise SystemExit(f"ROM_LINK_RECORDS: {kind} is held inside, or after, another structure: not native yet")
-        # (of records of several sizes the code reads only their members: variants.rewrite gives each its place)
-        if kind in variants.RECORDS:
-            laid = {member.place for member in variants.RECORDS[kind].fields()}
+        # (of records of several sizes the code reads only their members: record_variants.rewrite gives each its place)
+        if kind in record_variants.RECORDS:
+            laid = {member.place for member in record_variants.RECORDS[kind].fields()}
             others = sorted(set(emitter.layouts.names[kind]) - laid)
             if others:
                 raise SystemExit(f"ROM_LINK_RECORDS: {kind}, records of several sizes, read {others[0]:X} bytes from its "
@@ -3173,7 +3245,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             if f"{kind}.{name}" in memory.DEVICE_FIELDS:
                 # (a device's address: the loader puts its place there, ROM_MEMBER_DEVICE)
                 if bits != 32 or count is not None or target is not None and target[0] != "io" \
-                        or kind in variants.RECORDS:
+                        or kind in record_variants.RECORDS:
                     raise SystemExit(f"DEVICE_FIELDS: {kind}.{name} is no single 32-bit value of a record of one size")
                 members.append((name, offset, "device", None, None))
                 continue
@@ -3202,7 +3274,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 continue
             if (kind, offset) in known.selfs:
                 # (how many bytes from its own place what it leads to is: the pointer alone)
-                if kind in variants.RECORDS:
+                if kind in record_variants.RECORDS:
                     raise SystemExit(f"ROM_LINK_RECORDS: {kind}, records of several sizes, has a self line")
                 members.append((known.selfs[(kind, offset)][0], offset, "self", known.selfs[(kind, offset)][1], None))
                 continue
@@ -3228,7 +3300,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                     and pointed[0] not in pointers.BOARD_STRUCTS and not pointed[1] and len(pointed) == 2:
                 # (a link into the state: to the start of one of its structures, or into an array of its values; the
                 # loader makes it with ram(), none where the value is no address of the work RAM)
-                if count is not None or kind in variants.RECORDS or (kind, offset) in known.tops:
+                if count is not None or kind in record_variants.RECORDS or (kind, offset) in known.tops:
                     raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {name}, a link into the state, is no single link of "
                                      "a record of one size")
                 members.append((name, offset, "link", pointed[0], count))
@@ -3238,7 +3310,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
                 raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {name} leads to no record of the program ROM's")
             if (kind, offset) in known.tops:
                 # (a 24-bit link with a byte on top: two members)
-                if count is not None or kind in variants.RECORDS:
+                if count is not None or kind in record_variants.RECORDS:
                     raise SystemExit(f"ROM_LINK_RECORDS: {kind}'s {name} is no single link: {known.tops[(kind, offset)]} "
                                      "cannot be on top of it")
                 members.append((name, offset, "word", pointed[0], None))
@@ -3257,8 +3329,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
             raise SystemExit(f"ROM_LINK_RECORDS: {kind} has no link member: nothing of it is a pointer")
         for name, offset, what, _detail, _count in members:
             # (the object's link goes by the function of its record: of its case, in a kind of several sizes)
-            together = {m[1] for m in members} if kind not in variants.RECORDS else next(
-                ({each.place for each in own} for own in variants.RECORDS[kind].members.values()
+            together = {m[1] for m in members} if kind not in record_variants.RECORDS else next(
+                ({each.place for each in own} for own in record_variants.RECORDS[kind].members.values()
                  if any(each.place == offset for each in own)), set())
             if what == "object" and sum(m[2] == "function" and m[1] in together for m in members) != 1:
                 raise SystemExit(f"ROM_OBJECT_LINKS: {kind}'s {name} is not beside its record's one function")
@@ -3328,7 +3400,7 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     for entry, number in sorted(memory.ROM_LINK_MIXED.items()):
         kind, _dot, member = entry.partition(".")
         found = next((m for m in emitter.link_records.get(kind, ()) if m[0] == member), None)
-        if found is None or found[2] != "link" or found[4] not in (None, 0) or kind in variants.RECORDS:
+        if found is None or found[2] != "link" or found[4] not in (None, 0) or kind in record_variants.RECORDS:
             raise SystemExit(f"ROM_LINK_MIXED: {entry} is no array of links past a record of ROM_LINK_RECORDS, nor a "
                              "link in one")
         if not number.isidentifier() or number in emitter.layouts.names[kind].values():
@@ -3363,7 +3435,8 @@ def write_c(program, out_dir, trace=False, variables_path=None, split_webs=False
     emitter.comments = dict(known.comments)
     emitter.constants = dict(known.constants)
     emitter.windows = dict(known.windows)
-    emitter.replaced = replaced_functions([(ROOT / "runtime" / "replaced.txt", "BOARD_ORIGINAL")])
+    emitter.replaced = replaced_functions([(ROOT / "runtime" / "replaced.txt", "BOARD_ORIGINAL"),
+                                           (ROOT / "console" / "replaced.txt", "CONSOLE_ORIGINAL")])
     entries_by_name = {name: entry for entry, name in names.items()}
     unknown = sorted(function for function, _ in known.params if function not in entries_by_name)
     if unknown:
@@ -4862,9 +4935,15 @@ def write_variables(path, writers, names, texts):
              "# for what a call hands back, effect for what a string move or a division leaves"]
     for entry, writer in sorted(writers.items()):
         text = texts.get(entry, "")
-        for name, sites in sorted(writer.variable_sites().items()):
+        found = writer.variable_sites()
+        for name, sites in sorted(found.items()):
             if not re.search(rf"\b{re.escape(name)}\b", text):
-                continue
+                # (the C may call it by its base: renumbered gives a function's first stack_2 or x_2 the plain name
+                # when that is free)
+                base = re.sub(r"_[0-9A-F]+$", "", name)
+                if base == name or base in found or not re.search(rf"\b{re.escape(base)}\b", text):
+                    continue
+                name = base
             spots = " ".join(f"{spot if spot == 'entry' else format(spot, '06X')}:{value}"
                              + (f":{how}" if how in ("call", "effect") else "")
                              for spot, value, how in sorted(set(sites), key=lambda site: (str(site[0]), site[1])))
@@ -5195,6 +5274,11 @@ def v70_order_accessors(layouts, struct):
 
 
 def main():
+    other = getattr(game_profile, "DECOMPILER", None)
+    if other:
+        # (a game on another CPU decompiles with its CPU's driver: m68000/decompile.py for the 68000)
+        import importlib
+        return importlib.import_module(other).main(sys.argv[1:])
     arguments = sys.argv[1:]
     checking = "--check" in arguments
     tracing = "--trace" in arguments

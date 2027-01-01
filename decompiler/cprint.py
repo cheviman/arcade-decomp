@@ -40,6 +40,15 @@ PART = re.compile(r"A([ST])(8|16|32)\((.*?)(?:, (\d+))?\)$")
 INSIDE = scoped.Set()    # the AS/AT accesses (their C) that lie inside the field or variable they are written over
 # the ones that reach past the end of it: C -> (name, offset, its bits, signed or None when not known)
 WIDE = scoped.Dict()
+# whether (x & ~M) | M, a part of a value set to all ones (st, moveq #-1 to a byte) with the rest kept, reads x | M:
+# off by default; the 68000's (m68000/emit.py, the profile's MASK_FILLS)
+MASK_FILLS = False
+# whether the C leaves out what says nothing in it. Shifts by a constant one after another are one ((x << 1) << 1 is
+# x << 2) and a value's low bits shifted out and back are a mask ((x >> 8) << 8 is x & 0xFF00u); a byte moved up inside
+# an int's 16 low bits needs no cast (high << 8, not (uint32_t)high << 8), nor does a value cut to a width and read there
+# as signed ((int8_t)x, not (int8_t)(uint8_t)x); and the negative of a byte or a halfword is -x, not 0u - x. Off by
+# default; the 053248's (konami_cpu/emit.py)
+PLAIN_C = False
 
 
 def part(bits, name, offset, whole, signed=None):
@@ -47,11 +56,17 @@ def part(bits, name, offset, whole, signed=None):
     name for that part of it: AS8(x) for the first byte, AT8(x, 1) for the second. An access that reaches
     past the end of it (the 32 bits from a halfword on, two fields copied at once) is written the same way,
     but only the ones inside it read as a part of its value (part_read); the others are kept in WIDE, for the
-    elements of an array they run on into (element_run)."""
+    elements of an array they run on into (element_run). The macros take the place of the part in the host's
+    memory, which is little endian: for a big-endian CPU (cpu.byte_order), whose memory the runtime keeps the
+    other way round (m68000/emit.py), the part 'offset' bytes into the CPU's value is that many bytes from the
+    host's end of it."""
+    inside = offset * 8 + bits <= whole and bits < whole
+    if cpu.current.byte_order == "big":
+        offset = whole // 8 - bits // 8 - offset
     text = f"AS{bits}({name})" if offset == 0 else f"AT{bits}({name}, {offset})"
-    if offset * 8 + bits <= whole and bits < whole:
+    if inside:
         INSIDE.add(text)
-    elif offset * 8 + bits > whole:
+    elif offset * 8 + bits > whole and cpu.current.byte_order == "little":
         WIDE[text] = (name, offset, whole, signed)
     return text
 
@@ -112,6 +127,11 @@ def element_run(text, bits):
             for number in range(bits // whole)]
 
 
+def shift_count(count):
+    """A shift's constant count in C"""
+    return str(count) if PLAIN_C else f"{count}u"
+
+
 def part_read(text):
     """A read of a part of a wider field or variable that has no name of its own (AS8(x): its first byte,
     AT8(x, 1): its second) as C: (uint8_t)x, (uint8_t)(x >> 8u); None for any other text, and for an access
@@ -124,10 +144,40 @@ def part_read(text):
     inner = text[4 if bits == "8" else 5:-1]
     if kind == "T":
         inner, offset = inner.rsplit(", ", 1)
-        return f"(uint{bits}_t)({inner} >> {int(offset) * 8}u)"
+        return f"(uint{bits}_t)({inner} >> {shift_count(int(offset) * 8)})"
     return f"(uint{bits}_t){inner}"
 
 
+
+
+def low_operation(whole, low, mask, bits):
+    """For the low part of (whole & ~mask) | low, where 'low' is 'whole' itself with bits set, cleared or turned by a
+    number, cut to 'mask' (0xFF, 0xFFFF): the same said of all of 'whole', or None"""
+    if mask not in (0xFF, 0xFFFF):
+        return None
+    width = mask.bit_length()
+
+    def plain(node):
+        while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc") \
+                and min(node.bits, node.args[0].bits) >= width:
+            node = node.args[0]
+        return node
+
+    cut = low
+    limited = getattr(low, "bits", 0) == width      # (nothing of the operation above the part is left)
+    while isinstance(cut, ir.Op) and cut.name in ("zext", "fits", "trunc"):
+        limited = limited or cut.args[0].bits == width
+        cut = cut.args[0]
+    if not (isinstance(cut, ir.Op) and cut.name in ("or", "and", "xor") and isinstance(cut.args[1], ir.Const)
+            and plain(cut.args[0]) == plain(whole)):
+        return None
+    number = cut.args[1].value
+    if not limited and not (cut.name == "and" and number <= mask):
+        return None
+    number &= mask
+    if cut.name == "and":
+        number |= (1 << bits) - 1 & ~mask
+    return ir.op(cut.name, (whole, ir.Const(number, bits)), bits)
 
 
 def bitwise_merge(node):
@@ -140,6 +190,13 @@ def bitwise_merge(node):
     for keep, low in ((node.args[0], node.args[1]), (node.args[1], node.args[0])):
         if not (isinstance(keep, ir.Op) and keep.name == "and" and isinstance(keep.args[1], ir.Const)):
             continue
+        if MASK_FILLS and isinstance(low, ir.Const) and low.value & full == full & ~keep.args[1].value:
+            # (the part it clears, set to all ones: x | M)
+            return ir.op("or", (keep.args[0], ir.Const(low.value & full, bits)), bits)
+        if PLAIN_C:
+            same = low_operation(keep.args[0], low, full & ~keep.args[1].value, bits)
+            if same is not None:
+                return same
         operation = low.args[0] if isinstance(low, ir.Op) and low.name == "zext" else None
         if not (isinstance(operation, ir.Op) and operation.name in ("or", "and", "xor")):
             continue
@@ -365,6 +422,69 @@ def narrow_source(node):
     return node.bits
 
 
+def largest_bits(node):
+    """How many bits the value of 'node' takes at most: its width, or what a mask or a shift leaves of it"""
+    if isinstance(node, ir.Const):
+        return node.value.bit_length()
+    bits = node.bits
+    if isinstance(node, ir.Op):
+        if node.name in ("zext", "fits", "trunc"):
+            bits = min(bits, largest_bits(node.args[0]))
+        elif node.name == "and":
+            bits = min(bits, *(largest_bits(arg) for arg in node.args))
+        elif node.name == "shr" and isinstance(node.args[1], ir.Const):
+            bits = min(bits, max(largest_bits(node.args[0]) - node.args[1].value, 0))
+    return bits
+
+
+def one_shift(name, node, count):
+    """(what is shifted, by how many) for a shift by the constant 'count' of 'node', itself perhaps a shift the same way
+    by a constant (PLAIN_C): the first of them, and their sum"""
+    bits = getattr(node, "bits", 0)
+    value = node
+    while True:
+        inner = value
+        while isinstance(inner, ir.Op) and (inner.name in ("zext", "fits") or inner.name == "trunc" and (
+                name == "shl" or largest_bits(inner.args[0]) <= inner.bits)) \
+                and (name == "shr" or inner.args[0].bits >= bits):
+            inner = inner.args[0]       # (shl: only the low 'bits' count, which the cut leaves; shr: the same number)
+        if not (isinstance(inner, ir.Op) and inner.name == name and isinstance(inner.args[1], ir.Const)
+                and count + inner.args[1].value < (min(bits, inner.bits) if name == "shl" else inner.bits)):
+            return value, count
+        value, count = inner.args[0], count + inner.args[1].value
+
+
+def shifted_back(node, count, bits):
+    """For 'node' << 'count', 'node' itself something shifted down as many bits: that something with a mask in the
+    place of the two shifts, 'bits' wide; None for anything else"""
+    width = node.bits
+    while isinstance(node, ir.Op) and node.name in ("zext", "fits", "trunc"):
+        node = node.args[0]
+        width = min(width, node.bits)
+    if not (isinstance(node, ir.Op) and node.name == "shr" and node.args[1] == ir.Const(count, node.args[1].bits)
+            and count < 16 and count < min(bits, node.bits)):
+        return None
+    mask = (1 << width) - 1 << count & (1 << min(bits, node.bits)) - 1
+    whole = ir.zext(node.args[0], bits) if node.bits < bits else ir.trunc(node.args[0], bits)
+    return ir.op("and", (whole, ir.Const(mask, bits)), bits)
+
+
+def masked_back(node):
+    """'node' with a mask for a shift down and back up by the same constant (shifted_back), or as it is"""
+    if isinstance(node, ir.Op) and node.name == "shl" and isinstance(node.args[1], ir.Const):
+        return shifted_back(*one_shift("shl", node.args[0], node.args[1].value), node.bits) or node
+    return node
+
+
+def signed_cast(text, bits):
+    """'text', one operand, read as a signed number of 'bits' bits: the cast to the unsigned type of that width it may
+    start with says nothing before that (PLAIN_C)"""
+    unsigned = f"({UNSIGNED[bits]})"
+    if PLAIN_C and text.startswith(unsigned):
+        text = text[len(unsigned):]
+    return f"({SIGNED[bits]}){text}"
+
+
 def literal(value, bits):
     if bits == 64:
         return f"0x{value:X}ull"
@@ -537,7 +657,7 @@ class Printer:
         if name == "sext":
             source = args[1].value
             value = self.any(args[0])
-            text = value.text if value.signed == source else f"({SIGNED[source]}){self.wrap(value, UNARY)}"
+            text = value.text if value.signed == source else signed_cast(self.wrap(value, UNARY), source)
             prec = value.prec if value.signed == source else UNARY
             if bits == 64:
                 return Value(f"(uint64_t)(int64_t){text}", UNARY, True, "u64")
@@ -552,9 +672,16 @@ class Printer:
                 value = Value(f"(uint32_t){self.wrap(value, UNARY)}", UNARY, value.exact, "u32")
             ctype = value.ctype
             return Value(f"~{self.wrap(value, UNARY)}", UNARY, bits in (32, 64) and ctype in ("u32", "u64"), ctype)
+        if name == "neg" and PLAIN_C and isinstance(args[0], ir.Op) and args[0].name == "sub" and args[0].bits == bits \
+                and args[0].args[0] != ir.Const(0, bits):
+            return self.emit(ir.op("sub", tuple(reversed(args[0].args)), bits))      # (-(a - b) is b - a)
         if name == "neg":
             # 0u - x rather than -x: the same in unsigned arithmetic, and no compiler warns about it
             value = self.any(args[0])
+            if PLAIN_C and bits <= 16 and value.ctype == "int":
+                # (an int in C, whose low bits are the same: no compiler warns about that one)
+                text = self.wrap(value, UNARY)
+                return Value(f"-({text})" if text.startswith("-") else f"-{text}", UNARY, False, "int")
             zero = "0ull" if bits == 64 else "0u"
             return Value(f"{zero} - {self.wrap(value, ADD + 1)}", ADD, bits in (32, 64),
                          "u64" if bits == 64 or value.ctype == "u64" else "u32")
@@ -652,7 +779,7 @@ class Printer:
                          MULTIPLY, True, left.ctype)
         if name in ("sdiv", "srem"):
             width = args[0].bits
-            left = f"({SIGNED[width]}){self.wrap(self.any(args[0]), UNARY)}"
+            left = signed_cast(self.wrap(self.any(args[0]), UNARY), width)
             symbol = "/" if name == "sdiv" else "%"
             return Value(f"{left} {symbol} {signed_literal(args[1].value, width)}", MULTIPLY, False,
                          "u64" if width == 64 else "int")
@@ -680,6 +807,8 @@ class Printer:
             text = moved(left_node, distance if name == "add" else -distance)
             if text is not None:
                 return Value(text, PRIMARY, True, "u32")
+        if PLAIN_C and name == "sub" and left_node == ir.Const(0, left_node.bits):
+            return self.emit(ir.op("neg", (right_node,), bits))
         left, right = self.any(left_node), self.any(right_node)
         ctype = self.joined(left, right)
         small = name == "mul" and isinstance(right_node, ir.Const) and right_node.value < 0x8000 \
@@ -775,6 +904,13 @@ class Printer:
         packed = pack_whole(node)
         if packed is not None:
             return self.any(packed)
+        if PLAIN_C and name == "or":
+            # (the part a value keeps, shifted out and back: x & ~0xFFu)
+            left_node, right_node = (masked_back(arg) for arg in (left_node, right_node))
+            node = ir.op("or", (left_node, right_node), bits)
+            if not (isinstance(node, ir.Op) and node.name == "or"):
+                return self.any(node)
+            left_node, right_node = node.args
         merged = bitwise_merge(node)
         if merged is not None:
             # (x & ~0xFFu) | (uint8_t)(x | y) is x | (y & 0xFFu): what the original does to the low byte
@@ -827,8 +963,17 @@ class Printer:
             field = self.high_byte_of(value_node)
             if field is not None:
                 return Value(f"{field} & 0xFF00u", BIT_AND, True, "u32")
+        if PLAIN_C and constant is not None and name in ("shl", "shr"):
+            value_node, constant = one_shift(name, value_node, constant)
+            kept = shifted_back(value_node, constant, bits) if name == "shl" else None
+            if kept is not None:
+                return self.any(kept)
         if name == "shl":
             value = self.any(value_node)
+            if PLAIN_C and constant is not None and value.ctype == "int" and value.exact \
+                    and largest_bits(value_node) + constant <= 16:
+                return Value(f"{self.operand(value)} << {constant}", SHIFT,
+                             largest_bits(value_node) + constant <= bits, "int")
             if value.ctype == "int":
                 value = Value(f"(uint32_t){self.wrap(value, UNARY)}", UNARY, value.exact, "u32")
             if constant is not None and constant < limit:
@@ -846,7 +991,7 @@ class Printer:
             return Value(f"{helper}({value.text}, (int)({count}))", PRIMARY, True, value.ctype)
         # sar: the value read as signed at its width
         value = self.any(value_node)
-        signed = f"({SIGNED[bits]}){self.wrap(value, UNARY)}"
+        signed = signed_cast(self.wrap(value, UNARY), bits)
         if constant is not None and constant < bits:
             return Value(f"{signed} >> {constant}", SHIFT, False, "u64" if bits == 64 else "int")
         count = self.exact(count_node).text
@@ -940,7 +1085,7 @@ class Printer:
             value = self.any(operand)
             if value.signed == width:
                 return self.wrap(value, SHIFT)    # already that signed type
-            return f"({SIGNED[width]}){self.wrap(value, UNARY)}"
+            return signed_cast(self.wrap(value, UNARY), width)
         left, right = side(left_node), side(right_node)
         if isinstance(left_node, ir.Const) and not isinstance(right_node, ir.Const):
             # constant first reads worse: 0 <= x is x >= 0

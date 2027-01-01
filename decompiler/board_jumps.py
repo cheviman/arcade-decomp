@@ -18,7 +18,7 @@ stops the decompile.
 from v60 import ir
 
 from . import memory
-from . import variants
+from . import record_variants
 
 taken = set()        # (kind.member taken by a call)
 loads_taken = set()  # (id of a load of such a member a call took: the function's check)
@@ -34,7 +34,7 @@ def member(emitter, kind, name, offset, bits, signed, count, target):
     array, _call = found
     records = [block for block in memory.board_record_arrays() if block[1] == array] \
         if memory.BOARD_RECORD_ARRAYS else []
-    if bits != 16 or signed or count is not None or target is not None or kind in variants.RECORDS \
+    if bits != 16 or signed or count is not None or target is not None or kind in record_variants.RECORDS \
             or len(records) != 1:
         raise SystemExit(f"BOARD_JUMP_MEMBERS: {kind}.{name}: no single unsigned 16-bit value of a record of one size "
                          f"that holds jumps to records of an array of BOARD_RECORD_ARRAYS ({array})")

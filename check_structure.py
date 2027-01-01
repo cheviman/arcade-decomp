@@ -1,9 +1,9 @@
 """
 Name:        check_structure.py
 Description: checks that the C's if, loops, switch and control variables do what the program's jumps do
-Version:     0.1.0
+Version:     0.2.0
 Created:     16-10-2026
-Modified:    23-10-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 Decompiles the game (and with --sound the sound program) into a scratch folder and, for every function, runs
@@ -292,6 +292,11 @@ def compare(name, function, tree, runs):
 
 
 def main():
+    other = getattr(game_profile, "STRUCTURE_CHECK", None)
+    if other:
+        # (a game whose C goes through the passes after the writer has a check that follows them: plain_check_structure.py)
+        import importlib
+        return importlib.import_module(other).main()
     arguments = sys.argv[1:]
     if not arguments:
         raise SystemExit(__doc__)

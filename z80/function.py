@@ -5,7 +5,7 @@ Name:        function.py
 Description: the sound program's functions as control-flow graphs of IR blocks, with the time they take
 Version:     0.1.0
 Created:     13-10-2026
-Modified:    27-11-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 Takes the functions tools/z80/analysis.py splits the program into, lifts every instruction to IR
@@ -21,7 +21,10 @@ as the Z80 delays them by one instruction. A run of block steps written out one 
 like, two or more in a row: SegaSonic's copy_sample_page is 256 LDIs, 4106 cycles) is a block a step: the
 Z80 takes interrupts between any two of them, and a run in one block would hold the timer's interrupt past
 its next period, whose tick is then lost (the music slower than MAME's: SegaSonic's player report,
-27-11-2026).
+27-11-2026). With the profile's SOUND_INTERRUPT_WINDOWS a block also starts where
+an EI first lets an interrupt in (the instruction after the one that follows it), so that a program that opens
+interrupts for a few instructions takes them there. A jump through a record's slot (SOUND_FOLLOW_VALUES) is a
+switch on the handlers the program stores there, each called as a tail call.
 
 The main loop's top (the "loop" line of sound_symbols.txt) is where the program waits for the board:
 every way into it returns to the board, which calls it again while the board's time is ahead.
@@ -56,17 +59,33 @@ def leaders(program):
     step of a run of block steps (STEPS, two or more in a row: the Z80 takes interrupts between them)."""
     instructions = program.analysis.instructions
     found = set(program.entries)
+    windows = interrupt_windows()
     for address, instruction in instructions.items():
         following = (address + instruction.length) & 0xFFFF
         for target in program.successors(instruction):
             if target != following:
                 found.add(target)
-        if instruction.flow in (dis.FLOW_BRANCH, dis.FLOW_JUMP, dis.FLOW_RETURN, dis.FLOW_CALL):
-            found.add(following)
+        if instruction.flow in (dis.FLOW_BRANCH, dis.FLOW_JUMP, dis.FLOW_RETURN, dis.FLOW_CALL) \
+                or instruction.mnemonic == "halt":
+            found.add(following)    # (after a HALT, the NMI's handler has run: the time goes on from there)
+        if windows and instruction.mnemonic == "ei" and following in instructions:
+            # the first place the Z80 takes an interrupt an EI lets in: after the instruction that follows it
+            found.add((following + instructions[following].length) & 0xFFFF)
         if instruction.mnemonic in STEPS and following in instructions and instructions[following].mnemonic in STEPS:
             found.add(address)
             found.add(following)
     return found & set(instructions)
+
+
+def interrupt_windows():
+    """The profile's SOUND_INTERRUPT_WINDOWS: whether a block starts where an EI first lets an interrupt in, for a
+    program that opens interrupts for a few instructions only (TMNT's main loop: EI, four NOPs, DI); the timing
+    model takes interrupts where blocks start. System 32's programs keep them open: no such blocks."""
+    try:
+        import game_profile
+    except ImportError:
+        return False
+    return getattr(game_profile, "SOUND_INTERRUPT_WINDOWS", False)
 
 
 class Builder:
@@ -140,7 +159,8 @@ class Builder:
     def close_transfers(self, function):
         """Branch targets in other functions get a block of their own with the tail call."""
         def resolve(target, origin):
-            # (the loop's top first: a branch back to it from the main loop's own code returns to the board too)
+            # (the loop's top first: a branch back to it from the main loop's own code returns to the board too, as
+            # The Simpsons' main loop, which polls the YM2151's timer there)
             if target == self.loop:
                 label = ("wait", target)
                 if label not in function.blocks:
@@ -250,6 +270,11 @@ class Builder:
         if mnemonic == "jp":
             table = self.program.analysis.jump_tables.get(address)
             if not table:
+                # a jump through a record's slot (SOUND_FOLLOW_VALUES): to one of the handlers the program
+                # stores there, each a function of its own the jump calls (a tail call)
+                table = sorted({handler for slot in self.program.analysis.slot_jumps.get(address, ())
+                                for handler in self.program.analysis.slots.get(slot, ())})
+            if not table:
                 raise lift.Unsupported(f"{address:04X}: {instruction.text} with no table")
             register = lift.PAIRS[instruction.operands[0].reg]
             block.end = ir.Switch(lift.reg(register), {case: case for case in table})
@@ -282,7 +307,15 @@ class Builder:
             block.end = ir.Return()
             return
         if mnemonic == "retn":
-            # the NMI's return: IFF1 back from IFF2 is the board's, which took the NMI (runtime: after the call)
+            # the end of the NMI's handler: IFF1 back from IFF2, which the board keeps around the NMI it gives
+            # (the runtime: after the call; z80_halt)
             block.end = ir.Return()
+            return
+        if mnemonic == "halt":
+            # the Z80 waits for an interrupt: the board's NMI (The Simpsons' K053260 timer, armed by a write the
+            # program makes before), whose handler it runs and whose time passes (z80_halt); the block after it
+            # starts when the handler returns
+            statements.append(ir.Effect("z80_halt"))
+            block.end = self.transfer(function.entry, following)
             return
         raise lift.Unsupported(f"{address:04X}: {instruction.text}")

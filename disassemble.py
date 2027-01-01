@@ -38,7 +38,7 @@ import game_profile  # noqa: E402  (the game's: its root, its ROM set, its setti
 ROOT = game_profile.ROOT
 from v60 import disassembler as dis  # noqa: E402
 
-SYMBOL_KINDS = ("func", "code", "data")
+SYMBOL_KINDS = ("func", "code", "data", "fill")    # (fill: bytes no code or data is, 'ADDRESS fill BYTES')
 FORK = -1                       # a record kind (kinds=) that ends its array with a table of arrays
 STACK_POINTER = 31
 MAX_RECORDS = 4096
@@ -52,6 +52,7 @@ class Layout:
     code: tuple                 # (offset inside each record, base): a 32-bit code address when base is None,
                                 # else a 16-bit offset from base
     count: int | None = None    # records per array ...
+    first: int = 0              # (the first record's number: negative where a signed index also reads before the table)
     prefixed: bool = False      # ... or: a record count comes before the records ...
     prefix_bytes: int = 2       # how long that count is: 2 (count=prefix) or 4 (count=prefix32, bytes32)
     prefix_in_bytes: bool = False  # the count is the records' length in bytes (count=bytes32)
@@ -99,7 +100,7 @@ def parse_layout(attributes, where):
     values = {}
     for attribute in attributes:
         name, _, value = attribute.partition("=")
-        if name not in ("record", "count", "end", "code", "data", "lists", "pointers", "kinds") or not value:
+        if name not in ("record", "count", "end", "code", "data", "lists", "pointers", "kinds", "first") or not value:
             raise SystemExit(f"{where}: unknown layout attribute '{attribute}'")
         values[name] = value
     ends = ("count" in values) + ("end" in values) + ("kinds" in values)
@@ -116,9 +117,13 @@ def parse_layout(attributes, where):
     if "lists" in values and "pointers" in values:
         raise SystemExit(f"{where}: lists= and pointers= do not go together")
     prefixed = values.get("count") in ("prefix", "prefix32", "bytes32")
+    first = int(values.get("first", "0"))
+    if first > 0 or first and ("count" not in values or prefixed):
+        raise SystemExit(f"{where}: first= is 0 or negative, with a count=")
     return Layout(record=int(values["record"]),
                   code=parse_code_fields(values["code"], where) if "code" in values else (),
                   count=int(values["count"]) if "count" in values and not prefixed else None,
+                  first=first,
                   prefixed=prefixed,
                   prefix_bytes=4 if values.get("count") in ("prefix32", "bytes32") else 2,
                   prefix_in_bytes=values.get("count") == "bytes32",
@@ -132,7 +137,7 @@ def parse_layout(attributes, where):
 
 NAME_KINDS = ("var", "io", "table", "struct", "field", "register", "scoped", "param", "result", "local", "port",
               "file", "anchor", "comment", "elements", "constant", "window", "task", "unread", "exit", "member",
-              "variant", "handback", "alias", "top", "self",
+              "variant", "handback", "alias", "top", "self", "flag",
               "describe")                     # names for the decompiled C (load_names; file lines:
                                               # decompile.source_files)
 
@@ -265,6 +270,10 @@ class Names(NamedTuple):
     scoped_members: dict = None  # (struct, family, offset) -> (name, structure, count): structures inside a family's
                                  # view ('scoped STRUCT FAMILY OFFSET NAME INNER[N]'), whose fields are the family's
                                  # (scoped) as NAME[i].FIELD
+    carried_seeds: dict = None  # (function name, register number) -> name of what the function hands from one routine
+                                # it runs to the next in that register ('register a5 NAME FUNCTION': the object loop)
+    flags: dict = None      # (function name, flag) -> the name of the function's variable for that flag of the CPU
+                            # ('flag FUNCTION cy NAME': what the carry says there, "found", "done")
     descriptions: dict = None    # a header's datum, by its path in the C -> what the C says beside it (describe lines)
 
 
@@ -324,7 +333,11 @@ def load_names(path, registers=None):
                                          top of it is another member, NAME. Where the loader makes such a kind
                                          native (memory.ROM_LINK_RECORDS) the C has both members; it says
                                          nothing otherwise
-        register RN     NAME             a register the whole program shares (a global variable in C)
+        register RN     NAME             a register the whole program shares (a global variable in C); on the 68000
+                                         (by its name: register d7 NAME) what code leaves in it for later code
+                                         to read (decompiler/carried.py), the parts no routine sets first
+        register RN     NAME FUNCTION    what FUNCTION hands in the register from one routine it runs to the next
+                                         (the object loop), a global variable of its own
         scoped   STRUCT FAMILY OFFSET NAME TYPE [STRUCT]  (TYPE[N]: an array of N) a field as the functions whose names start with
                                          FAMILY use it, in the structure their code runs on (a structure or
                                          "rom": what it holds points at one); with "global" for STRUCT and
@@ -337,7 +350,8 @@ def load_names(path, registers=None):
                                          instructions at WHERE (addresses separated by commas) write in
                                          register RN (a call: what it hands back in RN); "entry" in WHERE is
                                          what RN holds when the function starts; a structure: what it holds
-                                         points at one
+                                         points at one; "none": at no structure, though one starts where it
+                                         points (memory the code works on whatever is there)
         local    FUNCTION WHERE TN NAME  likewise the N-th value the instruction at WHERE reads or works
                                          out on its way (t1: what a read-modify-write instruction read)
         local    FUNCTION WHERE SN NAME  the stack slot N bytes (hexadecimal) below where SP stood when the
@@ -349,7 +363,8 @@ def load_names(path, registers=None):
         comment  FUNCTION TEXT           what the C says about the function, in a /* */ block above it
         describe PATH TEXT               what a header's datum holds, in a /* */ beside it (decompiler/data_comments.py):
                                          struct.NAME a structure, NAME.FIELD, NAME.FAMILY, NAME.FAMILY.FIELD, NAME.pad_
-                                         the bytes of it without a name, or a table's or variable's NAME
+                                         the bytes of it without a name, or a table's or variable's NAME; TEXT
+                                         is the rest of the line, '#' and all
         constant FUNCTION VALUE NAME     a number the function uses (VALUE in hexadecimal), by name: a
                                          divisor, a count, a code the program compares with; NAME(ARGS)
                                          is a macro of the runtime's (its value VALUE in the original, a
@@ -371,7 +386,8 @@ def load_names(path, registers=None):
     names = Names({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, set(), {}, {}, {}, {}, {}, {}, {}, {},
                   set(), {}, set(), set(), {}, {}, {}, set(), set(), {}, {}, handbacks={}, variants={},
                   variant_fields={}, aliases={}, tops={}, selfs={}, closed_lists=set(), scoped_members={},
-                  descriptions={})
+                  descriptions={},
+                  carried_seeds={}, flags={})
     registers = registers or {}
 
     def register_number(text):
@@ -392,8 +408,8 @@ def load_names(path, registers=None):
             table[key] = (name, kind)
             name, kind = old
         names.overlays[overlay_key + (int(kind[1:]),)] = (name, kind)
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = line.split("#", 1)[0].strip()
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
         parts = line.split()
         if not parts:
             continue
@@ -446,8 +462,8 @@ def load_names(path, registers=None):
             names.comments[words[1]] = words[2]
             continue
         if parts[0] == "describe":
-            words = line.split(None, 2)
-            if len(words) != 3 or not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*", words[1]) or "*/" in words[2]:
+            words = raw.strip().split(None, 2)    # (the whole rest of the line: there a '#' is of the text)
+            if len(words) != 3 or not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*", words[1]) or "*/" in words[2] or "/*" in words[2]:
                 raise SystemExit(f"{where}: expected 'describe PATH TEXT'")
             if words[1] in names.descriptions:
                 raise SystemExit(f"{where}: {words[1]} is described already")
@@ -572,10 +588,27 @@ def load_names(path, registers=None):
                 if len(parts) == 6:
                     names.local_structs[key] = parts[5]
             continue
+        if parts[0] == "flag":
+            # (the flag by the processor's name for it, cy z s ov h, or by its C name, carry zero negative...)
+            flags = {"z": "zero", "s": "negative", "ov": "overflow", "cy": "carry", "x": "extend", "h": "half_carry"}
+            flag = parts[2] if len(parts) == 4 else None
+            flag = next((short for short, long in flags.items() if long == flag), flag)
+            if len(parts) != 4 or flag not in flags or not parts[3].isidentifier():
+                raise SystemExit(f"{where}: expected 'flag FUNCTION FLAG NAME' (FLAG one of "
+                                 f"{' '.join(flags)})")
+            if names.flags.get((parts[1], flag), parts[3]) != parts[3]:
+                raise SystemExit(f"{where}: {parts[1]}'s {parts[2]} is '{names.flags[(parts[1], flag)]}' already")
+            names.flags[(parts[1], flag)] = parts[3]
+            continue
         if parts[0] == "register":
-            if len(parts) != 3 or not parts[1].upper().startswith("R") or not parts[1][1:].isdigit():
-                raise SystemExit(f"{where}: expected 'register RN NAME'")
-            names.registers[int(parts[1][1:])] = parts[2]
+            # (RN, or the register's name on a processor whose registers have names: d7; with a function, what it
+            # hands from one routine it runs to the next)
+            if len(parts) not in (3, 4) or register_number(parts[1]) is None or not parts[2].isidentifier()                     or len(parts) == 4 and not parts[3].isidentifier():
+                raise SystemExit(f"{where}: expected 'register RN NAME [FUNCTION]'")
+            if len(parts) == 4:
+                names.carried_seeds[(parts[3], register_number(parts[1]))] = parts[2]
+            else:
+                names.registers[register_number(parts[1])] = parts[2]
             continue
         if parts[0] == "member":
             inner = re.fullmatch(r"(\w+)(?:\[([0-9A-Fa-f]+)\])?", parts[4]) if len(parts) == 5 else None
@@ -644,21 +677,23 @@ def load_names(path, registers=None):
         if len(parts) < 2 or parts[1] not in ("var", "io", "table"):
             continue
         if parts[1] == "table" and len(parts) == 4 and parts[3] not in VALUE_TYPES:
-            # a table of records: checked against the structures once they are all read
-            counted = re.fullmatch(r"(\w+)\[([0-9]+)\]", parts[2])
-            if counted is not None:
-                # (NAME[COUNT]: how many, for a table of links whose array of pointers is made from it, z80/links.py)
-                parts[2] = counted.group(1)
-                names.counts[int(parts[0], 16)] = int(counted.group(2))
-            names.record_tables[int(parts[0], 16)] = (parts[2], parts[3])
+            # a table of records: checked against the structures once they are all read (NAME[COUNT]: how many, which
+            # a table of links whose array of pointers is made from it needs, z80/links.py)
+            name, _, count = parts[2].partition("[")
+            if count:
+                if not count.endswith("]") or not count[:-1].isdigit() or not name.isidentifier():
+                    raise SystemExit(f"{where}: expected 'ADDRESS table NAME[COUNT] STRUCT'")
+                names.counts[int(parts[0], 16)] = int(count[:-1])
+            names.record_tables[int(parts[0], 16)] = (name, parts[3])
             continue
         if len(parts) not in (4, 5) or parts[3] not in VALUE_TYPES or (len(parts) == 5 and parts[1] == "io"):
             raise SystemExit(f"{where}: expected 'ADDRESS {parts[1]} NAME TYPE' with TYPE in {VALUE_TYPES}")
         address = int(parts[0], 16)
         target = {"var": names.variables, "io": names.hardware, "table": names.tables}[parts[1]]
         if parts[1] in ("var", "table") and "[" in parts[2]:
-            # an array: NAME[COUNT], its elements one after another (a table's count lets the C read it from
-            # an element past its first: steer_frames_by_steering by the steering, from its middle)
+            # an array: NAME[COUNT], its elements one after another (a table's count lets the C read it from an
+            # element past its first: steer_frames_by_steering by the steering, from its middle; or one of them by its
+            # own address: krang_animations[3])
             name, _, count = parts[2].partition("[")
             if not count.endswith("]") or not count[:-1].isdigit() or not name.isidentifier():
                 raise SystemExit(f"{where}: expected 'ADDRESS {parts[1]} NAME[COUNT] TYPE'")
@@ -750,10 +785,12 @@ def load_names(path, registers=None):
         if record not in names.rom_structs:
             raise SystemExit(f"{path.name}: the table {name} holds '{record}', which is no record of the program ROM "
                              "(struct NAME SIZE rom, or elements)")
+    # (what is a memory and no structure: the program ROM, a device, the profile's memories of the board)
+    regions = {"rom", "io"} | set(getattr(game_profile, "BOARD_PLACES", {}))
     for (pointed, _) in list(names.targets.values()) + list(names.scoped_targets.values()):
         # (a target 'code': the field, or the elements, hold the address of code, a function member of a record kind
         # the loader makes native, or a list of functions: the C keeps the functions' numbers there)
-        if not structure(pointed) and pointed not in ("rom", "io", "code"):
+        if not structure(pointed) and pointed not in regions | {"code"}:
             raise SystemExit(f"{path.name}: points at '{pointed}', which is no struct (nor 'rom', 'io' or 'code')")
     for (function, register), (_name, pointed) in names.handbacks.items():
         if pointed is not None and pointed not in names.structs:
@@ -761,14 +798,16 @@ def load_names(path, registers=None):
             raise SystemExit(f"{path.name}: {function}'s {place} is handed back as a pointer to '{pointed}', which is "
                              "no struct")
     for (function, _), pointed in names.param_structs.items():
-        if not structure(pointed) and pointed not in ("rom", "io"):
+        if not structure(pointed) and pointed not in regions:
             raise SystemExit(f"{path.name}: a parameter of {function} points at '{pointed}', which is no struct "
                              "(nor 'rom' or 'io')")
     variable_names = {name for name, _ in names.variables.values()}
     for (function, _, _), pointed in names.local_structs.items():
         if pointed.startswith("&") and pointed[1:] in variable_names:
             continue    # (a pointer to a variable: &NAME, the test mode's R20 at its settings)
-        if not structure(pointed) and pointed not in ("rom", "io"):
+        # (none: an address the code works on whatever is there, that points at no structure the C names, though one
+        # starts there: TMNT's clear_objects zeroes the objects from their end down, where the players' slots begin)
+        if not structure(pointed) and pointed not in regions | {"none"}:
             raise SystemExit(f"{path.name}: a local of {function} points at '{pointed}', which is no struct "
                              "(nor 'rom' or 'io')")
     return names

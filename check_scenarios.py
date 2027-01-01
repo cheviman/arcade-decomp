@@ -4,17 +4,19 @@ Description: runs every control script on the reference and on the translated ga
              frame, and checks that the static analysis alone finds all the code the reference ran
 Version:     0.1.1
 Created:     11-10-2026
-Modified:    01-11-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 Usage: python tools/check_scenarios.py [NAME ...] [--reference-only] [--native-only] [--translated] [--video]
-                                       [--sound] [--jobs N] [--bin DIR] [--out DIR]
+                                       [--sound] [--jobs N] [--bin DIR] [--out DIR] [--set SET]
   NAME            scripts of tests/controls to run (file names without .txt); all of them by default
   --reference-only  run the scripts on the reference alone (a game with no decompiled C yet): for
                   each, whether it ran to its end, the addresses it executed and how many of them no
                   script before it in the list did; then all of them together, and whether the static
                   analysis finds them all
-  --native-only   reuse the reference results already in build/scenarios/ (a script without them
+                  (the scripts of what the profile says the game does not have, SCENARIOS_WITHOUT, only run on the
+                  reference and on the translated program, and the state is compared from SCENARIOS_FROM on)
+  --native-only   reuse the reference results already in the runs' folder (a script without them
                   still runs on the reference)
   --translated    run the translation scaffold (tools/recompile.py) instead of the decompiled game
   --video         compare the frames too: MAME's video in the reference (video_hashes.txt) against the
@@ -28,12 +30,18 @@ Usage: python tools/check_scenarios.py [NAME ...] [--reference-only] [--native-o
                   (the profile's SOUND_CHECK)
   --jobs N        run N scripts at a time (half the processors by default)
   --bin DIR       the executables to run (build/bin by default): another build of the game
-  --out DIR       where the runs go (build/scenarios by default)
+  --out DIR       where the runs go (the profile's SCENARIOS_RESULTS, or build/scenarios)
+  --set SET       another version of the game (a set the game's ROM module knows, rom/SET.zip; the game's profile
+                  takes it): its scripts are tests/controls/SET, its runs go to build/scenarios_SET by default, the
+                  reference runs its ROM (--rom) with its sound timing, the game its assets (--assets, the profile's
+                  ASSETS), and the static analysis runs on its program with its symbols
+                  (build/versions/SET/symbols.txt, tools/match_version.py)
 
 For every script: the reference (build/bin/s32ref, or the profile's REFERENCE) writes
-build/scenarios/NAME/{executed,called,hashes}.txt, the game (build/bin/GAME_game_headless, from
+RUNS/NAME/{executed,called,hashes}.txt (RUNS as --out says), the game (build/bin/GAME_game_headless, from
 tools/decompile.py) writes game_hashes.txt, and the two hash lists are compared (with the profile's
-STATE_REFERENCE, the game's against the reference state_references.py made from the game's own state). Then the static analysis (tools/disassemble.py, symbols.txt, no traces) is run once,
+STATE_REFERENCE, the game's against the reference state_references.py made from the game's own state). Then the
+static analysis (tools/disassemble.py, symbols.txt, no traces) is run once,
 and every address the reference executed in any scenario has to be among the instructions it found:
 the ones that are not are listed by the place they are entered from, which is where symbols.txt or the
 analysis falls short.
@@ -59,10 +67,16 @@ if STATIC_ANALYSIS:
     disassemble = importlib.import_module(getattr(game_profile, "ANALYSIS", "disassemble"))
     dis = importlib.import_module(getattr(game_profile, "DISASSEMBLER", "v60.disassembler"))
 
-CONTROLS = ROOT / "tests" / "controls"
-RESULTS = ROOT / "build" / "scenarios"
+# (a version of the game, --set SET, which the game's profile takes from the command line and gives its scripts, runs,
+# ROM, symbols and sound timing for: the profile's CONTROLS, SCENARIOS, ROM, SYMBOLS and SOUND_TIMING)
+VERSION = getattr(game_profile, "VERSION", False)
+CONTROLS = getattr(game_profile, "CONTROLS", ROOT / "tests" / "controls")
+RESULTS = getattr(game_profile, "SCENARIOS", None) or ROOT / getattr(game_profile, "SCENARIOS_RESULTS", "build/scenarios")
+# the version's ROM for the reference and the analysis, and its symbols
+VERSION_ROM = game_profile.ROM if VERSION else None
+SYMBOLS = getattr(game_profile, "SYMBOLS", ROOT / "symbols.txt")
 BIN = ROOT / "build" / "bin"
-SOUND_TIMING = ROOT / "build" / "sound" / "timing.txt"
+SOUND_TIMING = getattr(game_profile, "SOUND_TIMING", ROOT / "build" / "sound" / "timing.txt")
 SOUND_CHECK = getattr(game_profile, "SOUND_CHECK", None)
 # scenario -> the frame the board's test of its chips runs in: the C has its own (memory.BOARD_TESTS), which leaves none of
 # what the board's leaves in the memories it copies, so the state is compared up to it
@@ -71,6 +85,9 @@ BOARD_TEST_FRAMES = getattr(game_profile, "BOARD_TEST_FRAMES", {})
 # its state in its own memories, not the board's), compared whole; None: MAME's state (hashes.txt), up to the board's
 # test. The picture's and the sound's references are MAME's either way
 STATE_REFERENCE = getattr(game_profile, "STATE_REFERENCE", None)
+# what the reference takes to run as the game runs, for the comparison (mdref: --timing frames; kref and s32ref
+# do by default); the runs on the reference alone keep its own pace
+REFERENCE_OPTIONS = list(getattr(game_profile, "REFERENCE_OPTIONS", []))
 
 
 def executable(name):
@@ -80,12 +97,20 @@ def executable(name):
     raise SystemExit(f"{BIN / name}: no such executable")
 
 
-def run_reference(script, out, video, sound=False, timing=True):
+def ended(code):
+    """What is said of a program that stopped with nothing to say: its code (Windows's in hexadecimal: C0000135 a
+    library that is not found, C00000FD the stack's end; on Linux and macOS a signal's number, negative)"""
+    return f"it ended with code {code:X}" if code > 0xFFFF else f"it ended with code {code}"
+
+
+def run_reference(script, out, video, sound=False, timing=True, options=()):
     out.mkdir(parents=True, exist_ok=True)
-    extra = ["--video-hashes", str(out / "video_hashes.txt")] if video else []
+    extra = list(options) + (["--video-hashes", str(out / "video_hashes.txt")] if video else [])
     if sound:
         extra += (["--sound-timing", str(SOUND_TIMING)] if timing else []) + ["--sound-hashes", str(out / "sound_hashes.txt"),
                                                                              "--sound-trace", str(out / "sound_executed.txt")]
+    if VERSION_ROM is not None:
+        extra += ["--rom", str(VERSION_ROM)]
     result = subprocess.run([str(executable(REFERENCE)), "--script", str(script),
                              "--trace", str(out / "executed.txt"), "--calls", str(out / "called.txt"),
                              "--hashes", str(out / "hashes.txt"), "--eeprom", str(out / "eeprom.bin")] + extra,
@@ -93,7 +118,9 @@ def run_reference(script, out, video, sound=False, timing=True):
     stopped = [line for line in result.stderr.splitlines() if line.startswith(f"{game_profile.CPU} stopped")]
     if not stopped and result.returncode != 0:
         # the run did not start: the reference says why on its first lines
-        stopped = [" ".join(line for line in result.stderr.splitlines() if not line.startswith("[s32]"))[:200]]
+        # (and one that the system stopped, a library not found or its stack out, may say nothing)
+        stopped = [" ".join(line for line in result.stderr.splitlines() if not line.startswith("[s32]"))[:200]
+                   or ended(result.returncode)]
     return stopped[0] if stopped else None
 
 
@@ -107,6 +134,9 @@ def run_native(script, out, game, video, sound=False):
     extra = ["--video-hashes", str(out / "game_video_hashes.txt")] if video else []
     if sound:
         extra += ["--sound-hashes", str(out / "game_sound_hashes.txt")]
+    if VERSION:
+        # (the version's assets: the game takes its data and which program it is from them)
+        extra += ["--assets", str(game_profile.ASSETS)]
     # a run that writes nothing must not leave an earlier run's hashes to be compared
     for stale in (hashes, "game_video_hashes.txt", "game_sound_hashes.txt", "game_eeprom.bin"):
         (out / stale).unlink(missing_ok=True)
@@ -118,7 +148,7 @@ def run_native(script, out, game, video, sound=False):
         return "did not finish in 15 minutes"
     problems = [line for line in result.stderr.splitlines()
                 if not line.startswith("[s32] unmapped write E")]
-    return problems[0] if problems else None
+    return problems[0] if problems else ended(result.returncode) if result.returncode else None
 
 
 def sound_problem(name, out):
@@ -138,10 +168,12 @@ def through_sound(name):
     return not isinstance(importlib.import_module(SOUND_CHECK).check(name), str)
 
 
-def compare(reference_file, native_file, until=None):
+def compare(reference_file, native_file, until=None, start=0):
     """(frames compared, first frame whose hash differs or None); with 'until', the frames from it on are not compared
-    (the board's test of its chips, game_profile.BOARD_TEST_FRAMES)"""
+    (the board's test of its chips, game_profile.BOARD_TEST_FRAMES); the lines before 'start' are not looked at"""
     if not native_file.exists():
+        return 0, 0
+    if not reference_file.exists():
         return 0, 0
     reference = reference_file.read_text(encoding="ascii").split("\n")
     native = native_file.read_text(encoding="ascii").split("\n")
@@ -152,17 +184,17 @@ def compare(reference_file, native_file, until=None):
             return len(reference), min(len(native), len(reference))
         reference, native = reference[:until], native[:until]
     for index, (expected, actual) in enumerate(zip(reference, native)):
-        if expected != actual:
+        if expected != actual and index >= start:
             return len(reference), index
     return len(reference), None if len(native) == len(reference) else min(len(native), len(reference))
 
 
 def static_check(names):
     """Executed addresses of the scenarios that the analysis without traces does not decode"""
-    image = rom.build_program(rom.load_set(ROOT / "rom"))
+    image = rom.build_program(rom.load_set(VERSION_ROM or ROOT / "rom"))
     traces = [RESULTS / name / "executed.txt" for name in names if (RESULTS / name / "executed.txt").exists()]
     executed, _ = disassemble.load_trace(traces)
-    analysis = disassemble.Analysis(image, disassemble.load_symbols(ROOT / "symbols.txt"))
+    analysis = disassemble.Analysis(image, disassemble.load_symbols(SYMBOLS))
     analysis.run()
     missing = sorted(address for address in executed if address not in analysis.instructions)
     # where each missing stretch is entered: not the next instruction of another missing one
@@ -208,8 +240,8 @@ def reference_only(names, jobs, video, sound):
         print(f"static analysis: none yet for the {game_profile.CPU}")
         return 1 if failures else 0
     executed, missing, entries = static_check(names)
-    image = rom.build_program(rom.load_set(ROOT / "rom"))
-    analysis = disassemble.Analysis(image, disassemble.load_symbols(ROOT / "symbols.txt"))
+    image = rom.build_program(rom.load_set(VERSION_ROM or ROOT / "rom"))
+    analysis = disassemble.Analysis(image, disassemble.load_symbols(SYMBOLS))
     analysis.run()
     print(f"static analysis: {executed - len(missing)} of {executed} executed addresses found without traces; "
           f"the scenarios run {executed - len(missing)} of its {len(analysis.instructions)} instructions")
@@ -221,6 +253,10 @@ def reference_only(names, jobs, video, sound):
 def main():
     global BIN, RESULTS
     arguments = sys.argv[1:]
+    if VERSION:
+        for needed in (CONTROLS, VERSION_ROM, SYMBOLS):
+            if not needed.exists():
+                raise SystemExit(f"{needed}: not found")
     native_only = "--native-only" in arguments
     game = "translated" if "--translated" in arguments else "decompiled"
     video = "--video" in arguments
@@ -255,17 +291,26 @@ def main():
     if only_reference:
         return reference_only(names, jobs, video, sound)
     executable(GAMES[game][0])
+    # what the decompiled game left out of the original on purpose (the profile's): scripts of what it does not have, and
+    # how many of the first frames keep what that left
+    start = 0
+    if game == "decompiled":
+        without = set(getattr(game_profile, "SCENARIOS_WITHOUT", ()))
+        start = max(0, getattr(game_profile, "SCENARIOS_FROM", 1) - 1)
+        if without & set(names):
+            print("not the game's: " + ", ".join(name for name in names if name in without))
+        names = [name for name in names if name not in without]
 
     def check(name):
         script = CONTROLS / f"{name}.txt"
         out = RESULTS / name
         reused = native_only and (out / "hashes.txt").exists() and (not video or (out / "video_hashes.txt").exists()) \
             and (not sound or (out / "sound_hashes.txt").exists())
-        stopped = None if reused else run_reference(script, out, video, sound)
+        stopped = None if reused else run_reference(script, out, video, sound, options=REFERENCE_OPTIONS)
         problem = run_native(script, out, game, video, sound)
         # (the state up to the board's test of its chips, which the game has its own of: the picture and the sound whole)
         frames, differs = compare(out / (STATE_REFERENCE or "hashes.txt"), out / GAMES[game][1],
-                                  None if STATE_REFERENCE else BOARD_TEST_FRAMES.get(name))
+                                  None if STATE_REFERENCE else BOARD_TEST_FRAMES.get(name), start)
         video_differs = compare(out / "video_hashes.txt", out / "game_video_hashes.txt")[1] if video else None
         sound_differs = sound_problem(name, out) if sound else None
         # (the EEPROM's words at the run's end, where the reference wrote them: references older than --eeprom have none)

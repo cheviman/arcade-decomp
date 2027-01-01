@@ -26,7 +26,7 @@ import re
 
 from decompiler import memory
 from decompiler import pointers
-from decompiler import variants
+from decompiler import record_variants
 
 # (what an inner kind's member may be: each stands on its own place)
 ON_THEIR_OWN = frozenset(("value", "link", "function", "device", "board", "state_byte", "inside", "word", "top"))
@@ -40,7 +40,7 @@ def member(layouts, kind, name, start, inner, count):
     (name, start, "records_in", inner, count)."""
     if inner not in memory.ROM_LINK_RECORDS:
         raise SystemExit(f"NESTED_LINK_RECORDS: {inner}, held in {kind}, is no kind of ROM_LINK_RECORDS")
-    if kind in variants.RECORDS or inner in variants.RECORDS:
+    if kind in record_variants.RECORDS or inner in record_variants.RECORDS:
         raise SystemExit(f"NESTED_LINK_RECORDS: {kind} or {inner} is of records of several sizes: not native yet")
     if not count or layouts.nested.get(inner):
         raise SystemExit(f"NESTED_LINK_RECORDS: {kind}'s {name} is no whole number of records of {inner} that hold "

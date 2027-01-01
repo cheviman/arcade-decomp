@@ -3,7 +3,7 @@ Name:        dataflow.py
 Description: what each function reads, writes and hands back in registers and flags, across the program
 Version:     0.1.0
 Created:     11-10-2026
-Modified:    30-10-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 Variables are the parts of the V60 registers (("r", n, part): part 0 is bits 0-7, part 1 bits 8-15,
@@ -26,7 +26,9 @@ leave a value it hands back as it found it reads that value from its caller.
 
 A call reads what its callee reads for itself (Summary.base), and, for each value it hands back that the
 caller reads afterwards, what that value is made of (Summary.passes): a caller that does not read a value
-afterwards does not hand the callee its own copy of it, even when the callee may leave it as it was.
+afterwards does not hand the callee its own copy of it, even when the callee may leave it as it was. With
+SUMMARY_PARTS, what it is made of is known for each part of a register (Summary.parts): a caller that
+reads only the low byte the callee works out does not hand it the high word the callee only passes on.
 
 Many functions answer in R0 whether they did their job (allocating an object, say) and write their other
 results only when they did; their callers test R0 right away ("tb R0", or "test.b R0" and a branch on
@@ -41,6 +43,7 @@ nothing reads needs none of what it held.
 """
 import collections
 import copy
+import functools
 import threading
 
 from v60 import ir
@@ -59,6 +62,38 @@ THROUGH_CALLS = False
 # what narrow_passes does, off by default (it does nothing). It needs THROUGH_CALLS: with a register's passes by part,
 # more writes of a part are made writes of the whole register
 PASSES_BY_PART = False
+
+
+# whether the summaries are solved again only for the functions whose callees' summaries changed (a list of them),
+# instead of every function in every round: the same summaries, sooner (the 68000's 2000 functions; the V60's
+# games keep the rounds: False)
+WORKLIST = False
+# whether what a function reads to hand back a register is known part by part (Summary.parts): a caller that
+# reads only the low byte of what a call hands back does not take the call to read what the callee only passes on
+# in the register's other parts (TMNT's enemy_face_object works out D7's low byte and hands back its high word as
+# it found it: a caller that reads only the byte reads nothing of the word). The profile's PASSES_BY_PART; the V60's
+# and the Z80's programs keep the passes by register (False)
+SUMMARY_PARTS = False
+# whether a register written whole with an operation that leaves some of its parts as they were ("bset #7, D7", "or.l
+# #$80, D7", "andi.l #$FFFFFF00, D7": the value is the register with a constant or'ed, and'ed or xor'ed) writes only
+# the other parts (Program.unchanged): TMNT's enemy_facing_bits sets bits of D7's low byte and leaves its high word, so
+# a caller that reads the high word after it reads its own. The profile's UNCHANGED_PARTS; False for the V60's and
+# the Z80's programs
+UNCHANGED_PARTS = False
+# whether the outputs, once they settle, are made again from what the callers read with everything known (narrow):
+# the profile's NARROW_OUTPUTS; False for the V60's and the Z80's programs
+NARROW_OUTPUTS = False
+# whether the settled outputs then shrink to the least set some caller reads or hands back to one that does
+# (Program.least_outputs: handlers that hand a value back to each other through their tables, with no caller that
+# reads it). The profile's LEAST_OUTPUTS; False for the V60's, the 68000's and the Z80's programs
+LEAST_OUTPUTS = False
+
+
+def handler_slot():
+    """The field of an object that holds its handler (HANDLER_SLOTS[0]); None for a program with no objects"""
+    return HANDLER_SLOTS[0] if HANDLER_SLOTS else None
+
+
 ZERO_MASKS = (0xFF, 0xFFFF, FULL)                 # what a test of R0 looks at: byte, halfword, word
 
 
@@ -219,6 +254,55 @@ def partial_write(statement):
     return {part for part, _ in PARTS}, value, 0
 
 
+def unchanged_parts(functions):
+    """{id(SetReg): the parts of its register it leaves as they were} (UNCHANGED_PARTS): a register written whole
+    with itself or'ed, xor'ed or and'ed with a constant, directly or through the temporaries its instruction binds
+    just before ("bset #7, D7": result = D7 | 0x80, then D7 = result), leaves the parts where the constant changes no
+    bit"""
+    found = {}
+    for function in functions.values():
+        for block in function.blocks.values():
+            bound = {}
+            for statement in block.statements:
+                if isinstance(statement, ir.SetTemp):
+                    bound[statement.temp] = statement.value
+                    continue
+                if isinstance(statement, ir.SetReg) and statement.value.bits == 32:
+                    parts = identity_parts(statement.index, statement.value, bound)
+                    if parts:
+                        found[id(statement)] = (statement, frozenset(parts))
+                if isinstance(statement, (ir.SetReg, ir.Call, ir.Effect)):
+                    bound = {}    # (a temporary only reads the registers as they were before its instruction ends)
+    return found
+
+
+def identity_parts(index, value, bound):
+    """The parts of register 'index' that 'value' (32 bits) holds as the register held them, for value = the register
+    or'ed, xor'ed or and'ed with a constant"""
+    def resolve(node):
+        for _ in range(4):
+            if isinstance(node, ir.Temp) and node in bound:
+                node = bound[node]
+            else:
+                break
+        return node
+    value = resolve(value)
+    if not (isinstance(value, ir.Op) and value.name in ("or", "xor", "and") and value.bits == 32
+            and len(value.args) == 2):
+        return set()
+    first, second = (resolve(arg) for arg in value.args)
+    if isinstance(first, ir.Const):
+        first, second = second, first
+    if isinstance(second, ir.Op) and second.name == "not" and isinstance(second.args[0], ir.Const):
+        second = ir.Const(~second.args[0].value & FULL, 32)
+    if not (isinstance(first, ir.Reg) and first.index == index and first.bits == 32 and isinstance(second, ir.Const)):
+        return set()
+    constant = second.value & FULL
+    if value.name == "and":
+        return {part for part, bits in PARTS if constant & bits == bits}
+    return {part for part, bits in PARTS if not constant & bits}
+
+
 # ---- R0 zero tests ----
 
 def constant(expression, temps):
@@ -355,13 +439,17 @@ class Summary:
         self.always_when = {}
         self.base = set()      # what it reads with nothing live where it ends
         self.passes = {}       # ("r", n) or ("f", name) it hands back -> what it reads for that value
+        # ("r", n, part) it hands back -> what it reads for that part (SUMMARY_PARTS), where the register's other
+        # parts are handed back too (otherwise the register's passes say it)
+        self.parts = {}
 
     def key(self):
         outcomes = tuple(sorted((mask, zero, frozenset(value) if value is not None else None)
                                 for (mask, zero), value in self.always_when.items()))
         passes = tuple(sorted((key, frozenset(value)) for key, value in self.passes.items()))
+        parts = tuple(sorted((key, frozenset(value)) for key, value in self.parts.items()))
         return (frozenset(self.reads), frozenset(self.writes), frozenset(self.always), outcomes,
-                frozenset(self.base), passes)
+                frozenset(self.base), passes, parts)
 
 
 class Watched(dict):
@@ -442,6 +530,13 @@ class Program:
     # (function, a part it hands back) -> what it reads for that part (narrow_passes)
     part_passes = {}
 
+    # while it solves (remembering), when no statement changes: what each expression needs for the bits wanted of it,
+    # what is live at the start of each block that runs no other code for what is live at its end, and which blocks
+    # those are
+    demands = block_starts = plain_blocks = None
+    # the functions whose summaries what changed since they were solved may change (solve, WORKLIST); None: all of them
+    unsolved = None
+
     def __init__(self, functions, analysis, interrupt_handlers, context=()):
         self.functions = functions
         self.analysis = analysis
@@ -484,6 +579,56 @@ class Program:
         # whether it writes them or not, as the global variable takes them through it to its caller (outputs)
         self.through = {}
 
+
+        # id(SetReg) -> (it, the parts of its register it leaves as they were) (UNCHANGED_PARTS; the statement is
+        # kept so that no new one takes its id)
+        self.unchanged = unchanged_parts(functions) if UNCHANGED_PARTS else {}
+
+    def remembering(solving):
+        """For the methods that solve, with WORKLIST: what they work out once is remembered until the outermost one ends"""
+        @functools.wraps(solving)
+        def run(self, *args, **named):
+            if self.demands is not None or not WORKLIST:
+                return solving(self, *args, **named)
+            self.demands, self.block_starts, self.plain_blocks = {}, {}, {}
+            try:
+                return solving(self, *args, **named)
+            finally:
+                self.demands = self.block_starts = self.plain_blocks = None
+        return run
+
+    def demanded(self, node, mask, live, temps, reach=None):
+        """demanded, remembered while the program is solved"""
+        if self.demands is None or reach:
+            return demanded(node, mask, live, temps, reach)
+        key = (id(node), mask)
+        found = self.demands.get(key)
+        if found is None:
+            variables, wanted = set(), {}
+            demanded(node, mask, variables, wanted)
+            found = self.demands[key] = (variables, tuple(wanted.items()))
+        live |= found[0]
+        for name, bits in found[1]:
+            temps[name] = temps.get(name, 0) | bits
+
+    def runs_nothing_else(self, block):
+        """True for a block whose liveness no function's summary has a say in: no call, tail call or interrupt"""
+        found = self.plain_blocks.get(id(block))
+        if found is None:
+            found = self.plain_blocks[id(block)] = not isinstance(block.end, ir.TailCall) and not any(
+                isinstance(statement, (ir.Call, ir.Effect)) for statement in block.statements)
+        return found
+
+    def left_parts(self, statement):
+        """The parts of its register a SetReg leaves as they were (UNCHANGED_PARTS)"""
+        found = self.unchanged.get(id(statement))
+        return found[1] if found is not None and found[0] is statement else frozenset()
+
+    def written_parts(self, statement):
+        """The parts of its register a SetReg writes: partial_write's, without those it leaves as they were"""
+        parts, _, _ = partial_write(statement)
+        return parts - self.left_parts(statement) if self.unchanged else parts
+
     def code_pointer_slots(self):
         """For each memory slot calls read their target from (by displacement): the functions the program
         stores there. Object handlers go to HANDLER_SLOTS[0], and the tables symbols.txt describes hold
@@ -500,6 +645,8 @@ class Program:
                 key = value & 0xFFFFFF
                 if value and key in self.functions:
                     slots.setdefault(slot, set()).add(key)
+        if not HANDLER_SLOTS:
+            return slots    # (a program with no object handlers: the Z80's sound programs)
         handlers = slots.setdefault(HANDLER_SLOTS[0], set())
         for slot in HANDLER_SLOTS[1:]:
             handlers |= slots.get(slot, set())
@@ -576,6 +723,8 @@ class Program:
             reads |= summary.base
             for variable in live_after & summary.writes:
                 found = self.part_passes.get((target, variable))
+                if found is None and SUMMARY_PARTS:
+                    found = summary.parts.get(variable)
                 if found is None:
                     found = summary.passes.get((variable[0], variable[1]))
                 # a value not handed back yet (the outputs still grow): everything it may read
@@ -610,24 +759,26 @@ class Program:
         reach = self.reaches.get(id(statement))
         if isinstance(statement, ir.SetTemp):
             wanted = temps.pop(statement.temp.name, 0)
-            demanded(statement.value, wanted, live, temps, reach)
+            self.demanded(statement.value, wanted, live, temps, reach)
             return set(), set()
         if isinstance(statement, ir.SetReg):
             index = statement.index
             if not cpu.kept(index):
-                demanded(statement.value, FULL, live, temps, reach)
+                self.demanded(statement.value, FULL, live, temps, reach)
                 return set(), set()
             parts, value, _ = partial_write(statement)
+            if self.unchanged:
+                parts = parts - self.left_parts(statement)
             written = {("r", index, part) for part in parts}
             needed = parts_mask(live & written, index)
             live -= written
-            demanded(value, needed, live, temps, reach)
+            self.demanded(value, needed, live, temps, reach)
             return written, written
         if isinstance(statement, ir.SetFlag):
             variable = ("f", statement.name)
             if variable in live:
                 live.discard(variable)
-                demanded(statement.value, 1, live, temps, reach)
+                self.demanded(statement.value, 1, live, temps, reach)
             return {variable}, {variable}
         if isinstance(statement, ir.SetStack):
             written = stack_parts(statement.offset, width(statement.bits))
@@ -637,11 +788,11 @@ class Program:
                     needed |= bits
             live -= written
             if needed:
-                demanded(statement.value, needed & width(statement.bits), live, temps, reach)
+                self.demanded(statement.value, needed & width(statement.bits), live, temps, reach)
             return written, written
         if isinstance(statement, ir.Store):
-            demanded(statement.address, FULL, live, temps, reach)
-            demanded(statement.value, width(statement.bits), live, temps, reach)
+            self.demanded(statement.address, FULL, live, temps, reach)
+            self.demanded(statement.value, width(statement.bits), live, temps, reach)
             return set(), set()
         if isinstance(statement, ir.Call):
             reads = self.call_reads(statement, live)
@@ -649,14 +800,14 @@ class Program:
             live -= always
             live |= reads
             if statement.address is not None:
-                demanded(statement.address, FULL, live, temps, reach)
+                self.demanded(statement.address, FULL, live, temps, reach)
             return writes, always
         if isinstance(statement, ir.Effect):
             reads, writes, always = self.effect(statement)
             live -= always
             live |= reads
             for arg in statement.args:
-                demanded(arg, width(arg.bits), live, temps, reach)
+                self.demanded(arg, width(arg.bits), live, temps, reach)
             return writes, always
         raise TypeError(f"not a statement: {statement!r}")
 
@@ -669,7 +820,7 @@ class Program:
             live |= reads
             return writes, always
         for expression in ir.statement_expressions(end):
-            demanded(expression, FULL, live, temps, reach)
+            self.demanded(expression, FULL, live, temps, reach)
         return set(), set()
 
     def effect(self, statement):
@@ -750,6 +901,15 @@ class Program:
                 live |= live_in[successor]
             if isinstance(block.end, (ir.Return, ir.TailCall, ir.InterruptReturn)):
                 live |= exit_live
+            if self.demands is not None and self.runs_nothing_else(block):
+                key = (id(block), frozenset(live))
+                found = self.block_starts.get(key)
+                if found is None:
+                    self.transfer(block.end, live, temps, end=True)
+                    for statement in reversed(block.statements):
+                        self.transfer(statement, live, temps)
+                    found = self.block_starts[key] = frozenset(live)
+                return set(found)
             self.transfer(block.end, live, temps, end=True)
             statements = block.statements
         else:
@@ -917,6 +1077,13 @@ class Program:
         if summary.base != summary.reads:
             for key in {(variable[0], variable[1]) for variable in handed}:
                 summary.passes[key] = entry_reads(frozenset(v for v in handed if (v[0], v[1]) == key))
+            if SUMMARY_PARTS:
+                for key, found in summary.passes.items():
+                    parts = sorted(v for v in handed if v[0] == "r" and (v[0], v[1]) == key)
+                    if len(parts) < 2 or found <= summary.base:
+                        continue    # (one part handed back, or nothing read for it beyond what it reads anyway)
+                    for variable in parts:
+                        summary.parts[variable] = entry_reads(frozenset((variable,)))
         return summary
 
     def forget(self):
@@ -939,6 +1106,7 @@ class Program:
         version = self.version if version is None else version
         return any(version[key] != seen for key, seen in read.items())
 
+    @remembering
     def solve_summaries(self):
         """Summaries of every function, repeated until none changes, without the work that cannot change
         anything. A function's summary comes from its own code, what is live where it ends and the
@@ -950,6 +1118,8 @@ class Program:
         its 4,375 summaries, signatures and outputs the same one by one). What else a summary reads
         (zeroed, reaches, the slots' targets) changes only between solves, which start with nothing
         known; called on its own, outside solve, so does this."""
+        if WORKLIST:
+            return self.solve_summaries_by_callers()
         if not self.solving:
             self.forget()
         if not isinstance(self.summaries, Watched):
@@ -1031,12 +1201,63 @@ class Program:
             here.entry = here.seen = None
             sweep.done[entry].set()
 
+    def summary_users(self):
+        """{function: the functions whose summaries read its own}: its callers (calls and tail calls), and for an
+        interrupt handler every function with an effect interrupts may run in"""
+        users = {entry: set() for entry in self.functions}
+        waiting = set()
+        for entry, function in self.functions.items():
+            for block in function.blocks.values():
+                for statement in block.statements + [block.end]:
+                    if isinstance(statement, ir.Call):
+                        try:
+                            targets = self.call_targets(statement)
+                        except ValueError:
+                            targets = []
+                        for target in targets:
+                            users.setdefault(target, set()).add(entry)
+                    elif isinstance(statement, ir.TailCall):
+                        users.setdefault(statement.target & 0xFFFFFF, set()).add(entry)
+                    elif isinstance(statement, ir.Effect) and statement.name in INTERRUPT_EFFECTS:
+                        waiting.add(entry)
+        for handler in self.interrupt_handlers:
+            users.setdefault(handler, set()).update(waiting)
+        return users
+
+    def solve_summaries_by_callers(self):
+        """solve_summaries with a list of the functions to solve again: a function whose summary changes puts
+        back the ones that read it (WORKLIST)"""
+        if getattr(self, "_users", None) is None:
+            self._users = self.summary_users()
+        pending = collections.deque(self.functions)
+        queued = set(pending)
+        stale, self.unsolved = set(self.functions) if self.unsolved is None else set(self.unsolved), None
+        solved = 0
+        while pending:
+            entry = pending.popleft()
+            queued.discard(entry)
+            if entry not in stale:
+                continue    # (nothing its summary comes from has changed since it was solved)
+            stale.discard(entry)
+            solved += 1
+            new = self.solve_function(entry)
+            if new.key() != self.summaries[entry].key():
+                self.summaries[entry] = new
+                stale.update(self._users.get(entry, ()))
+                for user in self._users.get(entry, ()):
+                    if user not in queued and user in self.functions:
+                        queued.add(user)
+                        pending.append(user)
+        return solved
+
     def reset(self):
         """Forgets the summaries and outputs, for functions that changed so that they read less."""
         self.summaries = {entry: Summary() for entry in self.functions}
         self.exit_live = {}
         self.forget()
+        self._users = None
 
+    @remembering
     def solve(self):
         """Summaries and outputs together. What a function hands back is live where it returns, so a
         function reads what it may hand back unchanged ("and.b #FF, R0" leaves R0 as it was: the caller's
@@ -1045,6 +1266,8 @@ class Program:
         functions in 'touched' and for whoever looked up a summary changed where it was since
         (context_passes adds to its passes). With THROUGH_CALLS, 'through' and the passes are worked out in
         turn until they settle, so that each was worked out with the other as it stays."""
+        if WORKLIST:
+            return self.solve_by_callers()
         if not self.carry:
             self.forget()
         else:
@@ -1104,6 +1327,125 @@ class Program:
         self.through = {entry: set(parts) for entry, parts in ends.items()}
         return sum(self.through[entry] != before[entry] for entry in self.functions)
 
+    @remembering
+    def solve_by_callers(self):
+        """solve, with each round's summaries worked out again only for the functions whose callees' changed (WORKLIST).
+        With NARROW_OUTPUTS, the outputs, once they settle, shrink to what the callers read once everything is known
+        (narrow)."""
+        narrowed = False
+        while True:
+            self.solve_summaries()
+            outputs = self.outputs()
+            if all(outputs[entry] <= self.exit_live.get(entry, frozenset()) for entry in self.functions):
+                if NARROW_OUTPUTS and not narrowed:
+                    narrowed = True
+                    if self.narrow(outputs):
+                        continue    # (a narrower round that needed more: they grow again from there, and stay)
+                self.context_passes()
+                return
+            stale = set()
+            for entry in self.functions:
+                before = self.exit_live.get(entry, frozenset())
+                self.exit_live[entry] = frozenset(before | outputs[entry])
+                if self.exit_live[entry] != before:
+                    stale.add(entry)
+            self.unsolved = stale
+
+    @remembering
+    def shrink_outputs(self):
+        """With LEAST_OUTPUTS, after solve: the settled outputs taken down to the least ones (least_outputs) and
+        everything solved again from them, any that grow from there staying (a driver calls it; solve is as it was).
+        True if they shrank."""
+        if not LEAST_OUTPUTS:
+            return False
+        fewer = self.least_outputs()
+        if all(fewer[entry] == self.exit_live.get(entry, frozenset()) for entry in self.functions):
+            return False
+        self.exit_live = fewer
+        self.summaries = {entry: Summary() for entry in self.functions}
+        self.solve()
+        return True
+
+    @remembering
+    def least_outputs(self):
+        """{entry: the outputs some caller reads, or hands back to a caller that reads them}: the least of them, out
+        of the settled ones (exit_live). Outputs only grow while they are worked out, and functions that hand a value
+        back to each other keep it with no caller that reads it (Simpsons: a step's handlers and the steps through
+        their tables, which hand back D, X and U as they found them: 1587 of 1803 outputs). An output of a callee is
+        needed where it is live after a call with nothing live where the caller ends (the caller reads it), or with one
+        of the caller's needed outputs live there (the caller hands it back); a tail call hands its callee's outputs to
+        the caller's callers; the context registers and the declared results stay."""
+        def key(variable):
+            return variable[0], variable[1]
+
+        needed = {entry: set() for entry in self.functions}
+        depends = {}    # (caller, key of its output) -> [(callee, variable)] live after the caller's calls for it
+        pending = []
+
+        def need(entry, variable):
+            if variable not in needed[entry]:
+                needed[entry].add(variable)
+                pending.append((entry, key(variable)))
+
+        def handed(caller, live_by_call):
+            found = []
+            for call, live in live_by_call:
+                if call.slot is not None:
+                    continue
+                for target in self.call_targets(call):
+                    if target in needed:
+                        found += [(target, variable) for variable in live & self.summaries[target].writes]
+            return found
+
+        for caller, function in self.functions.items():
+            exit_live = self.exit_live.get(caller, frozenset())
+            for target, variable in handed(caller, self.liveness(caller, record_calls=True,
+                                                                 exit_live=frozenset())[1]):
+                need(target, variable)
+            for output in {key(variable) for variable in exit_live}:
+                parts = frozenset(variable for variable in exit_live if key(variable) == output)
+                found = handed(caller, self.liveness(caller, record_calls=True, exit_live=parts)[1])
+                for block in function.blocks.values():
+                    end = block.end
+                    if isinstance(end, ir.TailCall) and end.target in needed:
+                        found += [(end.target, variable) for variable in parts & self.summaries[end.target].writes]
+                depends[(caller, output)] = found
+            for variable in exit_live:
+                if variable in self.context:
+                    need(caller, variable)
+        for entry, registers in self.declared.items():
+            if entry in needed:
+                for variable in self.exit_live.get(entry, frozenset()):
+                    if variable[0] == "r" and variable[1] in registers:
+                        need(entry, variable)
+        while pending:
+            for target, variable in depends.get(pending.pop(), ()):
+                need(target, variable)
+        return {entry: frozenset(variables & self.exit_live.get(entry, frozenset()))
+                for entry, variables in needed.items()}
+
+    @remembering
+    def narrow(self, outputs, rounds=30):
+        """While the outputs grow, a call whose callee does not hand back a value yet reads everything the callee
+        may read (target_reads), and what that makes live after other calls stays among their outputs once they
+        settle: TMNT's queue_sound kept A6 among them, which no caller reads after it. The outputs are taken for
+        what each function hands back, and the summaries solved again from nothing, as long as that hands back
+        less. Returns True if a round needed more than it had (solve goes on growing from there)"""
+        for _ in range(rounds):
+            narrower = {entry: frozenset(outputs[entry]) for entry in self.functions}
+            if all(narrower[entry] == self.exit_live.get(entry, frozenset()) for entry in self.functions):
+                return False
+            self.exit_live = narrower
+            self.summaries = {entry: Summary() for entry in self.functions}
+            self.solve_summaries()
+            outputs = self.outputs()
+            if not all(outputs[entry] <= self.exit_live[entry] for entry in self.functions):
+                for entry in self.functions:
+                    self.exit_live[entry] = frozenset(self.exit_live[entry] | outputs[entry])
+                return True
+        return False
+
+    @remembering
     def context_passes(self):
         """What each function reads for the context registers it writes, kept as for a value it hands back.
         The C keeps them where every function ends (global variables), and the outputs are only what callers
@@ -1231,6 +1573,21 @@ class Program:
             pending = {caller for entry in changed for caller in callers.get(entry, ()) if wanted.get(caller)}
         return sum(len(parts) for parts in wanted.values()), len(self.part_passes), rounds
 
+    def direct_reads(self):
+        """[(caller, call, target, variable)]: an output of a callee that its caller reads itself after the call (with
+        nothing live where the caller ends), where the outputs least_outputs keeps start; the rest are handed back up
+        from there. For a report (konami_cpu/decompile.py --interfaces): which call makes a function hand a value
+        back"""
+        found = []
+        for caller in self.functions:
+            for call, live in self.liveness(caller, record_calls=True, exit_live=frozenset())[1]:
+                if call.slot is not None:
+                    continue
+                for target in self.call_targets(call):
+                    if target in self.summaries:
+                        found += [(caller, call, target, variable) for variable in live & self.summaries[target].writes]
+        return found
+
     def live_after_calls(self, entry):
         return self.liveness(entry, record_calls=True)[1]
 
@@ -1239,6 +1596,7 @@ class Program:
         return {variable for variable in self.summaries[entry].writes if variable[0] == "r"
                 and variable[1] in self.scratch and variable in register_parts(variable[1], self.scratch[variable[1]])}
 
+    @remembering
     def outputs(self):
         """For each function: the variables some caller reads after calling it, out of what it writes. A call
         through a memory slot takes nothing back (signatures.py)."""

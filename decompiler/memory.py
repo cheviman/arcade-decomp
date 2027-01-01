@@ -5,7 +5,7 @@ Description: the game's variables, tables and hardware registers by name: work R
              named addresses
 Version:     0.2.0
 Created:     12-10-2026
-Modified:    10-12-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 Work RAM (0x200000-0x20FFFF) keeps the layout the board gives it, so the state compares byte for byte with
@@ -43,6 +43,9 @@ from . import pointers
 from . import nested_records
 
 WORK_RAM = (0, 0)
+# other stretches where the program keeps variables of its own, as it does in the work RAM (the spare part of a video
+# chip's RAM): [(first address, end)]
+SPARE_RAM = ()
 ROM_AREAS = ((0x000000, 0x200000), (0xF00000, 0x1000000))    # the program ROM, the first area holding it whole
 ADDRESS_MASK = 0xFFFFFF
 ADDRESS_DIGITS = 6
@@ -75,6 +78,14 @@ TABLE_OFFSETS = ()
 # write a variable's, table's or data label's #define NAME_ADDRESS 0x... in ram.h even when no C text reads it
 # (False: only those the C reads by address)
 UNREAD_ADDRESSES = True
+# how an element of an array of work RAM (or of the board's plain memories) is written: None for NAME[index], or a
+# function (name, index text, bits) -> C (the 68000's: the work RAM the board keeps the other way round, whose
+# arrays are macros of the element's place, NAME(index): m68000/emit.py)
+RAM_ELEMENT = None
+# whether only a variable or table that is an array takes an index: one on from a variable that is no array is the bytes
+# after it, by its address (its element would not be C); the Konami driver's and the Z80's of the profile's
+# SOUND_ARRAYS_ONLY_INDEXED. Off: whatever is named there takes it
+ARRAYS_ONLY_INDEXED = False
 NOTES = {
     "variables": ["/* the game's variables in work RAM; SCREEN_1 and SCREEN_2 are the blocks of the two screens,",
                   "   which the code reaches through screen (R25 of the task that runs each) */"],
@@ -1003,7 +1014,7 @@ ROM_LINK_NUMBERS = frozenset()
 # registers) is a pointer into the state, which the loader makes with ram() (ROM_MEMBER_STATE_LINK), none where the
 # value is no address of the work RAM: route_map_registers->scroll_x_address[0].
 # A kind with cases (symbols.txt's variant lines: records of several sizes in a stream, the road's courses) is native
-# the same way, a struct with the members of all its cases and 'next' (variants.py), its loader's descriptor the
+# the same way, a struct with the members of all its cases and 'next' (record_variants.py), its loader's descriptor the
 # cases; without its kind here its variant lines, and the members of its cases, say nothing. Empty: off
 ROM_LINK_RECORDS = frozenset()
 # "kind.member": the number's name, for a link member of a kind of ROM_LINK_RECORDS that is an array past the
@@ -1890,7 +1901,7 @@ HARDWARE = [(0x300000, 0x320000, "VIDEO"), (0x400000, 0x420000, "SPRITE_RAM"), (
 
 
 def work_ram(address):
-    return WORK_RAM[0] <= address < WORK_RAM[1]
+    return WORK_RAM[0] <= address < WORK_RAM[1] or any(start <= address < end for start, end in SPARE_RAM)
 
 
 def program_rom(address):
@@ -2209,6 +2220,7 @@ class Memory:
         self.overlays = {}    # (address, bits) -> Item: a narrower name for a variable's first bytes
         self.scoped = {}      # family -> {address: Item}: work RAM a family of functions uses its own way
         self.scoped_overlays = {}    # family -> {(address, bits): Item}: a narrower name for its first bytes
+        self.nested = {}    # what family_items works out
         for (struct, family), found in names.scoped.items():
             if struct == "global":
                 self.scoped[family] = {address: Item(address, name, *SIGNED[kind])
@@ -2232,6 +2244,7 @@ class Memory:
             self.tables[address] = Item(address, name, bits, signed)
             count = getattr(names, "counts", {}).get(address)
             if count is not None:
+                # (table NAME[COUNT]: an element read by its own address is that element, NAME[n])
                 self.tables[address].count = count
                 self.tables[address].indexed = True
         for address, (name, kind) in names.hardware.items():
@@ -2240,8 +2253,10 @@ class Memory:
         widths = {"variables": {}, "tables": {}, "hardware": {}}
         indexed = set()
         board_indexed = set()
-        # the tables of records (pointers.py reads them by name and field): no plain table of their own
-        records = [(address, address + names.structs[struct])
+        # the tables of records (pointers.py reads them by name and field): no plain table of their own; loaded a
+        # record at a time (the 68000's RECORD_TABLES), all their records ("table NAME[COUNT] STRUCT"), else the first
+        counts = getattr(names, "counts", {}) if pointers.RECORDS_LOADED_WHOLE else {}
+        records = [(address, address + names.structs[struct] * counts.get(address, 1))
                    for address, (_, struct) in getattr(names, "record_tables", {}).items()]
         for address_expression, bits in accesses:
             if bits not in TYPES:
@@ -2403,6 +2418,26 @@ class Memory:
             place += size
         return True
 
+    def family_items(self, family, overlays=False):
+        """{address: Item} of the work RAM a family names its own way ({(address, bits): Item} with 'overlays'). With
+        NESTED_FAMILIES, those of the families its name starts with too, where it has none of its own there
+        (stage_7_scene_lift is of stage_7_scene)"""
+        table = self.scoped_overlays if overlays else self.scoped
+        if not NESTED_FAMILIES or not family:
+            return table.get(family, {})
+        found = self.nested.get((family, overlays))
+        if found is None:
+            found = dict(table.get(family, {}))
+            own = [(item.address, item.address + item.bits // 8) for item in self.scoped.get(family, {}).values()]
+            for other in sorted((name for name in self.scoped if family.startswith(name + "_")), key=len, reverse=True):
+                items = self.scoped[other].values()
+                for key, item in table.get(other, {}).items():
+                    if all(item.address >= end or item.address + item.bits // 8 <= start for start, end in own):
+                        found.setdefault(key, item)
+                own += [(item.address, item.address + item.bits // 8) for item in items]
+            self.nested[(family, overlays)] = found
+        return found
+
     def add_unnamed(self, items, widths, name_of, add_within=None):
         for address, counts in sorted(widths.items()):
             if address in items or self.inside(items, address) is not None or self.element(items, address):
@@ -2412,6 +2447,12 @@ class Memory:
             if add_within is not None and add_within(address, counts):
                 continue
             bits = max(counts, key=lambda width: (counts[width], -width))
+            following = items.get(address + bits // 8)
+            if COUNTED_FROM_ONE and following is not None and following.bits == bits and items is self.tables:
+                following.indexed = True
+                continue    # (the table after it, read from an index that starts at 1: access() names it)
+            if UNBOUNDED_READS and LOADED_TABLES and items is self.tables and self.table_after(address) is not None:
+                continue    # (the base of a table the code indexes from before its start: named_read() names it)
             items[address] = Item(address, name_of(address), bits)
             items[address].unnamed = True
 
@@ -2471,6 +2512,18 @@ class Memory:
                             if item.unnamed and item.name not in words and f"{item.name}_ADDRESS" not in words]:
                 del items[address]
 
+    def table_after(self, address):
+        """(table, how many bytes before it 'address' is) for an address of the program ROM no more than
+        NAMES_BEFORE_TABLES bytes before a table, in no table itself; or None."""
+        if not NAMES_BEFORE_TABLES or address in self.tables or self.inside(self.tables, address) is not None \
+                or self.element(self.tables, address) is not None:
+            return None
+        for distance in range(1, NAMES_BEFORE_TABLES + 1):
+            item = self.tables.get(address + distance)
+            if item is not None:
+                return item, distance
+        return None
+
     def element(self, items, address):
         """(array, element number, byte into it) when 'address' falls in an array symbols.txt gives the number
         of elements of (var NAME[COUNT]), past its first element's start, or is read inside a label's data
@@ -2492,10 +2545,17 @@ class Memory:
 
     # ---- what the printer asks ----
 
+    def indexed_text(self, items, item, index):
+        """C for the element 'index' (its C) of the array 'item' of 'items': NAME[index], or what RAM_ELEMENT
+        makes of an array of work RAM or of the board's plain memories"""
+        if RAM_ELEMENT is not None and items is not self.tables:
+            return RAM_ELEMENT(item.name, index, item.bits)
+        return f"{item.c}[{index}]"
+
     def scalar(self, items, address, bits):
         item = items.get(address)
         if item is not None:
-            name = f"{item.c}[0]" if item.indexed else item.c
+            name = self.indexed_text(items, item, "0") if item.indexed else item.c
             overlay = self.overlays.get((address, bits)) if items is self.variables else None
             if item.bits != bits and overlay is not None:
                 return overlay.c
@@ -2508,7 +2568,7 @@ class Memory:
             return self.read_within(address, bits)
         if found is not None:
             array, number, byte = found
-            name = f"{array.c}[{number}]"
+            name = self.indexed_text(items, array, str(number))
             return name if byte == 0 and bits == array.bits else cprint.part(bits, name, byte, array.bits, array.signed)
         return None
 
@@ -2555,15 +2615,22 @@ class Memory:
         # of the table's elements; a register that may hold anything could be a pointer with a
         # displacement, and that read stays on the bus
         index = element_index(rest, bits)
-        centered = not indexed and not table_index(rest, bits)
+        # (or a sign-extended word into the work RAM, "(A5,D7.w)" with the array's address in A5: the element that
+        # many on, or before it, as the RAM macro reads it by the address, SIGNED_INDEXES)
+        signed_index = SIGNED_INDEXES and work_ram(base) and isinstance(rest, ir.Op) and rest.name == "sext" \
+            and isinstance(rest.args[1], ir.Const) and rest.args[1].value <= 16
+        centered = not indexed and not signed_index and not table_index(rest, bits)
         if centered and not signed_number(index):
-            return None
+            return self.named_read(base, rest, bits, index, index_text)
         indexed_value = self.indexed_value(base, rest, bits, index_text, indexed or not centered)
         if indexed_value is not None:
             return indexed_value
         ram = work_ram(base)
         board = plain_hardware(base) and base in self.board
-        if not ram and not board and (not program_rom(base) or base + index_limit(rest) * (bits // 8) >= ROM_AREAS[0][1]):
+        reach = index_limit(rest) * (bits // 8)
+        if BOUNDED_INDEXES:
+            reach = min(reach, offset_bound(rest))
+        if not ram and not board and (not program_rom(base) or base + reach >= ROM_AREAS[0][1]):
             return None
         items = self.variables if ram else self.board if board else self.tables
         lvalue = ram or board
@@ -2576,7 +2643,8 @@ class Memory:
             # that many bytes into the variables
             return f"RAM{bits}(GAME_VARIABLES + {added(index_text(rest))})", False, True
         if centered and (base in items or self.element(items, base) is None):
-            return None    # (a signed number only from an element past an array's first, below)
+            # (a signed number only from an element past an array's first, below)
+            return self.named_read(base, rest, bits, index, index_text)
         if base not in items:
             found = self.element(items, base)
             if found is not None and found[0].count is None:
@@ -2585,23 +2653,23 @@ class Memory:
             if found is None and following is not None and following.bits == bits and index is not None:
                 # one element before an array, where the code counts from 1 (car_numbers[players_left - 1])
                 before = ir.op("sub", (index, ir.Const(1, index.bits)), index.bits)
-                return f"{following.c}[{index_text(before)}]", following.signed, lvalue
+                return self.indexed_text(items, following, index_text(before)), following.signed, lvalue
             if found is None:
-                return None
+                return None if lvalue else self.named_read(base, rest, bits, index, index_text)
             # an index from an element of an array past its first (the scrolls of the second tile layer), a
             # signed one too from its middle (steer_frames_by_steering[64 + steering])
             array, number, byte = found
             if byte == 0 and index is not None and array.bits == bits:
                 text = (signed_text or index_text)(index) if centered else index_text(index)
-                return f"{array.c}[{number} + {added(text)}]", array.signed, lvalue
+                return self.indexed_text(items, array, f"{number} + {added(text)}"), array.signed, lvalue
             if centered:
-                return None
+                return self.named_read(base, rest, bits, index, index_text)
             narrow = element_index(rest, array.bits) if byte == 0 and array.bits < bits and lvalue else None
             if narrow is not None:
                 # several elements at once, as the original's one wider access (AS32(video_registers[32 +
                 # index * 2u]): two halfword registers cleared together)
-                return (cprint.part(bits, f"{array.c}[{number} + {added(index_text(narrow))}]", 0, array.bits, array.signed),
-                        False, lvalue)
+                return (cprint.part(bits, self.indexed_text(items, array, f"{number} + {added(index_text(narrow))}"), 0,
+                                    array.bits, array.signed), False, lvalue)
             if LOADED_TABLES and not lvalue:
                 return f"TABLE{bits}({array.name}, 0x{base - array.address:X}u + {added(index_text(rest))})", False, False
             macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
@@ -2610,13 +2678,14 @@ class Memory:
         if base == VARIABLES:
             macro = (ram_macro if lvalue else ROM_MACRO) + str(bits)
             return f"{macro}(GAME_VARIABLES + {added(index_text(rest))})", False, lvalue
-        if index is not None and item.bits == bits:
-            return f"{item.c}[{index_text(index)}]", item.signed, lvalue
+        if index is not None and item.bits == bits and (item.indexed or not ARRAYS_ONLY_INDEXED):
+            return self.indexed_text(items, item, index_text(index)), item.signed, lvalue
         narrow = element_index(rest, item.bits) if item.bits < bits and lvalue else None
         if narrow is not None:
             # several elements at once from its first on, as the original's one wider access (a layer's 16.16
             # scroll into the video's two halfword registers, NBG0_SCROLL_X[layer * 2u] and the next)
-            return cprint.part(bits, f"{item.c}[{index_text(narrow)}]", 0, item.bits, item.signed), False, lvalue
+            return (cprint.part(bits, self.indexed_text(items, item, index_text(narrow)), 0, item.bits, item.signed),
+                    False, lvalue)
         if LOADED_TABLES and not lvalue:
             # a loaded table read at another width than its elements': by its name and the offset in bytes
             return f"TABLE{bits}({item.name}, {index_text(rest)})", False, False
@@ -2645,6 +2714,32 @@ class Memory:
         if bits == size * 8:
             return text, signed, True
         return cprint.part(bits, text, 0, size * 8, signed), False, True
+
+    def named_read(self, base, rest, bits, index, index_text):
+        """C for a read of a loaded table at 'base' plus 'rest' that access() finds no element for (UNBOUNDED_READS):
+        an index the analysis cannot bound, a few bytes into a table, or from a few bytes before one (NAMES_BEFORE_
+        TABLES): by the table's name and the bytes into it, or its element where the widths agree; else None."""
+        if not UNBOUNDED_READS or not LOADED_TABLES or not program_rom(base) or base < ROM_NAMES_FROM:
+            return None
+        item = self.tables.get(base)
+        if item is not None:
+            return f"TABLE{bits}({item.name}, {index_text(rest)})", False, False
+        for start in range(base - 1, base - 4, -1):
+            outer = self.tables.get(start)
+            if outer is not None and start + outer.bits // 8 > base:
+                # (a byte into an element: the high byte of pcm_effect_handlers' entry)
+                return f"TABLE{bits}({outer.name}, 0x{base - start:X}u + {index_text(rest)})", False, False
+        after = self.table_after(base)
+        if after is None:
+            return None
+        item, distance = after
+        size = bits // 8
+        if item.indexed and item.bits == bits and index is not None and distance % size == 0:
+            # (a table the code counts from past its start: pcm_note_pitches[pitch - 0xCu])
+            before = ir.op("sub", (index, ir.Const(distance // size, index.bits)), index.bits)
+            return self.indexed_text(self.tables, item, index_text(before)), item.signed, False
+        before = ir.op("sub", (rest, ir.Const(distance, rest.bits)), rest.bits)
+        return f"TABLE{bits}({item.name}, {index_text(before)})", False, False
 
     def register(self, value):
         """Name of a hardware register at 'value' (NAME_ADDRESS for a variable of the board's plain
@@ -2681,18 +2776,19 @@ class Memory:
 
     # ---- the header ----
 
-    def declarations(self):
-        lines = list(NOTES["variables"])
+    def declarations(self, work_ram_too=True):
+        """The declarations; without the work RAM's variables where the C has them as a structure (open_ram.py)"""
+        lines = list(NOTES["variables"]) if work_ram_too else []
         if VARIABLES is not None:
             lines.append(f"#define GAME_VARIABLES 0x{VARIABLES:06X}u")
         for address, name in sorted(NAMED_BASES.items()):
-            lines.append(f"#define {name} 0x{address:06X}u")
-        for address, item in sorted(self.variables.items()):
+            lines.append(f"#define {name} 0x{address:0{ADDRESS_DIGITS}X}u")
+        for address, item in sorted(self.variables.items()) if work_ram_too else ():
             lines += self.declare(item, RAM_MACRO, RAM_FUNCTION)
             for (start, bits), overlay in sorted(self.overlays.items()):
                 if start == address:
                     lines += self.declare(overlay, RAM_MACRO, RAM_FUNCTION)
-        if self.scoped:
+        if self.scoped and work_ram_too:
             lines += [""] + NOTES["scoped"]
             for family, items in sorted(self.scoped.items()):
                 for address, item in sorted(items.items()):
@@ -2763,7 +2859,11 @@ class Memory:
             else:
                 lines.append(f"#define {item.name} (*(const {kind} *){item.name}_data)")
             return lines
-        if item.indexed:
+        if item.indexed and RAM_ELEMENT is not None and macro != ROM_MACRO:
+            suffix = "S" if item.signed else ""
+            step = f" * {item.bits // 8}u" if item.bits > 8 else ""
+            lines.append(f"#define {item.name}(index) {macro}{item.bits}{suffix}({item.name}_ADDRESS + (index){step})")
+        elif item.indexed:
             if function == BOARD_FUNCTION and item.bits == 8:
                 function = BOARD_BYTE_FUNCTION    # (a byte of the board's memories: at its lane in a 16-bit word)
             lines.append(f"#define {item.name} (({constness}{kind} *){function}({item.name}_ADDRESS))")
@@ -2902,14 +3002,16 @@ class Memory:
         return sorted(found)
 
 
-def table_registry(tables, digits, prefix="game"):
+def table_registry(tables, digits, prefix="game", widths=None):
     """The C of the table registry (LOADED_TABLES): each table's pointer and what sets it, the table's
     name and its address, which say which piece of the assets it is ('prefix': game_tables, of type
-    game_table; sound_tables for the sound program)."""
+    game_table; sound_tables for the sound program). 'widths' ({name: bytes}): the size of each one's values too,
+    for a loader that has to turn them to the computer's order."""
     lines = [f"const void *{name}_data;" for _, name in tables]
     lines += ["", "/* the tables the game loads from its assets: their names, addresses and pointers */",
               f"const {prefix}_table {prefix}_tables[] =", "{"]
-    lines += [f"\t{{ \"{name}\", 0x{address:0{digits}X}u, &{name}_data }}," for address, name in tables]
+    lines += [f"\t{{ \"{name}\", 0x{address:0{digits}X}u, &{name}_data{f', {widths[name]}' if widths else ''} }},"
+              for address, name in tables]
     lines += ["};", "", f"const size_t {prefix}_table_count = {len(tables)};"]
     links = [name for _, name in tables if name in pointers.LINK_TABLES and name not in BOARD_LINK_TABLES]
     if links:
@@ -3227,6 +3329,57 @@ def added(text):
         elif depth == 0 and number and token in BINDS_LESS:
             return f"({text})"
     return text
+
+
+# whether a table's reach is also bounded by the masks and shifts of the offset the code adds ((x & 3) << 2 reaches
+# 12 bytes past the table's start, whatever x's width): the 68000's (m68000/emit.py)
+BOUNDED_INDEXES = False
+# whether an array of the work RAM read with a sign-extended word ("(A5,D7.w)") reads its element by that number,
+# whatever the number's range: the 68000's, with the profile's SIGNED_OFFSETS (m68000/emit.py)
+SIGNED_INDEXES = False
+
+
+def offset_bound(node):
+    """The largest value the offset 'node' can have, from its masks, shifts, constant factors and widths"""
+    if isinstance(node, ir.Const):
+        return node.value
+    whole = (1 << node.bits) - 1 if node.bits <= 64 else 1 << 64
+    if not isinstance(node, ir.Op):
+        return whole
+    name, args = node.name, node.args
+    if name == "and":
+        return min(offset_bound(arg) for arg in args)
+    if name in ("zext", "fits"):
+        return min(whole, offset_bound(args[0]))
+    if name == "trunc":
+        return min(whole, offset_bound(args[0]))
+    if name == "shl" and isinstance(args[1], ir.Const):
+        return min(whole, offset_bound(args[0]) << args[1].value)
+    if name == "shr" and isinstance(args[1], ir.Const):
+        return offset_bound(args[0]) >> args[1].value
+    if name == "mul" and isinstance(args[1], ir.Const):
+        return min(whole, offset_bound(args[0]) * args[1].value)
+    if name in ("add", "or"):
+        return min(whole, sum(offset_bound(arg) for arg in args))
+    return whole
+
+
+# whether a table the code reads from one element before its start (its index starts at 1: "ld hl,$0CF8" for
+# note_lengths at 0CF9) is that table, NAME[i - 1], rather than an unnamed one of its own (TMNT's sound program;
+# z80/emit.py sets it from the profile's SOUND_COUNTED_FROM_ONE)
+COUNTED_FROM_ONE = False
+# how many bytes before a table of the program ROM an address the code works from still names it, as
+# NAME_ADDRESS - k: the base of a table the code indexes from 1 or more ("ld hl,$0C8A" for pcm_note_pitches at
+# 0C96, whose index is at least 12); 0, never (TMNT's sound program: the profile's SOUND_NAMES_BEFORE_TABLES)
+NAMES_BEFORE_TABLES = 0
+# whether a family of functions within another (stage_7_scene_lift, in stage_7_scene) also names the work RAM as that
+# one does, where it has no names of its own; off, the longest family alone names it
+NESTED_FAMILIES = False
+
+# whether a read of a loaded table that names no element of it (an index the analysis cannot bound, a few bytes into
+# the table, or from before its start) is still read by the table's name, TABLE16(fm_note_pitches, i - 0x2u), not
+# through ROM_MACRO and its address (TMNT's sound program: the profile's SOUND_TABLE_REGISTERS); off, it stays so
+UNBOUNDED_READS = False
 
 
 def accesses_of(functions):

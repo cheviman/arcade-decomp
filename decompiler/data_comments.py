@@ -1,9 +1,9 @@
 """
 Name:        data_comments.py
 Description: the comments of the headers' data: each structure, member, variable and table with what it holds
-Version:     0.1.0
+Version:     0.3.0
 Created:     28-12-2026
-Modified:    28-12-2026
+Modified:    01-01-2027
 Author:      Sebastian Toyos
 
 license:BSD-3-Clause
@@ -16,14 +16,22 @@ blank lines around them changes. The path is the C's:
     describe race.stage_count TEXT         its member
     describe object.aurora TEXT            a family's view inside a structure
     describe object.aurora.countdown TEXT  its member
-    describe race.pad_ TEXT                what the bytes without a name of the whole structure are, once, in the
-                                           structure's own comment (unused_ for the slots of a host part)
+    describe race.pad_ TEXT                what its bytes without a name (pad_, pad_N) are, once, in the comment of the
+                                           structure or of the family's view (object.aurora.pad_)
     describe course_records TEXT           a table or a variable
 
-A host part (struct STRUCT_host, union object_host) and the state's host copy (memory.HOST's) hold the same members
-as the structure they go with: a member of theirs without a line of its own takes that member's. A path no header
-declares stops the decompile. noise_report.py counts what has no comment (uncommented_data) with the same scan, where
-the game's profile says so (DATA_COMMENTS).
+A structure may be named without its "struct." where nothing else has that name (noise_report.py's lists do). A table
+the game loads by name is a pointer and a macro (extern const void *NAME_data; #define NAME ...): it is NAME. A datum
+that has a comment beside it already keeps that one and takes no line: it is said. A comment above a variable stays;
+only the variable that takes a comment of its own is set apart from it. With no line at all, the header is left as it
+is.
+
+The slots of a host part (unused_, UNUSED_SLOTS) are told once as pad_ is, and a comment over several variables is set
+apart from the first of them (SET_APART), unless the decompile says no: then a member named unused_ takes a line of its
+own, as any other, and the header is left as it is where nothing is described. A host part (struct STRUCT_host, union object_host) and
+the state's host copy (memory.HOST's) hold the same members as the structure they go with: a member of theirs without
+a line of its own takes that member's. A path no header declares stops the decompile. noise_report.py counts what has
+no comment (uncommented_data): with the same scan where the game's profile says so (DATA_COMMENTS), or with its own.
 """
 import re
 from typing import NamedTuple
@@ -32,9 +40,18 @@ WIDTH = 120             # the columns a comment's lines take at most
 TAB = 4
 FURTHEST = 60           # the column the comments of a structure's members start at, at most: a longer declaration's
                         # goes above it
-PLACEHOLDER = re.compile(r"(pad|unused)_")
+PADDING = re.compile(r"pad_[0-9A-F]*$")    # a member that is only bytes without a name
+SLOTS = re.compile(r"(pad|unused)_")       # with UNUSED_SLOTS, one that is that or a host part's slot
+UNUSED_SLOTS = True     # a member named unused_ is a slot nothing uses, told once in its structure's comment, as pad_
+SET_APART = True        # a comment over several variables, none of them described, is set apart from the first
 PATH = re.compile(r"[A-Za-z_]\w*(?:\.\w+)*")
 OPENS = re.compile(r"(?:extern )?(struct|union)(?: (\w+))?$")
+
+
+def padding(name):
+    """What a member that is only bytes without a name is called ("pad_", "unused_"), or None for any other."""
+    found = (SLOTS if UNUSED_SLOTS else PADDING).match(name)
+    return None if found is None else found.group() if UNUSED_SLOTS else "pad_"
 
 
 class Datum(NamedTuple):
@@ -110,7 +127,7 @@ def scan(text):
         name = declared_name(code)
         if stack:
             if stack[-1].record and name:
-                stack[-1].found.append(Datum("pad" if PLACEHOLDER.match(name) else "member", name, number,
+                stack[-1].found.append(Datum("pad" if padding(name) else "member", name, number,
                                              stack[-1].line))
         elif code.startswith("extern ") and name and not re.search(r"\w\(", code):
             run = data and data[-1].kind == "variable" and data[-1].line == number - 1
@@ -147,7 +164,7 @@ def uncommented(text):
         if datum.kind == "struct":
             explained[datum.path[len("struct."):]] = "" if above is None else "\n".join(lines[above:datum.line])
         if datum.kind == "pad":
-            said = PLACEHOLDER.match(datum.path.rsplit(".", 1)[1]).group() + ":"
+            said = padding(datum.path.rsplit(".", 1)[1]) + ":"
             if said not in explained.get(owner(datum.path), ""):
                 left.append(datum)
         elif above is None and (datum.kind in ("struct", "family") or "/*" not in lines[datum.line]):
@@ -193,18 +210,40 @@ def beside(line, text, column):
     return lines + [now + " */"]
 
 
-def apply(headers, descriptions, mirrors, source):
+def code_of(text):
+    """A header without its comments, the spaces before them and its blank lines: what no comment may change."""
+    return "\n".join(line.rstrip() for line in re.sub(r"/\*.*?\*/", "", text, flags=re.S).split("\n") if line.strip())
+
+
+def as_declared(descriptions, headers, source):
+    """'descriptions' with each structure named without "struct." under its path."""
+    paths = {datum.path for text in headers for datum in scan(text)}
+    named = {}
+    for path, text in descriptions.items():
+        if path not in paths and "struct." + path in paths:
+            path = "struct." + path
+        if path in named:
+            raise SystemExit(f"{source}: {path} is described twice")
+        named[path] = text
+    return named
+
+
+def apply(headers, descriptions, mirrors, source, report=print):
     """The headers' texts, a list, with the comment of each datum 'descriptions' ({path: text}) says; a path no header
     declares is refused."""
-    used, written = set(), []
+    descriptions = as_declared(descriptions, headers, source)
+    used, written, kept = set(), [], []
     for text in headers:
         lines = text.split("\n")
         data = scan(text)
+        # (who has such bytes, and what they are called: the structure or the view they are in, and the structure
+        # itself for those of its views)
         pads = {}
         for datum in data:
             if datum.kind == "pad":
-                name = PLACEHOLDER.match(datum.path.rsplit(".", 1)[1]).group()
-                pads.setdefault(owner(datum.path), set()).add(name)
+                inside, name = datum.path.rsplit(".", 1)
+                for holder in (inside, owner(datum.path)):
+                    pads.setdefault(holder, set()).add(padding(name))
         said = {}
         for datum in data:
             for path in (datum.path, mirrored(datum.path, mirrors)):
@@ -223,24 +262,26 @@ def apply(headers, descriptions, mirrors, source):
             line, indent = lines[datum.line], re.match(r"\s*", lines[datum.line]).group()
             comment = said.get(datum.line)
             above = comment_above(lines, datum.line)
-            if datum.kind == "struct":
-                name = datum.path[len("struct."):]
-                for pad in sorted(pads.get(name, ())):
-                    path = f"{name}.{pad}"
-                    if path not in descriptions:
-                        continue
-                    used.add(path)
-                    explained = f"{pad}: {descriptions[path]}"
-                    if comment is None and above is not None:
-                        # (the decompile's own comment of a host part: the explanation goes on in it)
-                        own = " ".join(part.strip() for part in lines[above:datum.line])
-                        own = own.removeprefix("/*").removesuffix("*/").strip()
-                        lines[above:datum.line] = block(f"{own.rstrip('.')}. {explained}", "")
-                        above, comment = None, None
-                        break
-                    comment = f"{comment}. {explained}" if comment else explained
+            if comment is not None and datum.kind != "struct" and "/*" in line:
+                kept.append(datum.path)
+                continue
+            name = datum.path.removeprefix("struct.")
+            for pad in sorted(pads.get(name, ())) if datum.kind in ("struct", "family") else ():
+                path = f"{name}.{pad}"
+                if path not in descriptions:
+                    continue
+                used.add(path)
+                explained = f"{pad}: {descriptions[path]}"
+                if comment is None and above is not None:
+                    # (a comment the header has there already: the explanation goes on in it)
+                    own = " ".join(part.strip() for part in lines[above:datum.line])
+                    own = own.removeprefix("/*").removesuffix("*/").strip()
+                    lines[above:datum.line] = block(f"{own.rstrip('.')}. {explained}", indent)
+                    above = None
+                    break
+                comment = f"{comment}. {explained}" if comment else explained
             if comment is None:
-                if datum.kind == "variable" and above is not None:
+                if SET_APART and datum.kind == "variable" and above is not None:
                     lines.insert(datum.line, "")    # (a comment over all that follow, not this one's)
                 continue
             if datum.kind in ("member", "variable") and not line.startswith("extern const void *") \
@@ -251,8 +292,13 @@ def apply(headers, descriptions, mirrors, source):
                 continue
             lines[datum.line:datum.line] = ([""] if above is not None else []) + block(comment, indent)
         written.append("\n".join(lines))
+        if code_of(written[-1]) != code_of(text):
+            raise SystemExit(f"{source}: the comments changed more than comments")
     unknown = sorted(set(descriptions) - used)
     if unknown:
         raise SystemExit(f"{source}: describe lines of what no header declares: " + ", ".join(unknown[:20])
                          + (f" and {len(unknown) - 20} more" if len(unknown) > 20 else ""))
+    if kept:
+        report(f"comments:   {len(kept)} of the described data have a comment already, which stays: "
+               + ", ".join(kept[:10]) + (" ..." if len(kept) > 10 else ""))
     return written
