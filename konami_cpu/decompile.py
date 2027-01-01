@@ -63,6 +63,7 @@ import copy
 import dataclasses
 import re
 import sys
+import tempfile
 import time
 import types
 from collections import Counter
@@ -1668,11 +1669,16 @@ def write_c(program, out_dir, variables_path=None, trace=False, closed_dir=None,
     # ... and the addresses of the data's records as pointers to them (the profile's RECORDS; off by default)
     if getattr(game_profile, "RECORDS", False) and opened is not None:
         texts, prototypes = by_record(texts, prototypes, program_parts, opened)
-    write_program(out_dir, program_parts, texts, prototypes, opened, apart)
-    # ... and the last step: what the program had only because it was an arcade's (decompiler/complete.py; none by default)
+    # ... and the last step: what the program had only because it was an arcade's (decompiler/complete.py; none by default), in a folder of
+    # its own, where there is nothing of a C written before nor of the sound program's
     last = Path(game_profile.__file__).resolve().parent / "plain_rules" / "complete"
     if opened is not None and last.exists():
-        complete.finish(out_dir, last, "game")
+        with tempfile.TemporaryDirectory() as made:
+            write_program(Path(made), program_parts, texts, prototypes, opened, apart)
+            complete.finish(made, last, "game")
+            complete.put(made, out_dir, keep=("sound",))
+    else:
+        write_program(out_dir, program_parts, texts, prototypes, opened, apart)
 
     reports = REPORTS if out_dir.resolve() == game_profile.SOURCE.resolve() else out_dir
     reports.mkdir(parents=True, exist_ok=True)

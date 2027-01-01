@@ -157,6 +157,22 @@ class Program:
             self.text[self.header] = self.text[self.header][:end] + "".join("\n" + line for line in lines) + self.text[self.header][end:]
 
 
+def put(made, folder, keep=()):
+    """The C's files of 'made' in the place of those of 'folder', but what is in its folders 'keep' (another program's)"""
+    made, folder = Path(made), Path(folder)
+    files = {path.relative_to(made).as_posix(): path for path in made.rglob("*") if path.suffix in (".c", ".h")}
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder)
+        if path.suffix in (".c", ".h") and name.parts[0] not in keep and name.as_posix() not in files:
+            path.unlink()
+    for path in sorted((path for path in folder.rglob("*") if path.is_dir()), reverse=True):
+        if not any(path.iterdir()):
+            path.rmdir()
+    for name, path in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, folder / name)
+
+
 def finish(folder, rules, program="game", report=print):
     """The files of 'folder', changed by the parts in 'rules' that are of the program"""
     parts = [(path.stem, runpy.run_path(str(path))) for path in sorted(Path(rules).glob("*.py"))]
